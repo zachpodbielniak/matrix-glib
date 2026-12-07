@@ -861,6 +861,9 @@ typedef struct
 	gsize            cap;
 	GSource         *timeout_source;
 	GSource         *cancel_source;
+	gboolean         raw;         /* return the body bytes, not JSON */
+	guint64          max_size;    /* response cap for this request */
+	gchar           *response_content_type;
 } RequestData;
 
 static void
@@ -907,6 +910,7 @@ request_data_free(
 	g_clear_pointer(&data->body, g_bytes_unref);
 	g_clear_pointer(&data->content_type, g_free);
 	g_clear_pointer(&data->token, matrix_secure_free_string);
+	g_clear_pointer(&data->response_content_type, g_free);
 	g_clear_object(&data->msg);
 	g_clear_object(&data->stream);
 	g_free(data);
@@ -1100,6 +1104,23 @@ finish_response(
 	g_debug("%s %s -> HTTP %u (%u bytes)", data->method, g_uri_get_path(data->uri),
 	        data->status, (guint)data->len);
 
+	/* Raw (media) responses: a success hands the bytes over as a
+	 * wipe-on-free GBytes; anything else is parsed as an error body. */
+	if (data->raw && SOUP_STATUS_IS_SUCCESSFUL(data->status))
+	{
+		GBytes *bytes;
+		const gchar *type;
+
+		type = soup_message_headers_get_content_type(soup_message_get_response_headers(data->msg), NULL);
+		g_free(data->response_content_type);
+		data->response_content_type = g_strdup(type);
+		bytes = matrix_secure_bytes_new(data->buf != NULL ? data->buf : (const guint8 *)"", data->len);
+		request_data_reset_buffer(data);
+		g_task_return_pointer(task, bytes, (GDestroyNotify)g_bytes_unref);
+		g_object_unref(task);
+		return;
+	}
+
 	if (data->len > 0)
 		root = matrix_json_parse_object((const gchar *)data->buf, data->len, &parse_error);
 	request_data_reset_buffer(data);
@@ -1200,12 +1221,12 @@ on_read(
 	}
 
 	/* The cap is enforced on what arrives, not on what was announced. */
-	if ((guint64)data->len + size > data->self->max_response_size)
+	if ((guint64)data->len + size > data->max_size)
 	{
 		close_stream(data);
 		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
 		                                    "Response exceeds the %" G_GUINT64_FORMAT "-byte limit",
-		                                    data->self->max_response_size));
+		                                    data->max_size));
 		return;
 	}
 	if (data->len + size > data->cap)
@@ -1216,7 +1237,7 @@ on_read(
 		/* Grow geometrically, never past the cap, and never leave an
 		 * unwiped copy of the old buffer behind. */
 		cap = MAX(data->cap * 2, data->len + size);
-		cap = (gsize)MIN((guint64)cap, data->self->max_response_size);
+		cap = (gsize)MIN((guint64)cap, data->max_size);
 		grown = g_malloc(cap);
 		if (data->len > 0)
 			memcpy(grown, data->buf, data->len);
@@ -1333,12 +1354,12 @@ on_sent(
 
 	/* Refuse early when the server announces too much. */
 	announced = soup_message_headers_get_content_length(soup_message_get_response_headers(data->msg));
-	if (announced > 0 && (guint64)announced > data->self->max_response_size)
+	if (announced > 0 && (guint64)announced > data->max_size)
 	{
 		close_stream(data);
 		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
 		                                    "Response exceeds the %" G_GUINT64_FORMAT "-byte limit",
-		                                    data->self->max_response_size));
+		                                    data->max_size));
 		return;
 	}
 
@@ -1373,7 +1394,7 @@ start_attempt(
 	soup_message_add_flags(data->msg, SOUP_MESSAGE_NO_REDIRECT);
 
 	headers = soup_message_get_request_headers(data->msg);
-	soup_message_headers_replace(headers, "Accept", "application/json");
+	soup_message_headers_replace(headers, "Accept", data->raw ? "*/*" : "application/json");
 
 	/* Credentials go to the homeserver origin and nowhere else. */
 	if (data->token != NULL && data->redirects == 0 &&
@@ -1394,11 +1415,11 @@ start_attempt(
 }
 
 /*
- * matrix_http_send_internal:
- * The single entry point every public request function funnels into.
+ * send_common:
+ * The single place every request (JSON or raw) is set up and started.
  */
-void
-matrix_http_send_internal(
+static void
+send_common(
 	MatrixHttp         *self,
 	const gchar        *method,
 	const gchar        *url,
@@ -1406,6 +1427,8 @@ matrix_http_send_internal(
 	const gchar        *content_type,
 	MatrixHttpFlags     flags,
 	const gchar        *token_override,
+	gboolean            raw,
+	guint64             max_size,
 	GCancellable       *cancellable,
 	GAsyncReadyCallback callback,
 	gpointer            user_data
@@ -1423,6 +1446,8 @@ matrix_http_send_internal(
 	data->self = g_object_ref(self);
 	data->method = g_ascii_strup(method, -1);
 	data->flags = flags;
+	data->raw = raw;
+	data->max_size = max_size > 0 ? max_size : self->max_response_size;
 	g_task_set_task_data(task, data, request_data_free);
 
 	error = NULL;
@@ -1448,6 +1473,77 @@ matrix_http_send_internal(
 		data->token = g_strdup(token);
 
 	start_attempt(task);
+}
+
+/*
+ * matrix_http_send_internal:
+ * The entry point every public JSON request function funnels into.
+ */
+void
+matrix_http_send_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GBytes             *body,
+	const gchar        *content_type,
+	MatrixHttpFlags     flags,
+	const gchar        *token_override,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	send_common(self, method, url, body, content_type, flags, token_override, FALSE, 0,
+	            cancellable, callback, user_data);
+}
+
+/*
+ * matrix_http_send_raw_internal:
+ * Like matrix_http_send_internal() but a successful response body is
+ * returned as bytes (finish with matrix_http_raw_finish()).  @max_size
+ * caps the body (0: the object's max-response-size).  Error responses
+ * are still parsed as Matrix JSON errors.
+ */
+void
+matrix_http_send_raw_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GBytes             *body,
+	const gchar        *content_type,
+	MatrixHttpFlags     flags,
+	guint64             max_size,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	send_common(self, method, url, body, content_type, flags, NULL, TRUE, max_size,
+	            cancellable, callback, user_data);
+}
+
+/*
+ * matrix_http_raw_finish:
+ * Completes matrix_http_send_raw_internal().  @content_type receives the
+ * response Content-Type (or NULL).
+ */
+GBytes *
+matrix_http_raw_finish(
+	MatrixHttp   *self,
+	GAsyncResult *result,
+	guint        *status,
+	gchar       **content_type,
+	GError      **error
+){
+	RequestData *data;
+
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+
+	data = g_task_get_task_data(G_TASK(result));
+	if (status != NULL)
+		*status = data != NULL ? data->status : 0;
+	if (content_type != NULL)
+		*content_type = data != NULL ? g_strdup(data->response_content_type) : NULL;
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /**

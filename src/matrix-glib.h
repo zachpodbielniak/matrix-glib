@@ -16,6 +16,7 @@
 #include "core/matrix-types.h"
 #include "core/matrix-version.h"
 #include "core/matrix-error.h"
+#include "core/matrix-ids.h"
 #include "util/matrix-secure.h"
 #include "http/matrix-http.h"
 #include "core/matrix-discovery.h"

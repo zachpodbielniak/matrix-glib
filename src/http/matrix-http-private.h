@@ -31,6 +31,33 @@ matrix_http_send_internal(
 	gpointer            user_data
 );
 
+/*
+ * Raw variant: a successful body comes back as a wipe-on-free GBytes
+ * (matrix_http_raw_finish()); @max_size caps it (0: the object's cap).
+ */
+G_GNUC_INTERNAL void
+matrix_http_send_raw_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GBytes             *body,
+	const gchar        *content_type,
+	MatrixHttpFlags     flags,
+	guint64             max_size,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+G_GNUC_INTERNAL GBytes *
+matrix_http_raw_finish(
+	MatrixHttp   *self,
+	GAsyncResult *result,
+	guint        *status,
+	gchar       **content_type,
+	GError      **error
+);
+
 /* Builds homeserver + @path (+ encoded @query); NULL with an error if
  * @path is malformed. */
 G_GNUC_INTERNAL gchar *

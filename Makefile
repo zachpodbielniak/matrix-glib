@@ -30,6 +30,7 @@ LIB_SOURCES = \
 	src/core/matrix-error.c \
 	src/core/matrix-version.c \
 	src/core/matrix-discovery.c \
+	src/core/matrix-ids.c \
 	src/util/matrix-secure.c \
 	src/util/matrix-util-private.c \
 	src/http/matrix-http.c \
@@ -61,6 +62,7 @@ PUBLIC_HEADERS = \
 	src/core/matrix-error.h \
 	src/core/matrix-version.h \
 	src/core/matrix-discovery.h \
+	src/core/matrix-ids.h \
 	src/util/matrix-secure.h \
 	src/http/matrix-http.h \
 	src/auth/matrix-session.h \
