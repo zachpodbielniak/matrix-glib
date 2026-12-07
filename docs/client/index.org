@@ -1,0 +1,89 @@
+#+title: Client
+#+description: MatrixClient (the per-account composition root), MatrixSendQueue (ordered, retrying sends with local echo) and MatrixEncryptor (the encryption hook)
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+| Header | Declares |
+|--------+----------|
+| =matrix-client.h= (=src/client/=) | =MatrixClient=, =MatrixPresence=, =MatrixRoomPreset=, =MATRIX_CLIENT_SESSION_SECRET=, =MATRIX_CLIENT_MEDIA_CACHE_SECRET= |
+| =matrix-send-queue.h= | =MatrixSendQueue= |
+| =matrix-encryptor.h= | =MatrixEncryptor= (=GInterface=) |
+
+* MatrixClient
+
+One =MatrixClient= per account. It owns the rooms, the sync provider, the send queue and the media manager; those hold weak references back, so dropping the client stops everything.
+
+#+begin_src c
+g_autoptr(MatrixHttp) http = matrix_http_new("https://matrix.example.org", FALSE, &error);
+g_autoptr(MatrixClient) client = matrix_client_new(http, secrets, store);
+
+matrix_client_restore_session_async(client, "@alice:example.org", NULL, on_restored, NULL);
+/* ... in on_restored: */
+matrix_client_start_sync(client);
+g_signal_connect(client, "room-added", G_CALLBACK(on_room_added), NULL);
+#+end_src
+
+** Construction
+
+=matrix_client_new(http, secrets, store)= (a =NULL= store means an in-memory store; a =NULL= secret store means sessions are not persisted) or =matrix_client_new_for_homeserver()=. The client raises the transport's response cap to 64 MiB for large sync responses (still bounded). =matrix_client_set_server_info()= records discovery results (used by the media manager's legacy-media policy).
+
+** Session
+
+| Call | Effect |
+|------+--------|
+| =login_async(flow)= | runs a =MatrixAuthFlow= (password, token/SSO, OAuth 2.0), adopts the session and saves its JSON in the secret store under (user id, =MATRIX_CLIENT_SESSION_SECRET=) |
+| =restore_session_async(user_id)= | loads and validates that JSON |
+| =set_session()= | adopts a session; refused (=MATRIX_ERROR_INVALID_ARGUMENT=) if it belongs to another homeserver |
+| =logout_async()= | stops sync, =POST /logout=, forgets the session locally and in the secret store |
+
+Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TOKEN= (=MatrixHttp::token-invalid=) the client stops syncing; with =soft_logout= and a refresh token it refreshes (=matrix_session_refresh_async()=), saves the new session and resumes; otherwise, or if the refresh fails, it emits =session-invalidated= (=gboolean= soft logout).
+
+** Sync and rooms
+
+=load_from_store()= (idempotent; =start_sync()= calls it), =start_sync()=, =stop_sync()=, =get_sync_state()=, =get_room(id)=, =get_rooms()= (a =GListModel=, the =MatrixRoomList=). Signals: =sync-state-changed=, =room-added=, =room-removed=.
+
+** Account data, profile, presence
+
+=get_account_data(type)= (global, raw), =get_direct_rooms(user_id)= (=m.direct=), =get_ignored_users()= (=m.ignored_user_list=), =get_push_rules()= (raw =m.push_rules=; evaluation is a later milestone), =get_presence(user_id)=; =set_account_data_async=, =ignore_user_async=, =get_profile_async= (display name sanitised, avatar validated), =set_display_name_async=, =set_avatar_url_async=, =set_presence_async=. Signals: =account-data-changed=, =presence-changed=. =MatrixRoom:is-direct= follows =m.direct=.
+
+** Creating, joining, discovering
+
+| Call | Endpoint |
+|------+----------|
+| =create_room_async(name, topic, preset, encrypted, invite, is_direct)= | =POST /createRoom=; encryption goes in =initial_state= |
+| =create_dm_async(user_id, encrypted)= | =createRoom= (=trusted_private_chat=, =is_direct=, invite), then adds the room to =m.direct= |
+| =join_room_async(id_or_alias, via)= | =POST /join/{roomIdOrAlias}?via=a&via=b= (repeated =via=, validated server names) |
+| =knock_room_async(id_or_alias, reason, via)= | =POST /knock/{roomIdOrAlias}= |
+| =resolve_alias_async(alias)= | =GET /directory/room/{roomAlias}= (room id and valid servers) |
+| =query_public_rooms_async(server, filter, limit, since)= | =POST /publicRooms= |
+| =get_space_hierarchy_async(room_id, from, limit)= | =GET /_matrix/client/v1/rooms/{roomId}/hierarchy= |
+| =search_user_directory_async(term, limit)= | =POST /user_directory/search= |
+
+Directory, hierarchy and user-search results are returned as the raw (untrusted) =JsonNode=.
+
+** Media
+
+=get_media_manager()= creates the =MatrixMediaManager= on first use (see [[file:../media/index.org][media]]). =enable_media_cache_async(directory, max_bytes)= turns on its encrypted on-disk cache with this account's cache key, kept in the secret store under =MATRIX_CLIENT_MEDIA_CACHE_SECRET= and generated (CSPRNG, 32 bytes) on first use.
+
+* MatrixSendQueue
+
+=matrix_client_get_send_queue()=. Room send helpers (=matrix_room_send_text()= and friends) enqueue here and return the local echo.
+
+- *Ordering.* One FIFO per room and one request in flight per room. A failed event blocks its room's queue until it is retried or cancelled, so later messages never overtake it.
+- *Transactions.* Each event gets one =matrix_http_new_transaction_id()= for =PUT /rooms/{roomId}/send/{eventType}/{txnId}=, reused across retries (the endpoint is idempotent per transaction id).
+- *Retries.* Transport errors, HTTP 5xx and 429 / =M_LIMIT_EXCEEDED= are retried with exponential back-off (=backoff-ms=, default 1 s, doubled, capped at 60 s) up to =max-retries= (default 3). Other errors (=M_FORBIDDEN=, =M_TOO_LARGE=, ...) fail at once.
+- *States.* =MatrixEvent:send-state=: =QUEUED= → =SENDING= → =SENT= (the echo's id becomes the real event id), or =FAILED= (=matrix_event_get_send_error()=), or =CANCELLED=. Signals =sent= and =failed=.
+- *Manual control.* =matrix_send_queue_retry()= (fresh retry budget, same txn id) and =matrix_send_queue_cancel()= (queued or failed events only; the echo leaves the timeline).
+- *Bounds.* Content over =MATRIX_EVENT_MAX_SIZE= is refused with =MATRIX_ERROR_TOO_LARGE=.
+
+* MatrixEncryptor
+
+The hook through which outgoing events of encrypted rooms are encrypted: =encrypt_async(room, event_type, content)= / =encrypt_finish()= returning the =m.room.encrypted= content. The E2EE machine (milestone M2) implements it; =matrix_client_set_encryptor()= installs it.
+
+The invariant, stricter than the spec: *plaintext is never sent to an encrypted room.* Without an encryptor, room send helpers fail with =MATRIX_ERROR_UNTRUSTED= and queue nothing; an entry queued before the room became encrypted fails with =MATRIX_ERROR_UNTRUSTED= at send time instead of being sent. With an encryptor, the content is encrypted once and the ciphertext is cached for retries; =m.relates_to= is copied into the encrypted content in the clear, as the spec requires for relations. Encrypted rooms also refuse unencrypted attachments (=matrix_room_send_media()=).
+
+* Tests
+
+=tests/test-send.c=: =/send/local-echo= (echo in the timeline, PUT shape, remote echo replacing it in place), =/send/remote-echo-first=, =/send/retry-and-failure= (same txn across retries, =FAILED=, the queue blocked behind it, manual retry keeps order), =/send/permanent-failure-and-cancel=, =/send/encrypted-refused-without-encryptor= (immediate refusal, a queued plaintext entry fails instead of leaking, unencrypted attachment refused), =/send/encrypted-with-encryptor= (=m.room.encrypted= PUT, =m.relates_to= in the clear, no plaintext body on the wire), =/send/message-shapes= (reply without fallback, thread fallback, edit, emote, location, sticker, polls), =/send/room-actions= and =/send/client-actions= (method, decoded path, query and body of every action), =/send/login-and-restore=, =/send/session-homeserver-mismatch=, =/send/media-cache-key=.

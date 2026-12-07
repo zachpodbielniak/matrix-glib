@@ -94,7 +94,14 @@ mock_find_route(
 		MockRoute *route;
 
 		route = g_ptr_array_index(mock->routes, i);
-		if (g_strcmp0(route->method, method) == 0 && g_strcmp0(route->path, path) == 0)
+		if (g_strcmp0(route->method, method) != 0)
+			continue;
+		if (g_strcmp0(route->path, path) == 0)
+			return route;
+		/* A route ending in '*' matches every path with that prefix
+		 * (e.g. send endpoints whose last segment is a txn id). */
+		if (g_str_has_suffix(route->path, "*") && path != NULL &&
+		    strncmp(path, route->path, strlen(route->path) - 1) == 0)
 			return route;
 	}
 	return NULL;

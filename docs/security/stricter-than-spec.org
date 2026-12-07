@@ -11,9 +11,9 @@ Status: *enforced* means implemented and tested; *contract* means the primitive 
 
 * Invariants
 
-** 1. No encryption downgrade — planned (phase 7)
+** 1. No encryption downgrade — enforced (room state, store, send API); rotation parameters planned (phase 7)
 
-Once a room has =m.room.encryption=, a later state event that removes it, empties it or changes the algorithm to anything other than =m.megolm.v1.aes-sha2= is not applied to the client's view of encryption. The room stays encrypted locally, outgoing messages stay encrypted, and the event is surfaced to the client as =MATRIX_ERROR_UNTRUSTED=. Rotation parameters may only become stricter.
+Once a room has =m.room.encryption= with an algorithm, a later state event that removes it, empties it, mistypes it or changes the algorithm is not applied to the client's view of encryption: =MatrixRoom:encrypted= never returns to =FALSE= and the algorithm never changes. The refused event is not kept as the room's state, is not persisted, is logged and is reported through =MatrixRoom::security-warning= with =MATRIX_ERROR_UNTRUSTED=. Redacting the encryption event strips the event but not the flag. The persisted room summary carries the flag and is restored before any state, so a tampered or stale store row cannot undo it. =matrix_room_send_state_event_async()= refuses to send an encryption event that would disable or change encryption (no request is made), and =matrix_room_enable_encryption_async()= has no inverse. Rotation parameters may only become stricter (enforced with the Megolm layer, phase 7). Tests: =/room/encryption-sticky=, =/sync/full=.
 
 ** 2. Megolm replay detection — contract + planned (phase 7)
 
@@ -51,9 +51,9 @@ SAS MACs are verified with a constant-time comparison (=matrix_sas_verify_mac()=
 
 Certificate verification cannot be disabled by any option, environment variable or build type. A homeserver URL with =http://= is refused unless its host is =localhost=, =127.0.0.0/8= or =::1= and the =MatrixHttp= was created with =allow_insecure_loopback=; URLs with user information are refused. The same policy covers discovered base URLs, OAuth endpoints and redirect targets. Tests: =/http/url-policy=, =/http/http-refused-non-loopback=, =/discovery/http-base-url-rejected=, =/auth/oidc/negative=.
 
-** 11. Bounded input — enforced for transport, discovery, auth and storage; planned for sync and later parsers
+** 11. Bounded input — enforced
 
-Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked. Today: response bodies are capped while read (16 MiB default, 64 KiB for =.well-known=, 256 KiB for =/versions=), and every JSON field the auth layer reads is type-checked and length-bounded. Tests: =/http/body-cap=, =/discovery/garbage=, =/auth/session/login-response-validation=.
+Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked. Today: response bodies are capped while read (16 MiB default, 64 KiB for =.well-known=, 256 KiB for =/versions=), and every JSON field the auth layer reads is type-checked and length-bounded. Events are capped at 64 KiB (=MATRIX_EVENT_MAX_SIZE=) before they are kept; every event field is type- and format-checked (ids, timestamps, content shape) and malformed or hostile events are skipped, never asserted on; lists taken from the network are bounded (typing users, pinned events, receipts, heroes, mentions, to-device events, device lists, pending relations); media uploads and downloads are capped per request. Tests: =/http/body-cap=, =/discovery/garbage=, =/auth/session/login-response-validation=, =/events/hostile=, =/sync/full=, =/media/download/too-large=.
 
 ** 12. Secrets never in logs or errors — enforced
 
@@ -61,7 +61,7 @@ See [[file:secret-handling.org][secret-handling.org]].
 
 ** 13. Encrypted at rest — enforced (store, secret files)
 
-The local store is SQLCipher; crypto objects are persisted only as encrypted pickles; all keys live in the secret store. No plaintext message content, key or token is written to disk in clear, including caches and logs. =MatrixStoreSql= refuses to open without a 32-byte key (there is no unencrypted mode), creates the database 0600 in a 0700 directory and enables =secure_delete=; =MatrixSecretStorePassphrase= files are 0600 in a 0700 directory and authenticated-encrypted. Tests: =/store/sql/contract=, =/store/sql/keys=, =/secret-store/passphrase/contract=.
+The local store is SQLCipher; crypto objects are persisted only as encrypted pickles; all keys live in the secret store. No plaintext message content, key or token is written to disk in clear, including caches and logs. =MatrixStoreSql= refuses to open without a 32-byte key (there is no unencrypted mode), creates the database 0600 in a 0700 directory and enables =secure_delete=; =MatrixSecretStorePassphrase= files are 0600 in a 0700 directory and authenticated-encrypted. The media cache stores only AES-256-GCM-encrypted blobs (invariant 19); session tokens and the media cache key live in the secret store, never in the local store. Tests: =/store/sql/contract=, =/store/sql/keys=, =/secret-store/passphrase/contract=, =/media/cache/hit-no-plaintext=.
 
 ** 14. Credentials never follow a redirect — enforced
 
@@ -78,6 +78,34 @@ Authorization servers that do not advertise PKCE =S256= are refused (=MATRIX_ERR
 ** 17. Stored-secret parameters are not attacker-controlled — enforced
 
 A passphrase secret file is accepted only with exactly the version-1 scrypt parameters (N=2^17, r=8, p=1), so a tampered header cannot make the reader spend unbounded memory or time; the header and the (account, name) binding are authenticated as AES-GCM additional data. Errors: =MATRIX_ERROR_DECODE= (structure), =MATRIX_ERROR_CRYPTO= (wrong passphrase or tampering). Test: =/secret-store/passphrase/negative=.
+
+** 18. Attachment hash verified before decryption — enforced
+
+=matrix_encrypted_file_decrypt()= computes SHA-256 over the downloaded ciphertext and compares it to =hashes.sha256= in constant time (=matrix_secure_equal()=) before decrypting anything; a mismatch is =MATRIX_ERROR_SIGNATURE= and yields no plaintext. Descriptions are parsed strictly (=v2= only, =A256CTR= only, JWK =kty=oct=, =ext=true=, =key_ops= with =encrypt= and =decrypt=, exact 32/16/32-byte key/IV/hash). The hash does not authenticate the key: a wrong but well-formed key yields garbage, so the key must come from an authenticated encrypted event. Tests: =/media/encrypted-file/tampered=, =/media/encrypted-file/malformed=, =/media/encrypted-file/wrong-key=, =/media/encrypted/upload-download=.
+
+** 19. Media cache is encrypted at rest — enforced
+
+The on-disk media cache never holds plaintext or mxc URIs: entries are named by HMAC-SHA-256 of the URI and stored AES-256-GCM-encrypted (fresh nonce, magic and name as associated data) under HKDF subkeys of a 32-byte per-account key from the secret store (=MatrixClient= generates it on first use, =matrix_client_enable_media_cache_async()=); encrypted attachments are cached as ciphertext inside GCM. Directory 0700, files 0600; tampered entries are deleted and refetched; size-bounded LRU eviction. Tests: =/media/cache/hit-no-plaintext= (scans every cache file for a plaintext marker), =/media/cache/tampered=, =/media/cache/eviction=, =/send/media-cache-key=.
+
+** 20. Authenticated media; legacy media never carries the token — enforced
+
+Downloads and thumbnails use =/_matrix/client/v1/media=. The unauthenticated =/_matrix/media/v3= endpoints are used only for a server known not to advertise v1.11 (and only while =allow-legacy-media= is on), and those requests never carry the access token. Media is always fetched from the user's own homeserver. Tests: =/media/download/legacy=, =/media/download/authenticated=.
+
+** 21. URL previews opt-in, never for encrypted rooms — enforced
+
+=matrix_media_manager_preview_url_async()= refuses without a request: =MATRIX_ERROR_UNTRUSTED= for encrypted rooms (always), =MATRIX_ERROR_NOT_SUPPORTED= unless =allow-url-previews= is set. Test: =/media/preview-url=.
+
+** 22. No plaintext to an encrypted room — enforced
+
+Sending to an encrypted room requires the client's =MatrixEncryptor=. Without one, every room send helper fails at once with =MATRIX_ERROR_UNTRUSTED= and queues nothing. The send queue re-checks when an entry is about to go out: an entry queued while the room was still unencrypted fails with =MATRIX_ERROR_UNTRUSTED= instead of being sent in the clear. Encrypted rooms also refuse unencrypted attachments. With an encryptor, only =m.room.encrypted= is sent (=m.relates_to= stays in the clear, as the spec requires). Tests: =/send/encrypted-refused-without-encryptor=, =/send/encrypted-with-encryptor=.
+
+** 23. Redactions checked client-side — enforced
+
+From room version 3 on, servers deliver redactions without checking the target, so the timeline applies a redaction only when its sender is the target's sender or holds the power to redact others; anything else is ignored. Edits are applied only when valid (same sender and type, not state, the original not an edit, usable =m.new_content=), so an impostor cannot rewrite another user's message. Test: =/room/relations=.
+
+** 24. Untrusted display text is sanitised — enforced
+
+Room names, member display names and profile display names have controls and Unicode format characters (bidi overrides) removed and are length-capped before they reach a property; a member name that collides with another or looks like a user id is disambiguated with the user id. Avatars and media URLs are accepted only as valid =mxc://= URIs. Tests: =/room/names=, =/sync/full=, =/send/client-actions=.
 
 * Adding an invariant
 

@@ -1,0 +1,1148 @@
+/* test-send.c - send queue, local echo, encryption hook, room and client action request shapes
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#include "mock-homeserver.c"
+#include "rooms/matrix-room-private.h"
+
+#include <string.h>
+
+#define ROOM       "!r:example.org"
+#define ROOM_PATH  "/_matrix/client/v3/rooms/" ROOM
+#define SEND_MSG   ROOM_PATH "/send/m.room.message/"
+#define SEND_ENC   ROOM_PATH "/send/m.room.encrypted/"
+
+/* ── A test encryptor ────────────────────────────────────────────────── */
+
+#define TEST_TYPE_ENCRYPTOR (test_encryptor_get_type())
+G_DECLARE_FINAL_TYPE(TestEncryptor, test_encryptor, TEST, ENCRYPTOR, GObject)
+
+struct _TestEncryptor
+{
+	GObject parent_instance;
+	guint   calls;
+	gchar  *last_type;
+};
+
+static void test_encryptor_iface_init(MatrixEncryptorInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestEncryptor, test_encryptor, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(MATRIX_TYPE_ENCRYPTOR, test_encryptor_iface_init))
+
+/* "Encrypts" by base64-encoding: enough to prove no plaintext leaves. */
+static void
+test_encryptor_encrypt_async(
+	MatrixEncryptor    *encryptor,
+	MatrixRoom         *room,
+	const gchar        *event_type,
+	JsonObject         *content,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TestEncryptor *self;
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *plain = NULL;
+	g_autofree gchar *cipher = NULL;
+	JsonObject *out;
+
+	self = TEST_ENCRYPTOR(encryptor);
+	self->calls++;
+	g_free(self->last_type);
+	self->last_type = g_strdup(event_type);
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, content);
+	plain = json_to_string(node, FALSE);
+	cipher = g_base64_encode((const guchar *)plain, strlen(plain));
+	out = json_object_new();
+	json_object_set_string_member(out, "algorithm", "m.megolm.v1.aes-sha2");
+	json_object_set_string_member(out, "ciphertext", cipher);
+	json_object_set_string_member(out, "session_id", "sess");
+	task = g_task_new(encryptor, cancellable, callback, user_data);
+	g_task_return_pointer(task, out, (GDestroyNotify)json_object_unref);
+}
+
+static JsonObject *
+test_encryptor_encrypt_finish(
+	MatrixEncryptor *encryptor,
+	GAsyncResult    *result,
+	GError         **error
+){
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+test_encryptor_iface_init(
+	MatrixEncryptorInterface *iface
+){
+	iface->encrypt_async = test_encryptor_encrypt_async;
+	iface->encrypt_finish = test_encryptor_encrypt_finish;
+}
+
+static void
+test_encryptor_finalize(
+	GObject *object
+){
+	g_free(TEST_ENCRYPTOR(object)->last_type);
+	G_OBJECT_CLASS(test_encryptor_parent_class)->finalize(object);
+}
+
+static void
+test_encryptor_class_init(
+	TestEncryptorClass *klass
+){
+	G_OBJECT_CLASS(klass)->finalize = test_encryptor_finalize;
+}
+
+static void
+test_encryptor_init(
+	TestEncryptor *self
+){
+}
+
+/* ── Fixture ─────────────────────────────────────────────────────────── */
+
+typedef struct
+{
+	MockHomeserver *mock;
+	MatrixClient   *client;
+	MatrixRoom     *room;
+} SendFixture;
+
+static void
+feed(
+	SendFixture *f,
+	const gchar *json
+){
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	root = json_from_string(json, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_process_sync_internal(f->client, json_node_get_object(root), &error));
+	g_assert_no_error(error);
+}
+
+static void
+setup(
+	SendFixture *f
+){
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+
+	f->mock = mock_homeserver_new();
+	http = mock_http_new(f->mock);
+	matrix_http_set_max_retries(http, 0);
+	f->client = matrix_client_new(http, NULL, NULL);
+	session = matrix_session_new(mock_homeserver_get_url(f->mock), "@alice:example.org", "DEV", "tok");
+	g_assert_true(matrix_client_set_session(f->client, session, NULL));
+	matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(f->client), 1);
+	feed(f, "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	        "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$c\",\"sender\":\"@alice:example.org\","
+	        "\"origin_server_ts\":1,\"content\":{\"room_version\":\"11\"}},"
+	        "{\"type\":\"m.room.member\",\"state_key\":\"@bob:example.org\",\"event_id\":\"$mb\",\"sender\":\"@bob:example.org\","
+	        "\"origin_server_ts\":1,\"content\":{\"membership\":\"join\"}}]},"
+	        "\"timeline\":{\"events\":[{\"type\":\"m.room.message\",\"event_id\":\"$bobmsg\",\"sender\":\"@bob:example.org\","
+	        "\"origin_server_ts\":2,\"content\":{\"msgtype\":\"m.text\",\"body\":\"hi\"}}]}}}}}");
+	f->room = matrix_client_get_room(f->client, ROOM);
+	g_assert_nonnull(f->room);
+}
+
+static void
+teardown(
+	SendFixture *f
+){
+	g_clear_object(&f->client);
+	mock_homeserver_free(f->mock);
+}
+
+/* Requests whose path starts with @prefix. */
+static GPtrArray *
+requests_with_prefix(
+	SendFixture *f,
+	const gchar *prefix
+){
+	GPtrArray *out;
+	guint i;
+
+	out = g_ptr_array_new();
+	for (i = 0; i < f->mock->requests->len; i++)
+	{
+		MockRequest *request;
+
+		request = g_ptr_array_index(f->mock->requests, i);
+		if (g_str_has_prefix(request->path, prefix))
+			g_ptr_array_add(out, request);
+	}
+	return out;
+}
+
+static void
+wait_state(
+	MatrixEvent    *echo,
+	MatrixSendState state
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != state)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+static JsonObject *
+body_of(
+	const MockRequest *request,
+	JsonNode         **keep
+){
+	*keep = json_from_string(request->body, NULL);
+	g_assert_nonnull(*keep);
+	return json_node_get_object(*keep);
+}
+
+/* ── Local echo and remote echo ──────────────────────────────────────── */
+
+static void
+test_local_echo(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	g_autoptr(JsonNode) keep = NULL;
+	g_autoptr(MatrixEvent) item = NULL;
+	g_autofree gchar *sync = NULL;
+	MatrixTimeline *timeline;
+	const MockRequest *request;
+	const gchar *txn;
+	guint n;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$real1\"}", NULL, NULL);
+	timeline = matrix_room_get_timeline(f.room);
+	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
+
+	echo = matrix_room_send_text(f.room, "hello world", "<b>hello</b> world", &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(echo);
+	g_assert_true(matrix_event_is_local_echo(echo));
+	g_assert_cmpstr(matrix_event_get_sender(echo), ==, "@alice:example.org");
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 1);
+	item = g_list_model_get_item(G_LIST_MODEL(timeline), n);
+	g_assert_true(item == echo);
+	g_clear_object(&item);
+	txn = matrix_event_get_transaction_id(echo);
+	g_assert_nonnull(txn);
+
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpstr(matrix_event_get_event_id(echo), ==, "$real1");
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 1);
+	request = g_ptr_array_index(puts, 0);
+	g_assert_true(g_str_has_suffix(request->path, txn));
+	g_assert_cmpstr(json_object_get_string_member(body_of(request, &keep), "body"), ==, "hello world");
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(keep), "formatted_body"), ==,
+	                "<b>hello</b> world");
+	g_assert_true(json_object_has_member(json_node_get_object(keep), "m.mentions"));
+
+	/* The remote echo (same txn) replaces the local one in place. */
+	sync = g_strdup_printf("{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                       "{\"type\":\"m.room.message\",\"event_id\":\"$real1\",\"sender\":\"@alice:example.org\","
+	                       "\"origin_server_ts\":5,\"content\":{\"msgtype\":\"m.text\",\"body\":\"hello world\"},"
+	                       "\"unsigned\":{\"transaction_id\":\"%s\"}}]}}}}}", txn);
+	feed(&f, sync);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 1);
+	item = g_list_model_get_item(G_LIST_MODEL(timeline), n);
+	g_assert_false(item == echo);
+	g_assert_false(matrix_event_is_local_echo(item));
+	g_assert_cmpstr(matrix_event_get_event_id(item), ==, "$real1");
+	g_assert_true(matrix_timeline_lookup_event(timeline, "$real1") == item);
+	teardown(&f);
+}
+
+/* The remote echo may arrive before the send response. */
+static void
+on_put_delayed(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar body[] = "{\"event_id\":\"$early\"}";
+
+	*(gchar **)user_data = g_strdup(strrchr(request->path, '/') + 1);
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, body, strlen(body));
+}
+
+static void
+test_remote_echo_first(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autofree gchar *txn = NULL;
+	g_autofree gchar *sync = NULL;
+	MatrixTimeline *timeline;
+	guint n;
+
+	setup(&f);
+	mock_homeserver_add_handler(f.mock, "PUT", SEND_MSG "*", on_put_delayed, &txn);
+	timeline = matrix_room_get_timeline(f.room);
+	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
+	echo = matrix_room_send_notice(f.room, "bot says", NULL, &error);
+	g_assert_no_error(error);
+
+	/* Sync delivers the remote copy while the PUT is in flight. */
+	sync = g_strdup_printf("{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                       "{\"type\":\"m.room.message\",\"event_id\":\"$early\",\"sender\":\"@alice:example.org\","
+	                       "\"origin_server_ts\":5,\"content\":{\"msgtype\":\"m.notice\",\"body\":\"bot says\"},"
+	                       "\"unsigned\":{\"transaction_id\":\"%s\"}}]}}}}}", matrix_event_get_transaction_id(echo));
+	feed(&f, sync);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 1);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	while (matrix_send_queue_get_pending_count(matrix_client_get_send_queue(f.client)) > 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 1);
+	g_assert_cmpstr(txn, ==, matrix_event_get_transaction_id(echo));
+	teardown(&f);
+}
+
+/* ── Ordering, retry, failure, cancel ────────────────────────────────── */
+
+static void
+count_failed(
+	MatrixSendQueue *queue,
+	MatrixEvent     *echo,
+	gpointer         user_data
+){
+	(*(guint *)user_data)++;
+}
+
+static void
+test_retry_and_failure(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(MatrixEvent) two = NULL;
+	g_autoptr(MatrixEvent) three = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	MatrixSendQueue *queue;
+	guint failed;
+	guint i;
+	const gchar *txn;
+
+	setup(&f);
+	queue = matrix_client_get_send_queue(f.client);
+	matrix_send_queue_set_max_retries(queue, 2);
+	failed = 0;
+	g_signal_connect(queue, "failed", G_CALLBACK(count_failed), &failed);
+
+	/* Transient failures are retried with the same txn id. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 500, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"x\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 502, NULL, NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$one\"}", NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	wait_state(one, MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 3);
+	txn = matrix_event_get_transaction_id(one);
+	for (i = 0; i < puts->len; i++)
+		g_assert_true(g_str_has_suffix(((MockRequest *)g_ptr_array_index(puts, i))->path, txn));
+	g_clear_pointer(&puts, g_ptr_array_unref);
+
+	/* Out of retries: FAILED, and the room's queue is blocked behind it. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 503, NULL, NULL, NULL);
+	two = matrix_room_send_text(f.room, "two", NULL, &error);
+	three = matrix_room_send_text(f.room, "three", NULL, &error);
+	wait_state(two, MATRIX_SEND_STATE_FAILED);
+	g_assert_cmpuint(failed, ==, 1);
+	g_assert_error(matrix_event_get_send_error(two), MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_assert_cmpint(matrix_event_get_send_state(three), ==, MATRIX_SEND_STATE_QUEUED);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 3 + 3);
+	for (i = 3; i < puts->len; i++)
+		g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, i))->body, "\"two\""));
+	g_clear_pointer(&puts, g_ptr_array_unref);
+
+	/* Manual retry: two goes out, then three, in order. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$ok\"}", NULL, NULL);
+	g_assert_true(matrix_send_queue_retry(queue, two, &error));
+	g_assert_no_error(error);
+	g_assert_false(matrix_send_queue_retry(queue, two, &error));
+	g_clear_error(&error);
+	wait_state(three, MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, puts->len - 2))->body, "\"two\""));
+	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, puts->len - 1))->body, "\"three\""));
+	g_clear_pointer(&puts, g_ptr_array_unref);
+	teardown(&f);
+}
+
+static void
+test_permanent_failure_and_cancel(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) bad = NULL;
+	g_autoptr(MatrixEvent) next = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	MatrixSendQueue *queue;
+	MatrixTimeline *timeline;
+	guint n;
+
+	setup(&f);
+	queue = matrix_client_get_send_queue(f.client);
+	timeline = matrix_room_get_timeline(f.room);
+	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
+
+	/* M_FORBIDDEN is not retried. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\"}", NULL, NULL);
+	bad = matrix_room_send_text(f.room, "forbidden", NULL, &error);
+	next = matrix_room_send_text(f.room, "next", NULL, &error);
+	wait_state(bad, MATRIX_SEND_STATE_FAILED);
+	g_assert_error(matrix_event_get_send_error(bad), MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_FORBIDDEN);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 1);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 2);
+
+	/* Cancel it: it leaves the timeline and the queue moves on. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$next\"}", NULL, NULL);
+	g_assert_true(matrix_send_queue_cancel(queue, bad, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_event_get_send_state(bad), ==, MATRIX_SEND_STATE_CANCELLED);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, n + 1);
+	g_assert_false(matrix_send_queue_cancel(queue, bad, &error));
+	g_clear_error(&error);
+	wait_state(next, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(queue), ==, 0);
+	teardown(&f);
+}
+
+/* ── Encryption hook ─────────────────────────────────────────────────── */
+
+static void
+make_encrypted(
+	SendFixture *f
+){
+	feed(f, "{\"next_batch\":\"e\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	        "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$enc\",\"sender\":\"@alice:example.org\","
+	        "\"origin_server_ts\":3,\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]}}}}}");
+	g_assert_true(matrix_room_is_encrypted(f->room));
+}
+
+static void
+test_encrypted_refused_without_encryptor(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) blocked = NULL;
+	g_autoptr(MatrixEvent) queued = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	MatrixEvent *echo;
+	guint n;
+
+	setup(&f);
+
+	/* A message queued behind a failure while the room was plaintext. */
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\"}", NULL, NULL);
+	blocked = matrix_room_send_text(f.room, "before", NULL, &error);
+	queued = matrix_room_send_text(f.room, "PLAINTEXT-MUST-NOT-LEAK", NULL, &error);
+	wait_state(blocked, MATRIX_SEND_STATE_FAILED);
+
+	/* The room becomes encrypted. */
+	make_encrypted(&f);
+	n = g_list_model_get_n_items(G_LIST_MODEL(matrix_room_get_timeline(f.room)));
+
+	/* New sends are refused at once, with no local echo. */
+	echo = matrix_room_send_text(f.room, "secret", NULL, &error);
+	g_assert_null(echo);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	echo = matrix_room_send_reaction(f.room, "$bobmsg", "👍", &error);
+	g_assert_null(echo);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(matrix_room_get_timeline(f.room))), ==, n);
+
+	/* The already queued plaintext fails instead of being sent. */
+	g_assert_true(matrix_send_queue_cancel(matrix_client_get_send_queue(f.client), blocked, &error));
+	wait_state(queued, MATRIX_SEND_STATE_FAILED);
+	g_assert_error(matrix_event_get_send_error(queued), MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, ==, 1);
+	g_assert_null(strstr(((MockRequest *)g_ptr_array_index(puts, 0))->body, "PLAINTEXT-MUST-NOT-LEAK"));
+
+	/* An unencrypted attachment is refused for an encrypted room. */
+	{
+		g_autoptr(MatrixMediaInfo) info = NULL;
+
+		info = matrix_media_info_new("mxc://example.org/pic", "image/png", &error);
+		g_assert_no_error(error);
+		matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(g_object_new(TEST_TYPE_ENCRYPTOR, NULL)));
+		g_object_unref(matrix_client_get_encryptor(f.client));
+		echo = matrix_room_send_media(f.room, MATRIX_MSG_TYPE_IMAGE, "pic.png", info, &error);
+		g_assert_null(echo);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	}
+	teardown(&f);
+}
+
+static void
+test_encrypted_with_encryptor(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(TestEncryptor) encryptor = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	g_autoptr(JsonNode) keep = NULL;
+	JsonObject *body;
+	JsonObject *relates_to;
+
+	setup(&f);
+	make_encrypted(&f);
+	encryptor = g_object_new(TEST_TYPE_ENCRYPTOR, NULL);
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT", SEND_ENC "*", 200, "{\"event_id\":\"$encsent\"}", NULL, NULL);
+
+	echo = matrix_room_send_reaction(f.room, "$bobmsg", "🥩", &error);
+	g_assert_no_error(error);
+	/* The local echo aggregates at once. */
+	g_assert_cmpuint(matrix_reaction_summary_get_count(
+		matrix_event_get_reactions(matrix_timeline_lookup_event(matrix_room_get_timeline(f.room), "$bobmsg")), "🥩"), ==, 1);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpuint(encryptor->calls, ==, 1);
+	g_assert_cmpstr(encryptor->last_type, ==, "m.reaction");
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, ==, 1);
+	g_assert_true(g_str_has_prefix(((MockRequest *)g_ptr_array_index(puts, 0))->path, SEND_ENC));
+	body = body_of(g_ptr_array_index(puts, 0), &keep);
+	g_assert_cmpstr(json_object_get_string_member(body, "algorithm"), ==, "m.megolm.v1.aes-sha2");
+	/* m.relates_to stays in the clear (the spec requires it for
+	 * aggregation); everything else is only in the ciphertext. */
+	relates_to = json_object_get_object_member(body, "m.relates_to");
+	g_assert_cmpstr(json_object_get_string_member(relates_to, "rel_type"), ==, "m.annotation");
+	g_assert_true(json_object_has_member(body, "ciphertext"));
+	g_clear_object(&echo);
+	g_clear_pointer(&puts, g_ptr_array_unref);
+
+	/* A message body never appears in the request. */
+	echo = matrix_room_send_text(f.room, "SECRET-BODY", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, ==, 2);
+	g_assert_true(g_str_has_prefix(((MockRequest *)g_ptr_array_index(puts, 1))->path, SEND_ENC));
+	g_assert_null(strstr(((MockRequest *)g_ptr_array_index(puts, 1))->body, "SECRET-BODY"));
+	g_assert_cmpuint(encryptor->calls, ==, 2);
+	teardown(&f);
+}
+
+/* ── Message shapes ──────────────────────────────────────────────────── */
+
+static JsonObject *
+last_content(
+	SendFixture *f,
+	const gchar *prefix,
+	JsonNode   **keep
+){
+	g_autoptr(GPtrArray) puts = NULL;
+
+	puts = requests_with_prefix(f, prefix);
+	g_assert_cmpuint(puts->len, >, 0);
+	return body_of(g_ptr_array_index(puts, puts->len - 1), keep);
+}
+
+static void
+test_message_shapes(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(JsonNode) keep = NULL;
+	JsonObject *content;
+	JsonObject *relates_to;
+	const gchar *answers[] = { "Steak", "Bacon", NULL };
+	const gchar *picks[] = { "answer-1", NULL };
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/*", 200, "{\"event_id\":\"$ok\"}", NULL, NULL);
+
+	/* Reply: m.in_reply_to, mention, and no fallback quote (v1.13+). */
+	echo = matrix_room_send_reply(f.room, "$bobmsg", "sure", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	g_assert_cmpstr(json_object_get_string_member(content, "body"), ==, "sure");
+	g_assert_false(json_object_has_member(content, "formatted_body"));
+	relates_to = json_object_get_object_member(content, "m.relates_to");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(relates_to, "m.in_reply_to"),
+	                                              "event_id"), ==, "$bobmsg");
+	g_assert_cmpstr(json_array_get_string_element(json_object_get_array_member(
+		json_object_get_object_member(content, "m.mentions"), "user_ids"), 0), ==, "@bob:example.org");
+	g_clear_object(&echo);
+	g_clear_pointer(&keep, json_node_unref);
+
+	/* Thread reply without an explicit target: falls back to the root. */
+	echo = matrix_room_send_thread_reply(f.room, "$bobmsg", NULL, "in thread", NULL, &error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	relates_to = json_object_get_object_member(content, "m.relates_to");
+	g_assert_cmpstr(json_object_get_string_member(relates_to, "rel_type"), ==, "m.thread");
+	g_assert_true(json_object_get_boolean_member(relates_to, "is_falling_back"));
+	g_clear_object(&echo);
+	g_clear_pointer(&keep, json_node_unref);
+
+	/* Edit of someone else's message is refused; of ours is shaped. */
+	echo = matrix_room_send_edit(f.room, "$bobmsg", "nope", NULL, &error);
+	g_assert_null(echo);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	echo = matrix_room_send_edit(f.room, "$someunknown", "fixed", "<i>fixed</i>", &error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	g_assert_cmpstr(json_object_get_string_member(content, "body"), ==, "* fixed");
+	g_assert_cmpstr(json_object_get_string_member(content, "formatted_body"), ==, "* <i>fixed</i>");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "m.new_content"), "body"), ==,
+	                "fixed");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "m.relates_to"), "rel_type"),
+	                ==, "m.replace");
+	g_clear_object(&echo);
+	g_clear_pointer(&keep, json_node_unref);
+
+	/* Emote, location, sticker, poll start/response/end. */
+	echo = matrix_room_send_emote(f.room, "grills", NULL, &error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	g_assert_cmpstr(json_object_get_string_member(content, "msgtype"), ==, "m.emote");
+	g_clear_object(&echo);
+	g_clear_pointer(&keep, json_node_unref);
+
+	g_assert_null(matrix_room_send_location(f.room, "x", "http://evil", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	echo = matrix_room_send_location(f.room, "steakhouse", "geo:1,2", &error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	g_assert_cmpstr(json_object_get_string_member(content, "geo_uri"), ==, "geo:1,2");
+	g_clear_object(&echo);
+	g_clear_pointer(&keep, json_node_unref);
+
+	{
+		g_autoptr(MatrixMediaInfo) info = NULL;
+
+		info = matrix_media_info_new("mxc://example.org/st", "image/png", &error);
+		matrix_media_info_set_dimensions(info, 128, 128);
+		echo = matrix_room_send_sticker(f.room, "cow", info, &error);
+		g_assert_no_error(error);
+		wait_state(echo, MATRIX_SEND_STATE_SENT);
+		content = last_content(&f, ROOM_PATH "/send/m.sticker/", &keep);
+		g_assert_cmpstr(json_object_get_string_member(content, "url"), ==, "mxc://example.org/st");
+		g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(content, "info"), "w"), ==, 128);
+		g_clear_object(&echo);
+		g_clear_pointer(&keep, json_node_unref);
+	}
+
+	echo = matrix_room_send_poll_start(f.room, "Dinner?", answers, MATRIX_POLL_KIND_DISCLOSED, 1, &error);
+	g_assert_no_error(error);
+	g_assert_true(MATRIX_IS_POLL_START_EVENT(echo));
+	g_assert_cmpstr(matrix_poll_start_event_get_answer_text(MATRIX_POLL_START_EVENT(echo), "answer-2"), ==, "Bacon");
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	g_clear_object(&echo);
+	echo = matrix_room_send_poll_response(f.room, "$ok", picks, &error);
+	g_assert_true(MATRIX_IS_POLL_RESPONSE_EVENT(echo));
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	g_clear_object(&echo);
+	echo = matrix_room_send_poll_end(f.room, "$ok", NULL, &error);
+	g_assert_true(MATRIX_IS_POLL_END_EVENT(echo));
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	g_clear_object(&echo);
+
+	/* Invalid input never reaches the queue. */
+	g_assert_null(matrix_room_send_reaction(f.room, "not-an-id", "x", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_room_send_reply(f.room, "$a b", "x", NULL, &error));
+	g_clear_error(&error);
+	teardown(&f);
+}
+
+/* ── Room and client action request shapes ───────────────────────────── */
+
+typedef gboolean (*BoolFinish)(gpointer self, GAsyncResult *result, GError **error);
+
+static void
+finish_ok(
+	gpointer     self,
+	GAsyncResult **slot,
+	BoolFinish   finish
+){
+	g_autoptr(GError) error = NULL;
+
+	mock_await(slot);
+	g_assert_true(finish(self, *slot, &error));
+	g_assert_no_error(error);
+	g_clear_object(slot);
+}
+
+static void
+assert_request(
+	SendFixture *f,
+	const gchar *method,
+	const gchar *path,
+	const gchar *body_part
+){
+	const MockRequest *request;
+
+	request = mock_homeserver_last(f->mock, path);
+	g_assert_cmpstr(request->method, ==, method);
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+	if (body_part != NULL && strstr(request->body, body_part) == NULL)
+		g_error("%s %s: body %s lacks %s", method, path, request->body, body_part);
+}
+
+static void
+test_room_actions(void)
+{
+	SendFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) pl = NULL;
+	g_autofree gchar *new_room = NULL;
+	g_autoptr(GPtrArray) redacts = NULL;
+	const gchar *pinned[] = { "$bobmsg", NULL };
+	MatrixRoom *r;
+
+	setup(&f);
+	r = f.room;
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/redact/$bobmsg/*", 200, "{\"event_id\":\"$red\"}", NULL, NULL);
+	matrix_room_redact_async(r, "$bobmsg", "spam", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_redact_finish);
+	redacts = requests_with_prefix(&f, ROOM_PATH "/redact/$bobmsg/");
+	g_assert_cmpuint(redacts->len, ==, 1);
+	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(redacts, 0))->body, "\"reason\":\"spam\""));
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/receipt/m.read.private/$bobmsg", 200, "{}", NULL, NULL);
+	matrix_room_send_read_receipt_async(r, "$bobmsg", MATRIX_RECEIPT_TYPE_READ_PRIVATE, "main", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_send_read_receipt_finish);
+	assert_request(&f, "POST", ROOM_PATH "/receipt/m.read.private/$bobmsg", "\"thread_id\":\"main\"");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/read_markers", 200, "{}", NULL, NULL);
+	matrix_room_set_fully_read_async(r, "$bobmsg", "$bobmsg", MATRIX_RECEIPT_TYPE_READ, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_fully_read_finish);
+	assert_request(&f, "POST", ROOM_PATH "/read_markers", "\"m.fully_read\":\"$bobmsg\"");
+	assert_request(&f, "POST", ROOM_PATH "/read_markers", "\"m.read\":\"$bobmsg\"");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/typing/@alice:example.org", 200, "{}", NULL, NULL);
+	matrix_room_set_typing_async(r, TRUE, 5000, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_typing_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/typing/@alice:example.org", "\"timeout\":5000");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/invite", 200, "{}", NULL, NULL);
+	matrix_room_invite_async(r, "@carol:example.org", "join us", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_invite_finish);
+	assert_request(&f, "POST", ROOM_PATH "/invite", "\"user_id\":\"@carol:example.org\"");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/kick", 200, "{}", NULL, NULL);
+	matrix_room_kick_async(r, "@bob:example.org", "bye", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_kick_finish);
+	assert_request(&f, "POST", ROOM_PATH "/kick", "\"reason\":\"bye\"");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/ban", 200, "{}", NULL, NULL);
+	matrix_room_ban_async(r, "@bob:example.org", NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_ban_finish);
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/unban", 200, "{}", NULL, NULL);
+	matrix_room_unban_async(r, "@bob:example.org", NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_unban_finish);
+	assert_request(&f, "POST", ROOM_PATH "/unban", "\"user_id\":\"@bob:example.org\"");
+
+	/* Invalid user ids never reach the network. */
+	matrix_room_kick_async(r, "bob", NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_room_kick_finish(r, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.name/", 200, "{\"event_id\":\"$n\"}", NULL, NULL);
+	matrix_room_set_name_async(r, "Beef", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_name_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.name/", "\"name\":\"Beef\"");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.topic/", 200, "{\"event_id\":\"$t\"}", NULL, NULL);
+	matrix_room_set_topic_async(r, "fat", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_topic_finish);
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.avatar/", 200, "{\"event_id\":\"$a\"}", NULL, NULL);
+	matrix_room_set_avatar_async(r, "mxc://example.org/av", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_avatar_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.avatar/", "mxc://example.org/av");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.power_levels/", 200, "{\"event_id\":\"$p\"}", NULL, NULL);
+	matrix_room_set_user_power_level_async(r, "@bob:example.org", 50, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_user_power_level_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.power_levels/", "\"@bob:example.org\":50");
+	pl = json_object_new();
+	json_object_set_int_member(pl, "ban", 75);
+	matrix_room_set_power_levels_async(r, pl, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_power_levels_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.power_levels/", "\"ban\":75");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.join_rules/", 200, "{\"event_id\":\"$j\"}", NULL, NULL);
+	matrix_room_set_join_rule_async(r, MATRIX_JOIN_RULE_KNOCK, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_join_rule_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.join_rules/", "\"join_rule\":\"knock\"");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.history_visibility/", 200, "{\"event_id\":\"$h\"}", NULL, NULL);
+	matrix_room_set_history_visibility_async(r, MATRIX_HISTORY_VISIBILITY_WORLD_READABLE, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_history_visibility_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.history_visibility/", "world_readable");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.guest_access/", 200, "{\"event_id\":\"$g\"}", NULL, NULL);
+	matrix_room_set_guest_access_async(r, MATRIX_GUEST_ACCESS_CAN_JOIN, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_guest_access_finish);
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.pinned_events/", 200, "{\"event_id\":\"$pe\"}", NULL, NULL);
+	matrix_room_set_pinned_events_async(r, pinned, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_pinned_events_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.pinned_events/", "\"pinned\":[\"$bobmsg\"]");
+
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.encryption/", 200, "{\"event_id\":\"$e\"}", NULL, NULL);
+	matrix_room_enable_encryption_async(r, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_enable_encryption_finish);
+	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.encryption/", "\"algorithm\":\"m.megolm.v1.aes-sha2\"");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/upgrade", 200, "{\"replacement_room\":\"!new:example.org\"}", NULL, NULL);
+	matrix_room_upgrade_async(r, "12", NULL, mock_store_result, &result);
+	mock_await(&result);
+	new_room = matrix_room_upgrade_finish(r, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(new_room, ==, "!new:example.org");
+	g_clear_object(&result);
+	assert_request(&f, "POST", ROOM_PATH "/upgrade", "\"new_version\":\"12\"");
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/report/$bobmsg", 200, "{}", NULL, NULL);
+	matrix_room_report_event_async(r, "$bobmsg", "rude", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_report_event_finish);
+
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/m.favourite",
+	                             200, "{}", NULL, NULL);
+	matrix_room_set_tag_async(r, "m.favourite", 0.25, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_tag_finish);
+	assert_request(&f, "PUT", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/m.favourite", "\"order\":0.25");
+	mock_homeserver_add_response(f.mock, "DELETE", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/m.favourite",
+	                             200, "{}", NULL, NULL);
+	matrix_room_remove_tag_async(r, "m.favourite", NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_remove_tag_finish);
+
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/leave", 200, "{}", NULL, NULL);
+	matrix_room_leave_async(r, NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_leave_finish);
+
+	/* Forget removes the room from the client. */
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/forget", 200, "{}", NULL, NULL);
+	g_object_ref(r);
+	matrix_room_forget_async(r, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_forget_finish);
+	g_assert_null(matrix_client_get_room(f.client, ROOM));
+	g_object_unref(r);
+	teardown(&f);
+}
+
+static void
+test_client_actions(void)
+{
+	SendFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *room_id = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *avatar = NULL;
+	g_auto(GStrv) servers = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	const gchar *via[] = { "a.example", "b.example", NULL };
+	const gchar *invite[] = { "@bob:example.org", NULL };
+	const MockRequest *request;
+
+	setup(&f);
+
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/createRoom", 200, "{\"room_id\":\"!made:example.org\"}", NULL, NULL);
+	matrix_client_create_room_async(f.client, "Grill", "meat", MATRIX_ROOM_PRESET_PRIVATE_CHAT, TRUE, invite, FALSE,
+	                                NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_create_room_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(room_id, ==, "!made:example.org");
+	g_clear_object(&result);
+	g_clear_pointer(&room_id, g_free);
+	assert_request(&f, "POST", "/_matrix/client/v3/createRoom", "\"m.room.encryption\"");
+	assert_request(&f, "POST", "/_matrix/client/v3/createRoom", "\"preset\":\"private_chat\"");
+
+	/* A DM also records the room in m.direct. */
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/user/@alice:example.org/account_data/m.direct", 200, "{}", NULL, NULL);
+	matrix_client_create_dm_async(f.client, "@bob:example.org", TRUE, NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_create_dm_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	assert_request(&f, "POST", "/_matrix/client/v3/createRoom", "\"is_direct\":true");
+	assert_request(&f, "POST", "/_matrix/client/v3/createRoom", "trusted_private_chat");
+	assert_request(&f, "PUT", "/_matrix/client/v3/user/@alice:example.org/account_data/m.direct",
+	               "{\"@bob:example.org\":[\"!made:example.org\"]}");
+	g_clear_pointer(&room_id, g_free);
+
+	/* Join with repeated via parameters. */
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/join/#grill:example.org", 200,
+	                             "{\"room_id\":\"!grill:example.org\"}", NULL, NULL);
+	matrix_client_join_room_async(f.client, "#grill:example.org", via, NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_join_room_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(room_id, ==, "!grill:example.org");
+	g_clear_object(&result);
+	g_clear_pointer(&room_id, g_free);
+	request = mock_homeserver_last(f.mock, "/_matrix/client/v3/join/#grill:example.org");
+	g_assert_cmpstr(request->query, ==, "via=a.example&via=b.example");
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+
+	matrix_client_join_room_async(f.client, "garbage", NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_null(matrix_client_join_room_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/knock/!k:example.org", 200, "{\"room_id\":\"!k:example.org\"}", NULL, NULL);
+	matrix_client_knock_room_async(f.client, "!k:example.org", "let me in", NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_knock_room_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_clear_pointer(&room_id, g_free);
+	assert_request(&f, "POST", "/_matrix/client/v3/knock/!k:example.org", "let me in");
+
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/directory/room/#grill:example.org", 200,
+	                             "{\"room_id\":\"!grill:example.org\",\"servers\":[\"example.org\",\"bad host\"]}", NULL, NULL);
+	matrix_client_resolve_alias_async(f.client, "#grill:example.org", NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_resolve_alias_finish(f.client, result, &servers, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(room_id, ==, "!grill:example.org");
+	g_assert_cmpuint(g_strv_length(servers), ==, 1);
+	g_clear_object(&result);
+
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/publicRooms", 200, "{\"chunk\":[]}", NULL, NULL);
+	matrix_client_query_public_rooms_async(f.client, "matrix.org", "steak", 10, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	node = matrix_client_query_public_rooms_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_clear_pointer(&node, json_node_unref);
+	request = mock_homeserver_last(f.mock, "/_matrix/client/v3/publicRooms");
+	g_assert_cmpstr(request->query, ==, "server=matrix.org");
+	g_assert_nonnull(strstr(request->body, "\"generic_search_term\":\"steak\""));
+
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v1/rooms/!space:example.org/hierarchy", 200, "{\"rooms\":[]}", NULL, NULL);
+	matrix_client_get_space_hierarchy_async(f.client, "!space:example.org", NULL, 5, NULL, mock_store_result, &result);
+	mock_await(&result);
+	node = matrix_client_get_space_hierarchy_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_clear_pointer(&node, json_node_unref);
+
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/user_directory/search", 200, "{\"results\":[]}", NULL, NULL);
+	matrix_client_search_user_directory_async(f.client, "bob", 3, NULL, mock_store_result, &result);
+	mock_await(&result);
+	node = matrix_client_search_user_directory_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	assert_request(&f, "POST", "/_matrix/client/v3/user_directory/search", "\"limit\":3");
+
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/profile/@bob:example.org", 200,
+	                             "{\"displayname\":\"Bob\\u202e\",\"avatar_url\":\"http://evil\"}", NULL, NULL);
+	matrix_client_get_profile_async(f.client, "@bob:example.org", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_get_profile_finish(f.client, result, &name, &avatar, &error));
+	g_assert_cmpstr(name, ==, "Bob");
+	g_assert_null(avatar);
+	g_clear_object(&result);
+
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/profile/@alice:example.org/displayname", 200, "{}", NULL, NULL);
+	matrix_client_set_display_name_async(f.client, "Alice B", NULL, mock_store_result, &result);
+	finish_ok(f.client, &result, (BoolFinish)matrix_client_set_display_name_finish);
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/presence/@alice:example.org/status", 200, "{}", NULL, NULL);
+	matrix_client_set_presence_async(f.client, MATRIX_PRESENCE_UNAVAILABLE, "eating", NULL, mock_store_result, &result);
+	finish_ok(f.client, &result, (BoolFinish)matrix_client_set_presence_finish);
+	assert_request(&f, "PUT", "/_matrix/client/v3/presence/@alice:example.org/status", "\"presence\":\"unavailable\"");
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/user/@alice:example.org/account_data/m.ignored_user_list",
+	                             200, "{}", NULL, NULL);
+	matrix_client_ignore_user_async(f.client, "@spam:evil.example", TRUE, NULL, mock_store_result, &result);
+	finish_ok(f.client, &result, (BoolFinish)matrix_client_ignore_user_finish);
+	assert_request(&f, "PUT", "/_matrix/client/v3/user/@alice:example.org/account_data/m.ignored_user_list",
+	               "\"@spam:evil.example\":{}");
+	teardown(&f);
+}
+
+/* ── Session persistence through the client ──────────────────────────── */
+
+static void
+test_login_and_restore(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSecretStoreMemory) secrets = NULL;
+	g_autoptr(MatrixClient) client = NULL;
+	g_autoptr(MatrixClient) second = NULL;
+	g_autoptr(MatrixLoginPassword) flow = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	mock = mock_homeserver_new();
+	mock_homeserver_add_response(mock, "POST", "/_matrix/client/v3/login", 200,
+	                             "{\"user_id\":\"@alice:example.org\",\"access_token\":\"syt_x\",\"device_id\":\"D1\"}", NULL, NULL);
+	http = mock_http_new(mock);
+	secrets = matrix_secret_store_memory_new();
+	client = matrix_client_new(http, MATRIX_SECRET_STORE(secrets), NULL);
+	flow = matrix_login_password_new("alice", "pw");
+	matrix_client_login_async(client, MATRIX_AUTH_FLOW(flow), NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_login_finish(client, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_assert_cmpstr(matrix_client_get_user_id(client), ==, "@alice:example.org");
+	g_assert_cmpstr(matrix_client_get_device_id(client), ==, "D1");
+
+	/* Another client restores the session from the secret store. */
+	{
+		g_autoptr(MatrixHttp) http2 = NULL;
+
+		http2 = mock_http_new(mock);
+		second = matrix_client_new(http2, MATRIX_SECRET_STORE(secrets), NULL);
+	}
+	matrix_client_restore_session_async(second, "@alice:example.org", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_restore_session_finish(second, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(second)), ==, "syt_x");
+	g_assert_true(matrix_http_has_access_token(matrix_client_get_http(second)));
+
+	/* Logout clears it everywhere. */
+	mock_homeserver_add_response(mock, "POST", "/_matrix/client/v3/logout", 200, "{}", NULL, NULL);
+	matrix_client_logout_async(second, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_logout_finish(second, result, &error));
+	g_clear_object(&result);
+	g_assert_null(matrix_client_get_session(second));
+	matrix_client_restore_session_async(client, "@alice:example.org", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_client_restore_session_finish(client, result, &error));
+	g_assert_nonnull(error);
+
+	g_clear_object(&client);
+	g_clear_object(&second);
+	mock_homeserver_free(mock);
+}
+
+/* A session for another homeserver is refused. */
+static void
+test_session_homeserver_mismatch(void)
+{
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixClient) client = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+
+	http = matrix_http_new("https://matrix.example.org", FALSE, &error);
+	client = matrix_client_new(http, NULL, NULL);
+	session = matrix_session_new("https://evil.example", "@alice:example.org", "D", "t");
+	g_assert_false(matrix_client_set_session(client, session, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_assert_false(matrix_http_has_access_token(http));
+}
+
+/* The media cache key is per account, generated once, kept in secrets. */
+static void
+test_media_cache_key(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSecretStoreMemory) secrets = NULL;
+	g_autoptr(MatrixClient) client = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) first = NULL;
+	g_autoptr(GBytes) second = NULL;
+	g_autofree gchar *dir = NULL;
+
+	mock = mock_homeserver_new();
+	http = mock_http_new(mock);
+	secrets = matrix_secret_store_memory_new();
+	client = matrix_client_new(http, MATRIX_SECRET_STORE(secrets), NULL);
+
+	/* Without a session it refuses. */
+	dir = g_build_filename(g_get_tmp_dir(), "media-cache-test", NULL);
+	matrix_client_enable_media_cache_async(client, dir, 1024 * 1024, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_client_enable_media_cache_finish(client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	session = matrix_session_new(mock_homeserver_get_url(mock), "@alice:example.org", "DEV", "tok");
+	matrix_client_set_session(client, session, NULL);
+	matrix_client_enable_media_cache_async(client, dir, 1024 * 1024, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_enable_media_cache_finish(client, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	matrix_secret_store_lookup_async(MATRIX_SECRET_STORE(secrets), "@alice:example.org",
+	                                 MATRIX_CLIENT_MEDIA_CACHE_SECRET, NULL, mock_store_result, &result);
+	mock_await(&result);
+	first = matrix_secret_store_lookup_finish(MATRIX_SECRET_STORE(secrets), result, &error);
+	g_assert_nonnull(first);
+	g_assert_cmpuint(g_bytes_get_size(first), ==, MATRIX_MEDIA_CACHE_KEY_LEN);
+	g_clear_object(&result);
+
+	/* A second enable reuses the stored key. */
+	matrix_client_enable_media_cache_async(client, dir, 1024 * 1024, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_enable_media_cache_finish(client, result, &error));
+	g_clear_object(&result);
+	matrix_secret_store_lookup_async(MATRIX_SECRET_STORE(secrets), "@alice:example.org",
+	                                 MATRIX_CLIENT_MEDIA_CACHE_SECRET, NULL, mock_store_result, &result);
+	mock_await(&result);
+	second = matrix_secret_store_lookup_finish(MATRIX_SECRET_STORE(secrets), result, &error);
+	g_assert_true(g_bytes_equal(first, second));
+	g_clear_object(&client);
+	mock_homeserver_free(mock);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/send/local-echo", test_local_echo);
+	g_test_add_func("/send/remote-echo-first", test_remote_echo_first);
+	g_test_add_func("/send/retry-and-failure", test_retry_and_failure);
+	g_test_add_func("/send/permanent-failure-and-cancel", test_permanent_failure_and_cancel);
+	g_test_add_func("/send/encrypted-refused-without-encryptor", test_encrypted_refused_without_encryptor);
+	g_test_add_func("/send/encrypted-with-encryptor", test_encrypted_with_encryptor);
+	g_test_add_func("/send/message-shapes", test_message_shapes);
+	g_test_add_func("/send/room-actions", test_room_actions);
+	g_test_add_func("/send/client-actions", test_client_actions);
+	g_test_add_func("/send/login-and-restore", test_login_and_restore);
+	g_test_add_func("/send/session-homeserver-mismatch", test_session_homeserver_mismatch);
+	g_test_add_func("/send/media-cache-key", test_media_cache_key);
+	return g_test_run();
+}

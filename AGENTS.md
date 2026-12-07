@@ -90,7 +90,7 @@ make help                           # list targets and options
 
 ```
 src/matrix-glib.h                   umbrella header (the only one consumers include)
-src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c},
+src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c}, matrix-ids.{h,c},
                                     matrix-discovery.{h,c} (.well-known + /versions, MatrixServerInfo)
 src/util/                           matrix-secure.{h,c} (wipe, constant-time compare, CSPRNG, secure GBytes),
                                     matrix-util-private.{h,c} (internal JSON/base64url/validation helpers)
@@ -98,6 +98,11 @@ src/http/                           MatrixHttp: libsoup 3 transport, URL policy,
 src/auth/                           MatrixSession, MatrixAuthFlow (password, login token/SSO, OAuth 2.0), MatrixUia
 src/secret/                         MatrixSecretStore: libsecret, passphrase file, memory
 src/store/                          MatrixStore: SQLCipher via orm-glib (migrations), memory
+src/media/                          MatrixMediaManager, MatrixEncryptedFile, encrypted media cache
+src/events/                         MatrixEvent + kinds, MatrixEventRegistry, MatrixMediaInfo, relations
+src/rooms/                          MatrixRoom, MatrixRoomMember, MatrixRoomList, MatrixTimeline
+src/sync/                           MatrixSyncProvider interface, MatrixSyncV2
+src/client/                         MatrixClient (composition root), MatrixSendQueue, MatrixEncryptor
 src/crypto/                         MatrixCryptoProvider interface + abstract classes:
                                     matrix-crypto-provider, matrix-olm-account, matrix-olm-session,
                                     matrix-megolm-session, matrix-megolm-inbound-session,
@@ -107,7 +112,8 @@ crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
 deps/orm-glib/                      submodule, pinned to tag v0.2.1 (built with SQLCipher)
 tests/                              GTest suites (test-*.c are picked up automatically);
-                                    mock-homeserver.{h,c}: in-process SoupServer, #included by suites
+                                    mock-homeserver.{h,c}: in-process SoupServer, #included by suites;
+                                    fixtures/: canned JSON responses (MATRIX_TEST_FIXTURES)
 tools/install-deps.sh               distro package lists / installer
 docs/                               org-mode documentation
 ```
@@ -189,7 +195,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 ## Workflow
 
 - Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
-- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `build`, `deps`, `docs`, `tests`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `core`, `build`, `deps`, `docs`, `tests`.
 - Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
 - Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
 - Never commit secrets, `crypto-shim/vendor/` or `build/`.

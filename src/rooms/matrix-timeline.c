@@ -1,0 +1,1274 @@
+/* matrix-timeline.c - a room's timeline as a GListModel of MatrixEvent
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Model
+ *   The list holds the room's visible events, oldest first.  Relation
+ *   events that only modify other events (reactions, edits, redactions)
+ *   are not list items: they are kept in the id index and aggregated
+ *   onto their targets (MatrixEvent:reactions, :edited, :redacted), and
+ *   the target's item is re-announced with items-changed.  A relation
+ *   whose target is not loaded yet is parked (bounded) until the target
+ *   arrives, e.g. by back-pagination.
+ *
+ * Gaps
+ *   A `limited` sync batch means events are missing between what we have
+ *   and the new batch.  The timeline then resets: the old items are
+ *   removed, the new batch becomes the list, and the batch's prev_batch
+ *   token is where back-pagination continues.  A synthetic gap marker is
+ *   persisted in the store before the batch, so a restart never shows
+ *   the events on both sides of the gap as contiguous.
+ *
+ * Store
+ *   Live events are persisted (append) before the model changes; a store
+ *   failure fails the sync batch so its token is not saved.  Restoring
+ *   reads the newest events back and stops at a gap marker.  Back-
+ *   paginated events are prepended to the store only while the stored
+ *   history is contiguous with them (no gap in between).
+ *
+ * Local echoes
+ *   The send queue adds an echo at the end at once.  The remote copy is
+ *   matched by transaction id (or by the event id the send response
+ *   returned) and replaces the echo in place.
+ */
+
+#include "matrix-glib.h"
+#include "rooms/matrix-room-private.h"
+#include "events/matrix-event-private.h"
+#include "http/matrix-http-private.h"
+#include "util/matrix-util-private.h"
+
+#include <string.h>
+
+typedef enum
+{
+	STORE_READING,     /* older events may be read from the store */
+	STORE_CONTIGUOUS,  /* store exhausted; network history continues it */
+	STORE_BLOCKED      /* a gap or reset separates the store from us */
+} StoreState;
+
+struct _MatrixTimeline
+{
+	GObject      parent_instance;
+
+	MatrixRoom  *room;           /* weak */
+	gchar       *room_id;
+	GPtrArray   *items;          /* visible MatrixEvent*, oldest first */
+	GHashTable  *by_id;          /* event id -> MatrixEvent* (all loaded) */
+	GHashTable  *by_txn;         /* txn id -> local echo */
+	GHashTable  *pending;        /* target id -> GPtrArray of relations */
+	guint        n_pending;
+	GHashTable  *edits;          /* target id -> GPtrArray of edits */
+	gchar       *prev_batch;     /* network back-pagination token */
+	StoreState   store_state;
+	gint64       store_before;   /* store cursor while STORE_READING */
+	gboolean     paginating;
+};
+
+enum
+{
+	PROP_0,
+	PROP_ROOM_ID,
+	PROP_CAN_PAGINATE_BACKWARDS,
+	N_PROPS
+};
+
+static GParamSpec *properties[N_PROPS];
+
+static void matrix_timeline_list_model_init(GListModelInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(MatrixTimeline, matrix_timeline, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(G_TYPE_LIST_MODEL, matrix_timeline_list_model_init))
+
+/* ── GListModel ──────────────────────────────────────────────────────── */
+
+static GType
+matrix_timeline_get_item_type(
+	GListModel *list
+){
+	return MATRIX_TYPE_EVENT;
+}
+
+static guint
+matrix_timeline_get_n_items(
+	GListModel *list
+){
+	return MATRIX_TIMELINE(list)->items->len;
+}
+
+static gpointer
+matrix_timeline_get_item(
+	GListModel *list,
+	guint       position
+){
+	MatrixTimeline *self;
+
+	self = MATRIX_TIMELINE(list);
+	if (position >= self->items->len)
+		return NULL;
+	return g_object_ref(g_ptr_array_index(self->items, position));
+}
+
+static void
+matrix_timeline_list_model_init(
+	GListModelInterface *iface
+){
+	iface->get_item_type = matrix_timeline_get_item_type;
+	iface->get_n_items = matrix_timeline_get_n_items;
+	iface->get_item = matrix_timeline_get_item;
+}
+
+/* ── GObject ─────────────────────────────────────────────────────────── */
+
+static void
+matrix_timeline_finalize(
+	GObject *object
+){
+	MatrixTimeline *self;
+
+	self = MATRIX_TIMELINE(object);
+	matrix_timeline_detach_internal(self);
+	g_ptr_array_unref(self->items);
+	g_hash_table_unref(self->by_id);
+	g_hash_table_unref(self->by_txn);
+	g_hash_table_unref(self->pending);
+	g_hash_table_unref(self->edits);
+	g_free(self->prev_batch);
+	g_free(self->room_id);
+	G_OBJECT_CLASS(matrix_timeline_parent_class)->finalize(object);
+}
+
+static void
+matrix_timeline_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixTimeline *self;
+
+	self = MATRIX_TIMELINE(object);
+	switch (prop_id)
+	{
+	case PROP_ROOM_ID:
+		g_value_set_string(value, self->room_id);
+		break;
+	case PROP_CAN_PAGINATE_BACKWARDS:
+		g_value_set_boolean(value, matrix_timeline_can_paginate_backwards(self));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_timeline_class_init(
+	MatrixTimelineClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->finalize = matrix_timeline_finalize;
+	object_class->get_property = matrix_timeline_get_property;
+
+	/**
+	 * MatrixTimeline:room-id:
+	 *
+	 * The room this timeline belongs to.
+	 */
+	properties[PROP_ROOM_ID] = g_param_spec_string("room-id", NULL, NULL, NULL,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+	/**
+	 * MatrixTimeline:can-paginate-backwards:
+	 *
+	 * Whether older events may exist (in the store or on the server).
+	 */
+	properties[PROP_CAN_PAGINATE_BACKWARDS] = g_param_spec_boolean("can-paginate-backwards", NULL, NULL, FALSE,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+}
+
+static void
+matrix_timeline_init(
+	MatrixTimeline *self
+){
+	self->items = g_ptr_array_new_with_free_func(g_object_unref);
+	self->by_id = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	self->by_txn = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	self->pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+	self->edits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
+	self->store_state = STORE_READING;
+	self->store_before = G_MAXINT64;
+}
+
+/* ── Internal construction ───────────────────────────────────────────── */
+
+MatrixTimeline *
+matrix_timeline_new_internal(
+	MatrixRoom *room
+){
+	MatrixTimeline *self;
+
+	self = g_object_new(MATRIX_TYPE_TIMELINE, NULL);
+	self->room = room;
+	g_object_add_weak_pointer(G_OBJECT(room), (gpointer *)&self->room);
+	self->room_id = g_strdup(matrix_room_get_room_id(room));
+	return self;
+}
+
+void
+matrix_timeline_detach_internal(
+	MatrixTimeline *self
+){
+	if (self->room != NULL)
+	{
+		g_object_remove_weak_pointer(G_OBJECT(self->room), (gpointer *)&self->room);
+		self->room = NULL;
+	}
+}
+
+static MatrixStore *
+timeline_store(
+	MatrixTimeline *self
+){
+	MatrixClient *client;
+
+	if (self->room == NULL)
+		return NULL;
+	client = matrix_room_get_client_internal(self->room);
+	return client != NULL ? matrix_client_get_store(client) : NULL;
+}
+
+static void
+notify_can_paginate(
+	MatrixTimeline *self
+){
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_CAN_PAGINATE_BACKWARDS]);
+}
+
+/* ── Classification ──────────────────────────────────────────────────── */
+
+/* An m.replace on a message: an edit, aggregated, not listed. */
+static gboolean
+is_edit(
+	MatrixEvent *event
+){
+	return MATRIX_IS_MESSAGE_EVENT(event) &&
+	       matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(event)) != NULL;
+}
+
+static gboolean
+is_hidden(
+	MatrixEvent *event
+){
+	return MATRIX_IS_REACTION_EVENT(event) || MATRIX_IS_REDACTION_EVENT(event) || is_edit(event);
+}
+
+/* The event a relation event modifies, or NULL. */
+static const gchar *
+relation_target(
+	MatrixEvent *event
+){
+	if (MATRIX_IS_REDACTION_EVENT(event))
+		return matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(event));
+	if (MATRIX_IS_REACTION_EVENT(event))
+		return matrix_reaction_event_get_target(MATRIX_REACTION_EVENT(event));
+	if (is_edit(event))
+		return matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(event));
+	return NULL;
+}
+
+static gint
+item_position(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	guint index;
+
+	if (!g_ptr_array_find(self->items, event, &index))
+		return -1;
+	return (gint)index;
+}
+
+/* Tells list views that an item's derived state (edit, reactions,
+ * redaction) changed. */
+static void
+item_changed(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	gint position;
+
+	position = item_position(self, event);
+	if (position >= 0)
+		g_list_model_items_changed(G_LIST_MODEL(self), (guint)position, 1, 1);
+}
+
+/* ── Relation aggregation ────────────────────────────────────────────── */
+
+static void apply_relation(MatrixTimeline *self, MatrixEvent *event);
+
+/* Parks a relation until its target is loaded (bounded). */
+static void
+park_relation(
+	MatrixTimeline *self,
+	const gchar    *target,
+	MatrixEvent    *event
+){
+	GPtrArray *list;
+
+	if (self->n_pending >= MATRIX_TIMELINE_MAX_PENDING)
+		return;
+	list = g_hash_table_lookup(self->pending, target);
+	if (list == NULL)
+	{
+		list = g_ptr_array_new_with_free_func(g_object_unref);
+		g_hash_table_insert(self->pending, g_strdup(target), list);
+	}
+	g_ptr_array_add(list, g_object_ref(event));
+	self->n_pending++;
+}
+
+/* Applies relations that waited for @event to arrive. */
+static void
+apply_pending_for(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	GPtrArray *list;
+	gpointer key;
+	guint i;
+
+	if (!g_hash_table_steal_extended(self->pending, matrix_event_get_event_id(event), &key, (gpointer *)&list))
+		return;
+	g_free(key);
+	self->n_pending -= MIN(self->n_pending, list->len);
+	for (i = 0; i < list->len; i++)
+		apply_relation(self, g_ptr_array_index(list, i));
+	g_ptr_array_unref(list);
+}
+
+/*
+ * The latest valid edit of @target: highest origin_server_ts, ties
+ * broken by the lexicographically greatest event id (spec "Event
+ * replacements").
+ */
+static void
+recompute_replacement(
+	MatrixTimeline *self,
+	MatrixEvent    *target
+){
+	GPtrArray *list;
+	MatrixEvent *best;
+	guint i;
+
+	list = g_hash_table_lookup(self->edits, matrix_event_get_event_id(target));
+	best = NULL;
+	for (i = 0; list != NULL && i < list->len; i++)
+	{
+		MatrixEvent *edit;
+
+		edit = g_ptr_array_index(list, i);
+		if (matrix_event_is_redacted(edit))
+			continue;
+		if (best == NULL ||
+		    matrix_event_get_origin_server_ts(edit) > matrix_event_get_origin_server_ts(best) ||
+		    (matrix_event_get_origin_server_ts(edit) == matrix_event_get_origin_server_ts(best) &&
+		     g_strcmp0(matrix_event_get_event_id(edit), matrix_event_get_event_id(best)) > 0))
+			best = edit;
+	}
+	if (best != matrix_event_get_replacement(target))
+	{
+		matrix_event_set_replacement_internal(target, best);
+		item_changed(self, target);
+	}
+}
+
+/*
+ * An edit is applied only if it is a valid replacement of @target (spec
+ * "Validity of replacement events"): same sender, same type, neither is
+ * a state event, the target is not itself an edit, and m.new_content is
+ * an object with a body and a msgtype.
+ */
+static gboolean
+edit_is_valid(
+	MatrixEvent *edit,
+	MatrixEvent *target
+){
+	JsonObject *new_content;
+
+	if (g_strcmp0(matrix_event_get_sender(edit), matrix_event_get_sender(target)) != 0 ||
+	    g_strcmp0(matrix_event_get_event_type(edit), matrix_event_get_event_type(target)) != 0 ||
+	    matrix_event_is_state(edit) || matrix_event_is_state(target) || is_edit(target) ||
+	    matrix_event_is_redacted(target))
+		return FALSE;
+	new_content = matrix_message_event_get_new_content(MATRIX_MESSAGE_EVENT(edit));
+	return new_content != NULL && matrix_json_object_get_string(new_content, "body") != NULL &&
+	       matrix_json_object_get_string(new_content, "msgtype") != NULL;
+}
+
+/* Removes @reaction's annotation from the event it reacted to. */
+static void
+unapply_reaction(
+	MatrixTimeline *self,
+	MatrixEvent    *reaction
+){
+	MatrixEvent *target;
+	const gchar *target_id;
+
+	target_id = relation_target(reaction);
+	target = target_id != NULL ? g_hash_table_lookup(self->by_id, target_id) : NULL;
+	if (target == NULL || matrix_event_get_reactions(target) == NULL)
+		return;
+	if (matrix_reaction_summary_remove_event(matrix_event_get_reactions(target),
+	                                         matrix_event_get_event_id(reaction)))
+	{
+		matrix_event_reactions_changed_internal(target);
+		item_changed(self, target);
+	}
+}
+
+/*
+ * A redaction is applied only when its sender redacts their own event or
+ * holds the power to redact others: from room version 3 on, servers do
+ * not check this for us.
+ */
+static void
+apply_redaction(
+	MatrixTimeline *self,
+	MatrixEvent    *redaction,
+	MatrixEvent    *target
+){
+	const gchar *sender;
+	const gchar *version;
+	MatrixStore *store;
+	gboolean target_was_edit;
+
+	sender = matrix_event_get_sender(redaction);
+	if (g_strcmp0(sender, matrix_event_get_sender(target)) != 0 &&
+	    (self->room == NULL ||
+	     !matrix_room_can_user(self->room, sender, MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL)))
+	{
+		g_debug("Ignoring redaction of %s by a user without redact power",
+		        matrix_event_get_event_id(target));
+		return;
+	}
+
+	/* Undo what the target contributed to other events first. */
+	if (MATRIX_IS_REACTION_EVENT(target))
+		unapply_reaction(self, target);
+	target_was_edit = is_edit(target);
+
+	version = self->room != NULL ? matrix_room_get_room_version(self->room) : NULL;
+	if (!matrix_event_redact(target, redaction, version))
+		return;
+
+	if (target_was_edit)
+	{
+		/* A redacted edit no longer counts; find the original. */
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+
+		g_hash_table_iter_init(&iter, self->edits);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+		{
+			GPtrArray *list;
+
+			list = value;
+			if (g_ptr_array_find(list, target, NULL))
+			{
+				MatrixEvent *original;
+
+				original = g_hash_table_lookup(self->by_id, key);
+				if (original != NULL)
+					recompute_replacement(self, original);
+				break;
+			}
+		}
+	}
+	item_changed(self, target);
+
+	/* Persist the stripped form so a restart does not resurrect it. */
+	store = timeline_store(self);
+	if (store != NULL && !matrix_event_is_local_echo(target))
+	{
+		g_autofree gchar *json = NULL;
+		g_autoptr(GError) error = NULL;
+
+		json = matrix_event_to_json_string(target);
+		if (!matrix_store_add_timeline_event(store, self->room_id, matrix_event_get_event_id(target),
+		                                     json, FALSE, NULL, &error))
+			g_debug("Could not persist a redaction: %s", error->message);
+	}
+}
+
+/* Applies one relation event to its target (or parks it). */
+static void
+apply_relation(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	const gchar *target_id;
+	MatrixEvent *target;
+
+	if (matrix_event_is_redacted(event))
+		return;
+	target_id = relation_target(event);
+	if (target_id == NULL)
+		return;
+	target = g_hash_table_lookup(self->by_id, target_id);
+	if (target == NULL)
+	{
+		park_relation(self, target_id, event);
+		return;
+	}
+
+	if (MATRIX_IS_REDACTION_EVENT(event))
+		apply_redaction(self, event, target);
+	else if (MATRIX_IS_REACTION_EVENT(event))
+	{
+		const gchar *key;
+
+		key = matrix_reaction_event_get_key(MATRIX_REACTION_EVENT(event));
+		if (key == NULL || matrix_event_is_redacted(target))
+			return;
+		if (matrix_reaction_summary_add(matrix_event_ensure_reactions_internal(target),
+		                                matrix_event_get_event_id(event), key,
+		                                matrix_event_get_sender(event)))
+		{
+			matrix_event_reactions_changed_internal(target);
+			item_changed(self, target);
+		}
+	}
+	else if (is_edit(event))
+	{
+		GPtrArray *list;
+
+		if (!edit_is_valid(event, target))
+		{
+			g_debug("Ignoring an invalid edit of %s", target_id);
+			return;
+		}
+		list = g_hash_table_lookup(self->edits, target_id);
+		if (list == NULL)
+		{
+			list = g_ptr_array_new_with_free_func(g_object_unref);
+			g_hash_table_insert(self->edits, g_strdup(target_id), list);
+		}
+		if (!g_ptr_array_find(list, event, NULL))
+			g_ptr_array_add(list, g_object_ref(event));
+		recompute_replacement(self, target);
+	}
+}
+
+/* Indexes @event by id (and transaction id for echoes). */
+static void
+index_event(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	g_hash_table_replace(self->by_id, g_strdup(matrix_event_get_event_id(event)), g_object_ref(event));
+}
+
+/* ── Live events ─────────────────────────────────────────────────────── */
+
+/* Finds the local echo a remote event is the copy of, if any. */
+static MatrixEvent *
+find_echo(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	const gchar *txn;
+	MatrixEvent *found;
+
+	txn = matrix_event_get_transaction_id(event);
+	if (txn != NULL)
+	{
+		found = g_hash_table_lookup(self->by_txn, txn);
+		if (found != NULL)
+			return found;
+	}
+	found = g_hash_table_lookup(self->by_id, matrix_event_get_event_id(event));
+	if (found != NULL && matrix_event_is_local_echo(found))
+		return found;
+	return NULL;
+}
+
+/* Replaces @echo by its remote copy, in place. */
+static void
+replace_echo(
+	MatrixTimeline *self,
+	MatrixEvent    *echo,
+	MatrixEvent    *remote
+){
+	gint position;
+
+	g_object_ref(echo);
+	if (MATRIX_IS_REACTION_EVENT(echo))
+		unapply_reaction(self, echo);
+	if (matrix_event_get_transaction_id(echo) != NULL)
+		g_hash_table_remove(self->by_txn, matrix_event_get_transaction_id(echo));
+	g_hash_table_remove(self->by_id, matrix_event_get_event_id(echo));
+	matrix_event_set_send_state_internal(echo, MATRIX_SEND_STATE_SENT, NULL);
+
+	index_event(self, remote);
+	position = item_position(self, echo);
+	if (position >= 0)
+	{
+		g_ptr_array_index(self->items, position) = g_object_ref(remote);
+		g_object_unref(echo);
+		g_list_model_items_changed(G_LIST_MODEL(self), (guint)position, 1, 1);
+	}
+
+	/* An edit echo that was the replacement gives way to the remote. */
+	{
+		GHashTableIter iter;
+		gpointer value;
+
+		g_hash_table_iter_init(&iter, self->edits);
+		while (g_hash_table_iter_next(&iter, NULL, &value))
+			g_ptr_array_remove(value, echo);
+	}
+	g_object_unref(echo);
+}
+
+/* Persists one event (append), keeping its store JSON current. */
+static gboolean
+persist_event(
+	MatrixTimeline *self,
+	MatrixStore    *store,
+	MatrixEvent    *event,
+	gboolean        prepend,
+	GError        **error
+){
+	g_autofree gchar *json = NULL;
+
+	if (store == NULL)
+		return TRUE;
+	json = matrix_event_to_json_string(event);
+	return matrix_store_add_timeline_event(store, self->room_id, matrix_event_get_event_id(event), json,
+	                                       prepend, NULL, error);
+}
+
+/* Persists a gap marker carrying the token to fill the gap from. */
+static gboolean
+persist_gap(
+	MatrixTimeline *self,
+	MatrixStore    *store,
+	const gchar    *prev_batch,
+	GError        **error
+){
+	g_autoptr(JsonBuilder) builder = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *random = NULL;
+	g_autofree gchar *marker_id = NULL;
+
+	if (store == NULL || prev_batch == NULL)
+		return TRUE;
+	random = matrix_random_token(12, error);
+	if (random == NULL)
+		return FALSE;
+	marker_id = g_strconcat("$matrix-glib.gap.", random, NULL);
+	builder = json_builder_new();
+	json_builder_begin_object(builder);
+	json_builder_set_member_name(builder, "type");
+	json_builder_add_string_value(builder, MATRIX_GAP_MARKER_TYPE);
+	json_builder_set_member_name(builder, "event_id");
+	json_builder_add_string_value(builder, marker_id);
+	json_builder_set_member_name(builder, "prev_batch");
+	json_builder_add_string_value(builder, prev_batch);
+	json_builder_end_object(builder);
+	node = json_builder_get_root(builder);
+	json = json_to_string(node, FALSE);
+	return matrix_store_add_timeline_event(store, self->room_id, marker_id, json, FALSE, NULL, error);
+}
+
+/* Drops every item (a limited batch); pending local echoes survive. */
+static void
+reset(
+	MatrixTimeline *self,
+	GPtrArray      *keep_echoes
+){
+	guint removed;
+	guint i;
+
+	for (i = 0; i < self->items->len; i++)
+	{
+		MatrixEvent *event;
+		MatrixSendState state;
+
+		event = g_ptr_array_index(self->items, i);
+		state = matrix_event_get_send_state(event);
+		if (matrix_event_is_local_echo(event) && state != MATRIX_SEND_STATE_SENT &&
+		    state != MATRIX_SEND_STATE_CANCELLED)
+			g_ptr_array_add(keep_echoes, g_object_ref(event));
+	}
+	removed = self->items->len;
+	g_ptr_array_set_size(self->items, 0);
+	g_hash_table_remove_all(self->by_id);
+	g_hash_table_remove_all(self->pending);
+	g_hash_table_remove_all(self->edits);
+	self->n_pending = 0;
+	if (removed > 0)
+		g_list_model_items_changed(G_LIST_MODEL(self), 0, removed, 0);
+}
+
+/*
+ * matrix_timeline_append_live_internal:
+ * Adds a sync batch (@events: MatrixEvent*, chronological).  Persists
+ * first; on a store failure nothing changes and FALSE is returned.
+ */
+gboolean
+matrix_timeline_append_live_internal(
+	MatrixTimeline *self,
+	GPtrArray      *events,
+	gboolean        limited,
+	const gchar    *prev_batch,
+	GError        **error
+){
+	g_autoptr(GPtrArray) added = NULL;
+	g_autoptr(GPtrArray) echoes = NULL;
+	MatrixStore *store;
+	guint old_len;
+	guint i;
+
+	store = timeline_store(self);
+
+	/* 1. Persist: a gap marker for a limited batch, then the events. */
+	if (limited && !persist_gap(self, store, prev_batch, error))
+		return FALSE;
+	for (i = 0; i < events->len; i++)
+		if (!persist_event(self, store, g_ptr_array_index(events, i), FALSE, error))
+			return FALSE;
+
+	/* 2. A gap resets the list; history continues from prev_batch. */
+	echoes = g_ptr_array_new_with_free_func(g_object_unref);
+	if (limited)
+	{
+		reset(self, echoes);
+		g_free(self->prev_batch);
+		self->prev_batch = g_strdup(prev_batch);
+		self->store_state = STORE_BLOCKED;
+		notify_can_paginate(self);
+	}
+	else if (self->prev_batch == NULL && self->store_state == STORE_CONTIGUOUS && self->items->len == 0 &&
+	         prev_batch != NULL)
+	{
+		g_autoptr(GError) local_error = NULL;
+
+		self->prev_batch = g_strdup(prev_batch);
+		if (store != NULL && !matrix_store_set_pagination_token(store, self->room_id, prev_batch, &local_error))
+			g_debug("Could not store the pagination token: %s", local_error->message);
+		notify_can_paginate(self);
+	}
+
+	/* 3. Add: remote echoes replace local ones, duplicates are skipped. */
+	added = g_ptr_array_new();
+	old_len = self->items->len;
+	for (i = 0; i < events->len; i++)
+	{
+		MatrixEvent *event;
+		MatrixEvent *echo;
+
+		event = g_ptr_array_index(events, i);
+		echo = find_echo(self, event);
+		if (echo != NULL)
+		{
+			replace_echo(self, echo, event);
+			g_ptr_array_add(added, event);
+			continue;
+		}
+		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
+			continue;
+		index_event(self, event);
+		g_ptr_array_add(added, event);
+		if (!is_hidden(event))
+			g_ptr_array_add(self->items, g_object_ref(event));
+	}
+
+	/* Echoes still in flight stay at the end, after the new batch. */
+	for (i = 0; i < echoes->len; i++)
+	{
+		MatrixEvent *echo;
+
+		echo = g_ptr_array_index(echoes, i);
+		index_event(self, echo);
+		if (matrix_event_get_transaction_id(echo) != NULL)
+			g_hash_table_replace(self->by_txn, g_strdup(matrix_event_get_transaction_id(echo)),
+			                     g_object_ref(echo));
+		g_ptr_array_add(self->items, g_object_ref(echo));
+	}
+	if (self->items->len > old_len)
+		g_list_model_items_changed(G_LIST_MODEL(self), old_len, 0, self->items->len - old_len);
+
+	/* 4. Aggregate relations now that every target is indexed. */
+	for (i = 0; i < added->len; i++)
+	{
+		MatrixEvent *event;
+
+		event = g_ptr_array_index(added, i);
+		apply_pending_for(self, event);
+		apply_relation(self, event);
+	}
+	return TRUE;
+}
+
+/* ── Restore from the store ──────────────────────────────────────────── */
+
+/* Prepends visible events (chronological @batch) and aggregates. */
+static void
+prepend_batch(
+	MatrixTimeline *self,
+	GPtrArray      *batch
+){
+	g_autoptr(GPtrArray) visible = NULL;
+	guint i;
+
+	visible = g_ptr_array_new();
+	for (i = 0; i < batch->len; i++)
+	{
+		MatrixEvent *event;
+
+		event = g_ptr_array_index(batch, i);
+		if (!is_hidden(event))
+			g_ptr_array_add(visible, event);
+	}
+	for (i = visible->len; i > 0; i--)
+		g_ptr_array_insert(self->items, 0, g_object_ref(g_ptr_array_index(visible, i - 1)));
+	if (visible->len > 0)
+		g_list_model_items_changed(G_LIST_MODEL(self), 0, 0, visible->len);
+
+	for (i = 0; i < batch->len; i++)
+	{
+		MatrixEvent *event;
+
+		event = g_ptr_array_index(batch, i);
+		apply_pending_for(self, event);
+		apply_relation(self, event);
+	}
+}
+
+/*
+ * read_store:
+ * Reads up to @limit older events from the store into the front of the
+ * list.  Stops at a gap marker (whose token then drives pagination);
+ * when the store runs out without a gap, history continues from the
+ * room's stored pagination token.
+ */
+static gboolean
+read_store(
+	MatrixTimeline *self,
+	guint           limit,
+	GError        **error
+){
+	g_auto(GStrv) rows = NULL;
+	g_autoptr(GPtrArray) batch = NULL;
+	MatrixStore *store;
+	gint64 oldest;
+	guint n;
+	guint i;
+	gboolean hit_gap;
+
+	store = timeline_store(self);
+	if (store == NULL)
+	{
+		self->store_state = STORE_CONTIGUOUS;
+		return TRUE;
+	}
+	rows = matrix_store_get_timeline(store, self->room_id, self->store_before, limit, &oldest, error);
+	if (rows == NULL)
+		return FALSE;
+	n = g_strv_length(rows);
+
+	/* Walk newest to oldest, stopping at a gap marker. */
+	batch = g_ptr_array_new_with_free_func(g_object_unref);
+	hit_gap = FALSE;
+	for (i = n; i > 0 && !hit_gap; i--)
+	{
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(GError) local_error = NULL;
+		MatrixEvent *event;
+
+		node = matrix_json_parse_object(rows[i - 1], strlen(rows[i - 1]), NULL);
+		if (node == NULL)
+			continue;
+		if (matrix_event_is_gap_marker_json(json_node_get_object(node)))
+		{
+			const gchar *token;
+
+			token = matrix_json_object_get_string(json_node_get_object(node), "prev_batch");
+			g_free(self->prev_batch);
+			self->prev_batch = g_strdup(token);
+			hit_gap = TRUE;
+			break;
+		}
+		event = matrix_event_new_from_json(node, self->room_id, &local_error);
+		if (event == NULL)
+		{
+			g_debug("Skipping a stored event: %s", local_error->message);
+			continue;
+		}
+		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
+		{
+			g_object_unref(event);
+			continue;
+		}
+		index_event(self, event);
+		g_ptr_array_insert(batch, 0, event);
+	}
+
+	if (hit_gap)
+		self->store_state = STORE_BLOCKED;
+	else if (n < limit)
+	{
+		g_autoptr(GError) local_error = NULL;
+		g_autofree gchar *token = NULL;
+
+		self->store_state = STORE_CONTIGUOUS;
+		token = matrix_store_get_pagination_token(store, self->room_id, &local_error);
+		if (self->prev_batch == NULL)
+			self->prev_batch = g_steal_pointer(&token);
+	}
+	else
+		self->store_before = oldest;
+
+	prepend_batch(self, batch);
+	notify_can_paginate(self);
+	return TRUE;
+}
+
+gboolean
+matrix_timeline_restore_internal(
+	MatrixTimeline *self,
+	guint           limit,
+	GError        **error
+){
+	return read_store(self, limit, error);
+}
+
+/* ── Local echoes ────────────────────────────────────────────────────── */
+
+void
+matrix_timeline_add_local_echo_internal(
+	MatrixTimeline *self,
+	MatrixEvent    *echo
+){
+	index_event(self, echo);
+	if (matrix_event_get_transaction_id(echo) != NULL)
+		g_hash_table_replace(self->by_txn, g_strdup(matrix_event_get_transaction_id(echo)), g_object_ref(echo));
+	if (is_hidden(echo))
+	{
+		apply_relation(self, echo);
+		return;
+	}
+	g_ptr_array_add(self->items, g_object_ref(echo));
+	g_list_model_items_changed(G_LIST_MODEL(self), self->items->len - 1, 0, 1);
+}
+
+void
+matrix_timeline_remove_local_echo_internal(
+	MatrixTimeline *self,
+	MatrixEvent    *echo
+){
+	gint position;
+
+	g_object_ref(echo);
+	if (MATRIX_IS_REACTION_EVENT(echo))
+		unapply_reaction(self, echo);
+	if (matrix_event_get_transaction_id(echo) != NULL)
+		g_hash_table_remove(self->by_txn, matrix_event_get_transaction_id(echo));
+	if (g_hash_table_lookup(self->by_id, matrix_event_get_event_id(echo)) == echo)
+		g_hash_table_remove(self->by_id, matrix_event_get_event_id(echo));
+	position = item_position(self, echo);
+	if (position >= 0)
+	{
+		g_ptr_array_remove_index(self->items, (guint)position);
+		g_list_model_items_changed(G_LIST_MODEL(self), (guint)position, 1, 0);
+	}
+	g_object_unref(echo);
+}
+
+/* The server accepted @echo as @event_id: index it under the real id so
+ * the remote copy (or a relation to it) finds it. */
+void
+matrix_timeline_local_echo_sent_internal(
+	MatrixTimeline *self,
+	MatrixEvent    *echo,
+	const gchar    *event_id
+){
+	if (g_hash_table_lookup(self->by_id, matrix_event_get_event_id(echo)) == echo)
+		g_hash_table_remove(self->by_id, matrix_event_get_event_id(echo));
+	if (g_hash_table_contains(self->by_id, event_id))
+	{
+		/* The remote copy arrived first: drop the echo. */
+		matrix_timeline_remove_local_echo_internal(self, echo);
+		return;
+	}
+	matrix_event_set_event_id_internal(echo, event_id);
+	index_event(self, echo);
+}
+
+/* ── Back-pagination ─────────────────────────────────────────────────── */
+
+/**
+ * matrix_timeline_get_room_id:
+ * @self: a #MatrixTimeline
+ *
+ * Returns: the room id
+ */
+const gchar *
+matrix_timeline_get_room_id(
+	MatrixTimeline *self
+){
+	g_return_val_if_fail(MATRIX_IS_TIMELINE(self), NULL);
+	return self->room_id;
+}
+
+/**
+ * matrix_timeline_lookup_event:
+ * @self: a #MatrixTimeline
+ * @event_id: an event id
+ *
+ * Finds a loaded event by id, including relation events that are not
+ * list items (reactions, edits, redactions).
+ *
+ * Returns: (transfer none) (nullable): the event, or %NULL
+ */
+MatrixEvent *
+matrix_timeline_lookup_event(
+	MatrixTimeline *self,
+	const gchar    *event_id
+){
+	g_return_val_if_fail(MATRIX_IS_TIMELINE(self), NULL);
+	g_return_val_if_fail(event_id != NULL, NULL);
+	return g_hash_table_lookup(self->by_id, event_id);
+}
+
+/**
+ * matrix_timeline_can_paginate_backwards:
+ * @self: a #MatrixTimeline
+ *
+ * Returns: %TRUE if older events may exist in the store or on the server
+ */
+gboolean
+matrix_timeline_can_paginate_backwards(
+	MatrixTimeline *self
+){
+	g_return_val_if_fail(MATRIX_IS_TIMELINE(self), FALSE);
+	return self->store_state == STORE_READING || self->prev_batch != NULL;
+}
+
+typedef struct
+{
+	gchar *from;
+	guint  limit;
+} PaginateData;
+
+static void
+paginate_data_free(
+	gpointer data
+){
+	PaginateData *pd;
+
+	pd = data;
+	g_free(pd->from);
+	g_free(pd);
+}
+
+static void
+on_messages(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GPtrArray) batch = NULL;
+	MatrixTimeline *self;
+	PaginateData *pd;
+	JsonObject *object;
+	JsonArray *chunk;
+	JsonArray *state;
+	MatrixStore *store;
+	const gchar *end;
+	GError *error;
+	guint i;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	pd = g_task_get_task_data(task);
+	self->paginating = FALSE;
+	error = NULL;
+
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	object = json_node_get_object(root);
+
+	/* Lazy-loaded members for the senders of this page. */
+	state = matrix_json_get_array(object, "state");
+	for (i = 0; self->room != NULL && state != NULL && i < json_array_get_length(state); i++)
+	{
+		g_autoptr(MatrixEvent) member = NULL;
+
+		member = matrix_event_new_from_json(json_array_get_element(state, i), self->room_id, NULL);
+		if (member != NULL)
+			matrix_room_apply_lazy_member_internal(self->room, member);
+	}
+
+	/* chunk is newest first; build a chronological batch, skipping
+	 * anything malformed or already loaded. */
+	chunk = matrix_json_get_array(object, "chunk");
+	batch = g_ptr_array_new_with_free_func(g_object_unref);
+	store = timeline_store(self);
+	for (i = 0; chunk != NULL && i < json_array_get_length(chunk); i++)
+	{
+		g_autoptr(GError) local_error = NULL;
+		MatrixEvent *event;
+
+		event = matrix_event_new_from_json(json_array_get_element(chunk, i), self->room_id, &local_error);
+		if (event == NULL)
+		{
+			g_debug("Skipping a paginated event: %s", local_error->message);
+			continue;
+		}
+		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
+		{
+			g_object_unref(event);
+			continue;
+		}
+		if (self->store_state == STORE_CONTIGUOUS &&
+		    !persist_event(self, store, event, TRUE, &local_error))
+			g_debug("Could not persist a paginated event: %s", local_error->message);
+		index_event(self, event);
+		g_ptr_array_insert(batch, 0, event);
+	}
+
+	/* The next token; none (or no progress) means the start of the room. */
+	end = matrix_json_object_get_string(object, "end");
+	g_free(self->prev_batch);
+	self->prev_batch = (end != NULL && g_strcmp0(end, pd->from) != 0 && strlen(end) <= 4096) ? g_strdup(end) : NULL;
+	if (self->store_state == STORE_CONTIGUOUS && store != NULL)
+	{
+		g_autoptr(GError) local_error = NULL;
+
+		if (!matrix_store_set_pagination_token(store, self->room_id, self->prev_batch, &local_error))
+			g_debug("Could not store the pagination token: %s", local_error->message);
+	}
+
+	prepend_batch(self, batch);
+	notify_can_paginate(self);
+	g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_timeline_paginate_backwards_async:
+ * @self: a #MatrixTimeline
+ * @limit: how many events to ask for (1..%MATRIX_TIMELINE_MAX_PAGINATION_LIMIT)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Loads older events: first from the store, then from the homeserver
+ * with `GET /rooms/{roomId}/messages?dir=b`.  New items appear at the
+ * front of the list.  When there is nothing older,
+ * #MatrixTimeline:can-paginate-backwards becomes %FALSE and the call
+ * completes successfully without changes.
+ */
+void
+matrix_timeline_paginate_backwards_async(
+	MatrixTimeline     *self,
+	guint               limit,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *limit_str = NULL;
+	PaginateData *pd;
+	MatrixClient *client;
+	GError *error;
+
+	g_return_if_fail(MATRIX_IS_TIMELINE(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_timeline_paginate_backwards_async);
+	limit = CLAMP(limit, 1u, (guint)MATRIX_TIMELINE_MAX_PAGINATION_LIMIT);
+
+	if (self->paginating)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "A back-pagination is already running");
+		return;
+	}
+
+	/* The store first, as long as it is contiguous with what we show. */
+	if (self->store_state == STORE_READING)
+	{
+		error = NULL;
+		if (!read_store(self, limit, &error))
+			g_task_return_error(task, error);
+		else
+			g_task_return_boolean(task, TRUE);
+		return;
+	}
+	if (self->prev_batch == NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		return;
+	}
+	client = self->room != NULL ? matrix_room_get_client_internal(self->room) : NULL;
+	if (client == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "The room's client is gone");
+		return;
+	}
+
+	pd = g_new0(PaginateData, 1);
+	pd->from = g_strdup(self->prev_batch);
+	pd->limit = limit;
+	g_task_set_task_data(task, pd, paginate_data_free);
+
+	room = matrix_http_escape_path_segment(self->room_id);
+	path = g_strdup_printf("/_matrix/client/v3/rooms/%s/messages", room);
+	limit_str = g_strdup_printf("%u", limit);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(query, (gpointer)"dir", (gpointer)"b");
+	g_hash_table_insert(query, (gpointer)"from", pd->from);
+	g_hash_table_insert(query, (gpointer)"limit", limit_str);
+	g_hash_table_insert(query, (gpointer)"filter", (gpointer)"{\"lazy_load_members\":true}");
+	self->paginating = TRUE;
+	matrix_http_request_async(matrix_client_get_http(client), "GET", path, query, NULL, MATRIX_HTTP_FLAG_NONE,
+	                          cancellable, on_messages, g_steal_pointer(&task));
+}
+
+/**
+ * matrix_timeline_paginate_backwards_finish:
+ * @self: a #MatrixTimeline
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_timeline_paginate_backwards_async().
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_timeline_paginate_backwards_finish(
+	MatrixTimeline *self,
+	GAsyncResult   *result,
+	GError        **error
+){
+	g_return_val_if_fail(MATRIX_IS_TIMELINE(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}

@@ -1,0 +1,139 @@
+#+title: Events
+#+description: MatrixEvent and its subclasses, the event registry, relations, reactions, receipts, media info and the redaction algorithm
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+Every room event matrix-glib hands to an application is a =MatrixEvent= (or a subclass) built by the event registry from untrusted JSON. The event layer has these public headers:
+
+| Header | Declares |
+|--------+----------|
+| =matrix-event-types.h= (=src/events/=) | =MatrixRelationType=, =MatrixSendState=, =MatrixMsgType=, =MatrixReceiptType=, =MATRIX_EVENT_MAX_SIZE=; boxed =MatrixRelation=, =MatrixReactionSummary=, =MatrixReceipt= |
+| =matrix-event.h= | =MatrixEvent= (derivable), =matrix_event_strip_for_redaction()= |
+| =matrix-event-registry.h= | =MatrixEventRegistry= |
+| =matrix-message-event.h= | =MatrixMessageEvent= (=m.room.message=, =m.sticker=) |
+| =matrix-room-events.h= | =MatrixReactionEvent=, =MatrixRedactionEvent=, =MatrixEncryptedEvent=, =MatrixStateEvent= (derivable), =MatrixCallMemberEvent= |
+| =matrix-poll-events.h= | =MatrixPollKind=, =MatrixPollStartEvent=, =MatrixPollResponseEvent=, =MatrixPollEndEvent= |
+| =matrix-media-info.h= | =MatrixMediaInfo= (boxed) |
+
+Internal helpers (strict JSON accessors, relation and reaction constructors, local-echo mutators) live in =src/events/matrix-event-private.h= and are =G_GNUC_INTERNAL=.
+
+* Parsing and validation
+
+#+begin_src c
+g_autoptr(GError) error = NULL;
+g_autoptr(MatrixEvent) event = NULL;
+
+event = matrix_event_new_from_string(json, "!room:example.org", &error);
+if (event == NULL)
+	g_debug("dropped: %s", error->message);   /* MATRIX_ERROR_PROTOCOL / _TOO_LARGE */
+else if (MATRIX_IS_MESSAGE_EVENT(event))
+	g_print("%s\n", matrix_message_event_get_body(MATRIX_MESSAGE_EVENT(event)));
+#+end_src
+
+Construction (=matrix_event_new_from_json()=, =matrix_event_new_from_string()=, =matrix_event_registry_parse()=) always:
+
+1. Serialises the node and refuses anything over =MATRIX_EVENT_MAX_SIZE= (64 KiB, the PDU limit) with =MATRIX_ERROR_TOO_LARGE=. String input is length-checked before parsing.
+2. Re-parses into a *private, mutable* tree: the event never aliases the caller's JSON (json-glib's =json_node_copy()= is shallow, so a real copy is made).
+3. Validates the base fields; any failure is =MATRIX_ERROR_PROTOCOL=:
+   - =type=: non-empty string, at most 255 bytes;
+   - =event_id=: =matrix_id_is_valid_event_id()=;
+   - =sender=: =matrix_id_is_valid_user_id()=;
+   - =origin_server_ts=: a non-negative integer (strings, floats and negatives are refused);
+   - =content=: an object;
+   - =state_key=: absent, or a string of at most 255 bytes;
+   - =room_id=: absent or valid, and equal to the room the event arrived in;
+   - =unsigned=: dropped when it is not an object.
+4. Calls the subclass's =validate= vfunc (skipped for redacted events, whose content was stripped).
+
+Callers (sync, pagination, store restore) skip an event that fails, with a =g_debug()= line; nothing ever asserts on server data.
+
+** The registry
+
+=MatrixEventRegistry= maps event types to =GType=s. =matrix_event_registry_get_default()= is pre-filled with the built-in kinds; a plugin registers its own:
+
+#+begin_src c
+matrix_event_registry_register(matrix_event_registry_get_default(),
+                               "com.example.widget", MY_TYPE_WIDGET_EVENT);
+#+end_src
+
+| Event type | Class |
+|------------+-------|
+| =m.room.message=, =m.sticker= | =MatrixMessageEvent= |
+| =m.reaction= | =MatrixReactionEvent= |
+| =m.room.redaction= | =MatrixRedactionEvent= |
+| =m.room.encrypted= | =MatrixEncryptedEvent= |
+| =m.poll.start=, =org.matrix.msc3381.poll.start= | =MatrixPollStartEvent= |
+| =m.poll.response=, =org.matrix.msc3381.poll.response= | =MatrixPollResponseEvent= |
+| =m.poll.end=, =org.matrix.msc3381.poll.end= | =MatrixPollEndEvent= |
+| =m.call.member=, =org.matrix.msc3401.call.member= | =MatrixCallMemberEvent= (state) |
+| any other type with a =state_key= | =MatrixStateEvent= |
+| any other type | =MatrixEvent= |
+
+Resolution rules: a registered *non-state* class never parses an event that has a =state_key= (it becomes a =MatrixStateEvent=, so a forged "message with a state key" cannot reach message code), and a registered *state* class without a =state_key= falls back to =MatrixEvent=. The registry is mutex-protected; registration replaces earlier registrations.
+
+* MatrixEvent
+
+Accessors: =get_event_id=, =get_event_type=, =get_sender=, =get_origin_server_ts=, =get_room_id=, =get_state_key= / =is_state=, =get_content= (transfer none), =get_effective_content= (the latest edit's =m.new_content=, else the content), =get_unsigned=, =to_json_string= (raw JSON as it currently is), =is_redacted=, =get_relation= (validated =m.relates_to=), =get_replacement= / =is_edited=, =get_reactions=, =get_transaction_id=, =is_local_echo=, =get_send_state=, =get_send_error=.
+
+Properties notify on change: =redacted=, =edited=, =reactions=, =send-state=, =event-id= (a local echo's id becomes the real one).
+
+Subclass getters read the *effective content on every call* instead of caching fields. An edit or a redaction applied by the timeline is therefore visible at once, and no stale copy of redacted content survives in a cached field. Pointers returned by content getters are valid until the event changes.
+
+** Relations
+
+=MatrixRelation= is parsed from =content.m.relates_to=: =rel_type= (=m.annotation=, =m.replace=, =m.thread=, =m.reference=, other), =event_id= (validated), =key= (annotations, at most 1 KiB), =m.in_reply_to.event_id= and =is_falling_back=. A malformed relation is treated as *no relation*; the event itself stays.
+
+** Redaction
+
+=matrix_event_strip_for_redaction(event, room_version)= implements the spec's redaction algorithm (v1.17), including the version-specific rules:
+
+| Type | Content kept |
+|------+--------------|
+| =m.room.member= | =membership=; v9+: =join_authorised_via_users_server=; v11+: =third_party_invite.signed= |
+| =m.room.create= | v1–10: =creator=; v11+: all keys |
+| =m.room.join_rules= | =join_rule=; v8+: =allow= |
+| =m.room.power_levels= | =ban=, =events=, =events_default=, =kick=, =redact=, =state_default=, =users=, =users_default=; v11+: =invite= |
+| =m.room.history_visibility= | =history_visibility= |
+| =m.room.aliases= | v1–5: =aliases= |
+| =m.room.redaction= | v11+: =redacts= |
+
+Top-level keys kept: =event_id=, =type=, =room_id=, =sender=, =state_key=, =hashes=, =signatures=, =depth=, =prev_events=, =auth_events=, =origin_server_ts=, plus =origin=, =membership=, =prev_state= before v11. =unsigned= keeps only =transaction_id= and =redacted_because=. An absent room version means =1=; a non-numeric (experimental) version gets the newest rules.
+
+=matrix_event_redact(event, redaction, room_version)= applies it in place, records =unsigned.redacted_because=, and drops the relation, the applied edit and the reactions.
+
+* Kinds
+
+** MatrixMessageEvent
+
+Requires a string =body= (and a string =msgtype= for =m.room.message=). Getters: =get_msg_type= (=MatrixMsgType=: text, notice, emote, image, file, audio, video, location, sticker, unknown), =get_msgtype_string=, =is_sticker=, =get_body=, =get_format=, =get_formatted_body= (untrusted HTML: sanitise before rendering), =get_media_info=, =get_geo_uri= (only =geo:= URIs), =get_mentioned_user_ids= (=m.mentions.user_ids=, valid ids only, at most 100), =mentions_room=, =has_mentions=, =get_in_reply_to= (a thread's fallback reply is not reported), =get_thread_root=, =get_replaces= and =get_new_content= (for edits).
+
+** MatrixMediaInfo
+
+Parsed from a media message's =url= (validated =mxc://=) or encrypted =file= (validated strictly by =matrix_encrypted_file_new_from_json()=; the copy holds the attachment key and is wiped on free), =filename= and =info=: =mimetype=, =size=, =w=, =h=, =duration=, =xyz.amorgan.blurhash= (MSC2448, at most 512 bytes), =thumbnail_url= / =thumbnail_file= + =thumbnail_info=. Each field is type- and range-checked on its own; a bad field reads as unknown (-1 / =NULL=). For sending, =matrix_media_info_new()= / =_new_encrypted()= plus setters and =matrix_media_info_write_to_content()= build the same shape. See [[file:../media/index.org][media]].
+
+** MatrixReactionEvent, MatrixRedactionEvent
+
+A reaction must carry an =m.annotation= with a target and a key. A redaction must name a valid target: =content.redacts= (room v11+) or the top-level =redacts= (earlier versions); =get_redacts()= returns whichever is valid.
+
+** MatrixEncryptedEvent
+
+Requires an =algorithm=. Getters for =sender_key=, =device_id=, =session_id= and the Megolm =ciphertext=. =matrix_encrypted_event_set_decrypted()= / =get_decrypted()= is the slot where the E2EE layer (milestone M2) attaches the verified plaintext event.
+
+** MatrixStateEvent and MatrixCallMemberEvent
+
+=MatrixStateEvent= requires a =state_key= and exposes =unsigned.prev_content=. =MatrixCallMemberEvent= parses MatrixRTC memberships (=m.call.member= and the unstable =org.matrix.msc3401.call.member=): =application=, =call_id=, =scope=, =device_id=, =expires=, =focus_active=, legacy =memberships= count, and =is_active()= (non-empty content). Parsing only; MatrixRTC itself is a separate library (roadmap phase 9).
+
+** Polls
+
+Both shapes of MSC3381 are read: stable =m.poll= with extensible-event text blocks (=m.text=) and unstable =org.matrix.msc3381.poll.start= with =org.matrix.msc1767.text=. A poll needs a question and 1–20 answers with unique, non-empty ids. Responses (=m.selections= or =org.matrix.msc3381.poll.response.answers=) and ends point at the start with =m.reference=. Unknown kinds count as undisclosed. =max_selections= is clamped to 1..answers.
+
+* Boxed values
+
+- =MatrixReactionSummary= (=matrix_event_get_reactions()=): keys in first-seen order, per-key counts and senders, =has_reacted()=, =get_reaction_event_id()= (to redact one's own reaction). A user's second annotation with the same key is ignored.
+- =MatrixReceipt=: user, event, =MatrixReceiptType= (=m.read= / =m.read.private=), timestamp, thread id.
+
+* Tests
+
+=tests/test-events.c=: =/events/ids=, =/events/message=, =/events/edit-shape=, =/events/other-kinds=, =/events/hostile= (30 malformed or hostile events: wrong types, missing fields, invalid ids, foreign room ids, oversized bodies and types, hostile relation and mention shapes), =/events/registry= (custom type with its own validation, state/non-state resolution), =/events/redaction-rules= (per room version), =/events/redact-in-place=.

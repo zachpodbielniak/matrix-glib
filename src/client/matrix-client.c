@@ -1,0 +1,2933 @@
+/* matrix-client.c - one account: the composition root of matrix-glib
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * A MatrixClient wires one account together: the transport (MatrixHttp),
+ * the session, the secret store (where the session lives), the local
+ * store, the rooms, the sync provider, the send queue, the media manager
+ * and the optional encryptor.  It owns its rooms; rooms, timelines, the
+ * send queue and the sync provider hold weak references back, so
+ * dropping the client tears everything down.
+ *
+ * Session lifetime: the session JSON (tokens included) is kept only in
+ * the secret store, never in the local store.  When the homeserver
+ * reports M_UNKNOWN_TOKEN with soft_logout and a refresh token exists,
+ * the client stops syncing, refreshes, saves the new session and
+ * resumes; otherwise (or if the refresh fails) it emits
+ * MatrixClient::session-invalidated.
+ */
+
+#include "matrix-glib.h"
+#include "rooms/matrix-room-private.h"
+#include "rooms/matrix-room-list-private.h"
+#include "events/matrix-event-private.h"
+#include "http/matrix-http-private.h"
+#include "util/matrix-util-private.h"
+
+#include <string.h>
+
+struct _MatrixClient
+{
+	GObject             parent_instance;
+
+	MatrixHttp         *http;
+	MatrixSecretStore  *secrets;
+	MatrixStore        *store;
+	MatrixSession      *session;
+	MatrixServerInfo   *server_info;
+	MatrixRoomList     *rooms;
+	MatrixSendQueue    *send_queue;
+	MatrixSyncProvider *sync;
+	MatrixMediaManager *media;
+	MatrixEncryptor    *encryptor;
+	GHashTable         *account_data;   /* type -> JsonObject* */
+	GHashTable         *presence;       /* user id -> JsonObject* */
+	gboolean            loaded;
+	gboolean            refreshing;
+	gboolean            resume_sync;
+	gulong              token_invalid_id;
+};
+
+enum
+{
+	PROP_0,
+	PROP_USER_ID,
+	PROP_DEVICE_ID,
+	PROP_SYNC_STATE,
+	PROP_ENCRYPTOR,
+	N_PROPS
+};
+
+enum
+{
+	SIGNAL_SESSION_INVALIDATED,
+	SIGNAL_SESSION_CHANGED,
+	SIGNAL_SYNC_STATE_CHANGED,
+	SIGNAL_ROOM_ADDED,
+	SIGNAL_ROOM_REMOVED,
+	SIGNAL_ACCOUNT_DATA_CHANGED,
+	SIGNAL_PRESENCE_CHANGED,
+	N_SIGNALS
+};
+
+static GParamSpec *properties[N_PROPS];
+static guint signals[N_SIGNALS];
+
+G_DEFINE_FINAL_TYPE(MatrixClient, matrix_client, G_TYPE_OBJECT)
+
+/**
+ * matrix_presence_get_type:
+ *
+ * Registers #MatrixPresence.
+ *
+ * Returns: the #GType of #MatrixPresence
+ */
+GType
+matrix_presence_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_PRESENCE_ONLINE, "MATRIX_PRESENCE_ONLINE", "online" },
+		{ MATRIX_PRESENCE_OFFLINE, "MATRIX_PRESENCE_OFFLINE", "offline" },
+		{ MATRIX_PRESENCE_UNAVAILABLE, "MATRIX_PRESENCE_UNAVAILABLE", "unavailable" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixPresence"), values));
+	return (GType)type_id;
+}
+
+/**
+ * matrix_room_preset_get_type:
+ *
+ * Registers #MatrixRoomPreset.
+ *
+ * Returns: the #GType of #MatrixRoomPreset
+ */
+GType
+matrix_room_preset_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_ROOM_PRESET_PRIVATE_CHAT, "MATRIX_ROOM_PRESET_PRIVATE_CHAT", "private-chat" },
+		{ MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT, "MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT", "trusted-private-chat" },
+		{ MATRIX_ROOM_PRESET_PUBLIC_CHAT, "MATRIX_ROOM_PRESET_PUBLIC_CHAT", "public-chat" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixRoomPreset"), values));
+	return (GType)type_id;
+}
+
+/* ── GObject ─────────────────────────────────────────────────────────── */
+
+static void
+matrix_client_dispose(
+	GObject *object
+){
+	MatrixClient *self;
+	guint i;
+
+	self = MATRIX_CLIENT(object);
+	if (self->sync != NULL)
+	{
+		matrix_sync_provider_stop(self->sync);
+		g_signal_handlers_disconnect_by_data(self->sync, self);
+		g_clear_object(&self->sync);
+	}
+	if (self->send_queue != NULL)
+	{
+		matrix_send_queue_detach_internal(self->send_queue);
+		g_clear_object(&self->send_queue);
+	}
+	if (self->http != NULL && self->token_invalid_id != 0)
+	{
+		g_signal_handler_disconnect(self->http, self->token_invalid_id);
+		self->token_invalid_id = 0;
+	}
+	if (self->rooms != NULL)
+	{
+		for (i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(self->rooms)); i++)
+		{
+			g_autoptr(MatrixRoom) room = NULL;
+
+			room = g_list_model_get_item(G_LIST_MODEL(self->rooms), i);
+			matrix_room_detach_internal(room);
+		}
+		matrix_room_list_clear_internal(self->rooms);
+	}
+	g_clear_object(&self->media);
+	g_clear_object(&self->encryptor);
+	G_OBJECT_CLASS(matrix_client_parent_class)->dispose(object);
+}
+
+static void
+matrix_client_finalize(
+	GObject *object
+){
+	MatrixClient *self;
+
+	self = MATRIX_CLIENT(object);
+	g_clear_object(&self->http);
+	g_clear_object(&self->secrets);
+	g_clear_object(&self->store);
+	g_clear_pointer(&self->session, matrix_session_free);
+	g_clear_pointer(&self->server_info, matrix_server_info_unref);
+	g_clear_object(&self->rooms);
+	g_hash_table_unref(self->account_data);
+	g_hash_table_unref(self->presence);
+	G_OBJECT_CLASS(matrix_client_parent_class)->finalize(object);
+}
+
+static void
+matrix_client_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixClient *self;
+
+	self = MATRIX_CLIENT(object);
+	switch (prop_id)
+	{
+	case PROP_USER_ID:
+		g_value_set_string(value, matrix_client_get_user_id(self));
+		break;
+	case PROP_DEVICE_ID:
+		g_value_set_string(value, matrix_client_get_device_id(self));
+		break;
+	case PROP_SYNC_STATE:
+		g_value_set_enum(value, matrix_client_get_sync_state(self));
+		break;
+	case PROP_ENCRYPTOR:
+		g_value_set_object(value, self->encryptor);
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_client_set_property(
+	GObject      *object,
+	guint         prop_id,
+	const GValue *value,
+	GParamSpec   *pspec
+){
+	switch (prop_id)
+	{
+	case PROP_ENCRYPTOR:
+		matrix_client_set_encryptor(MATRIX_CLIENT(object), g_value_get_object(value));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_client_class_init(
+	MatrixClientClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->dispose = matrix_client_dispose;
+	object_class->finalize = matrix_client_finalize;
+	object_class->get_property = matrix_client_get_property;
+	object_class->set_property = matrix_client_set_property;
+
+	/**
+	 * MatrixClient:user-id:
+	 *
+	 * The logged-in user, or %NULL.
+	 */
+	properties[PROP_USER_ID] = g_param_spec_string("user-id", NULL, NULL, NULL,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixClient:device-id:
+	 *
+	 * The session's device id, or %NULL.
+	 */
+	properties[PROP_DEVICE_ID] = g_param_spec_string("device-id", NULL, NULL, NULL,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixClient:sync-state:
+	 *
+	 * The sync provider's state.
+	 */
+	properties[PROP_SYNC_STATE] = g_param_spec_enum("sync-state", NULL, NULL, MATRIX_TYPE_SYNC_STATE,
+		MATRIX_SYNC_STATE_STOPPED, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixClient:encryptor:
+	 *
+	 * The hook that encrypts events for encrypted rooms, or %NULL (then
+	 * sending to encrypted rooms is refused).
+	 */
+	properties[PROP_ENCRYPTOR] = g_param_spec_object("encryptor", NULL, NULL, MATRIX_TYPE_ENCRYPTOR,
+		G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+
+	/**
+	 * MatrixClient::session-invalidated:
+	 * @self: the client
+	 * @soft_logout: whether the server signalled a soft logout
+	 *
+	 * The access token is no longer valid and could not be refreshed;
+	 * sync has stopped.  Log in again (with the same device id after a
+	 * soft logout, to keep the encryption state).
+	 */
+	signals[SIGNAL_SESSION_INVALIDATED] = g_signal_new("session-invalidated", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
+	/**
+	 * MatrixClient::session-changed:
+	 * @self: the client
+	 *
+	 * The session was set, refreshed or cleared.
+	 */
+	signals[SIGNAL_SESSION_CHANGED] = g_signal_new("session-changed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
+	/**
+	 * MatrixClient::sync-state-changed:
+	 * @self: the client
+	 * @state: the new #MatrixSyncState
+	 *
+	 * The sync provider changed state.
+	 */
+	signals[SIGNAL_SYNC_STATE_CHANGED] = g_signal_new("sync-state-changed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, MATRIX_TYPE_SYNC_STATE);
+	/**
+	 * MatrixClient::room-added:
+	 * @self: the client
+	 * @room: the new room
+	 *
+	 * A room appeared (joined, invited, knocked, or restored).
+	 */
+	signals[SIGNAL_ROOM_ADDED] = g_signal_new("room-added", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, MATRIX_TYPE_ROOM);
+	/**
+	 * MatrixClient::room-removed:
+	 * @self: the client
+	 * @room: the room
+	 *
+	 * A room was left or forgotten and removed from the room list.
+	 */
+	signals[SIGNAL_ROOM_REMOVED] = g_signal_new("room-removed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, MATRIX_TYPE_ROOM);
+	/**
+	 * MatrixClient::account-data-changed:
+	 * @self: the client
+	 * @event_type: the global account data type that changed
+	 *
+	 * Global account data changed.
+	 */
+	signals[SIGNAL_ACCOUNT_DATA_CHANGED] = g_signal_new("account-data-changed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+	/**
+	 * MatrixClient::presence-changed:
+	 * @self: the client
+	 * @user_id: whose presence changed
+	 *
+	 * A presence update arrived.
+	 */
+	signals[SIGNAL_PRESENCE_CHANGED] = g_signal_new("presence-changed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+}
+
+static void
+matrix_client_init(
+	MatrixClient *self
+){
+	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+	self->rooms = matrix_room_list_new_internal();
+}
+
+static void on_token_invalid(MatrixHttp *http, gboolean soft_logout, gpointer user_data);
+
+static void
+on_sync_state(
+	GObject    *provider,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	MatrixClient *self;
+
+	self = MATRIX_CLIENT(user_data);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SYNC_STATE]);
+	g_signal_emit(self, signals[SIGNAL_SYNC_STATE_CHANGED], 0,
+	              matrix_sync_provider_get_state(MATRIX_SYNC_PROVIDER(provider)));
+}
+
+/**
+ * matrix_client_new:
+ * @http: the transport to the homeserver
+ * @secrets: (nullable): where the session is kept (none: sessions are
+ *   not persisted)
+ * @store: (nullable): the local store (none: an in-memory store)
+ *
+ * Creates a client for one account.
+ *
+ * Returns: (transfer full): a new #MatrixClient
+ */
+MatrixClient *
+matrix_client_new(
+	MatrixHttp        *http,
+	MatrixSecretStore *secrets,
+	MatrixStore       *store
+){
+	MatrixClient *self;
+
+	g_return_val_if_fail(MATRIX_IS_HTTP(http), NULL);
+	g_return_val_if_fail(secrets == NULL || MATRIX_IS_SECRET_STORE(secrets), NULL);
+	g_return_val_if_fail(store == NULL || MATRIX_IS_STORE(store), NULL);
+
+	self = g_object_new(MATRIX_TYPE_CLIENT, NULL);
+	self->http = g_object_ref(http);
+	self->secrets = secrets != NULL ? g_object_ref(secrets) : NULL;
+	self->store = store != NULL ? g_object_ref(store) : MATRIX_STORE(matrix_store_memory_new());
+	self->send_queue = matrix_send_queue_new_internal(self);
+	self->sync = MATRIX_SYNC_PROVIDER(matrix_sync_v2_new(self));
+	g_signal_connect(self->sync, "notify::state", G_CALLBACK(on_sync_state), self);
+	self->token_invalid_id = g_signal_connect(http, "token-invalid", G_CALLBACK(on_token_invalid), self);
+
+	/* Sync responses are large; give them room (still bounded). */
+	if (matrix_http_get_max_response_size(http) < 64 * 1024 * 1024)
+		matrix_http_set_max_response_size(http, 64 * 1024 * 1024);
+	return self;
+}
+
+/**
+ * matrix_client_new_for_homeserver:
+ * @homeserver: the homeserver base URL (https, or loopback http)
+ * @secrets: (nullable): the secret store
+ * @store: (nullable): the local store
+ * @error: return location for a #GError
+ *
+ * Creates the transport and the client in one step.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixClient
+ */
+MatrixClient *
+matrix_client_new_for_homeserver(
+	const gchar       *homeserver,
+	MatrixSecretStore *secrets,
+	MatrixStore       *store,
+	GError           **error
+){
+	g_autoptr(MatrixHttp) http = NULL;
+
+	http = matrix_http_new(homeserver, TRUE, error);
+	if (http == NULL)
+		return NULL;
+	return matrix_client_new(http, secrets, store);
+}
+
+/* ── Components ──────────────────────────────────────────────────────── */
+
+/**
+ * matrix_client_get_http:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none): the transport
+ */
+MatrixHttp *
+matrix_client_get_http(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->http;
+}
+
+/**
+ * matrix_client_get_store:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none): the local store
+ */
+MatrixStore *
+matrix_client_get_store(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->store;
+}
+
+/**
+ * matrix_client_get_secret_store:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none) (nullable): the secret store
+ */
+MatrixSecretStore *
+matrix_client_get_secret_store(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->secrets;
+}
+
+/**
+ * matrix_client_get_send_queue:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none): the send queue
+ */
+MatrixSendQueue *
+matrix_client_get_send_queue(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->send_queue;
+}
+
+/**
+ * matrix_client_get_media_manager:
+ * @self: a #MatrixClient
+ *
+ * The media manager, created on first use with the client's transport
+ * and server info (set the server info first so the legacy-media policy
+ * can see the server's versions).
+ *
+ * Returns: (transfer none): the media manager
+ */
+MatrixMediaManager *
+matrix_client_get_media_manager(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	if (self->media == NULL)
+		self->media = matrix_media_manager_new(self->http, self->server_info);
+	return self->media;
+}
+
+/* ── Media cache key ─────────────────────────────────────────────────── */
+
+typedef struct
+{
+	gchar   *directory;
+	guint64  max_bytes;
+	GBytes  *key;   /* wipe-on-free */
+} CacheData;
+
+static void
+cache_data_free(
+	gpointer data
+){
+	CacheData *cd;
+
+	cd = data;
+	g_free(cd->directory);
+	g_clear_pointer(&cd->key, g_bytes_unref);
+	g_free(cd);
+}
+
+/* Hands the key to the media manager and completes @task. */
+static void
+apply_cache_key(
+	GTask *task
+){
+	MatrixClient *self;
+	CacheData *cd;
+	GError *error;
+
+	self = g_task_get_source_object(task);
+	cd = g_task_get_task_data(task);
+	error = NULL;
+	if (!matrix_media_manager_set_cache(matrix_client_get_media_manager(self), cd->directory, cd->key,
+	                                    cd->max_bytes, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_cache_key_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	if (!matrix_secret_store_store_finish(MATRIX_SECRET_STORE(source), result, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	apply_cache_key(task);
+}
+
+static void
+on_cache_key_looked_up(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	MatrixClient *self;
+	CacheData *cd;
+	GError *error;
+	guint8 raw[MATRIX_MEDIA_CACHE_KEY_LEN];
+	GCancellable *cancellable;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	cd = g_task_get_task_data(task);
+	error = NULL;
+	cd->key = matrix_secret_store_lookup_finish(MATRIX_SECRET_STORE(source), result, &error);
+	if (error != NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	if (cd->key != NULL && g_bytes_get_size(cd->key) == MATRIX_MEDIA_CACHE_KEY_LEN)
+	{
+		apply_cache_key(task);
+		return;
+	}
+
+	/* First use (or a damaged entry): a fresh random key, stored first. */
+	g_clear_pointer(&cd->key, g_bytes_unref);
+	if (!matrix_secure_random(raw, sizeof(raw), &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	cd->key = matrix_secure_bytes_new(raw, sizeof(raw));
+	matrix_secure_wipe(raw, sizeof(raw));
+	cancellable = g_task_get_cancellable(task);
+	matrix_secret_store_store_async(self->secrets, matrix_client_get_user_id(self), MATRIX_CLIENT_MEDIA_CACHE_SECRET,
+	                                cd->key, cancellable, on_cache_key_stored, g_steal_pointer(&task));
+}
+
+/**
+ * matrix_client_enable_media_cache_async:
+ * @self: a #MatrixClient
+ * @directory: where to keep the encrypted cache (created 0700)
+ * @max_bytes: the cache size bound
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Turns on the media manager's encrypted on-disk cache with this
+ * account's cache key, which lives in the secret store
+ * (%MATRIX_CLIENT_MEDIA_CACHE_SECRET) and is generated on first use.
+ * Needs a secret store and a session.
+ */
+void
+matrix_client_enable_media_cache_async(
+	MatrixClient       *self,
+	const gchar        *directory,
+	guint64             max_bytes,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+	CacheData *cd;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(directory != NULL);
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_enable_media_cache_async);
+	if (self->secrets == NULL || matrix_client_get_user_id(self) == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "The media cache needs a secret store and a session");
+		g_object_unref(task);
+		return;
+	}
+	cd = g_new0(CacheData, 1);
+	cd->directory = g_strdup(directory);
+	cd->max_bytes = max_bytes;
+	g_task_set_task_data(task, cd, cache_data_free);
+	matrix_secret_store_lookup_async(self->secrets, matrix_client_get_user_id(self), MATRIX_CLIENT_MEDIA_CACHE_SECRET,
+	                                 cancellable, on_cache_key_looked_up, task);
+}
+
+/**
+ * matrix_client_enable_media_cache_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the cache is enabled
+ */
+gboolean
+matrix_client_enable_media_cache_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
+ * matrix_client_get_sync_provider:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none): the sync provider (a #MatrixSyncV2)
+ */
+MatrixSyncProvider *
+matrix_client_get_sync_provider(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->sync;
+}
+
+/**
+ * matrix_client_get_encryptor:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none) (nullable): the encryptor, or %NULL
+ */
+MatrixEncryptor *
+matrix_client_get_encryptor(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->encryptor;
+}
+
+/**
+ * matrix_client_set_encryptor:
+ * @self: a #MatrixClient
+ * @encryptor: (nullable): the encryptor
+ *
+ * Sets the hook used for encrypted rooms.  Without one, sends to
+ * encrypted rooms fail with %MATRIX_ERROR_UNTRUSTED.
+ */
+void
+matrix_client_set_encryptor(
+	MatrixClient    *self,
+	MatrixEncryptor *encryptor
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(encryptor == NULL || MATRIX_IS_ENCRYPTOR(encryptor));
+	if (g_set_object(&self->encryptor, encryptor))
+		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ENCRYPTOR]);
+}
+
+/**
+ * matrix_client_get_server_info:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none) (nullable): the server info, if set
+ */
+MatrixServerInfo *
+matrix_client_get_server_info(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->server_info;
+}
+
+/**
+ * matrix_client_set_server_info:
+ * @self: a #MatrixClient
+ * @server_info: (nullable): the result of discovery
+ *
+ * Records the homeserver's versions and features (from
+ * matrix_discovery_resolve_async()).
+ */
+void
+matrix_client_set_server_info(
+	MatrixClient     *self,
+	MatrixServerInfo *server_info
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (server_info != NULL)
+		matrix_server_info_ref(server_info);
+	g_clear_pointer(&self->server_info, matrix_server_info_unref);
+	self->server_info = server_info;
+}
+
+/* ── Session ─────────────────────────────────────────────────────────── */
+
+/**
+ * matrix_client_get_session:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none) (nullable): the session, or %NULL
+ */
+MatrixSession *
+matrix_client_get_session(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->session;
+}
+
+/**
+ * matrix_client_set_session:
+ * @self: a #MatrixClient
+ * @session: (nullable): the session (copied), or %NULL to clear
+ * @error: return location for a #GError
+ *
+ * Uses @session for every request.  Its homeserver must be the client's
+ * (%MATRIX_ERROR_INVALID_ARGUMENT otherwise).  Does not persist it.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_session(
+	MatrixClient        *self,
+	const MatrixSession *session,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+
+	if (session != NULL)
+	{
+		g_autofree gchar *a = NULL;
+		g_autofree gchar *b = NULL;
+
+		/* Compare without trailing slashes. */
+		a = g_strdup(matrix_session_get_homeserver(session));
+		b = g_strdup(matrix_http_get_homeserver(self->http));
+		while (a != NULL && *a != '\0' && a[strlen(a) - 1] == '/')
+			a[strlen(a) - 1] = '\0';
+		while (b != NULL && *b != '\0' && b[strlen(b) - 1] == '/')
+			b[strlen(b) - 1] = '\0';
+		if (g_strcmp0(a, b) != 0)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "The session belongs to another homeserver");
+			return FALSE;
+		}
+	}
+	g_clear_pointer(&self->session, matrix_session_free);
+	if (session != NULL)
+		self->session = matrix_session_copy(session);
+	matrix_http_set_access_token(self->http, session != NULL ? matrix_session_get_access_token(session) : NULL);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_USER_ID]);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_DEVICE_ID]);
+	g_signal_emit(self, signals[SIGNAL_SESSION_CHANGED], 0);
+	return TRUE;
+}
+
+/**
+ * matrix_client_get_user_id:
+ * @self: a #MatrixClient
+ *
+ * Returns: (nullable): the user id, or %NULL when logged out
+ */
+const gchar *
+matrix_client_get_user_id(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->session != NULL ? matrix_session_get_user_id(self->session) : NULL;
+}
+
+/**
+ * matrix_client_get_device_id:
+ * @self: a #MatrixClient
+ *
+ * Returns: (nullable): the device id, or %NULL when logged out
+ */
+const gchar *
+matrix_client_get_device_id(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->session != NULL ? matrix_session_get_device_id(self->session) : NULL;
+}
+
+static void
+on_session_saved(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	if (!matrix_secret_store_store_finish(MATRIX_SECRET_STORE(source), result, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/* Persists the session to the secret store, completing @task. */
+static void
+save_session(
+	MatrixClient *self,
+	GTask        *task
+){
+	g_autoptr(GBytes) json = NULL;
+
+	if (self->secrets == NULL || self->session == NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	json = matrix_session_to_json(self->session);
+	matrix_secret_store_store_async(self->secrets, matrix_session_get_user_id(self->session),
+	                                MATRIX_CLIENT_SESSION_SECRET, json, g_task_get_cancellable(task),
+	                                on_session_saved, task);
+}
+
+static void
+on_logged_in(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixSession) session = NULL;
+	GTask *task;
+	MatrixClient *self;
+	GError *error;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	error = NULL;
+	session = matrix_auth_flow_login_finish(MATRIX_AUTH_FLOW(source), result, &error);
+	if (session == NULL || !matrix_client_set_session(self, session, &error))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	save_session(self, task);
+}
+
+/**
+ * matrix_client_login_async:
+ * @self: a #MatrixClient
+ * @flow: a login flow (password, token, OAuth 2.0)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Logs in with @flow, adopts the session and saves it in the secret
+ * store.
+ */
+void
+matrix_client_login_async(
+	MatrixClient       *self,
+	MatrixAuthFlow     *flow,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(MATRIX_IS_AUTH_FLOW(flow));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_login_async);
+	matrix_auth_flow_login_async(flow, self->http, cancellable, on_logged_in, task);
+}
+
+/**
+ * matrix_client_login_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when logged in (and the session saved)
+ */
+gboolean
+matrix_client_login_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+on_session_looked_up(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GBytes) json = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	MatrixClient *self;
+	GError *error;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	error = NULL;
+	json = matrix_secret_store_lookup_finish(MATRIX_SECRET_STORE(source), result, &error);
+	if (json == NULL)
+	{
+		if (error == NULL)
+			error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "No stored session for this user");
+		g_task_return_error(task, error);
+		return;
+	}
+	session = matrix_session_new_from_json(json, &error);
+	if (session == NULL || !matrix_client_set_session(self, session, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_client_restore_session_async:
+ * @self: a #MatrixClient
+ * @user_id: the account to restore
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Loads @user_id's session from the secret store and adopts it.
+ */
+void
+matrix_client_restore_session_async(
+	MatrixClient       *self,
+	const gchar        *user_id,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(user_id != NULL);
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_restore_session_async);
+	if (self->secrets == NULL || !matrix_id_is_valid_user_id(user_id))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "No secret store, or an invalid user id");
+		g_object_unref(task);
+		return;
+	}
+	matrix_secret_store_lookup_async(self->secrets, user_id, MATRIX_CLIENT_SESSION_SECRET, cancellable,
+	                                 on_session_looked_up, task);
+}
+
+/**
+ * matrix_client_restore_session_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when a session was restored
+ */
+gboolean
+matrix_client_restore_session_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+on_session_cleared(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GError) error = NULL;
+
+	task = G_TASK(user_data);
+	if (!matrix_secret_store_clear_finish(MATRIX_SECRET_STORE(source), result, &error))
+		g_debug("Could not clear the stored session: %s", error->message);
+	g_task_return_boolean(task, TRUE);
+}
+
+static void
+on_logged_out(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autofree gchar *user_id = NULL;
+	MatrixClient *self;
+	GError *error;
+	GCancellable *cancellable;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	error = NULL;
+	if (!matrix_auth_logout_finish(result, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	user_id = g_strdup(matrix_client_get_user_id(self));
+	matrix_client_set_session(self, NULL, NULL);
+	if (self->secrets == NULL || user_id == NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		return;
+	}
+	cancellable = g_task_get_cancellable(task);
+	matrix_secret_store_clear_async(self->secrets, user_id, MATRIX_CLIENT_SESSION_SECRET, cancellable,
+	                                on_session_cleared, g_steal_pointer(&task));
+}
+
+/**
+ * matrix_client_logout_async:
+ * @self: a #MatrixClient
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Stops syncing, invalidates the access token on the server, then
+ * forgets the session locally and in the secret store.
+ */
+void
+matrix_client_logout_async(
+	MatrixClient       *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_logout_async);
+	matrix_client_stop_sync(self);
+	matrix_auth_logout_async(self->http, cancellable, on_logged_out, task);
+}
+
+/**
+ * matrix_client_logout_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_logout_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* ── Soft logout and refresh ─────────────────────────────────────────── */
+
+static void
+on_refreshed_saved(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+	MatrixClient *self;
+
+	self = MATRIX_CLIENT(user_data);
+	if (!g_task_propagate_boolean(G_TASK(result), &error))
+		g_debug("Could not save the refreshed session: %s", error->message);
+	self->refreshing = FALSE;
+	if (self->resume_sync)
+		matrix_client_start_sync(self);
+	g_object_unref(self);
+}
+
+static void
+on_refreshed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixClient *self;
+	GTask *task;
+
+	self = MATRIX_CLIENT(user_data);
+	session = matrix_session_refresh_finish(result, &error);
+	if (session == NULL || !matrix_client_set_session(self, session, &error))
+	{
+		g_debug("Token refresh failed: %s", error->message);
+		self->refreshing = FALSE;
+		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
+		g_object_unref(self);
+		return;
+	}
+	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
+	save_session(self, task);
+	g_object_unref(self);
+}
+
+/*
+ * on_token_invalid:
+ * M_UNKNOWN_TOKEN on any request.  A soft logout with a refresh token is
+ * repaired in place; anything else is the application's to handle.
+ */
+static void
+on_token_invalid(
+	MatrixHttp *http,
+	gboolean    soft_logout,
+	gpointer    user_data
+){
+	MatrixClient *self;
+	gboolean was_syncing;
+
+	self = MATRIX_CLIENT(user_data);
+	if (self->refreshing)
+		return;
+	was_syncing = matrix_client_get_sync_state(self) != MATRIX_SYNC_STATE_STOPPED;
+	matrix_client_stop_sync(self);
+	if (soft_logout && self->session != NULL && matrix_session_get_refresh_token(self->session) != NULL)
+	{
+		self->refreshing = TRUE;
+		self->resume_sync = was_syncing;
+		matrix_session_refresh_async(self->session, self->http, NULL, on_refreshed, g_object_ref(self));
+		return;
+	}
+	g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, soft_logout);
+}
+
+/* ── Rooms ───────────────────────────────────────────────────────────── */
+
+/* Writes the room index ({room id: membership}) to the store. */
+static gboolean
+save_room_index(
+	MatrixClient *self,
+	GError      **error
+){
+	g_autoptr(JsonObject) index = NULL;
+	g_autofree gchar *json = NULL;
+	guint i;
+	guint n;
+
+	index = json_object_new();
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->rooms));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRoom) room = NULL;
+		const gchar *membership;
+
+		room = g_list_model_get_item(G_LIST_MODEL(self->rooms), i);
+		membership = matrix_membership_to_string(matrix_room_get_membership(room));
+		json_object_set_string_member(index, matrix_room_get_room_id(room), membership != NULL ? membership : "join");
+	}
+	json = matrix_json_object_to_string(index);
+	return matrix_store_set_value(self->store, MATRIX_STORE_KEY_ROOMS, json, error);
+}
+
+static MatrixRoom *
+add_room(
+	MatrixClient *self,
+	const gchar  *room_id
+){
+	g_autoptr(MatrixRoom) room = NULL;
+
+	room = matrix_room_new_internal(self, room_id);
+	matrix_room_list_add_internal(self->rooms, room);
+	return room;   /* the list holds the reference */
+}
+
+void
+matrix_client_room_left_internal(
+	MatrixClient *self,
+	MatrixRoom   *room
+){
+	g_autoptr(MatrixRoom) keep = NULL;
+	g_autoptr(GError) error = NULL;
+
+	if (matrix_room_list_lookup(self->rooms, matrix_room_get_room_id(room)) != room)
+		return;
+	keep = g_object_ref(room);
+	matrix_room_list_remove_internal(self->rooms, room);
+	g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
+	if (!save_room_index(self, &error))
+		g_debug("Could not save the room index: %s", error->message);
+}
+
+/* Re-derives MatrixRoom:is-direct of every room from m.direct. */
+static void
+apply_direct(
+	MatrixClient *self
+){
+	g_autoptr(GHashTable) direct = NULL;
+	JsonObject *content;
+	guint i;
+	guint n;
+
+	direct = g_hash_table_new(g_str_hash, g_str_equal);
+	content = g_hash_table_lookup(self->account_data, "m.direct");
+	if (content != NULL)
+	{
+		JsonObjectIter iter;
+		const gchar *user_id;
+		JsonNode *value;
+
+		json_object_iter_init(&iter, content);
+		while (json_object_iter_next(&iter, &user_id, &value))
+		{
+			JsonArray *rooms;
+			guint j;
+
+			if (!matrix_id_is_valid_user_id(user_id) || !JSON_NODE_HOLDS_ARRAY(value))
+				continue;
+			rooms = json_node_get_array(value);
+			for (j = 0; j < json_array_get_length(rooms) && j < 10000; j++)
+			{
+				JsonNode *element;
+
+				element = json_array_get_element(rooms, j);
+				if (JSON_NODE_HOLDS_VALUE(element) && json_node_get_value_type(element) == G_TYPE_STRING &&
+				    matrix_id_is_valid_room_id(json_node_get_string(element)))
+					g_hash_table_add(direct, (gpointer)json_node_get_string(element));
+			}
+		}
+	}
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->rooms));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRoom) room = NULL;
+
+		room = g_list_model_get_item(G_LIST_MODEL(self->rooms), i);
+		matrix_room_set_direct_internal(room, g_hash_table_contains(direct, matrix_room_get_room_id(room)));
+	}
+}
+
+static gboolean
+save_account_data_types(
+	MatrixClient *self,
+	GError      **error
+){
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *json = NULL;
+	JsonArray *types;
+	GHashTableIter iter;
+	gpointer key;
+
+	types = json_array_new();
+	g_hash_table_iter_init(&iter, self->account_data);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		json_array_add_string_element(types, key);
+	node = json_node_new(JSON_NODE_ARRAY);
+	json_node_take_array(node, types);
+	json = json_to_string(node, FALSE);
+	return matrix_store_set_value(self->store, MATRIX_STORE_KEY_ACCOUNT_TYPES, json, error);
+}
+
+/* Applies global account data events (persisted first). */
+static gboolean
+process_account_data(
+	MatrixClient *self,
+	JsonArray    *events,
+	GError      **error
+){
+	g_autoptr(GPtrArray) changed = NULL;
+	gboolean direct_changed;
+	guint i;
+
+	changed = g_ptr_array_new_with_free_func(g_free);
+	direct_changed = FALSE;
+	for (i = 0; events != NULL && i < json_array_get_length(events) && i < 1000; i++)
+	{
+		JsonNode *element;
+		JsonObject *object;
+		JsonObject *content;
+		const gchar *type;
+		g_autofree gchar *json = NULL;
+
+		element = json_array_get_element(events, i);
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			continue;
+		object = json_node_get_object(element);
+		type = matrix_json_object_get_string(object, "type");
+		content = matrix_json_get_object(object, "content");
+		if (type == NULL || *type == '\0' || strlen(type) > 255 || content == NULL)
+			continue;
+		json = matrix_json_object_to_string(content);
+		if (strlen(json) > MATRIX_STORE_MAX_VALUE)
+			continue;
+		if (!matrix_store_set_account_data(self->store, NULL, type, json, error))
+			return FALSE;
+		g_hash_table_replace(self->account_data, g_strdup(type), matrix_json_object_copy(content));
+		direct_changed |= strcmp(type, "m.direct") == 0;
+		g_ptr_array_add(changed, g_strdup(type));
+	}
+	if (changed->len > 0 && !save_account_data_types(self, error))
+		return FALSE;
+	if (direct_changed)
+		apply_direct(self);
+	for (i = 0; i < changed->len; i++)
+		g_signal_emit(self, signals[SIGNAL_ACCOUNT_DATA_CHANGED], 0, g_ptr_array_index(changed, i));
+	return TRUE;
+}
+
+static void
+process_presence(
+	MatrixClient *self,
+	JsonArray    *events
+){
+	guint i;
+
+	for (i = 0; events != NULL && i < json_array_get_length(events) && i < 10000; i++)
+	{
+		JsonNode *element;
+		JsonObject *object;
+		JsonObject *content;
+		const gchar *sender;
+
+		element = json_array_get_element(events, i);
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			continue;
+		object = json_node_get_object(element);
+		sender = matrix_json_object_get_string(object, "sender");
+		content = matrix_json_get_object(object, "content");
+		if (g_strcmp0(matrix_json_object_get_string(object, "type"), "m.presence") != 0 ||
+		    !matrix_id_is_valid_user_id(sender) || content == NULL)
+			continue;
+		g_hash_table_replace(self->presence, g_strdup(sender), matrix_json_object_copy(content));
+		g_signal_emit(self, signals[SIGNAL_PRESENCE_CHANGED], 0, sender);
+	}
+}
+
+/* Processes one of rooms.join / invite / leave / knock. */
+static gboolean
+process_room_section(
+	MatrixClient    *self,
+	JsonObject      *rooms,
+	const gchar     *name,
+	MatrixMembership section,
+	gboolean        *index_changed,
+	GError         **error
+){
+	JsonObject *list;
+	JsonObjectIter iter;
+	const gchar *room_id;
+	JsonNode *value;
+
+	list = matrix_json_get_object(rooms, name);
+	if (list == NULL)
+		return TRUE;
+	json_object_iter_init(&iter, list);
+	while (json_object_iter_next(&iter, &room_id, &value))
+	{
+		MatrixRoom *room;
+		MatrixMembership before;
+		gboolean added;
+
+		if (!matrix_id_is_valid_room_id(room_id) || !JSON_NODE_HOLDS_OBJECT(value))
+		{
+			g_debug("Skipping a malformed room entry in rooms.%s", name);
+			continue;
+		}
+		room = matrix_room_list_lookup(self->rooms, room_id);
+		added = room == NULL;
+		if (added)
+		{
+			if (section == MATRIX_MEMBERSHIP_LEAVE)
+				continue;   /* never seen and already left: nothing to show */
+			room = add_room(self, room_id);
+
+			/* Anything the store still holds (a rejoined room) comes
+			 * first; for a new room this settles the empty timeline. */
+			if (!matrix_room_restore_internal(room, error))
+				return FALSE;
+		}
+		before = matrix_room_get_membership(room);
+		if (!matrix_room_process_sync_internal(room, section, json_node_get_object(value), error))
+			return FALSE;
+		if (added)
+		{
+			g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
+			*index_changed = TRUE;
+		}
+		if (before != matrix_room_get_membership(room))
+			*index_changed = TRUE;
+		if (section == MATRIX_MEMBERSHIP_LEAVE)
+		{
+			g_autoptr(MatrixRoom) keep = NULL;
+
+			keep = g_object_ref(room);
+			matrix_room_list_remove_internal(self->rooms, room);
+			g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
+			*index_changed = TRUE;
+		}
+	}
+	return TRUE;
+}
+
+/*
+ * matrix_client_process_sync_internal:
+ * Applies a /sync response (everything but the E2EE sections, which the
+ * provider emits).  Every change is persisted as it is applied; FALSE
+ * means the store failed and the batch must not be committed.
+ */
+gboolean
+matrix_client_process_sync_internal(
+	MatrixClient *self,
+	JsonObject   *response,
+	GError      **error
+){
+	JsonObject *rooms;
+	gboolean index_changed;
+
+	if (!self->loaded && !matrix_client_load_from_store(self, error))
+		return FALSE;
+
+	if (!process_account_data(self, matrix_json_get_array(matrix_json_get_object(response, "account_data"),
+	                                                      "events"), error))
+		return FALSE;
+	process_presence(self, matrix_json_get_array(matrix_json_get_object(response, "presence"), "events"));
+
+	index_changed = FALSE;
+	rooms = matrix_json_get_object(response, "rooms");
+	if (!process_room_section(self, rooms, "join", MATRIX_MEMBERSHIP_JOIN, &index_changed, error) ||
+	    !process_room_section(self, rooms, "invite", MATRIX_MEMBERSHIP_INVITE, &index_changed, error) ||
+	    !process_room_section(self, rooms, "knock", MATRIX_MEMBERSHIP_KNOCK, &index_changed, error) ||
+	    !process_room_section(self, rooms, "leave", MATRIX_MEMBERSHIP_LEAVE, &index_changed, error))
+		return FALSE;
+	if (index_changed)
+	{
+		apply_direct(self);
+		if (!save_room_index(self, error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/**
+ * matrix_client_load_from_store:
+ * @self: a #MatrixClient
+ * @error: return location for a #GError
+ *
+ * Restores rooms (state, sticky encryption, timeline), global account
+ * data from the local store, so the UI is populated before the network
+ * answers.  Called by matrix_client_start_sync() if needed; calling it
+ * again does nothing.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_load_from_store(
+	MatrixClient *self,
+	GError      **error
+){
+	g_autofree gchar *rooms_json = NULL;
+	g_autofree gchar *types_json = NULL;
+	g_autoptr(JsonNode) rooms_root = NULL;
+	g_autoptr(JsonNode) types_root = NULL;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	if (self->loaded)
+		return TRUE;
+	self->loaded = TRUE;
+
+	/* Global account data. */
+	types_json = matrix_store_get_value(self->store, MATRIX_STORE_KEY_ACCOUNT_TYPES, error);
+	if (types_json == NULL && error != NULL && *error != NULL)
+		return FALSE;
+	if (types_json != NULL)
+		types_root = json_from_string(types_json, NULL);
+	if (types_root != NULL && JSON_NODE_HOLDS_ARRAY(types_root))
+	{
+		JsonArray *types;
+		guint i;
+
+		types = json_node_get_array(types_root);
+		for (i = 0; i < json_array_get_length(types); i++)
+		{
+			g_autofree gchar *content = NULL;
+			g_autoptr(JsonNode) node = NULL;
+			const gchar *type;
+
+			type = json_node_get_string(json_array_get_element(types, i));
+			if (type == NULL)
+				continue;
+			content = matrix_store_get_account_data(self->store, NULL, type, NULL);
+			if (content != NULL)
+				node = matrix_json_parse_object(content, strlen(content), NULL);
+			if (node != NULL)
+				g_hash_table_replace(self->account_data, g_strdup(type),
+				                     json_object_ref(json_node_get_object(node)));
+		}
+	}
+
+	/* Rooms. */
+	rooms_json = matrix_store_get_value(self->store, MATRIX_STORE_KEY_ROOMS, error);
+	if (rooms_json == NULL && error != NULL && *error != NULL)
+		return FALSE;
+	if (rooms_json != NULL)
+		rooms_root = matrix_json_parse_object(rooms_json, strlen(rooms_json), NULL);
+	if (rooms_root != NULL)
+	{
+		JsonObjectIter iter;
+		const gchar *room_id;
+		JsonNode *value;
+
+		json_object_iter_init(&iter, json_node_get_object(rooms_root));
+		while (json_object_iter_next(&iter, &room_id, &value))
+		{
+			g_autoptr(GError) local_error = NULL;
+			MatrixRoom *room;
+
+			if (!matrix_id_is_valid_room_id(room_id) || matrix_room_list_lookup(self->rooms, room_id) != NULL)
+				continue;
+			room = add_room(self, room_id);
+			if (!matrix_room_restore_internal(room, &local_error))
+				g_debug("Could not fully restore %s: %s", room_id, local_error->message);
+			g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
+		}
+	}
+	apply_direct(self);
+	return TRUE;
+}
+
+/**
+ * matrix_client_start_sync:
+ * @self: a #MatrixClient
+ *
+ * Restores from the store (once), then starts the sync provider.
+ */
+void
+matrix_client_start_sync(
+	MatrixClient *self
+){
+	g_autoptr(GError) error = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!matrix_client_load_from_store(self, &error))
+		g_debug("Restoring from the store failed: %s", error->message);
+	matrix_sync_provider_start(self->sync);
+}
+
+/**
+ * matrix_client_stop_sync:
+ * @self: a #MatrixClient
+ *
+ * Stops the sync provider.
+ */
+void
+matrix_client_stop_sync(
+	MatrixClient *self
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (self->sync != NULL)
+		matrix_sync_provider_stop(self->sync);
+}
+
+/**
+ * matrix_client_get_sync_state:
+ * @self: a #MatrixClient
+ *
+ * Returns: the sync state
+ */
+MatrixSyncState
+matrix_client_get_sync_state(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), MATRIX_SYNC_STATE_STOPPED);
+	return self->sync != NULL ? matrix_sync_provider_get_state(self->sync) : MATRIX_SYNC_STATE_STOPPED;
+}
+
+/**
+ * matrix_client_get_room:
+ * @self: a #MatrixClient
+ * @room_id: a room id
+ *
+ * Returns: (transfer none) (nullable): the room, or %NULL
+ */
+MatrixRoom *
+matrix_client_get_room(
+	MatrixClient *self,
+	const gchar  *room_id
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(room_id != NULL, NULL);
+	return matrix_room_list_lookup(self->rooms, room_id);
+}
+
+/**
+ * matrix_client_get_rooms:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none): a #GListModel of #MatrixRoom (a
+ *   #MatrixRoomList)
+ */
+GListModel *
+matrix_client_get_rooms(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return G_LIST_MODEL(self->rooms);
+}
+
+/* ── Account data, profile, presence ─────────────────────────────────── */
+
+/**
+ * matrix_client_get_account_data:
+ * @self: a #MatrixClient
+ * @event_type: a global account data type, e.g. `m.push_rules`
+ *
+ * Returns: (transfer none) (nullable): the content, or %NULL
+ */
+JsonObject *
+matrix_client_get_account_data(
+	MatrixClient *self,
+	const gchar  *event_type
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(event_type != NULL, NULL);
+	return g_hash_table_lookup(self->account_data, event_type);
+}
+
+/**
+ * matrix_client_get_direct_rooms:
+ * @self: a #MatrixClient
+ * @user_id: a user id
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the direct rooms
+ *   with @user_id according to `m.direct`
+ */
+gchar **
+matrix_client_get_direct_rooms(
+	MatrixClient *self,
+	const gchar  *user_id
+){
+	JsonObject *direct;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(user_id != NULL, NULL);
+	direct = g_hash_table_lookup(self->account_data, "m.direct");
+	return matrix_json_array_to_id_strv(matrix_json_get_array(direct, user_id), matrix_id_is_valid_room_id, 1000);
+}
+
+/**
+ * matrix_client_get_ignored_users:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the users in
+ *   `m.ignored_user_list`
+ */
+gchar **
+matrix_client_get_ignored_users(
+	MatrixClient *self
+){
+	JsonObject *ignored;
+	JsonObject *users;
+	GPtrArray *out;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	out = g_ptr_array_new();
+	ignored = g_hash_table_lookup(self->account_data, "m.ignored_user_list");
+	users = matrix_json_get_object(ignored, "ignored_users");
+	if (users != NULL)
+	{
+		JsonObjectIter iter;
+		const gchar *user_id;
+		JsonNode *value;
+
+		json_object_iter_init(&iter, users);
+		while (json_object_iter_next(&iter, &user_id, &value) && out->len < 10000)
+			if (matrix_id_is_valid_user_id(user_id))
+				g_ptr_array_add(out, g_strdup(user_id));
+	}
+	g_ptr_array_add(out, NULL);
+	return (gchar **)g_ptr_array_free(out, FALSE);
+}
+
+/**
+ * matrix_client_get_push_rules:
+ * @self: a #MatrixClient
+ *
+ * Returns: (transfer none) (nullable): the raw `m.push_rules` content
+ *   (rule evaluation lands with the push-rules milestone)
+ */
+JsonObject *
+matrix_client_get_push_rules(
+	MatrixClient *self
+){
+	return matrix_client_get_account_data(self, "m.push_rules");
+}
+
+/**
+ * matrix_client_get_presence:
+ * @self: a #MatrixClient
+ * @user_id: a user id
+ *
+ * Returns: (transfer none) (nullable): the last `m.presence` content
+ *   seen for @user_id (`presence`, `last_active_ago`, `status_msg`, ...)
+ */
+JsonObject *
+matrix_client_get_presence(
+	MatrixClient *self,
+	const gchar  *user_id
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(user_id != NULL, NULL);
+	return g_hash_table_lookup(self->presence, user_id);
+}
+
+/* Completes a client task from an HTTP response, keeping the body. */
+static void
+on_request_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	JsonNode *root;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
+static void
+client_request(
+	MatrixClient       *self,
+	gpointer            tag,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonObject         *body,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(JsonNode) node = NULL;
+	GTask *task;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, tag);
+	if (body != NULL)
+	{
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(node, body);
+	}
+	matrix_http_request_async(self->http, method, path, query, node, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                          on_request_done, task);
+}
+
+static gboolean
+check_logged_in(
+	MatrixClient *self,
+	gpointer      tag,
+	GAsyncReadyCallback callback,
+	gpointer      user_data
+){
+	if (matrix_client_get_user_id(self) != NULL)
+		return TRUE;
+	g_task_report_new_error(self, callback, user_data, tag, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+	                        "Not logged in");
+	return FALSE;
+}
+
+static gboolean
+finish_boolean(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	JsonNode *root;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	root = g_task_propagate_pointer(G_TASK(result), error);
+	if (root == NULL)
+		return FALSE;
+	json_node_unref(root);
+	return TRUE;
+}
+
+static JsonNode *
+finish_node(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* A validated id member of the response, or NULL with an error. */
+static gchar *
+finish_id(
+	MatrixClient *self,
+	GAsyncResult *result,
+	const gchar  *member,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	const gchar *id;
+
+	root = finish_node(self, result, error);
+	if (root == NULL)
+		return NULL;
+	id = matrix_json_object_get_string(json_node_get_object(root), member);
+	if (!matrix_id_is_valid_room_id(id))
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Response has no valid %s", member);
+		return NULL;
+	}
+	return g_strdup(id);
+}
+
+static gchar *
+user_path(
+	MatrixClient *self,
+	const gchar  *prefix,
+	const gchar  *user_id,
+	const gchar  *suffix
+){
+	g_autofree gchar *user = NULL;
+
+	user = matrix_http_escape_path_segment(user_id);
+	return g_strconcat(prefix, user, suffix, NULL);
+}
+
+/**
+ * matrix_client_set_account_data_async:
+ * @self: a #MatrixClient
+ * @event_type: the global account data type
+ * @content: the content (not consumed)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Sets global account data with `PUT /user/{userId}/account_data/{type}`.
+ * The local copy updates when it comes back through sync.
+ */
+void
+matrix_client_set_account_data_async(
+	MatrixClient       *self,
+	const gchar        *event_type,
+	JsonObject         *content,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *type = NULL;
+	g_autofree gchar *suffix = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(event_type != NULL);
+	g_return_if_fail(content != NULL);
+	if (!check_logged_in(self, matrix_client_set_account_data_async, callback, user_data))
+		return;
+	type = matrix_http_escape_path_segment(event_type);
+	suffix = g_strconcat("/account_data/", type, NULL);
+	path = user_path(self, "/_matrix/client/v3/user/", matrix_client_get_user_id(self), suffix);
+	client_request(self, matrix_client_set_account_data_async, "PUT", path, NULL,
+	               matrix_json_object_copy(content), cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_set_account_data_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_account_data_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/**
+ * matrix_client_ignore_user_async:
+ * @self: a #MatrixClient
+ * @user_id: the user
+ * @ignore: %TRUE to ignore, %FALSE to stop ignoring
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Updates `m.ignored_user_list`.
+ */
+void
+matrix_client_ignore_user_async(
+	MatrixClient       *self,
+	const gchar        *user_id,
+	gboolean            ignore,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(JsonObject) content = NULL;
+	JsonObject *current;
+	JsonObject *users;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(user_id != NULL);
+	if (!matrix_id_is_valid_user_id(user_id))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_ignore_user_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id");
+		return;
+	}
+	current = g_hash_table_lookup(self->account_data, "m.ignored_user_list");
+	content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
+	users = matrix_json_get_object(content, "ignored_users");
+	if (users == NULL)
+	{
+		users = json_object_new();
+		json_object_set_object_member(content, "ignored_users", users);
+	}
+	if (ignore)
+		json_object_set_object_member(users, user_id, json_object_new());
+	else
+		json_object_remove_member(users, user_id);
+	matrix_client_set_account_data_async(self, "m.ignored_user_list", content, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_ignore_user_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_ignore_user_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/**
+ * matrix_client_get_profile_async:
+ * @self: a #MatrixClient
+ * @user_id: whose profile
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Fetches `GET /profile/{userId}`.
+ */
+void
+matrix_client_get_profile_async(
+	MatrixClient       *self,
+	const gchar        *user_id,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(user_id != NULL);
+	if (!matrix_id_is_valid_user_id(user_id))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_get_profile_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id");
+		return;
+	}
+	path = user_path(self, "/_matrix/client/v3/profile/", user_id, "");
+	client_request(self, matrix_client_get_profile_async, "GET", path, NULL, NULL, cancellable, callback,
+	               user_data);
+}
+
+/**
+ * matrix_client_get_profile_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @display_name: (out) (optional) (nullable) (transfer full): the
+ *   sanitised display name
+ * @avatar_url: (out) (optional) (nullable) (transfer full): the validated
+ *   avatar URI
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_get_profile_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	gchar       **display_name,
+	gchar       **avatar_url,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *object;
+	const gchar *name;
+	const gchar *avatar;
+
+	root = finish_node(self, result, error);
+	if (root == NULL)
+		return FALSE;
+	object = json_node_get_object(root);
+	name = matrix_json_object_get_string(object, "displayname");
+	avatar = matrix_json_object_get_string(object, "avatar_url");
+	if (display_name != NULL)
+		*display_name = name != NULL && *name != '\0' ? matrix_sanitize_server_text(name) : NULL;
+	if (avatar_url != NULL)
+		*avatar_url = matrix_mxc_uri_is_valid(avatar) ? g_strdup(avatar) : NULL;
+	return TRUE;
+}
+
+/**
+ * matrix_client_set_display_name_async:
+ * @self: a #MatrixClient
+ * @display_name: (nullable): the new display name
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Sets the own display name.
+ */
+void
+matrix_client_set_display_name_async(
+	MatrixClient       *self,
+	const gchar        *display_name,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+	JsonObject *body;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!check_logged_in(self, matrix_client_set_display_name_async, callback, user_data))
+		return;
+	path = user_path(self, "/_matrix/client/v3/profile/", matrix_client_get_user_id(self), "/displayname");
+	body = json_object_new();
+	if (display_name != NULL)
+		json_object_set_string_member(body, "displayname", display_name);
+	else
+		json_object_set_null_member(body, "displayname");
+	client_request(self, matrix_client_set_display_name_async, "PUT", path, NULL, body, cancellable, callback,
+	               user_data);
+}
+
+/**
+ * matrix_client_set_display_name_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_display_name_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/**
+ * matrix_client_set_avatar_url_async:
+ * @self: a #MatrixClient
+ * @avatar_url: (nullable): an `mxc://` URI, or %NULL to clear
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Sets the own avatar.
+ */
+void
+matrix_client_set_avatar_url_async(
+	MatrixClient       *self,
+	const gchar        *avatar_url,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+	JsonObject *body;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!check_logged_in(self, matrix_client_set_avatar_url_async, callback, user_data))
+		return;
+	if (avatar_url != NULL && !matrix_mxc_uri_is_valid(avatar_url))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_set_avatar_url_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Not a valid mxc:// URI");
+		return;
+	}
+	path = user_path(self, "/_matrix/client/v3/profile/", matrix_client_get_user_id(self), "/avatar_url");
+	body = json_object_new();
+	if (avatar_url != NULL)
+		json_object_set_string_member(body, "avatar_url", avatar_url);
+	else
+		json_object_set_null_member(body, "avatar_url");
+	client_request(self, matrix_client_set_avatar_url_async, "PUT", path, NULL, body, cancellable, callback,
+	               user_data);
+}
+
+/**
+ * matrix_client_set_avatar_url_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_avatar_url_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/**
+ * matrix_client_set_presence_async:
+ * @self: a #MatrixClient
+ * @presence: the new presence
+ * @status_msg: (nullable): a status message
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Sets the own presence with `PUT /presence/{userId}/status`.
+ */
+void
+matrix_client_set_presence_async(
+	MatrixClient       *self,
+	MatrixPresence      presence,
+	const gchar        *status_msg,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+	JsonObject *body;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!check_logged_in(self, matrix_client_set_presence_async, callback, user_data))
+		return;
+	path = user_path(self, "/_matrix/client/v3/presence/", matrix_client_get_user_id(self), "/status");
+	body = json_object_new();
+	json_object_set_string_member(body, "presence", presence == MATRIX_PRESENCE_OFFLINE ? "offline"
+	                              : presence == MATRIX_PRESENCE_UNAVAILABLE ? "unavailable" : "online");
+	if (status_msg != NULL)
+		json_object_set_string_member(body, "status_msg", status_msg);
+	client_request(self, matrix_client_set_presence_async, "PUT", path, NULL, body, cancellable, callback,
+	               user_data);
+}
+
+/**
+ * matrix_client_set_presence_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_presence_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/* ── Room creation, joining and discovery ────────────────────────────── */
+
+/**
+ * matrix_client_create_room_async:
+ * @self: a #MatrixClient
+ * @name: (nullable): the room name
+ * @topic: (nullable): the topic
+ * @preset: the preset
+ * @encrypted: whether to start encrypted (`m.room.encryption` in
+ *   `initial_state`)
+ * @invite: (nullable) (array zero-terminated=1): users to invite
+ * @is_direct: mark the room as a direct chat (`is_direct`)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Creates a room with `POST /createRoom`.
+ */
+void
+matrix_client_create_room_async(
+	MatrixClient        *self,
+	const gchar         *name,
+	const gchar         *topic,
+	MatrixRoomPreset     preset,
+	gboolean             encrypted,
+	const gchar * const *invite,
+	gboolean             is_direct,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	JsonObject *body;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	for (i = 0; invite != NULL && invite[i] != NULL; i++)
+		if (!matrix_id_is_valid_user_id(invite[i]))
+		{
+			g_task_report_new_error(self, callback, user_data, matrix_client_create_room_async, MATRIX_ERROR,
+			                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id in the invite list");
+			return;
+		}
+
+	body = json_object_new();
+	if (name != NULL)
+		json_object_set_string_member(body, "name", name);
+	if (topic != NULL)
+		json_object_set_string_member(body, "topic", topic);
+	json_object_set_string_member(body, "preset", preset == MATRIX_ROOM_PRESET_PUBLIC_CHAT ? "public_chat"
+	                              : preset == MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT ? "trusted_private_chat"
+	                              : "private_chat");
+	if (invite != NULL && invite[0] != NULL)
+	{
+		JsonArray *list;
+
+		list = json_array_new();
+		for (i = 0; invite[i] != NULL; i++)
+			json_array_add_string_element(list, invite[i]);
+		json_object_set_array_member(body, "invite", list);
+	}
+	if (is_direct)
+		json_object_set_boolean_member(body, "is_direct", TRUE);
+	if (encrypted)
+	{
+		JsonArray *initial;
+		JsonObject *event;
+		JsonObject *content;
+
+		initial = json_array_new();
+		event = json_object_new();
+		content = json_object_new();
+		json_object_set_string_member(content, "algorithm", MATRIX_ROOM_DEFAULT_ENCRYPTION_ALGORITHM);
+		json_object_set_string_member(event, "type", "m.room.encryption");
+		json_object_set_string_member(event, "state_key", "");
+		json_object_set_object_member(event, "content", content);
+		json_array_add_object_element(initial, event);
+		json_object_set_array_member(body, "initial_state", initial);
+	}
+	client_request(self, matrix_client_create_room_async, "POST", "/_matrix/client/v3/createRoom", NULL, body,
+	               cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_create_room_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the new room id
+ */
+gchar *
+matrix_client_create_room_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_id(self, result, "room_id", error);
+}
+
+typedef struct
+{
+	gchar *user_id;
+	gchar *room_id;
+} DmData;
+
+static void
+dm_data_free(
+	gpointer data
+){
+	DmData *dm;
+
+	dm = data;
+	g_free(dm->user_id);
+	g_free(dm->room_id);
+	g_free(dm);
+}
+
+static void
+on_direct_updated(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	DmData *dm;
+	GError *error;
+
+	task = G_TASK(user_data);
+	dm = g_task_get_task_data(task);
+	error = NULL;
+	if (!matrix_client_set_account_data_finish(MATRIX_CLIENT(source), result, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	g_task_return_pointer(task, g_strdup(dm->room_id), g_free);
+}
+
+static void
+on_dm_created(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	MatrixClient *self;
+	JsonObject *current;
+	JsonArray *rooms;
+	DmData *dm;
+	GError *error;
+	GCancellable *cancellable;
+
+	task = G_TASK(user_data);
+	self = MATRIX_CLIENT(source);
+	dm = g_task_get_task_data(task);
+	error = NULL;
+	dm->room_id = matrix_client_create_room_finish(self, result, &error);
+	if (dm->room_id == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/* Record the room in m.direct under the other user. */
+	current = g_hash_table_lookup(self->account_data, "m.direct");
+	content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
+	rooms = matrix_json_get_array(content, dm->user_id);
+	if (rooms == NULL)
+	{
+		rooms = json_array_new();
+		json_object_set_array_member(content, dm->user_id, rooms);
+	}
+	json_array_add_string_element(rooms, dm->room_id);
+	cancellable = g_task_get_cancellable(task);
+	matrix_client_set_account_data_async(self, "m.direct", content, cancellable, on_direct_updated,
+	                                     g_steal_pointer(&task));
+}
+
+/**
+ * matrix_client_create_dm_async:
+ * @self: a #MatrixClient
+ * @user_id: the other user
+ * @encrypted: whether to encrypt (recommended)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Creates a direct chat (`trusted_private_chat`, `is_direct`, invite)
+ * and adds it to `m.direct`.
+ */
+void
+matrix_client_create_dm_async(
+	MatrixClient       *self,
+	const gchar        *user_id,
+	gboolean            encrypted,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	const gchar *invite[2];
+	DmData *dm;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(user_id != NULL);
+	if (!matrix_id_is_valid_user_id(user_id) || matrix_client_get_user_id(self) == NULL)
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_create_dm_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id or not logged in");
+		return;
+	}
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_create_dm_async);
+	dm = g_new0(DmData, 1);
+	dm->user_id = g_strdup(user_id);
+	g_task_set_task_data(task, dm, dm_data_free);
+	invite[0] = user_id;
+	invite[1] = NULL;
+	matrix_client_create_room_async(self, NULL, NULL, MATRIX_ROOM_PRESET_TRUSTED_PRIVATE_CHAT, encrypted, invite,
+	                                TRUE, cancellable, on_dm_created, task);
+}
+
+/**
+ * matrix_client_create_dm_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the new room id
+ */
+gchar *
+matrix_client_create_dm_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/*
+ * membership_url:
+ * {homeserver}/_matrix/client/v3/<action>/{roomIdOrAlias}?via=a&via=b.
+ * via is repeated, which the query table of MatrixHttp cannot express,
+ * so the query is encoded here and the URL sent as an absolute URL on
+ * the homeserver origin (the token is still attached only there).
+ */
+static gchar *
+membership_url(
+	MatrixClient        *self,
+	const gchar         *action,
+	const gchar         *target,
+	const gchar * const *via,
+	GError             **error
+){
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *base = NULL;
+	GString *url;
+	guint i;
+
+	escaped = matrix_http_escape_path_segment(target);
+	path = g_strconcat("/_matrix/client/v3/", action, "/", escaped, NULL);
+	base = matrix_http_build_url(self->http, path, NULL, error);
+	if (base == NULL)
+		return NULL;
+	url = g_string_new(base);
+	for (i = 0; via != NULL && via[i] != NULL; i++)
+	{
+		if (!matrix_id_is_valid_server_name(via[i]))
+		{
+			g_string_free(url, TRUE);
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid via server name");
+			return NULL;
+		}
+		g_string_append(url, i == 0 ? "?via=" : "&via=");
+		g_string_append_uri_escaped(url, via[i], NULL, FALSE);
+	}
+	return g_string_free(url, FALSE);
+}
+
+static void
+membership_request(
+	MatrixClient        *self,
+	gpointer             tag,
+	const gchar         *action,
+	const gchar         *target,
+	const gchar         *reason,
+	const gchar * const *via,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autofree gchar *url = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	JsonObject *body;
+	GError *error;
+	GTask *task;
+
+	error = NULL;
+	if (!matrix_id_is_valid_room_id(target) && !matrix_id_is_valid_room_alias(target))
+	{
+		g_task_report_new_error(self, callback, user_data, tag, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "Not a room id or alias");
+		return;
+	}
+	url = membership_url(self, action, target, via, &error);
+	if (url == NULL)
+	{
+		g_task_report_error(self, callback, user_data, tag, error);
+		return;
+	}
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, tag);
+	body = json_object_new();
+	if (reason != NULL)
+		json_object_set_string_member(body, "reason", reason);
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_take_object(node, body);
+	matrix_http_request_url_async(self->http, "POST", url, NULL, node, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                              on_request_done, task);
+}
+
+/**
+ * matrix_client_join_room_async:
+ * @self: a #MatrixClient
+ * @room_id_or_alias: a room id or alias
+ * @via: (nullable) (array zero-terminated=1): servers to join through
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Joins a room with `POST /join/{roomIdOrAlias}?via=...`.  The room
+ * appears in the room list with the next sync.
+ */
+void
+matrix_client_join_room_async(
+	MatrixClient        *self,
+	const gchar         *room_id_or_alias,
+	const gchar * const *via,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(room_id_or_alias != NULL);
+	membership_request(self, matrix_client_join_room_async, "join", room_id_or_alias, NULL, via, cancellable,
+	                   callback, user_data);
+}
+
+/**
+ * matrix_client_join_room_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the joined room id
+ */
+gchar *
+matrix_client_join_room_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_id(self, result, "room_id", error);
+}
+
+/**
+ * matrix_client_knock_room_async:
+ * @self: a #MatrixClient
+ * @room_id_or_alias: a room id or alias
+ * @reason: (nullable): why you want to join
+ * @via: (nullable) (array zero-terminated=1): servers to knock through
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Knocks on a room with `POST /knock/{roomIdOrAlias}`.
+ */
+void
+matrix_client_knock_room_async(
+	MatrixClient        *self,
+	const gchar         *room_id_or_alias,
+	const gchar         *reason,
+	const gchar * const *via,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(room_id_or_alias != NULL);
+	membership_request(self, matrix_client_knock_room_async, "knock", room_id_or_alias, reason, via, cancellable,
+	                   callback, user_data);
+}
+
+/**
+ * matrix_client_knock_room_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the room id knocked on
+ */
+gchar *
+matrix_client_knock_room_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_id(self, result, "room_id", error);
+}
+
+/**
+ * matrix_client_resolve_alias_async:
+ * @self: a #MatrixClient
+ * @alias: a room alias
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Resolves an alias with `GET /directory/room/{roomAlias}`.
+ */
+void
+matrix_client_resolve_alias_async(
+	MatrixClient       *self,
+	const gchar        *alias,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(alias != NULL);
+	if (!matrix_id_is_valid_room_alias(alias))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_resolve_alias_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid room alias");
+		return;
+	}
+	escaped = matrix_http_escape_path_segment(alias);
+	path = g_strconcat("/_matrix/client/v3/directory/room/", escaped, NULL);
+	client_request(self, matrix_client_resolve_alias_async, "GET", path, NULL, NULL, cancellable, callback,
+	               user_data);
+}
+
+/**
+ * matrix_client_resolve_alias_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @servers: (out) (optional) (transfer full) (array zero-terminated=1):
+ *   the servers to join through
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the room id
+ */
+gchar *
+matrix_client_resolve_alias_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	gchar      ***servers,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	const gchar *room_id;
+
+	if (servers != NULL)
+		*servers = NULL;
+	root = finish_node(self, result, error);
+	if (root == NULL)
+		return NULL;
+	room_id = matrix_json_object_get_string(json_node_get_object(root), "room_id");
+	if (!matrix_id_is_valid_room_id(room_id))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Response has no valid room_id");
+		return NULL;
+	}
+	if (servers != NULL)
+		*servers = matrix_json_array_to_id_strv(matrix_json_get_array(json_node_get_object(root), "servers"),
+		                                        matrix_id_is_valid_server_name, 100);
+	return g_strdup(room_id);
+}
+
+/**
+ * matrix_client_query_public_rooms_async:
+ * @self: a #MatrixClient
+ * @server: (nullable): the server whose directory to list (default: ours)
+ * @filter: (nullable): a search term (`filter.generic_search_term`)
+ * @limit: the page size (0 for the server default)
+ * @since: (nullable): a pagination token from a previous page
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Lists the public room directory with `POST /publicRooms`.
+ */
+void
+matrix_client_query_public_rooms_async(
+	MatrixClient       *self,
+	const gchar        *server,
+	const gchar        *filter,
+	guint               limit,
+	const gchar        *since,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GHashTable) query = NULL;
+	JsonObject *body;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (server != NULL && !matrix_id_is_valid_server_name(server))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_query_public_rooms_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid server name");
+		return;
+	}
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (server != NULL)
+		g_hash_table_insert(query, (gpointer)"server", (gpointer)server);
+	body = json_object_new();
+	if (limit > 0)
+		json_object_set_int_member(body, "limit", limit);
+	if (since != NULL)
+		json_object_set_string_member(body, "since", since);
+	if (filter != NULL)
+	{
+		JsonObject *f;
+
+		f = json_object_new();
+		json_object_set_string_member(f, "generic_search_term", filter);
+		json_object_set_object_member(body, "filter", f);
+	}
+	client_request(self, matrix_client_query_public_rooms_async, "POST", "/_matrix/client/v3/publicRooms", query,
+	               body, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_query_public_rooms_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the response (`chunk`,
+ *   `next_batch`, ...); its fields are untrusted
+ */
+JsonNode *
+matrix_client_query_public_rooms_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_node(self, result, error);
+}
+
+/**
+ * matrix_client_get_space_hierarchy_async:
+ * @self: a #MatrixClient
+ * @room_id: the space
+ * @from: (nullable): a pagination token
+ * @limit: the page size (0 for the server default)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Walks a space with `GET /_matrix/client/v1/rooms/{roomId}/hierarchy`.
+ */
+void
+matrix_client_get_space_hierarchy_async(
+	MatrixClient       *self,
+	const gchar        *room_id,
+	const gchar        *from,
+	guint               limit,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *limit_str = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(room_id != NULL);
+	if (!matrix_id_is_valid_room_id(room_id))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_get_space_hierarchy_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid room id");
+		return;
+	}
+	escaped = matrix_http_escape_path_segment(room_id);
+	path = g_strconcat("/_matrix/client/v1/rooms/", escaped, "/hierarchy", NULL);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (from != NULL)
+		g_hash_table_insert(query, (gpointer)"from", (gpointer)from);
+	if (limit > 0)
+	{
+		limit_str = g_strdup_printf("%u", limit);
+		g_hash_table_insert(query, (gpointer)"limit", limit_str);
+	}
+	client_request(self, matrix_client_get_space_hierarchy_async, "GET", path, query, NULL, cancellable,
+	               callback, user_data);
+}
+
+/**
+ * matrix_client_get_space_hierarchy_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the response (`rooms`,
+ *   `next_batch`); its fields are untrusted
+ */
+JsonNode *
+matrix_client_get_space_hierarchy_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_node(self, result, error);
+}
+
+/**
+ * matrix_client_search_user_directory_async:
+ * @self: a #MatrixClient
+ * @search_term: what to search for
+ * @limit: the most results (0 for the server default)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Searches users with `POST /user_directory/search`.
+ */
+void
+matrix_client_search_user_directory_async(
+	MatrixClient       *self,
+	const gchar        *search_term,
+	guint               limit,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	JsonObject *body;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(search_term != NULL);
+	body = json_object_new();
+	json_object_set_string_member(body, "search_term", search_term);
+	if (limit > 0)
+		json_object_set_int_member(body, "limit", limit);
+	client_request(self, matrix_client_search_user_directory_async, "POST", "/_matrix/client/v3/user_directory/search",
+	               NULL, body, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_search_user_directory_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the response (`results`,
+ *   `limited`); its fields are untrusted
+ */
+JsonNode *
+matrix_client_search_user_directory_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_node(self, result, error);
+}

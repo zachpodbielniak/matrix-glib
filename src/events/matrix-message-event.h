@@ -1,0 +1,107 @@
+/* matrix-message-event.h - m.room.message and m.sticker
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef MATRIX_MESSAGE_EVENT_H
+#define MATRIX_MESSAGE_EVENT_H
+
+#if !defined(MATRIX_INSIDE) && !defined(MATRIX_COMPILATION)
+#error "Only <matrix-glib.h> can be included directly."
+#endif
+
+#include "events/matrix-event.h"
+#include "events/matrix-media-info.h"
+
+G_BEGIN_DECLS
+
+/**
+ * MATRIX_MESSAGE_MAX_MENTIONS:
+ *
+ * Most `m.mentions.user_ids` entries kept per message.
+ */
+#define MATRIX_MESSAGE_MAX_MENTIONS (100)
+
+#define MATRIX_TYPE_MESSAGE_EVENT (matrix_message_event_get_type ())
+
+G_DECLARE_FINAL_TYPE(MatrixMessageEvent, matrix_message_event, MATRIX, MESSAGE_EVENT, MatrixEvent)
+
+MatrixMsgType
+matrix_message_event_get_msg_type(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_msgtype_string(
+	MatrixMessageEvent *self
+);
+
+gboolean
+matrix_message_event_is_sticker(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_body(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_format(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_formatted_body(
+	MatrixMessageEvent *self
+);
+
+MatrixMediaInfo *
+matrix_message_event_get_media_info(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_geo_uri(
+	MatrixMessageEvent *self
+);
+
+gchar **
+matrix_message_event_get_mentioned_user_ids(
+	MatrixMessageEvent *self
+);
+
+gboolean
+matrix_message_event_mentions_room(
+	MatrixMessageEvent *self
+);
+
+gboolean
+matrix_message_event_has_mentions(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_in_reply_to(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_thread_root(
+	MatrixMessageEvent *self
+);
+
+const gchar *
+matrix_message_event_get_replaces(
+	MatrixMessageEvent *self
+);
+
+JsonObject *
+matrix_message_event_get_new_content(
+	MatrixMessageEvent *self
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_MESSAGE_EVENT_H */

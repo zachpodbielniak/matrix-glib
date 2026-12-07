@@ -31,7 +31,7 @@ Rules that keep tests hermetic:
 
 - *No network.* Tests never contact a homeserver or any remote host. Protocol tests use the in-process mock homeserver (below), a =SoupServer= on a random =127.0.0.1= port.
 - *No real secrets or keyrings.* Use in-memory secret-store backends; keys are generated in the test.
-- *Fixtures* (canned server responses, test vectors) go under =tests/fixtures/=; the build passes =-DMATRIX_TEST_FIXTURES="<absolute path>"= to every test binary. The directory does not exist yet; create it with the first fixture.
+- *Fixtures* (canned server responses, test vectors) go under =tests/fixtures/=; the build passes =-DMATRIX_TEST_FIXTURES="<absolute path>"= to every test binary. Today it holds =sync-initial.json= and =sync-incremental.json= (multi-room sync responses with hostile entries), used by =test-sync.c=.
 - Tests link the static library plus the orm-glib and shim archives, so they exercise exactly the code that ships.
 
 * The mock homeserver
@@ -44,6 +44,7 @@ Rules that keep tests hermetic:
 | =mock_homeserver_get_url()= | ="http://127.0.0.1:<port>"= |
 | =mock_homeserver_add_response(mock, method, path, status, body, header, value)= | queue a canned response; responses are served FIFO and the last one is sticky until a new one is scripted |
 | =mock_homeserver_add_handler(mock, method, path, func, data)= | answer with custom code (chunked bodies, form checks, PKCE verification) |
+| route paths ending in =*= | match every decoded path with that prefix (send endpoints ending in a transaction id) |
 | =mock_homeserver_count()= / =_last()= | assert what arrived: method, decoded path, raw query, body, =Authorization=, =Content-Type= |
 | =mock_http_new(mock)= | a =MatrixHttp= for the mock (=allow_insecure_loopback=) |
 | =mock_store_result()= + =mock_await()= | run an async call to completion on the default main context (60 s guard) |
@@ -120,6 +121,26 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 | =/crypto/pk/backup= | encrypt to the public key, decrypt; restore from the 32-byte secret key gives the same public key | 1-byte secret key → =INVALID_ARGUMENT=; wrong MAC → error |
 | =/crypto/abstract/missing-vfunc= | | a subclass implementing nothing → =NOT_SUPPORTED=, not success |
 | =/crypto/secure/helpers= | random fill, constant-time equal, wipe zeroes, secure =GBytes= length | single flipped bit detected; =matrix_secure_free_string(NULL)= is safe |
+
+** test-media.c
+
+15 tests under =/media/=: encrypted-attachment round trip, tampering (hash checked before decryption), wrong key, 22 malformed descriptions; upload shape; authenticated download, legacy fallback policy and token handling, 17 hostile mxc URIs refused without a request, download size cap; thumbnails; encrypted upload/download; the encrypted cache (no plaintext in any cache file, tampered entries refetched, eviction); URL-preview policy. See [[file:../media/index.org][media]].
+
+** test-events.c
+
+8 tests under =/events/=: identifier grammar, every event kind, 30 malformed or hostile events (wrong types, missing fields, invalid ids, foreign room ids) plus oversized ones, the registry (plugin type with its own validation, state/non-state resolution), the redaction algorithm per room version and in-place redaction. See [[file:../events/index.org][events]].
+
+** test-room.c
+
+7 tests under =/room/=: display-name algorithm and disambiguation, power levels (defaults, string levels, room v12 creators), sticky encryption (removal, other or mistyped algorithms, redaction, persistence, API refusal), relation aggregation (edit validity and fallback, reactions, unauthorised and moderator redactions), spaces/tombstone/tags/receipts, back-pagination from the network and from the store. See [[file:../rooms-timeline/index.org][rooms and timelines]].
+
+** test-sync.c
+
+6 tests under =/sync/= with the fixtures: full processing of a multi-room initial and incremental sync, restore before network, commit-after-processing with a store that fails mid-batch, back-off on 500/429/502 and malformed responses, cancellation, soft-logout refresh and hard logout. See [[file:../sync/index.org][sync]].
+
+** test-send.c
+
+12 tests under =/send/=: local and remote echo, retries and failures with ordering, cancel, the encrypted-room refusal without an encryptor (including entries queued before encryption), sending through an encryptor, message shapes (reply without fallback, threads, edits, polls, stickers, location), the request shape of every room and client action, login/restore/logout, homeserver mismatch, the media cache key. See [[file:../client/index.org][client]].
 
 * Adding tests
 

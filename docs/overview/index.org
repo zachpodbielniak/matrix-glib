@@ -9,7 +9,7 @@ A Matrix client-server library for GLib/GObject. It speaks the client-server API
 
 Everything public is a =matrix_*= function, a =Matrix*= type or a =MATRIX_*= macro, reached through one umbrella header, =matrix-glib.h=, and introspectable as the GIR namespace =Matrix-1.0=.
 
-* Status at v0.1.0
+* Status at v0.2.0
 
 The library contains its foundation, the transport and authentication layers, and persistent storage:
 
@@ -25,7 +25,13 @@ The library contains its foundation, the transport and authentication layers, an
 | Authentication (password, SSO, OAuth 2.0, UIA, refresh, logout) | done | =src/auth/= |
 | Secret stores (libsecret, passphrase file, memory) | done | =src/secret/= |
 | Encrypted local store (SQLCipher via orm-glib) | done | =src/store/= |
-| Sync, rooms, messaging, E2EE machine, trust | planned | [[file:../../roadmap.org][roadmap.org]] |
+| Identifier validation | done | =src/core/matrix-ids.h= |
+| Media (authenticated media, encrypted attachments, encrypted cache) | done | =src/media/= |
+| Events (registry, kinds, relations, redaction algorithm) | done | =src/events/= |
+| Rooms, members, timelines (gaps, pagination, local echo) | done | =src/rooms/= |
+| Sync v2 | done | =src/sync/= |
+| Client, send queue, encryption hook | done | =src/client/= |
+| Sliding sync, E2EE machine, trust | planned | [[file:../../roadmap.org][roadmap.org]] |
 
 * How the pieces fit
 
@@ -34,7 +40,7 @@ The library contains its foundation, the transport and authentication layers, an
                  |                                         |
                  +-------------- matrix-glib.h / Matrix-1.0 -+
                                      |
-     (planned) client, sync, rooms, E2EE machine, trust
+     client/ (MatrixClient, send queue)  sync/  rooms/  events/  media/   [planned: E2EE machine, trust]
                                      |
    auth/ (MatrixSession, MatrixAuthFlow, UIA)   store/ (MatrixStore, SQLCipher)   secret/ (MatrixSecretStore)
                                      |

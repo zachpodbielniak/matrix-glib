@@ -45,75 +45,83 @@ Registration flows including tokens, terms and captcha stages surfaced to the cl
 Several sessions per process, each with its own store and secret-store namespace.
 
 * Phase 2 — Sync and rooms
-** TODO Sync v2
+Milestone M1b (v0.2.0) landed sync v2, rooms and timelines, events, sending and media (phases 2–6 items marked DONE or WIP below). The encryption-downgrade refusal of phase 7 is already enforced by =MatrixRoom=.
+** DONE Sync v2
 =/sync= with filters, lazy-loaded members, incremental tokens, gap detection, to-device and device-list sections.
 ** TODO Simplified sliding sync (MSC4186)
+Next milestone. =MatrixSyncProvider= is the seam; see [[file:docs/sync/index.org][docs/sync]].
 Lists, room subscriptions, extensions (to-device, e2ee, account data, receipts, typing), =M_UNKNOWN_POS= recovery.
-** TODO Timeline and back-pagination
+** WIP Timeline and back-pagination
 =/messages=, =/context=, gap filling, event relations index.
-** TODO Account data
+Done in v0.2.0: =/messages= back-pagination, gap handling, store-backed history, client-side relation aggregation. Pending: =/context=, the =/relations= endpoint.
+** DONE Account data
 Global and per-room account data, direct-message map, ignored users.
 
 * Phase 3 — Messaging
-** TODO Send queue and local echo
+** DONE Send queue and local echo
 Transaction ids, persistent outgoing queue, retry with backoff, local echo reconciliation.
-** TODO Replies
+** DONE Replies
 =m.in_reply_to=, fallback stripping.
-** TODO Threads
+** WIP Threads
 =m.thread= relations, thread roots, thread-aware receipts, threads list.
-** TODO Edits
+Done in v0.2.0: =m.thread= relations, thread replies with fallback, threaded receipts. Pending: thread roots summary and the =/threads= list.
+** DONE Edits
 =m.replace=, edit history, latest-edit resolution with sender checks.
-** TODO Reactions
+** DONE Reactions
 =m.annotation= aggregation.
-** TODO Redactions
+** DONE Redactions
 Sending and applying redactions per room version.
-** TODO Pinned events
+** DONE Pinned events
 =m.room.pinned_events=.
-** TODO Mentions
+** DONE Mentions
 Intentional mentions (=m.mentions=).
-** TODO Receipts and read markers
+** DONE Receipts and read markers
 Public, private and threaded receipts; =m.fully_read=; unread counts.
-** TODO Typing notifications
-** TODO Presence
+** DONE Typing notifications
+** DONE Presence
 ** TODO Search
 Server-side =/search=; local search for encrypted rooms over the store.
 
 * Phase 4 — Media
-** TODO Authenticated media (MSC3916)
+** DONE Authenticated media (MSC3916)
 =/_matrix/client/v1/media/*= download, thumbnail and config with access tokens.
-** TODO Uploads
+** WIP Uploads
 Including async upload (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=), size limits from config.
-** TODO Thumbnails
-** TODO Blurhash
-** TODO Encrypted attachments
+Done in v0.2.0: one-shot =/upload= with size caps. Pending: async =/create= upload (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=).
+** DONE Thumbnails
+** DONE Blurhash
+** DONE Encrypted attachments
 AES-256-CTR + SHA-256 per the spec (=EncryptedFile=), hash verified before plaintext is released.
 ** TODO Voice messages
 MSC3245 / MSC1767 audio with waveform.
-** TODO URL previews
+** DONE URL previews
 =/preview_url=, opt-in, never for encrypted rooms by default.
 
 * Phase 5 — Rooms and community
-** TODO Create rooms and DMs
+** DONE Create rooms and DMs
 Presets, initial state, encryption on by default for DMs and private rooms.
-** TODO Invites, join, knock, leave, forget
-** TODO Room directory
+** DONE Invites, join, knock, leave, forget
+** DONE Room directory
 Public rooms list and server-side filtering; room aliases.
-** TODO Spaces
+** DONE Spaces
 =m.space.child= / =m.space.parent=, hierarchy API.
-** TODO Moderation
+** DONE Moderation
 Kick, ban, unban, reporting events and rooms.
-** TODO Power levels
+** DONE Power levels
 Reading, enforcing in the UI model, editing.
-** TODO Room upgrades
+** DONE Room upgrades
 Tombstones, predecessor/successor linking.
 
 * Phase 6 — Rich content
-** TODO Stickers and emote packs (MSC2545)
+** WIP Stickers and emote packs (MSC2545)
 =m.sticker= and image packs from room and account data.
-** TODO Polls (MSC3381)
+Done in v0.2.0: =m.sticker= send and parse. Pending: MSC2545 image packs.
+** WIP Polls (MSC3381)
 Start, respond, end, tallies.
-** TODO Location sharing
+Done in v0.2.0: start/response/end parsing (stable and unstable) and sending (unstable). Pending: tallies.
+** WIP Location sharing
 Static and live location (MSC3488 / MSC3489).
+Done in v0.2.0: static =m.location= with the MSC3488 block. Pending: live location (MSC3489).
 ** TODO Push rules
 Evaluation of the full push-rule set locally (needed for encrypted rooms), editing.
 ** TODO Pushers

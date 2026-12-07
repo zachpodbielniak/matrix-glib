@@ -5,7 +5,7 @@
 
 * About
 
-matrix-glib is a Matrix client-server library for GLib/GObject (gnu89 C, AGPL-3.0-or-later) that backs the lattice Matrix client. This tree documents what exists in the code today (v0.1.0: the crypto provider layer, the HTTP transport and server discovery, authentication, secret stores and the encrypted local store) and the rules every later layer must follow. Planned features are described only in [[file:../roadmap.org][roadmap.org]] and [[file:spec-coverage.org][spec-coverage.org]].
+matrix-glib is a Matrix client-server library for GLib/GObject (gnu89 C, AGPL-3.0-or-later) that backs the lattice Matrix client. This tree documents what exists in the code today (v0.2.0: the crypto provider layer, the HTTP transport and server discovery, authentication, secret stores, the encrypted local store, and the client layers: events, rooms and timelines, sync v2, sending, and media) and the rules every later layer must follow. Planned features are described only in [[file:../roadmap.org][roadmap.org]] and [[file:spec-coverage.org][spec-coverage.org]].
 
 Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it holds the hard rules (security, style, versioning, workflow).
 
@@ -18,6 +18,11 @@ Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it h
 - [[file:auth/index.org][Authentication]] — =MatrixSession=, =MatrixAuthFlow=, password, SSO/login token and OAuth 2.0 (PKCE) login, refresh, logout, user-interactive auth.
 - [[file:secrets/index.org][Secret stores]] — =MatrixSecretStore= with libsecret, passphrase-file (scrypt + AES-256-GCM) and in-memory backends.
 - [[file:storage/index.org][Local store]] — =MatrixStore=, the SQLCipher backend via orm-glib with versioned migrations, and the in-memory backend.
+- [[file:client/index.org][Client]] — =MatrixClient= (=matrix-client.h=, the per-account composition root: session, rooms, account data, profile, room creation and discovery), =MatrixSendQueue= (=matrix-send-queue.h=: ordered, retrying sends with local echo) and =MatrixEncryptor= (=matrix-encryptor.h=: the encryption hook; no plaintext to encrypted rooms).
+- [[file:sync/index.org][Sync]] — =MatrixSyncProvider= (=matrix-sync-provider.h=) and =MatrixSyncV2= (=matrix-sync-v2.h=): filters, long-polling, commit-after-processing, back-off, E2EE signals; sliding sync as the next milestone.
+- [[file:rooms-timeline/index.org][Rooms and timelines]] — =MatrixRoom= (=matrix-room.h=: state, display name, members, power levels, sticky encryption, actions), =MatrixRoomMember= (=matrix-room-member.h=), =MatrixRoomList= (=matrix-room-list.h=), =MatrixTimeline= (=matrix-timeline.h=: gaps, pagination, relations, local echo, persistence).
+- [[file:events/index.org][Events]] — =MatrixEvent= (=matrix-event.h=) and its kinds (=matrix-message-event.h=, =matrix-room-events.h=, =matrix-poll-events.h=), =MatrixEventRegistry= (=matrix-event-registry.h=), =MatrixMediaInfo= (=matrix-media-info.h=), relations, reactions, receipts (=matrix-event-types.h=), the redaction algorithm; identifier validation (=matrix-ids.h=).
+- [[file:media/index.org][Media]] — =MatrixMediaManager= (=matrix-media-manager.h=): upload, authenticated download and thumbnails (v1.11), legacy fallback policy, URL previews (opt-in, never for encrypted rooms), encrypted on-disk cache; =MatrixEncryptedFile= (=matrix-encrypted-file.h=): encrypted attachments.
 - [[file:e2ee/index.org][E2EE]] — the crypto layer.
   - [[file:e2ee/crypto-provider.org][crypto-provider.org]] — =MatrixCryptoProvider= and every abstract class, with signatures and examples.
   - [[file:e2ee/vodozemac-shim.org][vodozemac-shim.org]] — the =mvz.h= C ABI and its conventions.

@@ -34,6 +34,22 @@ LIB_SOURCES = \
 	src/media/matrix-encrypted-file.c \
 	src/media/matrix-media-cache.c \
 	src/media/matrix-media-manager.c \
+	src/events/matrix-event-types.c \
+	src/events/matrix-event.c \
+	src/events/matrix-event-registry.c \
+	src/events/matrix-media-info.c \
+	src/events/matrix-message-event.c \
+	src/events/matrix-room-events.c \
+	src/events/matrix-poll-events.c \
+	src/rooms/matrix-room-member.c \
+	src/rooms/matrix-timeline.c \
+	src/rooms/matrix-room.c \
+	src/rooms/matrix-room-list.c \
+	src/client/matrix-encryptor.c \
+	src/client/matrix-send-queue.c \
+	src/sync/matrix-sync-provider.c \
+	src/sync/matrix-sync-v2.c \
+	src/client/matrix-client.c \
 	src/util/matrix-secure.c \
 	src/util/matrix-util-private.c \
 	src/http/matrix-http.c \
@@ -68,6 +84,22 @@ PUBLIC_HEADERS = \
 	src/core/matrix-ids.h \
 	src/media/matrix-encrypted-file.h \
 	src/media/matrix-media-manager.h \
+	src/events/matrix-event-types.h \
+	src/events/matrix-event.h \
+	src/events/matrix-event-registry.h \
+	src/events/matrix-media-info.h \
+	src/events/matrix-message-event.h \
+	src/events/matrix-room-events.h \
+	src/events/matrix-poll-events.h \
+	src/rooms/matrix-room-member.h \
+	src/rooms/matrix-timeline.h \
+	src/rooms/matrix-room.h \
+	src/rooms/matrix-room-list.h \
+	src/client/matrix-encryptor.h \
+	src/client/matrix-send-queue.h \
+	src/sync/matrix-sync-provider.h \
+	src/sync/matrix-sync-v2.h \
+	src/client/matrix-client.h \
 	src/util/matrix-secure.h \
 	src/http/matrix-http.h \
 	src/auth/matrix-session.h \

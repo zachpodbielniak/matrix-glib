@@ -15,7 +15,7 @@ The design goals, in order:
 
 * Status
 
-*v0.1.0 — foundation, transport, authentication and storage.* What exists today:
+*v0.2.0 — client layers on top of the v0.1.0 foundation.* What exists today:
 
 - Error domains =MATRIX_ERROR= and =MATRIX_SERVER_ERROR=, with the complete client-server =errcode= mapping.
 - Version information (=MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=).
@@ -26,18 +26,22 @@ The design goals, in order:
 - Authentication: =MatrixSession= (wiped on free, JSON for a secret store), the =MatrixAuthFlow= interface with password, login-token/SSO and OAuth 2.0 (MSC3861: discovery, dynamic registration, PKCE S256, refresh, revocation) flows, user-interactive auth, login flow listing, logout, soft-logout signalling and token refresh.
 - Secret stores: libsecret (schema =org.lattice.Matrix=), a passphrase-encrypted file store (scrypt N=2^17 + AES-256-GCM) and an in-memory store.
 - The local store: =MatrixStore= with an SQLCipher backend through orm-glib (mandatory 32-byte key, versioned migrations, parameterised queries, 0600/0700 permissions) and an in-memory backend.
-- A hermetic GTest suite with negative tests for every primitive, an in-process mock homeserver for the protocol layers, and ASan/UBSan builds.
+- Events: =MatrixEvent= with a pluggable =MatrixEventRegistry= and typed kinds (messages and stickers, reactions, redactions, encrypted events with a decrypted-event slot, state, polls stable and unstable, MatrixRTC call membership), media info with blurhash, relations, reactions, receipts, and the redaction algorithm per room version; every event size-capped and validated, hostile ones skipped.
+- Rooms: =MatrixRoom= (display-name algorithm, members with disambiguation, power levels including room v12 creators, *encryption that can never be turned off*, tags, direct chats, spaces, tombstones, pins, typing, receipts, read markers) with every room action, =MatrixRoomList=, and =MatrixTimeline= (a =GListModel= with gap handling, back-pagination from the store and the server, aggregated edits/reactions/redactions, local echo, persistence).
+- Sync v2 (=MatrixSyncV2= behind the =MatrixSyncProvider= interface): filters with lazy-loaded members, long-polling, the token committed only after a batch is fully persisted, exponential back-off, restore from the store before the network, and to-device / device-list / key-count signals for the E2EE layer.
+- =MatrixClient=: login, session restore and refresh on soft logout, account data, profile, presence, room creation and DMs, join/knock by id or alias, directory, space hierarchy, user search; =MatrixSendQueue= (ordered, retrying, local echo) and =MatrixEncryptor=, without which nothing is ever sent to an encrypted room.
+- Media: authenticated media (v1.11) with a guarded legacy fallback, uploads, thumbnails, encrypted attachments (hash checked before decryption), an encrypted on-disk cache, opt-in URL previews.
+- A hermetic GTest suite with negative tests for every primitive and parser, an in-process mock homeserver with JSON fixtures for the protocol layers, and ASan/UBSan builds.
 
-There is no sync or room model yet. Those are the protocol layers on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks them feature by feature against the target spec version, Matrix v1.17.
+The end-to-end encryption machine, trust and simplified sliding sync are next on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks every feature against the target spec version, Matrix v1.17.
 
 * Planned features
 
 - Authentication: registration, device management, multiple accounts.
-- Sync v2 with filters and lazy-loaded members, and simplified sliding sync (MSC4186).
-- Messaging: local echo and a send queue, replies, threads, edits, reactions, redactions, pins, mentions, receipts, typing, presence, search.
-- Media: authenticated media (MSC3916), uploads, thumbnails, blurhash, encrypted attachments, voice messages, URL previews.
-- Rooms and communities: create/DM, invites, join/knock/leave, directory, spaces, moderation, power levels, upgrades.
-- Rich content: stickers and MSC2545 emote packs, polls (MSC3381), location, push rules, pushers.
+- Simplified sliding sync (MSC4186).
+- Messaging: the threads list, =/context=, =/relations=, server-side and local search.
+- Media: async uploads (=/create=), voice messages.
+- Rich content: MSC2545 emote packs, poll tallies, live location, push-rule evaluation, pushers.
 - The full E2EE machine: device tracking, Olm to-device, Megolm rotation, key requests and forwarding policy, unable-to-decrypt handling.
 - Trust: cross-signing, SSSS, key backup, secret sharing, SAS and QR verification, dehydrated devices (MSC3814).
 - MatrixRTC calls as a separate optional library, and eventually a native C crypto provider.
@@ -55,9 +59,9 @@ Run =make list-deps= to print the list for the detected distribution (or =make l
 What each one is for:
 
 - =glib2= / =gobject= / =gio= / =gmodule= — everything.
-- =libsoup3= — client-server transport (planned).
+- =libsoup3= — client-server transport.
 - =json-glib= — event and API bodies; also used today to parse the shim's key lists.
-- =openssl= (=libcrypto=) — CSPRNG, constant-time compare and cleanse today; AES-CTR/HMAC/HKDF/PBKDF2 for attachments, SSSS and backup later.
+- =openssl= (=libcrypto=) — CSPRNG, constant-time compare and cleanse; AES-256-CTR and SHA-256 for encrypted attachments, AES-256-GCM and HKDF for the media cache; SSSS and backup later.
 - =libsecret= — default secret store backend (planned).
 - =sqlcipher= — encrypted local store via orm-glib.
 - =cargo= / =rust= — builds the vodozemac shim (=crypto-shim/=).

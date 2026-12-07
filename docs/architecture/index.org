@@ -14,7 +14,12 @@ matrix-glib is a stack of layers, each depending only on the layers below it.
 | crypto (abstract) | =src/crypto/= | =MatrixCryptoProvider= interface, abstract Olm/Megolm/SAS/PK classes | core, util |
 | crypto (provider) | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac= and its private subclasses | crypto, util, json-glib, =mvz.h= |
 | shim | =crypto-shim/= | Rust staticlib =libmvz.a=, C ABI in =include/mvz.h= | vodozemac 0.12.0 |
-| (planned) transport, store, client, sync, rooms, E2EE machine, trust | =src/...= | see [[file:../../roadmap.org][roadmap.org]] | everything above, never the shim |
+| media | =src/media/= | =MatrixMediaManager=, =MatrixEncryptedFile=, encrypted cache | core, http, util, OpenSSL |
+| events | =src/events/= | =MatrixEvent= and kinds, =MatrixEventRegistry=, =MatrixMediaInfo=, relations | core, media (attachment parsing) |
+| rooms | =src/rooms/= | =MatrixRoom=, =MatrixRoomMember=, =MatrixRoomList=, =MatrixTimeline= | events, store, http |
+| sync | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncV2= | client (internal entry point), store, http |
+| client | =src/client/= | =MatrixClient=, =MatrixSendQueue=, =MatrixEncryptor= | everything above |
+| (planned) E2EE machine, trust, sliding sync | =src/...= | see [[file:../../roadmap.org][roadmap.org]] | everything above, never the shim |
 
 Rules that keep the layering honest:
 
@@ -62,10 +67,29 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-sas.h= | =src/crypto/= | =MatrixSas= | crypto-provider.org |
 | =matrix-pk-decryption.h= | =src/crypto/= | =MatrixPkDecryption= | crypto-provider.org |
 | =matrix-crypto-vodozemac.h= | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac=, =matrix_crypto_vodozemac_new()=, =matrix_crypto_provider_get_default()= | crypto-provider.org |
+| =matrix-ids.h= | =src/core/= | identifier and =mxc://= validation | [[file:../events/index.org][events]], [[file:../media/index.org][media]] |
+| =matrix-encrypted-file.h= | =src/media/= | =MatrixEncryptedFile= (encrypted attachments, v2) | [[file:../media/index.org][media]] |
+| =matrix-media-manager.h= | =src/media/= | =MatrixMediaManager=, =MatrixThumbnailMethod= | media |
+| =matrix-event-types.h= | =src/events/= | enums, =MatrixRelation=, =MatrixReactionSummary=, =MatrixReceipt= | [[file:../events/index.org][events]] |
+| =matrix-event.h= | =src/events/= | =MatrixEvent= | events |
+| =matrix-event-registry.h= | =src/events/= | =MatrixEventRegistry= | events |
+| =matrix-media-info.h= | =src/events/= | =MatrixMediaInfo= | events |
+| =matrix-message-event.h= | =src/events/= | =MatrixMessageEvent= | events |
+| =matrix-room-events.h= | =src/events/= | reaction, redaction, encrypted, state, call-member events | events |
+| =matrix-poll-events.h= | =src/events/= | poll start/response/end, =MatrixPollKind= | events |
+| =matrix-room-member.h= | =src/rooms/= | =MatrixRoomMember=, =MatrixMembership= | [[file:../rooms-timeline/index.org][rooms-timeline]] |
+| =matrix-timeline.h= | =src/rooms/= | =MatrixTimeline= | rooms-timeline |
+| =matrix-room.h= | =src/rooms/= | =MatrixRoom= and its enums | rooms-timeline |
+| =matrix-room-list.h= | =src/rooms/= | =MatrixRoomList= | rooms-timeline |
+| =matrix-encryptor.h= | =src/client/= | =MatrixEncryptor= | [[file:../client/index.org][client]] |
+| =matrix-send-queue.h= | =src/client/= | =MatrixSendQueue= | client |
+| =matrix-client.h= | =src/client/= | =MatrixClient=, =MatrixPresence=, =MatrixRoomPreset= | client |
+| =matrix-sync-provider.h= | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncState= | [[file:../sync/index.org][sync]] |
+| =matrix-sync-v2.h= | =src/sync/= | =MatrixSyncV2= | sync |
 
 =mvz.h= (=crypto-shim/include/=) is *not* a public header: it is neither installed nor introspected. See [[file:../e2ee/vodozemac-shim.org][vodozemac-shim.org]].
 
-Private helpers live in non-installed headers (=src/util/matrix-util-private.h=, =src/http/matrix-http-private.h=, =src/auth/matrix-auth-private.h=); their functions are =G_GNUC_INTERNAL=, so they never reach the shared library's dynamic symbol table or the GIR.
+Private helpers live in non-installed headers (=src/util/matrix-util-private.h=, =src/http/matrix-http-private.h=, =src/auth/matrix-auth-private.h=, =src/media/matrix-media-cache-private.h=, =src/events/matrix-event-private.h=, =src/rooms/matrix-room-private.h=, =src/rooms/matrix-room-list-private.h=); their functions are =G_GNUC_INTERNAL=, so they never reach the shared library's dynamic symbol table or the GIR.
 
 Adding a public header means: add it to =matrix-glib.h=, to =PUBLIC_HEADERS= in the =Makefile= (which feeds install and =g-ir-scanner=), give it the inclusion guard, and mention it under =docs/= so =make docs-check= passes.
 

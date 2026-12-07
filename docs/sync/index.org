@@ -1,0 +1,82 @@
+#+title: Sync
+#+description: MatrixSyncProvider and MatrixSyncV2: the /sync loop, filters, token persistence, back-off, E2EE signals; sliding sync as the next milestone
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+| Header | Declares |
+|--------+----------|
+| =matrix-sync-provider.h= (=src/sync/=) | =MatrixSyncProvider= (=GInterface=), =MatrixSyncState= |
+| =matrix-sync-v2.h= | =MatrixSyncV2=, =MATRIX_SYNC_V2_DEFAULT_TIMEOUT_MS=, =MATRIX_SYNC_V2_MAX_BACKOFF_MS= |
+
+A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=); today that is a =MatrixSyncV2=. Applications usually only call =matrix_client_start_sync()= / =matrix_client_stop_sync()= and watch =MatrixClient::sync-state-changed=.
+
+* MatrixSyncProvider
+
+| Member | Meaning |
+|--------+---------|
+| =start()= / =stop()= | run or stop the loop; =stop()= cancels the request in flight and discards its result |
+| =state= property | =STOPPED=, =INITIAL= (no stored token yet), =SYNCING=, =ERROR= (needs the application, e.g. an invalid token), =BACKOFF= (waiting to retry) |
+| =to-device-event= (=JsonObject=) | each well-formed to-device event (=type=, valid =sender=, =content= object; at most 1000 per batch) |
+| =device-lists-changed= (=GStrv= changed, =GStrv= left) | =device_lists=, valid user ids only |
+| =one-time-keys-count= (=JsonObject= counts, nullable =GStrv=) | =device_one_time_keys_count= (non-negative integers only) and =device_unused_fallback_key_types= (=NULL= when the server did not send it) |
+| =synced= (=gboolean= initial) | a batch was processed and its token committed |
+
+The E2EE signals are emitted *after* the batch was processed and *before* its token is committed. If the process dies in between, the batch (and its to-device messages) is delivered again; the E2EE layer (milestone M2) must therefore be idempotent, which Olm/Megolm processing with replay detection is.
+
+* MatrixSyncV2
+
+** The loop
+
+1. *Resume.* =start()= reads the stored token (=matrix_store_get_sync_token()=); none means an initial sync.
+2. *Filter.* A stored filter id is reused; otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=).
+3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync uses =timeout=0=, later ones long-poll with =timeout-ms= (30 s). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
+4. *Process.* The response must carry a valid =next_batch=. =matrix_client_process_sync_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections, persisting every change as it goes (see [[file:../rooms-timeline/index.org][rooms and timelines]]).
+5. *Signals.* to-device, device lists, key counts.
+6. *Commit.* Only now is =next_batch= stored (=matrix_store_set_sync_token()=); then =synced= is emitted and the next request starts.
+
+** Token persistence
+
+The token of a batch is committed *only after the whole batch was processed and persisted*. A store failure anywhere (state, timeline, account data, room summary), a malformed response, or a failure to store the token itself sends the loop into back-off and the batch is fetched again from the previous token. Re-processing is safe: duplicate timeline events are skipped by event id, state and account data are replaced, and the store's =add_timeline_event= keeps an existing event's position.
+
+** Failures and back-off
+
+| Failure | Behaviour |
+|---------+-----------|
+| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client refreshes the session (soft logout with a refresh token) and restarts, or emits =MatrixClient::session-invalidated= |
+| HTTP 5xx, 429 / =M_LIMIT_EXCEEDED=, transport errors, malformed responses, store failures | =BACKOFF=: wait =backoff-ms= × 2^failures (capped at 60 s), then retry from the same token |
+| cancellation (=stop()=) | silent; nothing is committed |
+
+=matrix_sync_v2_get_last_error()= returns the error behind the current =BACKOFF= or =ERROR=; =matrix_sync_v2_get_since()= and =get_filter_id()= expose the loop's position.
+
+** Initial restore
+
+=matrix_client_start_sync()= first calls =matrix_client_load_from_store()=, so rooms (with their sticky encryption flag, state, account data and newest timeline events) are on screen before the first network answer.
+
+** Room sections
+
+| Section | Handling |
+|---------+----------|
+| =join= | summary (heroes, counts), =state=, =timeline= (=limited=, =prev_batch=; state events in it also update the room), =ephemeral= (typing, receipts), =account_data=, =unread_notifications= |
+| =invite= / =knock= | =invite_state= / =knock_state= stripped state (no event ids), kept in the room summary |
+| =leave= | processed like =join= (final state, timeline), then the room leaves the room list; a left room never seen before is ignored |
+
+Hostile entries are skipped: a key that is not a valid room id, a value that is not an object, events that fail validation.
+
+* Next milestone: simplified sliding sync (MSC4186)
+
+=MatrixSyncProvider= is the seam for it. A =MatrixSlidingSync= will implement the same interface (=start=, =stop=, =state= and the four signals) on =POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync=: list ranges and room subscriptions feeding the same internal room entry point (=matrix_room_process_sync_internal()=), the =to_device=, =e2ee=, =account_data=, =receipts= and =typing= extensions feeding the same signals, the =pos= token committed under the same after-processing rule, and =M_UNKNOWN_POS= resetting the position. The client will choose it when =MatrixServerInfo= advertises support. It is roadmap phase 2's remaining item.
+
+* Tests
+
+=tests/test-sync.c= drives a real =MatrixClient= against the mock homeserver with the fixtures =tests/fixtures/sync-initial.json= (two joined rooms, an invite, a left room never seen, hostile room keys and events, a limited timeline with reactions, an edit and a redaction, ephemeral events, room and global account data, presence, to-device, device lists, key counts) and =tests/fixtures/sync-incremental.json= (a gap, an encryption downgrade attempt, a knock, a rejected invite):
+
+| Test path | Checks |
+|-----------+--------|
+| =/sync/full= | filter upload and request shapes (=timeout=0=, =since=), every processed field, E2EE signal payloads, token commits, gap reset, sticky encryption with =security-warning=, knock and leave, and a second client restoring everything from the store with no network request |
+| =/sync/commit-after-processing= | a store that fails mid-batch: back-off, no token committed, every retry from scratch, commit once the store heals |
+| =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
+| =/sync/stop-cancels= | stop during the initial request commits nothing |
+| =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |
+| =/sync/hard-logout= | =M_UNKNOWN_TOKEN=: =ERROR= and =session-invalidated= |

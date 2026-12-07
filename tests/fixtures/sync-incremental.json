@@ -1,0 +1,30 @@
+{
+  "next_batch": "s2",
+  "rooms": {
+    "join": {
+      "!main:example.org": {
+        "timeline": {
+          "limited": true,
+          "prev_batch": "p2",
+          "events": [
+            {"type": "m.room.message", "event_id": "$msg9", "sender": "@bob:example.org", "origin_server_ts": 9000, "content": {"msgtype": "m.text", "body": "after the gap"}}
+          ]
+        }
+      },
+      "!dm:example.org": {
+        "timeline": {
+          "limited": false,
+          "events": [
+            {"type": "m.room.encryption", "state_key": "", "event_id": "$downgrade", "sender": "@bob:example.org", "origin_server_ts": 9001, "content": {}}
+          ]
+        }
+      }
+    },
+    "knock": {
+      "!knock:example.org": {"knock_state": {"events": [{"type": "m.room.name", "state_key": "", "sender": "@dave:example.org", "content": {"name": "Knock Knock"}}]}}
+    },
+    "leave": {
+      "!invite:example.org": {"timeline": {"events": []}}
+    }
+  }
+}

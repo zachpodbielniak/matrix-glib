@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * A SoupServer on a random 127.0.0.1 port that answers from a script.
+ * Routes match the decoded request path exactly, or by prefix when the
+ * route path ends in '*'.
  * The Makefile builds each tests/test-*.c on its own, so a suite that
  * needs the mock does `#include "mock-homeserver.c"`; every helper is
  * static and G_GNUC_UNUSED so suites that use only some of them stay

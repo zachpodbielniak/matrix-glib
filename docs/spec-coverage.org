@@ -11,7 +11,7 @@ Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has thr
 - *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
 - *Docs* — documented under =docs/=.
 
-Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations are done; sync and everything above it are =TODO=. Update this file in the same commit as the feature.
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media. The E2EE machine and trust are next. Update this file in the same commit as the feature.
 
 * Foundation
 
@@ -46,63 +46,65 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Sync v2 | =/sync= | 2 | TODO | TODO | TODO |
-| Filters | =/user/{userId}/filter= | 2 | TODO | TODO | TODO |
-| Lazy-loading room members | =lazy_load_members= | 2 | TODO | TODO | TODO |
-| Simplified sliding sync | MSC4186 | 2 | TODO | TODO | TODO |
-| Timeline, back-pagination, context | =/messages=, =/context= | 2 | TODO | TODO | TODO |
-| Relations | =/relations= | 2 | TODO | TODO | TODO |
-| Account data (global, per room) | =m.direct=, =m.ignored_user_list= | 2 | TODO | TODO | TODO |
+| Sync v2 | =/sync= | 2 | DONE | DONE | DONE |
+| Filters | =/user/{userId}/filter= | 2 | DONE | DONE | DONE |
+| Lazy-loading room members | =lazy_load_members= | 2 | DONE | DONE | DONE |
+| Simplified sliding sync | MSC4186 (=MatrixSyncProvider= is the seam; next milestone) | 2 | TODO | TODO | DONE |
+| Timeline, back-pagination, context | =/messages= (done), =/context= (TODO) | 2 | DONE | DONE | DONE |
+| Relations | client-side aggregation (done); =/relations= endpoint (TODO) | 2 | DONE | DONE | DONE |
+| Account data (global, per room) | =m.direct=, =m.ignored_user_list=, =m.tag=, =m.fully_read= | 2 | DONE | DONE | DONE |
 
 * Messaging
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Send queue, transaction ids, local echo | =/send/{eventType}/{txnId}= | 3 | TODO | TODO | TODO |
-| Rich replies | =m.in_reply_to= | 3 | TODO | TODO | TODO |
-| Threads | =m.thread=, threaded receipts, =/threads= | 3 | TODO | TODO | TODO |
-| Edits | =m.replace= | 3 | TODO | TODO | TODO |
-| Reactions | =m.annotation= | 3 | TODO | TODO | TODO |
-| Redactions | =/redact= | 3 | TODO | TODO | TODO |
-| Pinned events | =m.room.pinned_events= | 3 | TODO | TODO | TODO |
-| Intentional mentions | =m.mentions= | 3 | TODO | TODO | TODO |
-| Receipts and read markers | =m.read=, =m.read.private=, =m.fully_read= | 3 | TODO | TODO | TODO |
-| Typing notifications | =m.typing= | 3 | TODO | TODO | TODO |
-| Presence | =m.presence= | 3 | TODO | TODO | TODO |
+| Send queue, transaction ids, local echo | =/send/{eventType}/{txnId}= | 3 | DONE | DONE | DONE |
+| Encrypted-room send refusal without an encryptor | stricter than spec | 3 | DONE | DONE | DONE |
+| Rich replies (no fallback, v1.13+) | =m.in_reply_to= | 3 | DONE | DONE | DONE |
+| Threads | =m.thread= and threaded receipts (done), =/threads= (TODO) | 3 | DONE | DONE | DONE |
+| Edits | =m.replace= | 3 | DONE | DONE | DONE |
+| Reactions | =m.annotation= | 3 | DONE | DONE | DONE |
+| Redactions | =/redact=, redaction algorithm per room version | 3 | DONE | DONE | DONE |
+| Pinned events | =m.room.pinned_events= | 3 | DONE | DONE | DONE |
+| Intentional mentions | =m.mentions= | 3 | DONE | DONE | DONE |
+| Receipts and read markers | =m.read=, =m.read.private=, =m.fully_read= | 3 | DONE | DONE | DONE |
+| Typing notifications | =m.typing= | 3 | DONE | DONE | DONE |
+| Presence | =m.presence= | 3 | DONE | DONE | DONE |
 | Server-side search | =/search= | 3 | TODO | TODO | TODO |
 
 * Media
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Authenticated media | MSC3916 (=/_matrix/client/v1/media=) | 4 | TODO | TODO | TODO |
-| Upload, async upload | =/upload=, =/create=; =M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA= | 4 | TODO | TODO | TODO |
-| Thumbnails | =/thumbnail= | 4 | TODO | TODO | TODO |
-| Blurhash | MSC2448 | 4 | TODO | TODO | TODO |
-| Encrypted attachments | =EncryptedFile= (AES-256-CTR, SHA-256) | 4 | TODO | TODO | TODO |
+| Authenticated media | MSC3916 (=/_matrix/client/v1/media=) | 4 | DONE | DONE | DONE |
+| Upload, async upload | =/upload= (done); =/create=, =M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA= (TODO) | 4 | DONE | DONE | DONE |
+| Thumbnails | =/thumbnail= | 4 | DONE | DONE | DONE |
+| Blurhash | MSC2448 (=xyz.amorgan.blurhash= parsed and sent; decoding is the UI's) | 4 | DONE | DONE | DONE |
+| Encrypted attachments | =EncryptedFile= (AES-256-CTR, SHA-256) | 4 | DONE | DONE | DONE |
 | Voice messages | MSC3245, MSC1767 | 4 | TODO | TODO | TODO |
-| URL previews | =/preview_url= | 4 | TODO | TODO | TODO |
+| URL previews | =/preview_url= | 4 | DONE | DONE | DONE |
+| Encrypted media cache | n/a (stricter than spec) | 4 | DONE | DONE | DONE |
 
 * Rooms and community
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Create rooms and DMs | =/createRoom= | 5 | TODO | TODO | TODO |
-| Invite, join, knock, leave, forget | membership endpoints | 5 | TODO | TODO | TODO |
-| Room directory and aliases | =/publicRooms=, =/directory= | 5 | TODO | TODO | TODO |
-| Spaces | =m.space.child=, =m.space.parent=, =/hierarchy= | 5 | TODO | TODO | TODO |
-| Moderation and reporting | kick, ban, =/report= | 5 | TODO | TODO | TODO |
-| Power levels | =m.room.power_levels= | 5 | TODO | TODO | TODO |
-| Room upgrades | =/upgrade=, =m.room.tombstone= | 5 | TODO | TODO | TODO |
+| Create rooms and DMs | =/createRoom=, =m.direct= | 5 | DONE | DONE | DONE |
+| Invite, join, knock, leave, forget | membership endpoints | 5 | DONE | DONE | DONE |
+| Room directory and aliases | =/publicRooms=, =/directory/room= (resolve) | 5 | DONE | DONE | DONE |
+| Spaces | =m.space.child=, =m.space.parent=, =/hierarchy= | 5 | DONE | DONE | DONE |
+| Moderation and reporting | kick, ban, unban, =/report= | 5 | DONE | DONE | DONE |
+| Power levels | =m.room.power_levels= (incl. room v12 creators) | 5 | DONE | DONE | DONE |
+| Room upgrades | =/upgrade=, =m.room.tombstone= | 5 | DONE | DONE | DONE |
 
 * Rich content
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Stickers | =m.sticker= | 6 | TODO | TODO | TODO |
+| Stickers | =m.sticker= | 6 | DONE | DONE | DONE |
 | Emote and sticker packs | MSC2545 | 6 | TODO | TODO | TODO |
-| Polls | MSC3381 | 6 | TODO | TODO | TODO |
-| Static and live location | MSC3488, MSC3489 | 6 | TODO | TODO | TODO |
+| Polls | MSC3381 (stable and unstable parsed; unstable sent); tallies TODO | 6 | DONE | DONE | DONE |
+| Static and live location | static =m.location= + MSC3488 (done), live MSC3489 (TODO) | 6 | DONE | DONE | DONE |
 | Push rules (evaluation and editing) | =/pushrules= | 6 | TODO | TODO | TODO |
 | Pushers | =/pushers= | 6 | TODO | TODO | TODO |
 
@@ -120,7 +122,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Olm to-device messaging | =m.room.encrypted= (to-device) | 7 | TODO | TODO | TODO |
 | Megolm room encryption with rotation | =m.room.encryption=, =m.room_key= | 7 | TODO | TODO | TODO |
 | Replay detection | stricter than spec | 7 | TODO | TODO | TODO |
-| Encryption downgrade refusal | stricter than spec | 7 | TODO | TODO | TODO |
+| Encryption downgrade refusal | stricter than spec | 7 | DONE | DONE | DONE |
 | Key requests and forwarding policy | =m.room_key_request=, =m.forwarded_room_key= | 7 | TODO | TODO | TODO |
 | Withheld keys and UTD reporting | =m.room_key.withheld= | 7 | TODO | TODO | TODO |
 
@@ -140,7 +142,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| MatrixRTC sessions | MSC4143 | 9 | TODO | TODO | TODO |
+| MatrixRTC sessions | MSC4143 (=m.call.member= parsing done in matrix-glib) | 9 | TODO | TODO | TODO |
 | Call membership and signalling | MSC4195 | 9 | TODO | TODO | TODO |
 | Delayed events | MSC4140 | 9 | TODO | TODO | TODO |
 | Call notifications | MSC4075 | 9 | TODO | TODO | TODO |

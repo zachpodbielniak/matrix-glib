@@ -1,0 +1,141 @@
+#+title: Rooms and timelines
+#+description: MatrixRoom (state, members, power levels, sticky encryption, actions), MatrixRoomList, MatrixRoomMember and MatrixTimeline (ordering, gaps, pagination, relations, local echo, persistence)
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+| Header | Declares |
+|--------+----------|
+| =matrix-room.h= (=src/rooms/=) | =MatrixRoom=, =MatrixJoinRule=, =MatrixHistoryVisibility=, =MatrixGuestAccess=, =MatrixRoomAction= |
+| =matrix-room-member.h= | =MatrixRoomMember=, =MatrixMembership= |
+| =matrix-room-list.h= | =MatrixRoomList= (a =GListModel= of =MatrixRoom=) |
+| =matrix-timeline.h= | =MatrixTimeline= (a =GListModel= of =MatrixEvent=) |
+
+Rooms are created and fed only by the =MatrixClient= (from =/sync= and from the store); applications read them and call their actions. Internal entry points are in =src/rooms/matrix-room-private.h= and =src/rooms/matrix-room-list-private.h=. Collections are =GListModel=s or zero-terminated arrays, never =GPtrArray= with element free functions.
+
+* MatrixRoom
+
+** State
+
+Everything derived from state goes through one function (=apply_state()=), for full events and for the stripped state of invites and knocks alike. Every field is type-checked and bounded; a bad field is treated as absent.
+
+| Property / getter | Source |
+|-------------------+--------|
+| =room-id= | the sync key |
+| =name= | =m.room.name=, sanitised (controls and bidi overrides removed); empty means none |
+| =topic= | =m.room.topic= (at most 16 KiB; untrusted text) |
+| =avatar-url= | =m.room.avatar=, only a valid =mxc://= |
+| =canonical-alias= | =m.room.canonical_alias=, only a valid alias |
+| =join-rule=, =history-visibility=, =guest-access= | the matching state events |
+| =encrypted=, =get_encryption_algorithm()= | =m.room.encryption= (sticky, below) |
+| =get_room_version()=, =is-space= | =m.room.create= (=room_version=, =type= =m.space=) |
+| =membership= | the sync section (join/invite/leave/knock), refined to ban by our own member event |
+| =is-direct= | the global =m.direct= account data |
+| =notification-count=, =highlight-count= | =unread_notifications= |
+| =get_heroes()=, member counts | the sync =summary= |
+| =tags= / =has_tag()= / =is_favourite()= / =is_low_priority()= | room account data =m.tag= |
+| =fully-read= | room account data =m.fully_read= |
+| =typing-user-ids= | ephemeral =m.typing= (valid ids, at most 100) |
+| =get_receipts(event_id)=, =get_user_receipt()= | ephemeral =m.receipt= (public and private, latest per user/type/thread) |
+| =get_space_children()= / =get_space_parents()= | =m.space.child= / =m.space.parent= with a non-empty =via= |
+| =tombstone-replacement=, =get_tombstone_body()= | =m.room.tombstone= |
+| =pinned-events= | =m.room.pinned_events= (valid ids, at most 1000) |
+| =get_state_event(type, key)=, =get_account_data(type)=, =get_power_levels()= | raw access |
+
+Signals: =security-warning= (a =GError=, =MATRIX_ERROR_UNTRUSTED=), =receipts-changed=, =state-changed= (type, state key), plus =notify::= on every property.
+
+** Display name
+
+=display-name= follows the spec's "Calculating the display name for a room": the name, else the canonical alias, else the heroes (the server's =m.heroes=, or the present members other than us sorted by user id, at most five) with their disambiguated names — "Bob", "Bob and Carol", "Bob, Carol, Dave and 2 others" — else "Empty Room", or "Empty Room (was Bob)" when the heroes have left.
+
+** Members
+
+=matrix_room_get_members()= is a =GListModel= of =MatrixRoomMember= (=user-id=, =raw-display-name=, =display-name=, =avatar-url=, =membership=, =power-level=). Display names are sanitised and truncated to 256 characters. A name shared by two joined/invited members, or one that looks like a user id, is shown as =name (@user:server)=. With lazy loading, members arrive as needed; back-pagination adds the senders' member events only for users not yet known, so historical state never overrides current state.
+
+** Power levels
+
+=matrix_room_get_user_power_level()= and =matrix_room_can_user(room, user, action, event_type)= evaluate =m.room.power_levels= with the spec defaults (=state_default= 50 with a power-levels event and 0 without, =ban=/=kick=/=redact=/=notifications.room= 50, =invite= 0, =events_default= 0; with no event the creator has 100). Numeric strings are accepted (rooms v1–9). In room version 12 and later, the creator and =additional_creators= have unlimited power (=G_MAXINT64=). Actions: send message / state (per type), invite, kick, ban, redact own / others, notify room. This is a UI model; the server enforces the authoritative rules.
+
+** Encryption is sticky
+
+Once =m.room.encryption= with an algorithm has been seen (or restored from the store), =encrypted= never becomes =FALSE=:
+
+- a later encryption event without an algorithm, with an empty or different algorithm, or with a mistyped one is *not applied*, not kept as the room's state and not persisted; it is logged (=g_message=) and reported through =security-warning= with =MATRIX_ERROR_UNTRUSTED=;
+- redacting the encryption event strips the stored event but not the room's flag;
+- the persisted room summary carries the flag and is restored *before* any state, so nothing restored after it can undo it;
+- =matrix_room_send_state_event_async()= refuses to send an =m.room.encryption= that would disable or change it (=MATRIX_ERROR_UNTRUSTED=, no request); =matrix_room_enable_encryption_async()= is the only way in and is a no-op on an encrypted room.
+
+See [[file:../security/stricter-than-spec.org][stricter-than-spec.org]] invariant 1.
+
+** Sending
+
+Synchronous helpers queue an event in the client's =MatrixSendQueue= and return its local echo (see [[file:../client/index.org][client]]):
+
+| Function | Content |
+|----------+---------|
+| =send_event(type, content)= | any message event |
+| =send_text= / =send_emote= / =send_notice= | =msgtype=, =body=, optional =org.matrix.custom.html= =formatted_body=, empty =m.mentions= |
+| =send_reply(in_reply_to, ...)= | =m.relates_to.m.in_reply_to=; *no reply fallback* (removed from the spec in v1.13); the original sender is put in =m.mentions= |
+| =send_thread_reply(root, in_reply_to, ...)= | =rel_type= =m.thread=; without a target, =m.in_reply_to= points at the root with =is_falling_back= |
+| =send_edit(event_id, ...)= | =m.replace= with =m.new_content=, fallback body ="* " + body=; refuses to edit another user's (loaded) message |
+| =send_reaction(event_id, key)= | =m.annotation= |
+| =send_media(msg_type, body, info)= | image/file/audio/video; an encrypted room requires an encrypted attachment (=MATRIX_ERROR_UNTRUSTED=) |
+| =send_sticker(body, info)= | =m.sticker= |
+| =send_location(body, geo_uri)= | =m.location= with the MSC3488 block; only =geo:= URIs |
+| =send_poll_start/response/end= | the widely deployed unstable MSC3381 identifiers; answer ids =answer-<n>= |
+
+*In an encrypted room, every send requires the client's =MatrixEncryptor=.* Without one the call fails at once with =MATRIX_ERROR_UNTRUSTED= and nothing is queued; the queue re-checks at send time (an entry queued before the room became encrypted fails instead of leaking plaintext).
+
+** Actions
+
+Asynchronous, each with its own =_finish()=: =redact= (=PUT /redact/{eventId}/{txnId}=), =send_read_receipt= (=m.read= / =m.read.private=, optional thread), =set_fully_read= (=POST /read_markers=), =set_typing= (=PUT /typing/{userId}= with a timeout), =leave=, =forget= (removes the room from the client), =invite=, =kick=, =ban=, =unban=, =send_state_event=, =set_name=, =set_topic=, =set_avatar=, =set_power_levels=, =set_user_power_level= (copies the current levels), =enable_encryption=, =set_join_rule=, =set_history_visibility=, =set_guest_access=, =set_pinned_events=, =upgrade= (returns the replacement room), =report_event=, =set_tag= / =remove_tag=. Identifiers are validated before any request; path segments are percent-encoded.
+
+* MatrixTimeline
+
+A =GListModel= of the room's visible events, oldest first.
+
+** Relations are aggregated, not listed
+
+Reactions, edits (=m.replace=) and redactions are indexed (=matrix_timeline_lookup_event()= finds them) but are not list items. They are applied to their targets, whose item is re-announced with =items-changed=:
+
+- *Edits*: valid only with the same sender and type as the original, neither being state, the original not itself an edit, and an =m.new_content= with =body= and =msgtype=. The latest by =origin_server_ts= (ties: greatest event id) wins; if it is redacted, the previous one applies again.
+- *Reactions*: aggregated into =MatrixReactionSummary=; redacting a reaction removes it.
+- *Redactions*: applied only when the redacter is the sender or may redact others (from room version 3 on, servers do not check this for clients). The target is stripped in place per its room version and the stripped JSON is persisted, so a restart does not resurrect it.
+- A relation whose target is not loaded yet is parked (at most 5000) and applied when the target arrives, e.g. by back-pagination.
+
+** Gaps
+
+A =limited= sync batch resets the list: old items are removed, the batch becomes the list, and its =prev_batch= is where back-pagination continues. Before the batch, a synthetic gap marker (type =org.matrix-glib.timeline_gap=, carrying =prev_batch=) is persisted, so restoring never presents events on both sides of a gap as contiguous. Local echoes still in flight survive the reset.
+
+** Back-pagination
+
+=matrix_timeline_paginate_backwards_async(limit)= reads older events from the store first; once the store is exhausted (or a gap marker is reached) it calls =GET /rooms/{roomId}/messages?dir=b&from=...&limit=...= with a lazy-loading filter. New items appear at the front; malformed and already-loaded events are skipped; lazy-loaded members are added. No =end= token (or no progress) means the start of the room: =can-paginate-backwards= becomes =FALSE= and further calls complete at once. Network history is prepended to the store only while the stored history is contiguous with it.
+
+** Persistence
+
+Live events are written to the store *before* the model changes; a store failure fails the sync batch (its token is not committed). Restoring reads the newest 50 events and stops at a gap marker.
+
+** Local echo
+
+The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place*; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it.
+
+* MatrixRoomList
+
+=matrix_client_get_rooms()= returns the client's =MatrixRoomList=: rooms in the order the client learned about them; =matrix_room_list_lookup()= finds one by id. Rooms appear on join, invite, knock and restore, and are removed on leave and forget (=MatrixClient::room-added= / =room-removed=).
+
+* Store layout
+
+Besides the =MatrixStore= interface's own tables (see [[file:../storage/index.org][storage]]):
+
+| Key (=matrix_store_set_value=) | Content |
+|--------------------------------+---------|
+| =matrix.rooms= | ={room id: membership}= for every listed room |
+| =matrix.room.<room id>= | the room summary: membership, sticky =encrypted= + =algorithm=, unread counts, heroes and member counts, the state and account-data types to reload, stripped state |
+| =matrix.account_data_types= | the global account-data types to reload |
+
+State events, room and global account data, timelines (with gap markers) and pagination tokens use the dedicated store calls.
+
+* Tests
+
+=tests/test-room.c=: =/room/names= (every display-name case, disambiguation, sanitised names), =/room/power-levels= (defaults, string levels, every action, room v12 creators), =/room/encryption-sticky= (removal, other algorithms, mistyped and empty algorithms, redaction of the event, persisted state, restore, API refusal without a request), =/room/relations= (valid, impostor and malformed edits, edit redaction fallback, reaction counts and redaction, unauthorised and moderator redactions, stripped store copy), =/room/misc-state= (spaces, tombstone, tags, receipts, hostile shapes), =/room/pagination= (request shape, ordering, parked redaction, lazy members, end of history), =/room/pagination-from-store=.
