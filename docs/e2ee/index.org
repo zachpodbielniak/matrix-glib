@@ -1,0 +1,21 @@
+#+title: E2EE
+#+description: End-to-end encryption in matrix-glib: what exists today and how the layers are split
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Scope today
+
+At v0.0.1 matrix-glib provides the *primitive layer* of end-to-end encryption: Olm accounts and sessions, Megolm outbound and inbound sessions, SAS key agreement, PK decryption/encryption for key backup, and Ed25519 signature verification, all behind the =MatrixCryptoProvider= interface and implemented by =MatrixCryptoVodozemac= over vodozemac 0.12.0.
+
+The *protocol layer* — device tracking, to-device Olm, Megolm sharing and rotation, key requests, cross-signing, SSSS, backup, verification flows — is planned (phases 7 and 8 of the [[file:../../roadmap.org][roadmap]]). It will be written once against the provider interface. The invariants it must enforce are fixed in advance in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]].
+
+* Pages
+
+- [[file:crypto-provider.org][crypto-provider.org]] — reference for =MatrixCryptoProvider=, =MatrixOlmAccount=, =MatrixOlmSession=, =MatrixMegolmSession=, =MatrixMegolmInboundSession=, =MatrixSas=, =MatrixPkDecryption= and =MatrixCryptoVodozemac=, with worked examples.
+- [[file:vodozemac-shim.org][vodozemac-shim.org]] — the private =mvz.h= C ABI between the Rust shim and the vodozemac provider.
+
+* Data formats at the boundary
+
+- Keys, signatures, MACs, session ids and ciphertexts cross the API as *unpadded base64* strings, exactly as they appear in Matrix events. Ed25519 and Curve25519 public keys are 43 characters.
+- Plaintexts cross as =GBytes=: inputs are borrowed; outputs are wipe-on-free.
+- Persistent state crosses as *pickles*: strings encrypted with a 32-byte pickle key (=MATRIX_PICKLE_KEY_LEN= in =matrix-types.h=). The pickle format is the provider's (vodozemac's encrypted pickle); changing it is a compatibility break (minor bump).

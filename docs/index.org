@@ -1,0 +1,35 @@
+#+title: matrix-glib documentation
+#+description: Index of the matrix-glib documentation tree
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* About
+
+matrix-glib is a Matrix client-server library for GLib/GObject (gnu89 C, AGPL-3.0-or-later) that backs the lattice Matrix client. This tree documents what exists in the code today (v0.0.1: the crypto provider layer) and the rules every later layer must follow. Planned features are described only in [[file:../roadmap.org][roadmap.org]] and [[file:spec-coverage.org][spec-coverage.org]].
+
+Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it holds the hard rules (security, style, versioning, workflow).
+
+* Sections
+
+- [[file:overview/index.org][Overview]] — what the library is, what exists, how the pieces fit, glossary.
+- [[file:architecture/index.org][Architecture]] — layering, public headers, the provider pattern, ownership rules, why abstract classes plus an interface.
+- [[file:build/index.org][Build]] — make targets, options, dependency overrides, hardening flags, cargo and vendoring, GIR.
+- [[file:e2ee/index.org][E2EE]] — the crypto layer.
+  - [[file:e2ee/crypto-provider.org][crypto-provider.org]] — =MatrixCryptoProvider= and every abstract class, with signatures and examples.
+  - [[file:e2ee/vodozemac-shim.org][vodozemac-shim.org]] — the =mvz.h= C ABI and its conventions.
+- [[file:security/index.org][Security]]
+  - [[file:security/threat-model.org][threat-model.org]] — assets, adversaries, trust boundaries.
+  - [[file:security/secret-handling.org][secret-handling.org]] — the =matrix_secure_*= helpers and the rules around them.
+  - [[file:security/stricter-than-spec.org][stricter-than-spec.org]] — invariants enforced beyond what the spec requires.
+- [[file:api/index.org][API]]
+  - [[file:api/errors.org][errors.org]] — =MatrixError=, =MatrixServerError=, the =errcode= mapping.
+  - [[file:api/versioning.org][versioning.org]] — =MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=, version policy.
+  - [[file:api/gir.org][gir.org]] — GObject Introspection usage from Python and GJS.
+- [[file:testing/index.org][Testing]] — the hermetic sandbox, what the suites cover, how to add tests, the negative-test requirement.
+- [[file:spec-coverage.org][Spec coverage]] — feature and MSC matrix against Matrix v1.17.
+
+* Documentation rules
+
+- Org-mode throughout (=AGENTS.md= is the single markdown exception). One paragraph per line.
+- Docs change in the same commit as the code they describe.
+- =make docs-check= fails unless every public header's file name appears somewhere under =docs/=. The current public headers are listed in [[file:architecture/index.org][architecture/index.org]].

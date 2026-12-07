@@ -1,0 +1,90 @@
+#+title: GObject Introspection
+#+description: Using matrix-glib from Python and GJS through the Matrix-1.0 GIR namespace
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* What is generated
+
+When =g-ir-scanner= is available (and no sanitizer is enabled), =make= or =make gir= produces:
+
+- =build/release/Matrix-1.0.gir= — the XML description, installed to =$(PREFIX)/share/gir-1.0/=;
+- =build/release/Matrix-1.0.typelib= — the compiled typelib, installed to =$(LIBDIR)/girepository-1.0/=.
+
+Namespace =Matrix=, version =1.0=, shared library =libmatrix-glib-1.0.so.0=. The scanner runs with =--warn-all --warn-error=, so every public symbol has complete annotations; see [[file:../build/index.org][build]] for the flags.
+
+* How C names map
+
+| C | Python / GJS |
+|---+--------------|
+| =MatrixCryptoProvider= (interface) | =Matrix.CryptoProvider= |
+| =matrix_crypto_provider_get_default()= | =Matrix.CryptoProvider.get_default()= |
+| =matrix_crypto_provider_create_account(p, &error)= | =p.create_account()= (raises =GLib.Error=) |
+| =MatrixOlmAccount=, =matrix_olm_account_sign()= | =Matrix.OlmAccount=, =account.sign(message)= |
+| =matrix_glib_get_version()= | =Matrix.glib_get_version()= |
+| =MATRIX_ERROR=, =MatrixError= | =Matrix.error_quark()=, =Matrix.Error= (an error domain) |
+| =MATRIX_SERVER_ERROR=, =MatrixServerError= | =Matrix.server_error_quark()=, =Matrix.ServerError= |
+| =matrix_server_error_from_errcode()=, =matrix_server_error_to_errcode()= | =Matrix.ServerError.from_errcode()=, =Matrix.ServerError.to_errcode()= |
+| =GBytes *= arguments and returns | =GLib.Bytes= |
+| =(out)= parameters | extra return values (tuples in Python, arrays in GJS) |
+
+Abstract classes (=Matrix.OlmAccount=, =Matrix.OlmSession=, =Matrix.MegolmSession=, =Matrix.MegolmInboundSession=, =Matrix.Sas=, =Matrix.PkDecryption=) cannot be instantiated directly; obtain instances from a provider.
+
+* Running against the build tree
+
+Without installing, point the typelib and library search paths at the build output:
+
+#+begin_src sh
+export GI_TYPELIB_PATH=$PWD/build/release
+export LD_LIBRARY_PATH=$PWD/build/release
+#+end_src
+
+* Python (PyGObject)
+
+#+begin_src python
+import gi
+gi.require_version("Matrix", "1.0")
+from gi.repository import GLib, Matrix
+
+print(Matrix.glib_get_version())                  # "0.0.1"
+
+provider = Matrix.CryptoProvider.get_default()
+print(provider.get_name())                        # "vodozemac"
+
+account = provider.create_account()
+ed25519 = account.get_ed25519_key()
+signature = account.sign('{"a":1}')
+
+# GBytes in, gboolean out; a bad signature raises GLib.Error
+provider.ed25519_verify(ed25519, GLib.Bytes.new(b'{"a":1}'), signature)
+
+try:
+    provider.ed25519_verify(ed25519, GLib.Bytes.new(b'{"a":2}'), signature)
+except GLib.Error as e:
+    assert e.matches(Matrix.error_quark(), Matrix.Error.SIGNATURE)
+#+end_src
+
+* GJS
+
+#+begin_src js
+imports.gi.versions.Matrix = '1.0';
+const { GLib, Matrix } = imports.gi;
+
+const provider = Matrix.CryptoProvider.get_default();
+const account = provider.create_account();
+const json = '{"a":1}';
+const signature = account.sign(json);
+const message = new GLib.Bytes(new TextEncoder().encode(json));
+
+print(provider.ed25519_verify(account.get_ed25519_key(), message, signature));   // true
+
+try {
+    const tampered = new GLib.Bytes(new TextEncoder().encode('{"a":2}'));
+    provider.ed25519_verify(account.get_ed25519_key(), tampered, signature);
+} catch (e) {
+    print(e.matches(Matrix.Error, Matrix.Error.SIGNATURE));                       // true
+}
+#+end_src
+
+* Secrets in bindings
+
+Language runtimes copy =GLib.Bytes= contents and strings into their own memory (Python =bytes=, JS strings), which matrix-glib cannot wipe. Pickles, session keys and plaintexts obtained through a binding therefore outlive the wipe-on-free guarantees described in [[file:../security/secret-handling.org][secret-handling.org]]. =matrix_secure_random()= fills a caller-allocated buffer and is not callable from PyGObject; it is meant for C. Bindings are fine for tooling, tests and UIs that display already-decrypted content; key management belongs in C (or behind higher-level matrix-glib APIs that never hand raw secrets out).

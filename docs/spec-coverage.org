@@ -1,0 +1,154 @@
+#+title: Spec coverage
+#+description: Feature and MSC coverage matrix for matrix-glib against the Matrix client-server specification v1.17
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* How to read this
+
+Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has three status columns:
+
+- *Impl* — code exists on master.
+- *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
+- *Docs* — documented under =docs/=.
+
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.0.1 only the crypto primitives (and the foundation they need) are done; every protocol feature is =TODO=. Update this file in the same commit as the feature.
+
+* Foundation
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Error domains and full =errcode= mapping | CS API "Standard error response" | 0 | DONE | DONE | DONE |
+| Library version API | n/a | 0 | DONE | DONE | DONE |
+| Secret-handling helpers (=matrix_secure_*=) | n/a | 0 | DONE | DONE | DONE |
+| HTTP transport (libsoup 3) | CS API "API standards" | 0 | TODO | TODO | TODO |
+| Rate limiting (=M_LIMIT_EXCEEDED=, =Retry-After=) | CS API "Rate limiting" | 0 | TODO | TODO | TODO |
+| Spec version negotiation =/versions= | CS API "Server discovery" | 0 | TODO | TODO | TODO |
+| =.well-known/matrix/client= discovery | CS API "Well-known URIs" | 0 | TODO | TODO | TODO |
+| Capabilities =/capabilities= | CS API "Capabilities negotiation" | 0 | TODO | TODO | TODO |
+| Encrypted local store (SQLCipher via orm-glib) | n/a | 0 | TODO | TODO | TODO |
+| Secret store (libsecret) | n/a | 0 | TODO | TODO | TODO |
+
+* Authentication
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Password login | =m.login.password= | 1 | TODO | TODO | TODO |
+| SSO login | =m.login.sso=, =m.login.token= | 1 | TODO | TODO | TODO |
+| OIDC-native auth with PKCE | MSC2965, MSC3861 (OAuth 2.0 API in v1.15+) | 1 | TODO | TODO | TODO |
+| User-interactive auth | CS API "User-Interactive Authentication API" | 1 | TODO | TODO | TODO |
+| Registration (tokens, terms, captcha) | =/register=, =m.login.registration_token= | 1 | TODO | TODO | TODO |
+| Refresh tokens and soft logout | =refresh_token=, =soft_logout= | 1 | TODO | TODO | TODO |
+| Logout, device management | =/logout=, =/devices= | 1 | TODO | TODO | TODO |
+| Multi-account | n/a | 1 | TODO | TODO | TODO |
+
+* Sync and rooms
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Sync v2 | =/sync= | 2 | TODO | TODO | TODO |
+| Filters | =/user/{userId}/filter= | 2 | TODO | TODO | TODO |
+| Lazy-loading room members | =lazy_load_members= | 2 | TODO | TODO | TODO |
+| Simplified sliding sync | MSC4186 | 2 | TODO | TODO | TODO |
+| Timeline, back-pagination, context | =/messages=, =/context= | 2 | TODO | TODO | TODO |
+| Relations | =/relations= | 2 | TODO | TODO | TODO |
+| Account data (global, per room) | =m.direct=, =m.ignored_user_list= | 2 | TODO | TODO | TODO |
+
+* Messaging
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Send queue, transaction ids, local echo | =/send/{eventType}/{txnId}= | 3 | TODO | TODO | TODO |
+| Rich replies | =m.in_reply_to= | 3 | TODO | TODO | TODO |
+| Threads | =m.thread=, threaded receipts, =/threads= | 3 | TODO | TODO | TODO |
+| Edits | =m.replace= | 3 | TODO | TODO | TODO |
+| Reactions | =m.annotation= | 3 | TODO | TODO | TODO |
+| Redactions | =/redact= | 3 | TODO | TODO | TODO |
+| Pinned events | =m.room.pinned_events= | 3 | TODO | TODO | TODO |
+| Intentional mentions | =m.mentions= | 3 | TODO | TODO | TODO |
+| Receipts and read markers | =m.read=, =m.read.private=, =m.fully_read= | 3 | TODO | TODO | TODO |
+| Typing notifications | =m.typing= | 3 | TODO | TODO | TODO |
+| Presence | =m.presence= | 3 | TODO | TODO | TODO |
+| Server-side search | =/search= | 3 | TODO | TODO | TODO |
+
+* Media
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Authenticated media | MSC3916 (=/_matrix/client/v1/media=) | 4 | TODO | TODO | TODO |
+| Upload, async upload | =/upload=, =/create=; =M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA= | 4 | TODO | TODO | TODO |
+| Thumbnails | =/thumbnail= | 4 | TODO | TODO | TODO |
+| Blurhash | MSC2448 | 4 | TODO | TODO | TODO |
+| Encrypted attachments | =EncryptedFile= (AES-256-CTR, SHA-256) | 4 | TODO | TODO | TODO |
+| Voice messages | MSC3245, MSC1767 | 4 | TODO | TODO | TODO |
+| URL previews | =/preview_url= | 4 | TODO | TODO | TODO |
+
+* Rooms and community
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Create rooms and DMs | =/createRoom= | 5 | TODO | TODO | TODO |
+| Invite, join, knock, leave, forget | membership endpoints | 5 | TODO | TODO | TODO |
+| Room directory and aliases | =/publicRooms=, =/directory= | 5 | TODO | TODO | TODO |
+| Spaces | =m.space.child=, =m.space.parent=, =/hierarchy= | 5 | TODO | TODO | TODO |
+| Moderation and reporting | kick, ban, =/report= | 5 | TODO | TODO | TODO |
+| Power levels | =m.room.power_levels= | 5 | TODO | TODO | TODO |
+| Room upgrades | =/upgrade=, =m.room.tombstone= | 5 | TODO | TODO | TODO |
+
+* Rich content
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Stickers | =m.sticker= | 6 | TODO | TODO | TODO |
+| Emote and sticker packs | MSC2545 | 6 | TODO | TODO | TODO |
+| Polls | MSC3381 | 6 | TODO | TODO | TODO |
+| Static and live location | MSC3488, MSC3489 | 6 | TODO | TODO | TODO |
+| Push rules (evaluation and editing) | =/pushrules= | 6 | TODO | TODO | TODO |
+| Pushers | =/pushers= | 6 | TODO | TODO | TODO |
+
+* End-to-end encryption
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Olm primitives (account, sessions, one-time and fallback keys, pickling) | =m.olm.v1.curve25519-aes-sha2= | 0 | DONE | DONE | DONE |
+| Megolm primitives (outbound, inbound, export/import, pickling) | =m.megolm.v1.aes-sha2= | 0 | DONE | DONE | DONE |
+| Ed25519 signature verification | "Signing JSON" | 0 | DONE | DONE | DONE |
+| SAS primitives (key agreement, emoji, decimals, MAC) | =m.sas.v1=, =hkdf-hmac-sha256.v2= | 0 | DONE | DONE | DONE |
+| Backup PK primitives (encrypt, decrypt, key restore) | =m.megolm_backup.v1.curve25519-aes-sha2= | 0 | DONE | DONE | DONE |
+| Device keys upload and tracking | =/keys/upload=, =/keys/query=, =device_lists= | 7 | TODO | TODO | TODO |
+| One-time key claim and replenishment | =/keys/claim=, =device_one_time_keys_count=, fallback keys | 7 | TODO | TODO | TODO |
+| Olm to-device messaging | =m.room.encrypted= (to-device) | 7 | TODO | TODO | TODO |
+| Megolm room encryption with rotation | =m.room.encryption=, =m.room_key= | 7 | TODO | TODO | TODO |
+| Replay detection | stricter than spec | 7 | TODO | TODO | TODO |
+| Encryption downgrade refusal | stricter than spec | 7 | TODO | TODO | TODO |
+| Key requests and forwarding policy | =m.room_key_request=, =m.forwarded_room_key= | 7 | TODO | TODO | TODO |
+| Withheld keys and UTD reporting | =m.room_key.withheld= | 7 | TODO | TODO | TODO |
+
+* Trust and verification
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| Cross-signing | =/keys/device_signing/upload=, =/keys/signatures/upload= | 8 | TODO | TODO | TODO |
+| Secret storage (SSSS) | =m.secret_storage.v1.aes-hmac-sha2= | 8 | TODO | TODO | TODO |
+| Server-side key backup | =/room_keys/*= | 8 | TODO | TODO | TODO |
+| Secret sharing | =m.secret.request=, =m.secret.send= | 8 | TODO | TODO | TODO |
+| SAS verification flow (to-device and in-room) | =m.key.verification.*= | 8 | TODO | TODO | TODO |
+| QR code verification | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | TODO | TODO | TODO |
+| Dehydrated devices | MSC3814 | 8 | TODO | TODO | TODO |
+
+* MatrixRTC (separate optional library)
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| MatrixRTC sessions | MSC4143 | 9 | TODO | TODO | TODO |
+| Call membership and signalling | MSC4195 | 9 | TODO | TODO | TODO |
+| Delayed events | MSC4140 | 9 | TODO | TODO | TODO |
+| Call notifications | MSC4075 | 9 | TODO | TODO | TODO |
+| LiveKit SFU focus and media E2EE | MSC4143 (LiveKit focus) | 9 | TODO | TODO | TODO |
+
+* Crypto providers
+
+| Feature | Spec / MSC | Phase | Impl | Tests | Docs |
+|---------+------------+-------+------+-------+------|
+| =MatrixCryptoProvider= interface + abstract classes | n/a | 0 | DONE | DONE | DONE |
+| vodozemac provider (=MatrixCryptoVodozemac=, vodozemac 0.12.0) | n/a | 0 | DONE | DONE | DONE |
+| Native C provider | n/a | 10 | TODO | TODO | TODO |

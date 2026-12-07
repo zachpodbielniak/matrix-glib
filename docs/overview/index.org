@@ -1,0 +1,57 @@
+#+title: Overview
+#+description: What matrix-glib is, what exists today, and how its parts fit together
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* What matrix-glib is
+
+A Matrix client-server library for GLib/GObject. It speaks the client-server API to a homeserver, keeps the local state a client needs, and implements end-to-end encryption, so that a client application (first of all *lattice*) only has to render and react. It is written in gnu89 C, uses GLib, GObject, GIO, libsoup 3, json-glib, OpenSSL =libcrypto=, libsecret and SQLCipher (through orm-glib), and gets its Olm/Megolm/SAS/PK primitives from vodozemac through a private Rust shim.
+
+Everything public is a =matrix_*= function, a =Matrix*= type or a =MATRIX_*= macro, reached through one umbrella header, =matrix-glib.h=, and introspectable as the GIR namespace =Matrix-1.0=.
+
+* Status at v0.0.1
+
+The library currently contains its foundation and nothing that talks to a network:
+
+| Area | State | Where |
+|------+-------+-------|
+| Build system (hardened, sanitizers, GIR, hermetic tests) | done | =config.mk=, =rules.mk=, =Makefile= |
+| Error domains and =errcode= mapping | done | =src/core/matrix-error.h= |
+| Version information | done | =src/core/matrix-version.h= |
+| Secret-handling helpers | done | =src/util/matrix-secure.h= |
+| Crypto provider interface + abstract classes | done | =src/crypto/= |
+| vodozemac provider + Rust shim | done | =src/crypto/vodozemac/=, =crypto-shim/= |
+| HTTP transport, auth, sync, rooms, E2EE machine, store | planned | [[file:../../roadmap.org][roadmap.org]] |
+
+* How the pieces fit
+
+#+begin_example
+            lattice (UI)                      other GI consumers (Python, GJS)
+                 |                                         |
+                 +-------------- matrix-glib.h / Matrix-1.0 -+
+                                     |
+     (planned) client, sync, rooms, E2EE machine, trust, store, transport
+                                     |
+   core/ (errors, version)   util/ (matrix_secure_*)   crypto/ (MatrixCryptoProvider + abstract classes)
+                                                                 |
+                                                 crypto/vodozemac/ MatrixCryptoVodozemac
+                                                                 |   (only includer of mvz.h)
+                                                 crypto-shim/ libmvz.a (Rust, C ABI)
+                                                                 |
+                                                 deps/vodozemac 0.12.0
+#+end_example
+
+The planned layers are built on the existing ones and never reach around them: nothing above =crypto/= touches the shim, and nothing handles a secret without the =matrix_secure_*= helpers. See [[file:../architecture/index.org][architecture]] for the rules and the reasons.
+
+* Glossary
+
+- *Homeserver* — the Matrix server an account lives on. All of its responses are untrusted input.
+- *Olm* — the pairwise double-ratchet protocol used for to-device messages (key sharing). =MatrixOlmAccount=, =MatrixOlmSession=.
+- *Megolm* — the group ratchet used to encrypt room messages. =MatrixMegolmSession= (outbound), =MatrixMegolmInboundSession= (inbound).
+- *SAS* — Short Authentication String: interactive emoji/decimal device verification. =MatrixSas=.
+- *PK decryption* — the Curve25519 scheme behind server-side key backup (=m.megolm_backup.v1.curve25519-aes-sha2=). =MatrixPkDecryption=.
+- *Pickle* — a provider's serialised crypto object, encrypted with a 32-byte pickle key (=MATRIX_PICKLE_KEY_LEN=).
+- *Provider* — an implementation of =MatrixCryptoProvider=. The default is =MatrixCryptoVodozemac=.
+- *mvz* — the Rust shim's C ABI (=crypto-shim/include/mvz.h=), private to the vodozemac provider.
+- *UTD* — unable to decrypt.
+- *SSSS* — secure secret storage and sharing (=m.secret_storage=).

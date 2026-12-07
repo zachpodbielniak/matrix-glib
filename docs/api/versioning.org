@@ -1,0 +1,64 @@
+#+title: Versioning
+#+description: Compile-time and run-time version checks in matrix-glib, and how versions and API generations relate
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Where the version comes from
+
+The single source of truth is =config.mk=:
+
+#+begin_src makefile
+VERSION_MAJOR = 0
+VERSION_MINOR = 0
+VERSION_MICRO = 1
+API_VERSION   = 1.0
+#+end_src
+
+=make version= prints =VERSION= (=0.0.1=). The build generates =build/<type>/matrix-version-generated.h= from =config.mk= (and installs it next to the public headers):
+
+#+begin_src c
+#define MATRIX_GLIB_MAJOR_VERSION (0)
+#define MATRIX_GLIB_MINOR_VERSION (0)
+#define MATRIX_GLIB_MICRO_VERSION (1)
+#define MATRIX_GLIB_VERSION_STRING "0.0.1"
+#+end_src
+
+* API (matrix-version.h)
+
+=matrix-version.h= (=src/core/matrix-version.h=) includes the generated header and declares:
+
+#+begin_src c
+#define MATRIX_GLIB_CHECK_VERSION(major,minor,micro) /* ... */
+
+const gchar *
+matrix_glib_get_version(void);
+#+end_src
+
+- =MATRIX_GLIB_CHECK_VERSION(major, minor, micro)= — compile-time check that the *headers* are at least the given version. Use it to guard code that needs newer API:
+
+  #+begin_src c
+  #if MATRIX_GLIB_CHECK_VERSION(0, 1, 0)
+  	/* use API added in 0.1.0 */
+  #endif
+  #+end_src
+
+- =matrix_glib_get_version()= — the version of the *library the program is running against*, =(transfer none)=, e.g. ="0.0.1"=. It can differ from =MATRIX_GLIB_VERSION_STRING= in the headers the program was compiled with (a newer shared library with the same soname). Log both when diagnosing.
+
+=test-error.c= (=/error/version=) checks that the runtime string equals the header string, that =MATRIX_GLIB_CHECK_VERSION(0, 0, 0)= holds and that =MATRIX_GLIB_CHECK_VERSION(999, 0, 0)= does not.
+
+* Release version versus API generation
+
+| Thing | Value today | Changes when |
+|-------+-------------+--------------|
+| Release version =MAJOR.MINOR.MICRO= | 0.0.1 | every landing on master that changes the build (micro), major features or compatibility breaks (minor), with the user's approval (major) |
+| Git tag | =v0.0.1= (baseline) | with every release version, annotated, on the bumping commit |
+| =API_VERSION= | 1.0 | only with an incompatible API generation |
+| Library name | =libmatrix-glib-1.0= | with =API_VERSION= |
+| Soname | =libmatrix-glib-1.0.so.0= (=.so.<MAJOR>=) | with =API_VERSION= or =MAJOR= |
+| pkg-config module | =matrix-glib-1.0= | with =API_VERSION= |
+| GIR namespace | =Matrix-1.0= | with =API_VERSION= |
+| Header directory | =include/matrix-glib-1.0/= | with =API_VERSION= |
+
+What counts as a compatibility break (minor bump while in 0.x): a change to the C API or ABI (including class struct layouts and vfunc order), the GIR API, =MatrixError= / =MatrixServerError= codes or meanings, or the pickle or store format. Class structs reserve =gpointer padding[8]= so vfuncs can be added without an ABI break.
+
+The full methodology — micro/minor/major rules, one bump per landing, the release gate, tagging and dependency pins — is in =AGENTS.md=, section "Versioning and git tags".

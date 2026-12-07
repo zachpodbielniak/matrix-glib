@@ -1,0 +1,161 @@
+#+title: The vodozemac shim (mvz.h)
+#+description: Conventions and contents of the private C ABI between crypto-shim (Rust) and the vodozemac provider
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* What it is
+
+=crypto-shim/= is a small Rust crate named =mvz= ("matrix vodozemac") built as a =staticlib= (=libmvz.a=) and linked into libmatrix-glib. It exposes only the primitives =MatrixCryptoVodozemac= needs, as a plain C ABI declared in =crypto-shim/include/mvz.h= and implemented in =crypto-shim/src/lib.rs= (Rust 2024 edition, =#[unsafe(no_mangle)] extern "C"=). All protocol logic — device tracking, key sharing, trust, verification flows — stays in C on the other side of the =MatrixCryptoProvider= interface.
+
+| Item | Value |
+|------+-------|
+| Crate | =mvz= 0.1.0, =AGPL-3.0-or-later=, =publish = false= |
+| vodozemac | path dependency =../deps/vodozemac= (submodule pinned to tag =0.12.0=), =default-features = false=, features =libolm-compat=, =precomputed-tables=, =insecure-pk-encryption= |
+| Other crates | =zeroize= 1.9, =serde_json= 1 |
+| Profiles | release: =panic = "abort"=, =lto = true=, =codegen-units = 1=, =opt-level = 3=, =debug = false=; dev: =panic = "abort"= |
+| Built by | =make deps= / =make= into =build/cargo/release/libmvz.a=, always =--locked= |
+
+* Visibility rules
+
+- =mvz.h= is *not installed and not introspected*. It is the contract between =crypto-shim/src/lib.rs= and =src/crypto/vodozemac/matrix-crypto-vodozemac.c=.
+- *Nothing else in matrix-glib may include it* — no other source file, no test, no tool. Every other caller goes through =MatrixCryptoProvider=, so the planned native C provider can replace vodozemac without touching them.
+- The shared library is linked with =-Wl,--exclude-libs,ALL=, so no =mvz_*= symbol is exported from libmatrix-glib and nothing can interpose on it.
+
+* Conventions
+
+- *Opaque objects.* Every object is an opaque heap pointer created by =*_new=, =*_unpickle=, =*_from_secret_key=, =*_import= or a =*_create_*= call, and released with the matching =*_free=. Passing NULL to any =*_free= is a no-op.
+- *Status codes.* Fallible calls return =int32_t= =MVZ_OK= (0) or a negative =MVZ_ERR_*=, or NULL for constructors. A few calls return a value directly (=mvz_account_max_one_time_keys= returns 0 for a NULL account; =mvz_*_message_index= / =first_known_index= return a =uint32_t=; =mvz_session_matches_prekey= returns 1 or 0 for match/no-match, or a negative error).
+- *Last error.* After a failure, =mvz_last_error()= returns a human-readable reason. It is thread-local, valid until the next mvz call on the same thread, and *never contains key material*. NUL bytes in a reason are replaced with spaces.
+- *Returned strings* are NUL-terminated, owned by the caller and released with =mvz_string_free()=, which zeroes them first. *Returned byte buffers* (plaintexts) are released with =mvz_bytes_free(p, len)=, which also zeroes.
+- *Key sizes.* Pickle keys and raw secret keys are exactly =MVZ_KEY_LEN= (32) bytes; the Rust side copies the pickle key and zeroizes its copy after use.
+- *NULL safety.* Every pointer argument is checked; a NULL where a value is required yields =MVZ_ERR_INVALID_ARG= rather than a crash. Strings must be valid UTF-8 (=MVZ_ERR_DECODE= otherwise).
+- *No unwinding.* Panics abort; unwinding across the C ABI would be undefined behaviour.
+- *Encodings.* Keys, signatures, MACs and ciphertexts are unpadded base64, exactly as carried in Matrix events.
+
+* Constants
+
+| Macro | Value | Maps to (=MatrixError=) |
+|-------+-------+-------------------------|
+| =MVZ_OK= | 0 | success |
+| =MVZ_ERR_INVALID_ARG= | -1 | =MATRIX_ERROR_INVALID_ARGUMENT= |
+| =MVZ_ERR_DECODE= | -2 | =MATRIX_ERROR_DECODE= |
+| =MVZ_ERR_CRYPTO= | -3 | =MATRIX_ERROR_CRYPTO= |
+| =MVZ_ERR_PICKLE= | -4 | =MATRIX_ERROR_PICKLE= |
+| =MVZ_ERR_KEY= | -5 | =MATRIX_ERROR_KEY= |
+| =MVZ_ERR_UNKNOWN_INDEX= | -6 | =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX= |
+| =MVZ_ERR_SIGNATURE= | -7 | =MATRIX_ERROR_SIGNATURE= |
+| =MVZ_KEY_LEN= | 32 | |
+| =MVZ_SAS_EMOJI_COUNT= | 7 | |
+| =MVZ_SAS_DECIMAL_COUNT= | 3 | |
+
+Any other negative value maps to =MATRIX_ERROR_FAILED=. The mapping lives in =set_mvz_error()= in =matrix-crypto-vodozemac.c=.
+
+* Functions
+
+Opaque types: =MvzAccount=, =MvzSession=, =MvzGroupSession=, =MvzInboundGroupSession=, =MvzSas=, =MvzEstablishedSas=, =MvzPkDecryption=.
+
+** General
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_last_error()= | thread-local reason for the last failure |
+| =mvz_string_free(s)= | zero and free a returned string |
+| =mvz_bytes_free(p, len)= | zero and free a returned buffer |
+| =mvz_ed25519_verify(public_key_b64, message, message_len, signature_b64)= | strict Ed25519 verification; =MVZ_ERR_KEY= / =_DECODE= / =_SIGNATURE= |
+
+** Olm account
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_account_new()= / =mvz_account_free(a)= | create / free |
+| =mvz_account_identity_keys(a, &ed25519, &curve25519)= | both identity keys |
+| =mvz_account_sign(a, message, len, &signature)= | Ed25519 signature |
+| =mvz_account_max_one_time_keys(a)= | capacity |
+| =mvz_account_generate_one_time_keys(a, count)= | refuses =count= above capacity (=MVZ_ERR_INVALID_ARG=) |
+| =mvz_account_one_time_keys(a, &json)= | unpublished one-time keys as a JSON object ={key_id: curve25519_b64}= |
+| =mvz_account_generate_fallback_key(a)=, =mvz_account_fallback_key(a, &json)=, =mvz_account_forget_fallback_key(a)= | fallback key lifecycle |
+| =mvz_account_mark_keys_as_published(a)= | mark one-time and fallback keys uploaded |
+| =mvz_account_pickle(a, pickle_key, &pickle)= / =mvz_account_unpickle(pickle, pickle_key)= | encrypted persistence |
+| =mvz_account_create_outbound_session(a, their_identity_key, their_one_time_key)= | Olm =version_1= session |
+| =mvz_account_create_inbound_session(a, their_identity_key, prekey_message_b64, &plaintext, &len)= | session + first plaintext; consumes the one-time key |
+
+** Olm session
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_session_free(s)= | free |
+| =mvz_session_id(s, &id)= | session id |
+| =mvz_session_matches_prekey(s, prekey_message_b64)= | 1 / 0 / negative error |
+| =mvz_session_encrypt(s, plaintext, len, &type, &ciphertext)= | type 0 (pre-key) or 1 (normal) and the body |
+| =mvz_session_decrypt(s, message_type, ciphertext_b64, &plaintext, &len)= | decrypt |
+| =mvz_session_pickle= / =mvz_session_unpickle= | encrypted persistence |
+
+** Megolm outbound
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_group_session_new()= / =mvz_group_session_free(g)= | create (=version_1=) / free |
+| =mvz_group_session_id(g, &id)= | session id |
+| =mvz_group_session_message_index(g)= | next index |
+| =mvz_group_session_key(g, &key)= | signed session key (secret) |
+| =mvz_group_session_encrypt(g, plaintext, len, &ciphertext)= | encrypt |
+| =mvz_group_session_pickle= / =mvz_group_session_unpickle= | encrypted persistence |
+
+** Megolm inbound
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_inbound_group_session_new(session_key_b64)= | from a signed session key |
+| =mvz_inbound_group_session_import(exported_key_b64)= | from an unsigned exported key |
+| =mvz_inbound_group_session_free(g)= | free |
+| =mvz_inbound_group_session_id(g, &id)= | session id |
+| =mvz_inbound_group_session_first_known_index(g)= | earliest decryptable index |
+| =mvz_inbound_group_session_decrypt(g, ciphertext_b64, &plaintext, &len, &message_index)= | decrypt; =MVZ_ERR_UNKNOWN_INDEX= before the first known index |
+| =mvz_inbound_group_session_export_at(g, index, &exported)= | export from =index= (secret) |
+| =mvz_inbound_group_session_pickle= / =mvz_inbound_group_session_unpickle= | encrypted persistence |
+
+** SAS
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_sas_new()= / =mvz_sas_free(s)= | create / free |
+| =mvz_sas_public_key(s, &key)= | our ephemeral public key |
+| =mvz_sas_diffie_hellman(s, their_public_key)= | *consumes =s= whatever the outcome*; returns an =MvzEstablishedSas= or NULL for an invalid or non-contributory key |
+| =mvz_established_sas_free(s)= | free |
+| =mvz_established_sas_emoji(s, info, out[7])= | seven emoji indices (0..63) |
+| =mvz_established_sas_decimals(s, info, out[3])= | three decimals (1000..9191) |
+| =mvz_established_sas_calculate_mac(s, input, info, &mac)= | MAC |
+| =mvz_established_sas_verify_mac(s, input, info, mac_b64)= | constant-time verify; =MVZ_ERR_SIGNATURE= on mismatch |
+
+Because =mvz_sas_diffie_hellman= consumes the pre-agreement object, =MatrixVzSas= caches its own public key at creation and refuses a second =set_their_public_key=.
+
+** PK encryption (key backup)
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_pk_decryption_new()= | generate a backup key |
+| =mvz_pk_decryption_from_secret_key(secret_key[32])= | restore |
+| =mvz_pk_decryption_free(d)= | free |
+| =mvz_pk_decryption_public_key(d, &key)= | public key |
+| =mvz_pk_decryption_secret_key(d, out[32])= | copy out the secret key |
+| =mvz_pk_decryption_decrypt(d, ciphertext_b64, mac_b64, ephemeral_b64, &plaintext, &len)= | decrypt one session |
+| =mvz_pk_encrypt(public_key_b64, plaintext, len, &ciphertext, &mac, &ephemeral)= | encrypt to a backup public key |
+
+=insecure-pk-encryption= is enabled because =m.megolm_backup.v1.curve25519-aes-sha2= needs it; the scheme does not authenticate ciphertexts (its MAC is legacy), so matrix-glib verifies backup trust separately via signatures.
+
+* How the provider consumes the shim
+
+=matrix-crypto-vodozemac.c= applies three rules at every call site:
+
+1. Every string the shim returns is copied into GLib memory (=take_string()=) and the shim copy released with =mvz_string_free()=. Secret copies handed to callers are documented "free with =matrix_secure_free_string()=".
+2. Every plaintext is moved into a wipe-on-free =GBytes= (=take_bytes()= → =matrix_secure_bytes_new()= + =mvz_bytes_free()=).
+3. Error messages come from =mvz_last_error()= via =set_mvz_error()=, which never contains key material.
+
+One-time and fallback key JSON from the shim is parsed with json-glib into a =GHashTable=; since the shim produced it, a parse failure there is an internal error, not untrusted input.
+
+* Changing the shim
+
+- Add the Rust function and its declaration in =mvz.h= in the same commit, following the conventions above (NULL checks, status codes, zeroing frees, no secrets in errors).
+- Consume it only from =matrix-crypto-vodozemac.c=, behind a vfunc of an abstract class or the provider interface.
+- Any change to =Cargo.toml= or =Cargo.lock= is a reviewed =build(deps)= change; the build always runs with =--locked=.
+- Bumping vodozemac means moving =deps/vodozemac= to a new upstream tag, regenerating =Cargo.lock=, running the full release gate and noting the upstream changelog's security items in the commit message.

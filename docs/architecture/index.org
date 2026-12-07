@@ -1,0 +1,101 @@
+#+title: Architecture
+#+description: Layering, public headers, the crypto provider pattern, ownership rules and design rationale of matrix-glib
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Layering
+
+matrix-glib is a stack of layers, each depending only on the layers below it.
+
+| Layer | Directory | Contents today | Depends on |
+|-------+-----------+----------------+------------|
+| core | =src/core/= | error domains, version, shared forward declarations | GLib/GObject |
+| util | =src/util/= | =matrix_secure_*= secret handling | core, OpenSSL =libcrypto= |
+| crypto (abstract) | =src/crypto/= | =MatrixCryptoProvider= interface, abstract Olm/Megolm/SAS/PK classes | core, util |
+| crypto (provider) | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac= and its private subclasses | crypto, util, json-glib, =mvz.h= |
+| shim | =crypto-shim/= | Rust staticlib =libmvz.a=, C ABI in =include/mvz.h= | vodozemac 0.12.0 |
+| (planned) transport, store, client, sync, rooms, E2EE machine, trust | =src/...= | see [[file:../../roadmap.org][roadmap.org]] | everything above, never the shim |
+
+Rules that keep the layering honest:
+
+- Only =src/crypto/vodozemac/matrix-crypto-vodozemac.c= includes =mvz.h=. Every other caller, including tests, uses the abstract API.
+- The planned E2EE machine (device tracking, key sharing, replay detection, trust) is written once against =MatrixCryptoProvider= and works unchanged with any provider.
+- The shared library exports only =matrix_*=: orm-glib and the shim are linked in with =-Wl,--exclude-libs,ALL=.
+
+* Public headers
+
+Consumers include only the umbrella header. Every other header refuses direct inclusion unless =MATRIX_INSIDE= (set by the umbrella while it includes them) or =MATRIX_COMPILATION= (set by the build) is defined:
+
+#+begin_src c
+#if !defined(MATRIX_INSIDE) && !defined(MATRIX_COMPILATION)
+#error "Only <matrix-glib.h> can be included directly."
+#endif
+#+end_src
+
+| Header | Path | Declares | Documented in |
+|--------+------+----------+---------------|
+| =matrix-glib.h= | =src/= | umbrella; includes everything below | this page |
+| =matrix-types.h= | =src/core/= | forward typedefs of all crypto types, =MATRIX_PICKLE_KEY_LEN= (32) | this page, [[file:../e2ee/crypto-provider.org][crypto-provider.org]] |
+| =matrix-error.h= | =src/core/= | =MATRIX_ERROR=, =MatrixError=, =MATRIX_SERVER_ERROR=, =MatrixServerError=, errcode mapping | [[file:../api/errors.org][errors.org]] |
+| =matrix-version.h= | =src/core/= | =MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=; includes the generated =matrix-version-generated.h= | [[file:../api/versioning.org][versioning.org]] |
+| =matrix-secure.h= | =src/util/= | =matrix_secure_wipe/equal/random/bytes_new/bytes_new_take/free_string= | [[file:../security/secret-handling.org][secret-handling.org]] |
+| =matrix-crypto-provider.h= | =src/crypto/= | =MatrixCryptoProvider= interface | [[file:../e2ee/crypto-provider.org][crypto-provider.org]] |
+| =matrix-olm-account.h= | =src/crypto/= | =MatrixOlmAccount= | crypto-provider.org |
+| =matrix-olm-session.h= | =src/crypto/= | =MatrixOlmSession= | crypto-provider.org |
+| =matrix-megolm-session.h= | =src/crypto/= | =MatrixMegolmSession= | crypto-provider.org |
+| =matrix-megolm-inbound-session.h= | =src/crypto/= | =MatrixMegolmInboundSession= | crypto-provider.org |
+| =matrix-sas.h= | =src/crypto/= | =MatrixSas= | crypto-provider.org |
+| =matrix-pk-decryption.h= | =src/crypto/= | =MatrixPkDecryption= | crypto-provider.org |
+| =matrix-crypto-vodozemac.h= | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac=, =matrix_crypto_vodozemac_new()=, =matrix_crypto_provider_get_default()= | crypto-provider.org |
+
+=mvz.h= (=crypto-shim/include/=) is *not* a public header: it is neither installed nor introspected. See [[file:../e2ee/vodozemac-shim.org][vodozemac-shim.org]].
+
+Adding a public header means: add it to =matrix-glib.h=, to =PUBLIC_HEADERS= in the =Makefile= (which feeds install and =g-ir-scanner=), give it the inclusion guard, and mention it under =docs/= so =make docs-check= passes.
+
+* The provider pattern
+
+** Shape
+
+- =MatrixCryptoProvider= is a =GInterface= (=G_DECLARE_INTERFACE=, prerequisite =GObject=). It is the *factory and the stateless operations*: create or unpickle each kind of crypto object, import exported Megolm keys, encrypt to a backup public key, verify an Ed25519 signature.
+- Each stateful object is an *abstract* =GObject= class declared with =G_DECLARE_DERIVABLE_TYPE= and defined with =G_DEFINE_ABSTRACT_TYPE=: =MatrixOlmAccount=, =MatrixOlmSession=, =MatrixMegolmSession=, =MatrixMegolmInboundSession=, =MatrixSas=, =MatrixPkDecryption=. The class struct holds one vfunc per public method plus =gpointer padding[8]= reserved for future vfuncs without an ABI break.
+- A provider implements the interface on its own final type and subclasses each abstract class privately. =MatrixCryptoVodozemac= does this with file-static final types (=MatrixVzOlmAccount=, =MatrixVzOlmSession=, =MatrixVzMegolmSession=, =MatrixVzMegolmInbound=, =MatrixVzSas=, =MatrixVzPkDecryption=) whose instances each own one shim object, freed in =finalize=.
+
+** Public wrappers
+
+Each public function (=matrix_olm_session_encrypt()= and so on) is a thin, uniform wrapper:
+
+1. =g_return_val_if_fail()= on =self= (type check), on =error= being unset, and on required out-pointers. These are programmer errors.
+2. Data arguments are validated with =GError= instead: NULL strings and =GBytes= yield =MATRIX_ERROR_INVALID_ARGUMENT=; pickle keys must be exactly 32 bytes; a backup secret key, when given, must be exactly 32 bytes. Data can come from the network, so it must never trip a critical.
+3. The vfunc is looked up. If it is NULL, a =GError=-returning method fails with =MATRIX_ERROR_NOT_SUPPORTED= ("<Type> does not implement <method>()"); the few getters that have no =GError= (=get_name=, =get_ed25519_key=, =get_session_id=, =get_message_index=, =get_public_key=, ...) emit =g_critical()= and return NULL/0. A missing vfunc is never a silent success (=test-crypto-vodozemac.c= checks this with an empty subclass).
+4. The vfunc is called.
+
+Because validation lives in the wrapper, provider implementations may assume non-NULL, correctly sized arguments.
+
+** Default provider
+
+=matrix_crypto_provider_get_default()= (declared in =matrix-crypto-vodozemac.h=) returns a process-wide =MatrixCryptoVodozemac=, created once under =g_once_init_enter()=. The vodozemac provider is stateless (every object it creates owns its own state), so sharing one instance is safe. It is returned =(transfer none)= and lives for the process.
+
+* Ownership rules
+
+These hold for every API in the crypto layer and are the contract for future layers.
+
+- *Objects* returned by =create_*=, =unpickle_*=, =import_*= are =(transfer full)=: release with =g_object_unref()= or =g_autoptr()=. Every abstract type supports =g_autoptr()=.
+- *Strings* returned by getters and operations are =(transfer full)= and =g_malloc=-allocated. Public values (identity keys, session ids, ciphertexts, MACs, signatures) are freed with =g_free()=. *Secret* strings — pickles, Megolm session keys from =matrix_megolm_session_get_session_key()=, exports from =matrix_megolm_inbound_session_export_at()= — must be freed with =matrix_secure_free_string()=.
+- *Plaintexts and raw secret keys* are returned as wipe-on-free =GBytes= (=(transfer full)=); unref them as soon as they are consumed and do not copy them into ordinary buffers.
+- *Input =GBytes=* (pickle keys, plaintexts, messages, secret keys) are borrowed for the duration of the call; providers do not keep references. Callers should build pickle keys with =matrix_secure_bytes_new()= so their own copy is wiped too.
+- *Hash tables* from =matrix_olm_account_get_one_time_keys()= / =get_fallback_key()= are =(transfer full)=, key id to unpadded base64 Curve25519 key, both owned by the table.
+- *State changes must be persisted by the caller*: creating an inbound Olm session consumes a one-time key, every Olm encrypt/decrypt advances a ratchet, every Megolm encrypt advances the index. Re-pickle after mutating operations.
+- *Shim boundary*: strings and buffers allocated by Rust are copied into GLib memory and the Rust copy released with =mvz_string_free()= / =mvz_bytes_free()=, which zero them. No Rust allocation escapes =matrix-crypto-vodozemac.c=.
+- *Threads*: the default provider is safe to fetch from any thread. Individual crypto objects are not internally locked; use each instance from one thread at a time. The shim's last-error text is thread-local.
+
+* Why abstract classes plus an interface
+
+- *Replaceability without churn.* The roadmap ends with a native C provider. With the factory behind an interface and every object behind an abstract class, swapping providers changes one constructor call and nothing else; the E2EE machine never learns which implementation it runs on.
+- *Typed objects, not handles.* Callers hold real =GObject= instances with distinct types (=MatrixOlmSession= is not a =MatrixMegolmSession=), reference counting, =g_autoptr()= and =finalize= that wipes state. A single "crypto context with opaque handles" interface would lose all of that.
+- *Introspection.* GIR models classes with methods and virtual methods directly, so Python and GJS see =Matrix.OlmAccount.sign()= rather than a handle-passing API. An interface alone cannot carry per-object state; classes alone cannot express "a pluggable factory".
+- *Uniform, auditable validation.* Argument checks, size checks and the =NOT_SUPPORTED= fallback live once in the abstract wrappers, so each provider is simpler and the security-relevant checks have one place to audit.
+- *ABI room.* =padding[8]= in each class struct and append-only vfunc lists let the API grow within an API generation.
+
+* Dependency sharing with consumers
+
+=ORM_GLIB_DIR= and =VODOZEMAC_DIR= in =config.mk= are overridable. lattice vendors orm-glib itself; it builds matrix-glib with =ORM_GLIB_DIR= pointing at its own checkout, so the process contains exactly one orm-glib and never two copies registering the same GTypes. See [[file:../build/index.org][build]].

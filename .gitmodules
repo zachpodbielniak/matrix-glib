@@ -1,0 +1,6 @@
+[submodule "deps/vodozemac"]
+	path = deps/vodozemac
+	url = https://github.com/matrix-org/vodozemac.git
+[submodule "deps/orm-glib"]
+	path = deps/orm-glib
+	url = git@git-ssh.podbielniak.com:zachpodbielniak/orm-glib.git

@@ -1,0 +1,183 @@
+#+title: matrix-glib
+#+description: A Matrix client-server library for GLib/GObject, written in gnu89 C, backing the lattice Matrix client
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+matrix-glib is a Matrix client-server API library for the GLib/GObject ecosystem. It is written in gnu89 C, built with GNU make and gcc, introspectable through GObject Introspection (namespace =Matrix-1.0=), and licensed AGPL-3.0-or-later. It is the protocol engine behind *lattice*, a Matrix client; lattice owns the UI, matrix-glib owns everything that talks to a homeserver or touches a key.
+
+The design goals, in order:
+
+1. *Security.* The library parses untrusted homeserver and federation input on every sync and holds end-to-end encryption keys. Secrets are wiped, never logged, compared in constant time and generated only from a CSPRNG; network input is validated and fails with typed errors; E2EE trust rules are stricter than the spec requires. See [[file:docs/security/index.org][docs/security]].
+2. *Audited crypto, replaceable.* Olm, Megolm, SAS and backup encryption come from [[https://github.com/matrix-org/vodozemac][vodozemac]] 0.12.0 (the audited Rust implementation used by Element) through a small private C shim. Every caller goes through the =MatrixCryptoProvider= interface, so a native C provider can replace it later without touching the rest of the library.
+3. *A good GObject citizen.* Typed, ref-counted objects, =GError= everywhere, full GIR annotations (the scanner runs with =--warn-error=), =g_autoptr()= support.
+
+* Status
+
+*v0.0.1 — crypto provider layer only.* What exists today:
+
+- Error domains =MATRIX_ERROR= and =MATRIX_SERVER_ERROR=, with the complete client-server =errcode= mapping.
+- Version information (=MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=).
+- Secret-handling helpers (=matrix_secure_*=).
+- The =MatrixCryptoProvider= interface, the abstract crypto classes (Olm account and session, Megolm outbound and inbound session, SAS, PK decryption for key backup) and the vodozemac-backed default provider =MatrixCryptoVodozemac=.
+- A hermetic GTest suite with negative tests for every primitive.
+
+There is no HTTP transport, login, sync or room model yet. Those are the protocol layers on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks them feature by feature against the target spec version, Matrix v1.17.
+
+* Planned features
+
+- HTTP transport on libsoup 3 with rate-limit handling, =/versions= and =.well-known= discovery.
+- Authentication: password, SSO, OIDC (MSC2965 / MSC3861 with PKCE), user-interactive auth, registration, soft logout, multiple accounts.
+- Sync v2 with filters and lazy-loaded members, and simplified sliding sync (MSC4186).
+- Messaging: local echo and a send queue, replies, threads, edits, reactions, redactions, pins, mentions, receipts, typing, presence, search.
+- Media: authenticated media (MSC3916), uploads, thumbnails, blurhash, encrypted attachments, voice messages, URL previews.
+- Rooms and communities: create/DM, invites, join/knock/leave, directory, spaces, moderation, power levels, upgrades.
+- Rich content: stickers and MSC2545 emote packs, polls (MSC3381), location, push rules, pushers.
+- The full E2EE machine: device tracking, Olm to-device, Megolm rotation, key requests and forwarding policy, unable-to-decrypt handling.
+- Trust: cross-signing, SSSS, key backup, secret sharing, SAS and QR verification, dehydrated devices (MSC3814).
+- An encrypted local store (SQLCipher via orm-glib) with keys in libsecret.
+- MatrixRTC calls as a separate optional library, and eventually a native C crypto provider.
+
+* Build dependencies
+
+Run =make list-deps= to print the list for the detected distribution (or =make list-deps DISTRO=fedora|debian|arch=). =make install-deps= installs them on a mutable host and refuses on an ostree/bootc host (Silverblue, Immutablue), where the packages belong in the image build.
+
+| Distribution | Packages |
+|--------------+----------|
+| Fedora | =gcc make pkgconf-pkg-config git glib2-devel libsoup3-devel json-glib-devel openssl-devel libsecret-devel sqlcipher-devel cargo rust gobject-introspection-devel= |
+| Debian/Ubuntu | =gcc make pkg-config git libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libssl-dev libsecret-1-dev libsqlcipher-dev cargo rustc gobject-introspection libgirepository1.0-dev= |
+| Arch | =gcc make pkgconf git glib2 libsoup3 json-glib openssl libsecret sqlcipher rust gobject-introspection= |
+
+What each one is for:
+
+- =glib2= / =gobject= / =gio= / =gmodule= — everything.
+- =libsoup3= — client-server transport (planned).
+- =json-glib= — event and API bodies; also used today to parse the shim's key lists.
+- =openssl= (=libcrypto=) — CSPRNG, constant-time compare and cleanse today; AES-CTR/HMAC/HKDF/PBKDF2 for attachments, SSSS and backup later.
+- =libsecret= — default secret store backend (planned).
+- =sqlcipher= — encrypted local store via orm-glib.
+- =cargo= / =rust= — builds the vodozemac shim (=crypto-shim/=).
+- =gobject-introspection= — =Matrix-1.0.gir= and =.typelib= (optional; auto-detected).
+
+Two dependencies are git submodules pinned to release tags: =deps/vodozemac= (=0.12.0=) and =deps/orm-glib= (=v0.2.1=).
+
+* Quick start
+
+#+begin_src sh
+git clone <matrix-glib-url> matrix-glib
+cd matrix-glib
+git submodule update --init
+make            # build/release/libmatrix-glib-1.0.{a,so}, matrix-glib-1.0.pc, Matrix-1.0.{gir,typelib}
+make tests      # hermetic test suite
+make help       # every target and option
+#+end_src
+
+Debug and sanitizer build:
+
+#+begin_src sh
+make DEBUG=1 ASAN=1 UBSAN=1 tests
+#+end_src
+
+Install (defaults to =/usr/local=, libraries in =lib64=):
+
+#+begin_src sh
+make install PREFIX=$HOME/.local
+#+end_src
+
+Consumers then use =pkg-config matrix-glib-1.0= and include only the umbrella header =<matrix-glib.h>=.
+
+* Usage example (C)
+
+Create the default crypto provider, a device account, sign canonical JSON and verify the signature the way a remote device would.
+
+#+begin_src c
+/* sign.c - create a device account, sign and verify */
+#include <string.h>
+#include <matrix-glib.h>
+
+int
+main(
+	int   argc,
+	char *argv[]
+){
+	MatrixCryptoProvider *provider;
+	g_autoptr(MatrixOlmAccount) account = NULL;
+	g_autoptr(GBytes) message = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ed25519 = NULL;
+	g_autofree gchar *signature = NULL;
+	const gchar *json;
+
+	(void)argc;
+	(void)argv;
+	json = "{\"device_id\":\"ABCDEFG\"}";
+
+	/* the process-wide default provider (vodozemac); transfer none */
+	provider = matrix_crypto_provider_get_default();
+
+	/* a fresh device account: Ed25519 + Curve25519 identity keys */
+	account = matrix_crypto_provider_create_account(provider, &error);
+	if (account == NULL)
+	{
+		g_printerr("create account: %s\n", error->message);
+		return 1;
+	}
+	ed25519 = matrix_olm_account_get_ed25519_key(account);
+
+	/* sign canonical JSON with the device's Ed25519 key */
+	signature = matrix_olm_account_sign(account, json, &error);
+	if (signature == NULL)
+	{
+		g_printerr("sign: %s\n", error->message);
+		return 1;
+	}
+
+	/* verify it the way a remote device would */
+	message = g_bytes_new(json, strlen(json));
+	if (!matrix_crypto_provider_ed25519_verify(provider, ed25519, message, signature, &error))
+	{
+		g_printerr("verify: %s\n", error->message);
+		return 1;
+	}
+	g_print("matrix-glib %s (%s): signature verified\n",
+	        matrix_glib_get_version(), matrix_crypto_provider_get_name(provider));
+	return 0;
+}
+#+end_src
+
+#+begin_src sh
+gcc -std=gnu89 -Wall -Wextra sign.c $(pkg-config --cflags --libs matrix-glib-1.0) -o sign
+./sign
+# matrix-glib 0.0.1 (vodozemac): signature verified
+#+end_src
+
+A tampered message fails with =MATRIX_ERROR_SIGNATURE= in the =MATRIX_ERROR= domain. More examples (Olm, Megolm, SAS, backup, pickling) are in [[file:docs/e2ee/crypto-provider.org][docs/e2ee/crypto-provider.org]].
+
+* GObject Introspection
+
+When =g-ir-scanner= is installed, =make= also produces =build/release/Matrix-1.0.gir= and =Matrix-1.0.typelib= (installed to =$(PREFIX)/share/gir-1.0= and =$(LIBDIR)/girepository-1.0=). From Python:
+
+#+begin_src python
+import gi
+gi.require_version("Matrix", "1.0")
+from gi.repository import GLib, Matrix
+
+provider = Matrix.CryptoProvider.get_default()
+account = provider.create_account()
+sig = account.sign('{"a":1}')
+provider.ed25519_verify(account.get_ed25519_key(), GLib.Bytes.new(b'{"a":1}'), sig)
+#+end_src
+
+See [[file:docs/api/gir.org][docs/api/gir.org]] for running against an uninstalled build tree.
+
+* Documentation
+
+- [[file:AGENTS.md][AGENTS.md]] — rules for contributors and agents (security, style, versioning, workflow).
+- [[file:docs/index.org][docs/index.org]] — full documentation index.
+- [[file:roadmap.org][roadmap.org]] — phased plan.
+- [[file:docs/spec-coverage.org][docs/spec-coverage.org]] — feature and MSC coverage matrix.
+
+* License
+
+Copyright (C) 2026 Zach Podbielniak. matrix-glib is free software, licensed under the GNU Affero General Public License, version 3 or (at your option) any later version (=AGPL-3.0-or-later=). See [[file:LICENSE][LICENSE]]. vodozemac is Apache-2.0 and is linked statically through the shim.

@@ -1,0 +1,29 @@
+#+title: Security
+#+description: Security documentation for matrix-glib: threat model, secret handling and invariants stricter than the spec
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Why this section exists
+
+matrix-glib parses untrusted input from homeservers and federation peers on every sync and holds end-to-end encryption keys. Security is the first design goal, ahead of features and convenience. The hard rules are summarised at the top of =AGENTS.md=; these pages explain them.
+
+* Pages
+
+- [[file:threat-model.org][threat-model.org]] — what we protect, from whom, and where the trust boundaries are.
+- [[file:secret-handling.org][secret-handling.org]] — the =matrix_secure_*= helpers (=matrix-secure.h=) and the rules for keys, pickles and plaintexts.
+- [[file:stricter-than-spec.org][stricter-than-spec.org]] — invariants matrix-glib enforces beyond what the Matrix specification requires.
+
+* Summary of controls in place at v0.0.1
+
+- Crypto primitives only through =MatrixCryptoProvider=; =mvz.h= included by one file.
+- Audited primitives (vodozemac 0.12.0), pinned by submodule tag and =Cargo.lock= with =--locked=.
+- Wipe-on-free =GBytes= for every plaintext and raw secret key; secret strings freed with =matrix_secure_free_string()=; shim strings and buffers zeroed on free.
+- Constant-time comparison (=matrix_secure_equal()=, =CRYPTO_memcmp=) and CSPRNG (=matrix_secure_random()=, OpenSSL =RAND_bytes=).
+- Data arguments validated with =GError= codes, never with criticals; pickle keys size-checked.
+- Error messages never contain key material (=mvz_last_error()= is key-free by contract).
+- Hardened build: stack protector, stack-clash protection, =_FORTIFY_SOURCE=3=, full RELRO, non-executable stack, CET or PAC/BTI, exported symbols limited to =matrix_*=, Rust =panic = "abort"=.
+- Hermetic tests with mandatory negative cases; ASan/UBSan builds in the release gate.
+
+* Reporting a vulnerability
+
+Report suspected vulnerabilities privately to the maintainer, Zach Podbielniak. Do not file a public issue or merge request, and do not describe an unfixed vulnerability in a commit message. Fixes land as a normal micro release once a fix is ready.

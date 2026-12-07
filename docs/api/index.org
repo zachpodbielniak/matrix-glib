@@ -1,0 +1,19 @@
+#+title: API
+#+description: Index of the matrix-glib API reference pages
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Conventions
+
+- Include only =<matrix-glib.h>= (=pkg-config matrix-glib-1.0=). Every other public header refuses direct inclusion.
+- Symbols are =matrix_*=, types =Matrix*=, macros =MATRIX_*=.
+- Fallible functions take =GError **error= last; errors are in =MATRIX_ERROR= (local failures) or =MATRIX_SERVER_ERROR= (homeserver =errcode=).
+- Transfer annotations are authoritative and complete; the GIR is generated with =--warn-error=.
+- Every object type supports =g_autoptr()=.
+
+* Pages
+
+- [[file:errors.org][errors.org]] — =MatrixError=, =MatrixServerError= and the =errcode= mapping (=matrix-error.h=).
+- [[file:versioning.org][versioning.org]] — compile- and run-time version checks (=matrix-version.h=) and the version policy.
+- [[file:gir.org][gir.org]] — using matrix-glib from Python (PyGObject) and GJS through =Matrix-1.0=.
+- The crypto API is documented in [[file:../e2ee/crypto-provider.org][e2ee/crypto-provider.org]]; the secret-handling API in [[file:../security/secret-handling.org][security/secret-handling.org]].

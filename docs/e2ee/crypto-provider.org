@@ -1,0 +1,408 @@
+#+title: Crypto provider API
+#+description: Reference for MatrixCryptoProvider, the abstract Olm/Megolm/SAS/PK classes and the vodozemac provider
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+Every cryptographic primitive in matrix-glib is reached through one interface, =MatrixCryptoProvider= (=matrix-crypto-provider.h=), and six abstract classes it creates:
+
+| Type | Header | Role |
+|------+--------+------|
+| =MatrixCryptoProvider= | =matrix-crypto-provider.h= | factory + stateless operations (interface) |
+| =MatrixOlmAccount= | =matrix-olm-account.h= | device identity keys, one-time and fallback keys, signing |
+| =MatrixOlmSession= | =matrix-olm-session.h= | pairwise Olm session for to-device messages |
+| =MatrixMegolmSession= | =matrix-megolm-session.h= | outbound Megolm group session (room encryption) |
+| =MatrixMegolmInboundSession= | =matrix-megolm-inbound-session.h= | inbound Megolm group session (room decryption) |
+| =MatrixSas= | =matrix-sas.h= | SAS key agreement for interactive verification |
+| =MatrixPkDecryption= | =matrix-pk-decryption.h= | key-backup decryption key |
+| =MatrixCryptoVodozemac= | =matrix-crypto-vodozemac.h= | the default provider, over vodozemac 0.12.0 |
+
+Forward typedefs for all of these and =MATRIX_PICKLE_KEY_LEN= (32) live in =matrix-types.h=.
+
+Conventions common to every function on this page:
+
+- Every function that can fail on input takes =GError **error= last and reports into the =MATRIX_ERROR= domain (see [[file:../api/errors.org][errors.org]]).
+- NULL data arguments yield =MATRIX_ERROR_INVALID_ARGUMENT=, never a critical. A NULL =self=, an already-set =*error= or a NULL required out-pointer is a programmer error (=g_return_val_if_fail=).
+- Pickle keys are =GBytes= of exactly 32 bytes; any other size yields =MATRIX_ERROR_INVALID_ARGUMENT= before the provider is called.
+- A provider that does not implement a method yields =MATRIX_ERROR_NOT_SUPPORTED= (=GError= methods) or =g_critical()= plus NULL/0 (getters without =GError=).
+- Strings are unpadded base64 unless stated otherwise and =(transfer full)=. Secret strings (pickles, session keys, exported keys) are freed with =matrix_secure_free_string()=; others with =g_free()=.
+- Returned plaintexts and secret keys are wipe-on-free =GBytes= (see [[file:../security/secret-handling.org][secret-handling.org]]).
+
+Ownership and threading rules are in [[file:../architecture/index.org][architecture]]; the shim beneath the vodozemac provider is in [[file:vodozemac-shim.org][vodozemac-shim.org]].
+
+* MatrixCryptoProvider
+
+=G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO_PROVIDER, GObject)=, type macro =MATRIX_TYPE_CRYPTO_PROVIDER=. The interface struct =MatrixCryptoProviderInterface= has one vfunc per method below, in this order: =get_name=, =create_account=, =unpickle_account=, =unpickle_olm_session=, =create_megolm_session=, =unpickle_megolm_session=, =create_megolm_inbound_session=, =import_megolm_inbound_session=, =unpickle_megolm_inbound_session=, =create_sas=, =create_pk_decryption=, =pk_encrypt=, =ed25519_verify=.
+
+Everything above this interface (device tracking, key sharing, trust, verification flows) is provider-independent.
+
+** Getting a provider
+
+#+begin_src c
+MatrixCryptoProvider *
+matrix_crypto_provider_get_default(void);
+#+end_src
+
+Declared in =matrix-crypto-vodozemac.h=. Returns the process-wide default provider, a =MatrixCryptoVodozemac= created once (thread-safe). =(transfer none)=: do not unref it.
+
+** Methods
+
+| Function | Returns | Notes |
+|----------+---------+-------|
+| =matrix_crypto_provider_get_name(self)= | =const gchar *= (transfer none) | short name for logs, e.g. ="vodozemac"= |
+| =matrix_crypto_provider_create_account(self, error)= | =MatrixOlmAccount *= | fresh identity keys |
+| =matrix_crypto_provider_unpickle_account(self, pickle, pickle_key, error)= | =MatrixOlmAccount *= | from =matrix_olm_account_pickle()= |
+| =matrix_crypto_provider_unpickle_olm_session(self, pickle, pickle_key, error)= | =MatrixOlmSession *= | from =matrix_olm_session_pickle()= |
+| =matrix_crypto_provider_create_megolm_session(self, error)= | =MatrixMegolmSession *= | new outbound session at index 0 |
+| =matrix_crypto_provider_unpickle_megolm_session(self, pickle, pickle_key, error)= | =MatrixMegolmSession *= | from =matrix_megolm_session_pickle()= |
+| =matrix_crypto_provider_create_megolm_inbound_session(self, session_key, error)= | =MatrixMegolmInboundSession *= | from the signed =session_key= of an Olm-encrypted =m.room_key= |
+| =matrix_crypto_provider_import_megolm_inbound_session(self, exported_key, error)= | =MatrixMegolmInboundSession *= | from an *unsigned* exported key (forwarded or backup); the caller must apply its trust policy first |
+| =matrix_crypto_provider_unpickle_megolm_inbound_session(self, pickle, pickle_key, error)= | =MatrixMegolmInboundSession *= | from =matrix_megolm_inbound_session_pickle()= |
+| =matrix_crypto_provider_create_sas(self, error)= | =MatrixSas *= | new ephemeral key pair |
+| =matrix_crypto_provider_create_pk_decryption(self, secret_key, error)= | =MatrixPkDecryption *= | =secret_key= =(nullable)=: 32 bytes to restore, NULL to generate |
+| =matrix_crypto_provider_pk_encrypt(self, public_key, plaintext, &ciphertext, &mac, &ephemeral, error)= | =gboolean= | encrypt a session for server-side backup; three =(out) (transfer full)= strings |
+| =matrix_crypto_provider_ed25519_verify(self, public_key, message, signature, error)= | =gboolean= | strict Ed25519 verification of =message= (=GBytes=, canonical JSON); a bad signature is =MATRIX_ERROR_SIGNATURE= |
+
+Full prototypes:
+
+#+begin_src c
+const gchar *               matrix_crypto_provider_get_name(MatrixCryptoProvider *self);
+MatrixOlmAccount *          matrix_crypto_provider_create_account(MatrixCryptoProvider *self, GError **error);
+MatrixOlmAccount *          matrix_crypto_provider_unpickle_account(MatrixCryptoProvider *self, const gchar *pickle, GBytes *pickle_key, GError **error);
+MatrixOlmSession *          matrix_crypto_provider_unpickle_olm_session(MatrixCryptoProvider *self, const gchar *pickle, GBytes *pickle_key, GError **error);
+MatrixMegolmSession *       matrix_crypto_provider_create_megolm_session(MatrixCryptoProvider *self, GError **error);
+MatrixMegolmSession *       matrix_crypto_provider_unpickle_megolm_session(MatrixCryptoProvider *self, const gchar *pickle, GBytes *pickle_key, GError **error);
+MatrixMegolmInboundSession *matrix_crypto_provider_create_megolm_inbound_session(MatrixCryptoProvider *self, const gchar *session_key, GError **error);
+MatrixMegolmInboundSession *matrix_crypto_provider_import_megolm_inbound_session(MatrixCryptoProvider *self, const gchar *exported_key, GError **error);
+MatrixMegolmInboundSession *matrix_crypto_provider_unpickle_megolm_inbound_session(MatrixCryptoProvider *self, const gchar *pickle, GBytes *pickle_key, GError **error);
+MatrixSas *                 matrix_crypto_provider_create_sas(MatrixCryptoProvider *self, GError **error);
+MatrixPkDecryption *        matrix_crypto_provider_create_pk_decryption(MatrixCryptoProvider *self, GBytes *secret_key, GError **error);
+gboolean                    matrix_crypto_provider_pk_encrypt(MatrixCryptoProvider *self, const gchar *public_key, GBytes *plaintext, gchar **ciphertext, gchar **mac, gchar **ephemeral, GError **error);
+gboolean                    matrix_crypto_provider_ed25519_verify(MatrixCryptoProvider *self, const gchar *public_key, GBytes *message, const gchar *signature, GError **error);
+#+end_src
+
+Error behaviour of the vodozemac implementation: a pickle that fails to decrypt or parse (including a wrong pickle key) is =MATRIX_ERROR_PICKLE=; a malformed Megolm session or exported key is =MATRIX_ERROR_DECODE=; an invalid backup secret key is =MATRIX_ERROR_KEY=; for =ed25519_verify=, a malformed public key is =MATRIX_ERROR_KEY=, a malformed signature =MATRIX_ERROR_DECODE=, a non-verifying signature =MATRIX_ERROR_SIGNATURE=.
+
+* MatrixOlmAccount
+
+Abstract (=G_DECLARE_DERIVABLE_TYPE=, =MATRIX_TYPE_OLM_ACCOUNT=). A device's long-term Ed25519/Curve25519 identity keys plus its one-time and fallback keys. It holds private keys: persist it only via =matrix_olm_account_pickle()= with a pickle key from the secret store.
+
+#+begin_src c
+gchar *           matrix_olm_account_get_ed25519_key(MatrixOlmAccount *self);
+gchar *           matrix_olm_account_get_curve25519_key(MatrixOlmAccount *self);
+gchar *           matrix_olm_account_sign(MatrixOlmAccount *self, const gchar *message, GError **error);
+gsize             matrix_olm_account_get_max_one_time_keys(MatrixOlmAccount *self);
+gboolean          matrix_olm_account_generate_one_time_keys(MatrixOlmAccount *self, guint count, GError **error);
+GHashTable *      matrix_olm_account_get_one_time_keys(MatrixOlmAccount *self, GError **error);
+gboolean          matrix_olm_account_generate_fallback_key(MatrixOlmAccount *self, GError **error);
+GHashTable *      matrix_olm_account_get_fallback_key(MatrixOlmAccount *self, GError **error);
+gboolean          matrix_olm_account_forget_fallback_key(MatrixOlmAccount *self, GError **error);
+gboolean          matrix_olm_account_mark_keys_as_published(MatrixOlmAccount *self, GError **error);
+gchar *           matrix_olm_account_pickle(MatrixOlmAccount *self, GBytes *pickle_key, GError **error);
+MatrixOlmSession *matrix_olm_account_create_outbound_session(MatrixOlmAccount *self, const gchar *identity_key, const gchar *one_time_key, GError **error);
+MatrixOlmSession *matrix_olm_account_create_inbound_session(MatrixOlmAccount *self, const gchar *identity_key, const gchar *prekey_message, GBytes **plaintext, GError **error);
+#+end_src
+
+- =get_ed25519_key= / =get_curve25519_key= — the identity (fingerprint) and Curve25519 identity keys, 43-character unpadded base64.
+- =sign= — Ed25519 signature over =message=. Callers sign canonical JSON with =signatures= and =unsigned= removed.
+- =get_max_one_time_keys= — how many one-time keys the account can hold. =generate_one_time_keys= refuses a =count= above it with =MATRIX_ERROR_INVALID_ARGUMENT= instead of truncating.
+- =get_one_time_keys= / =get_fallback_key= — =(element-type utf8 utf8)= tables of key id to Curve25519 key, *unpublished keys only*. After uploading, call =mark_keys_as_published=, which marks both one-time and fallback keys.
+- =generate_fallback_key= keeps the previous fallback key until =forget_fallback_key=, because pre-key messages may still arrive for it.
+- =pickle= — encrypted pickle; free with =matrix_secure_free_string()=. The pickle does not contain public keys in clear.
+- =create_outbound_session= — starts an Olm session to a device given its Curve25519 identity key and a one-time or fallback key *whose signature the caller has already verified*.
+- =create_inbound_session= — creates a session from a received type-0 (pre-key) message and returns the decrypted first message in =*plaintext= (wipe-on-free). It consumes the one-time key used, so the account must be re-pickled afterwards. A pre-key message whose sender identity does not match =identity_key= fails (=MATRIX_ERROR_CRYPTO=) and leaves =*plaintext= NULL.
+
+* MatrixOlmSession
+
+Abstract (=MATRIX_TYPE_OLM_SESSION=). A pairwise Olm double-ratchet session with one other device, used for to-device messages such as =m.room_key=.
+
+#+begin_src c
+gchar *   matrix_olm_session_get_session_id(MatrixOlmSession *self);
+gboolean  matrix_olm_session_matches_prekey(MatrixOlmSession *self, const gchar *prekey_message, gboolean *matches, GError **error);
+gchar *   matrix_olm_session_encrypt(MatrixOlmSession *self, GBytes *plaintext, guint *message_type, GError **error);
+GBytes *  matrix_olm_session_decrypt(MatrixOlmSession *self, guint message_type, const gchar *ciphertext, GError **error);
+gchar *   matrix_olm_session_pickle(MatrixOlmSession *self, GBytes *pickle_key, GError **error);
+#+end_src
+
+- =matches_prekey= — returns TRUE if the check ran and sets =*matches=; a malformed message returns FALSE with =MATRIX_ERROR_DECODE=. Use it to route an incoming pre-key message to an existing session before creating a new one.
+- =encrypt= — returns the message body and sets =*message_type=: =0= (pre-key) until the other side has replied, then =1= (normal). The body is exactly what goes in =m.room.encrypted= =ciphertext[their_key].body=.
+- =decrypt= — =message_type= must be 0 or 1 (anything else is =MATRIX_ERROR_DECODE=); malformed base64 is =MATRIX_ERROR_DECODE=; a message that fails authentication or was already decrypted (the ratchet has moved on) is =MATRIX_ERROR_CRYPTO=. Returns a wipe-on-free =GBytes=.
+- Encrypt and decrypt mutate the ratchet: re-pickle after use.
+
+* MatrixMegolmSession
+
+Abstract (=MATRIX_TYPE_MEGOLM_SESSION=). An outbound Megolm group session that encrypts room messages; its session key is shared with recipients over Olm.
+
+#+begin_src c
+gchar *   matrix_megolm_session_get_session_id(MatrixMegolmSession *self);
+guint32   matrix_megolm_session_get_message_index(MatrixMegolmSession *self);
+gchar *   matrix_megolm_session_get_session_key(MatrixMegolmSession *self, GError **error);
+gchar *   matrix_megolm_session_encrypt(MatrixMegolmSession *self, GBytes *plaintext, GError **error);
+gchar *   matrix_megolm_session_pickle(MatrixMegolmSession *self, GBytes *pickle_key, GError **error);
+#+end_src
+
+- =get_message_index= — the ratchet index the *next* message will use; it drives rotation (=rotation_period_msgs=).
+- =get_session_key= — the signed key recipients need to decrypt from the current index, sent inside =m.room_key=. *Secret*: free with =matrix_secure_free_string()=.
+- =encrypt= — takes the event JSON, returns the unpadded base64 Megolm ciphertext; advances the index.
+
+* MatrixMegolmInboundSession
+
+Abstract (=MATRIX_TYPE_MEGOLM_INBOUND_SESSION=). Decrypts room messages from one sender device. The caller enforces replay protection with the returned message index.
+
+#+begin_src c
+gchar *   matrix_megolm_inbound_session_get_session_id(MatrixMegolmInboundSession *self);
+guint32   matrix_megolm_inbound_session_get_first_known_index(MatrixMegolmInboundSession *self);
+GBytes *  matrix_megolm_inbound_session_decrypt(MatrixMegolmInboundSession *self, const gchar *ciphertext, guint32 *message_index, GError **error);
+gchar *   matrix_megolm_inbound_session_export_at(MatrixMegolmInboundSession *self, guint32 index, GError **error);
+gchar *   matrix_megolm_inbound_session_pickle(MatrixMegolmInboundSession *self, GBytes *pickle_key, GError **error);
+#+end_src
+
+- =get_first_known_index= — the earliest decryptable index (0 for a session from =m.room_key=; the export index for an imported one).
+- =decrypt= — returns the plaintext (wipe-on-free) and sets =*message_index=. A message before the first known index is =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX=; a tampered ciphertext fails. *Decrypting the same ciphertext twice succeeds and yields the same index*: Megolm does not stop replays. The E2EE layer must keep =(session_id, message_index) -> event_id= and reject a different event id at a seen index with =MATRIX_ERROR_REPLAY= (see [[file:../security/stricter-than-spec.org][stricter-than-spec.org]]).
+- =export_at= — exports the session from =index= for key forwarding or backup. *Secret*: free with =matrix_secure_free_string()=. An index before the first known index fails. Exported keys are unsigned; whoever imports them must apply a trust policy.
+
+* MatrixSas
+
+Abstract (=MATRIX_TYPE_SAS=). Short Authentication String key agreement for interactive device verification (=m.sas.v1=, MAC method =hkdf-hmac-sha256.v2=).
+
+#+begin_src c
+gchar *   matrix_sas_get_public_key(MatrixSas *self);
+gboolean  matrix_sas_set_their_public_key(MatrixSas *self, const gchar *public_key, GError **error);
+gboolean  matrix_sas_is_established(MatrixSas *self);
+gboolean  matrix_sas_get_emoji_indices(MatrixSas *self, const gchar *info, guint8 *indices, GError **error);
+gboolean  matrix_sas_get_decimals(MatrixSas *self, const gchar *info, guint16 *decimals, GError **error);
+gchar *   matrix_sas_calculate_mac(MatrixSas *self, const gchar *input, const gchar *info, GError **error);
+gboolean  matrix_sas_verify_mac(MatrixSas *self, const gchar *input, const gchar *info, const gchar *mac, GError **error);
+#+end_src
+
+- Lifecycle: create, send =get_public_key()= in =m.key.verification.key=, call =set_their_public_key()= *exactly once*. It fails for an invalid or non-contributory key (=MATRIX_ERROR_KEY=); a second call, successful or not, is refused with =MATRIX_ERROR_INVALID_ARGUMENT= (the vodozemac implementation consumes its ephemeral secret on the first attempt).
+- =is_established= — whether the key agreement completed.
+- =get_emoji_indices= fills a caller-allocated array of *7* indices (each < 64) into the spec's SAS emoji table; =get_decimals= fills *3* numbers in 1000..9191. =info= is the spec-defined info string (=MATRIX_KEY_VERIFICATION_SAS|...=). Both fail with =MATRIX_ERROR_INVALID_ARGUMENT= before the agreement has completed.
+- =calculate_mac= / =verify_mac= — MAC a key or key list for =m.key.verification.mac= (=info= is =MATRIX_KEY_VERIFICATION_MAC|...=). =verify_mac= compares in constant time; a mismatch is =MATRIX_ERROR_SIGNATURE=.
+- A man in the middle produces different emoji on the two sides; the user comparison is what detects it (=test-crypto-vodozemac.c= pins this).
+
+* MatrixPkDecryption
+
+Abstract (=MATRIX_TYPE_PK_DECRYPTION=). The decryption half of =m.megolm_backup.v1.curve25519-aes-sha2=. That scheme does not authenticate ciphertexts: backup trust must be established separately (a signed backup version), never inferred from a successful decrypt.
+
+#+begin_src c
+gchar *   matrix_pk_decryption_get_public_key(MatrixPkDecryption *self);
+GBytes *  matrix_pk_decryption_get_secret_key(MatrixPkDecryption *self, GError **error);
+GBytes *  matrix_pk_decryption_decrypt(MatrixPkDecryption *self, const gchar *ciphertext, const gchar *mac, const gchar *ephemeral, GError **error);
+#+end_src
+
+- =get_public_key= — the backup's =auth_data.public_key=.
+- =get_secret_key= — the 32-byte secret key as a wipe-on-free =GBytes=, for storing in SSSS; pass it back to =matrix_crypto_provider_create_pk_decryption()= to restore.
+- =decrypt= — decrypts one backed-up session (=session_data.ciphertext=, =mac=, =ephemeral=); returns wipe-on-free plaintext.
+- The encryption half is the stateless =matrix_crypto_provider_pk_encrypt()=.
+
+* MatrixCryptoVodozemac
+
+=G_DECLARE_FINAL_TYPE(MatrixCryptoVodozemac, matrix_crypto_vodozemac, MATRIX, CRYPTO_VODOZEMAC, GObject)=, implementing =MatrixCryptoProvider=. Declared in =matrix-crypto-vodozemac.h=.
+
+#+begin_src c
+MatrixCryptoVodozemac *matrix_crypto_vodozemac_new(void);
+MatrixCryptoProvider * matrix_crypto_provider_get_default(void);
+#+end_src
+
+- Built on vodozemac 0.12.0 (audited by Least Authority; also used by Element) through the private =mvz= shim. =get_name= returns ="vodozemac"=.
+- Stateless: every object it creates owns its own shim object, freed in =finalize=. =matrix_crypto_vodozemac_new()= returns a new =(transfer full)= instance; most code should use =matrix_crypto_provider_get_default()=.
+- Olm sessions and Megolm sessions use vodozemac's =version_1= session configs (libolm-compatible wire format).
+- Shim status codes map to =MatrixError= one to one (=MVZ_ERR_INVALID_ARG= → =INVALID_ARGUMENT=, =DECODE= → =DECODE=, =CRYPTO= → =CRYPTO=, =PICKLE= → =PICKLE=, =KEY= → =KEY=, =UNKNOWN_INDEX= → =UNKNOWN_MESSAGE_INDEX=, =SIGNATURE= → =SIGNATURE=, anything else → =FAILED=); the message is ="<operation>: <shim reason>"=, and the shim reason never contains key material.
+- It is the only translation unit that includes =mvz.h=. See [[file:vodozemac-shim.org][vodozemac-shim.org]].
+
+* Worked examples
+
+All examples assume =#include <matrix-glib.h>=, =<string.h>=, and elide error reporting after the first check for brevity; real code checks every =GError=.
+
+** Pickle keys and persistence
+
+#+begin_src c
+/*
+ * make_pickle_key:
+ *
+ * Produces a fresh 32-byte pickle key in a wipe-on-free GBytes.  In the
+ * real client this key comes from the secret store, not from a new random
+ * draw each run.
+ */
+static GBytes *
+make_pickle_key(
+	GError **error
+){
+	guint8 *buf;
+
+	buf = g_malloc(MATRIX_PICKLE_KEY_LEN);
+	if (!matrix_secure_random(buf, MATRIX_PICKLE_KEY_LEN, error))
+	{
+		g_free(buf); /* already wiped by matrix_secure_random() on failure */
+		return NULL;
+	}
+	return matrix_secure_bytes_new_take(buf, MATRIX_PICKLE_KEY_LEN);
+}
+
+static MatrixOlmAccount *
+roundtrip_account(
+	MatrixCryptoProvider *provider,
+	MatrixOlmAccount     *account,
+	GBytes               *pickle_key,
+	GError               **error
+){
+	gchar *pickle;
+	MatrixOlmAccount *restored;
+
+	/* serialise and encrypt; the pickle is secret */
+	pickle = matrix_olm_account_pickle(account, pickle_key, error);
+	if (pickle == NULL)
+		return NULL;
+
+	/* a wrong key here fails with MATRIX_ERROR_PICKLE */
+	restored = matrix_crypto_provider_unpickle_account(provider, pickle, pickle_key, error);
+	matrix_secure_free_string(pickle);
+	return restored;
+}
+#+end_src
+
+** Olm: establishing a session and exchanging messages
+
+#+begin_src c
+static void
+olm_example(
+	MatrixCryptoProvider *provider
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixOlmAccount) alice = NULL;
+	g_autoptr(MatrixOlmAccount) bob = NULL;
+	g_autoptr(MatrixOlmSession) a = NULL;
+	g_autoptr(MatrixOlmSession) b = NULL;
+	g_autoptr(GHashTable) otks = NULL;
+	g_autoptr(GBytes) msg = NULL;
+	g_autoptr(GBytes) first = NULL;
+	g_autofree gchar *bob_curve = NULL;
+	g_autofree gchar *ct = NULL;
+	GHashTableIter iter;
+	gpointer otk;
+	guint type;
+
+	alice = matrix_crypto_provider_create_account(provider, &error);
+	bob = matrix_crypto_provider_create_account(provider, &error);
+
+	/* Bob publishes a one-time key (normally via /keys/upload, signed) */
+	matrix_olm_account_generate_one_time_keys(bob, 1, &error);
+	otks = matrix_olm_account_get_one_time_keys(bob, &error);
+	matrix_olm_account_mark_keys_as_published(bob, &error);
+	bob_curve = matrix_olm_account_get_curve25519_key(bob);
+
+	/* Alice claims it (and verifies its signature), then opens a session */
+	g_hash_table_iter_init(&iter, otks);
+	g_hash_table_iter_next(&iter, NULL, &otk);
+	a = matrix_olm_account_create_outbound_session(alice, bob_curve, (const gchar *)otk, &error);
+
+	/* first message is a pre-key message (type 0) */
+	msg = g_bytes_new("hello bob", 9);
+	ct = matrix_olm_session_encrypt(a, msg, &type, &error);
+
+	/* Bob creates the inbound session from it and gets the plaintext */
+	{
+		g_autofree gchar *alice_curve = matrix_olm_account_get_curve25519_key(alice);
+
+		b = matrix_olm_account_create_inbound_session(bob, alice_curve, ct, &first, &error);
+	}
+	/* Bob's account consumed the one-time key: re-pickle bob now */
+}
+#+end_src
+
+** Megolm: encrypting for a room
+
+#+begin_src c
+static void
+megolm_example(
+	MatrixCryptoProvider *provider
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixMegolmSession) out = NULL;
+	g_autoptr(MatrixMegolmInboundSession) in = NULL;
+	g_autoptr(GBytes) event = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autofree gchar *ct = NULL;
+	gchar *session_key;
+	guint32 index;
+
+	out = matrix_crypto_provider_create_megolm_session(provider, &error);
+
+	/* the session key travels inside an Olm-encrypted m.room_key */
+	session_key = matrix_megolm_session_get_session_key(out, &error);
+	in = matrix_crypto_provider_create_megolm_inbound_session(provider, session_key, &error);
+	matrix_secure_free_string(session_key);
+
+	event = g_bytes_new("{\"type\":\"m.room.message\"}", strlen("{\"type\":\"m.room.message\"}"));
+	ct = matrix_megolm_session_encrypt(out, event, &error);
+
+	/* the receiver must record (session_id, index) -> event_id to catch replays */
+	plain = matrix_megolm_inbound_session_decrypt(in, ct, &index, &error);
+}
+#+end_src
+
+** SAS verification
+
+#+begin_src c
+static gboolean
+sas_example(
+	MatrixCryptoProvider *provider,
+	const gchar          *their_key,   /* from m.key.verification.key */
+	const gchar          *info,        /* MATRIX_KEY_VERIFICATION_SAS|... */
+	guint8                emoji[7],
+	GError              **error
+){
+	g_autoptr(MatrixSas) sas = NULL;
+	g_autofree gchar *ours = NULL;
+
+	sas = matrix_crypto_provider_create_sas(provider, error);
+	if (sas == NULL)
+		return FALSE;
+	ours = matrix_sas_get_public_key(sas); /* send in our m.key.verification.key */
+
+	/* exactly once; a non-contributory key fails with MATRIX_ERROR_KEY */
+	if (!matrix_sas_set_their_public_key(sas, their_key, error))
+		return FALSE;
+	return matrix_sas_get_emoji_indices(sas, info, emoji, error);
+}
+#+end_src
+
+** Key backup
+
+#+begin_src c
+static void
+backup_example(
+	MatrixCryptoProvider *provider
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixPkDecryption) dec = NULL;
+	g_autoptr(GBytes) session = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) secret = NULL;
+	g_autofree gchar *pub = NULL;
+	g_autofree gchar *ct = NULL;
+	g_autofree gchar *mac = NULL;
+	g_autofree gchar *eph = NULL;
+
+	/* NULL secret key: generate a new backup key */
+	dec = matrix_crypto_provider_create_pk_decryption(provider, NULL, &error);
+	pub = matrix_pk_decryption_get_public_key(dec);
+
+	session = g_bytes_new("{\"session_key\":\"...\"}", strlen("{\"session_key\":\"...\"}"));
+	matrix_crypto_provider_pk_encrypt(provider, pub, session, &ct, &mac, &eph, &error);
+	plain = matrix_pk_decryption_decrypt(dec, ct, mac, eph, &error);
+
+	/* 32 bytes, wipe-on-free: store it in SSSS, never on disk in clear */
+	secret = matrix_pk_decryption_get_secret_key(dec, &error);
+}
+#+end_src
+
+* Writing another provider
+
+1. Define a final type implementing =MATRIX_TYPE_CRYPTO_PROVIDER= (=G_DEFINE_FINAL_TYPE_WITH_CODE= + =G_IMPLEMENT_INTERFACE=) and fill every vfunc in its interface init.
+2. Subclass each abstract class privately and set every class vfunc. The public wrappers already validate NULLs and pickle-key sizes.
+3. Hold secrets only in memory that is wiped on free; return plaintexts with =matrix_secure_bytes_new()= / =_take()=; never log or put secrets in errors.
+4. Map failures to the existing =MatrixError= codes with the same meaning the vodozemac provider uses.
+5. Run =tests/test-crypto-vodozemac.c= against it (the contract tests are written against the abstract API) and add interoperability tests against vodozemac. A second provider never becomes the default without that.

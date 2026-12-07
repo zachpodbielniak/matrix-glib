@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# mvz: a minimal C ABI over vodozemac for matrix-glib.
+#
+# Built as a static library and linked into libmatrix-glib.  Only the
+# primitives matrix-glib's MatrixCryptoVodozemac provider needs are
+# exported; all protocol logic (device tracking, key sharing, trust) lives
+# in C on the other side.  Dependencies are vendored (vendor/) and the build
+# runs with --locked --offline so the crypto supply chain is pinned.
+
+[package]
+name = "mvz"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# insecure-pk-encryption: needed for m.megolm_backup.v1.curve25519-aes-sha2,
+# whose PkDecryption scheme does not authenticate (the spec's backup MAC is
+# legacy).  matrix-glib verifies backup trust separately via signatures.
+vodozemac = { path = "../deps/vodozemac", default-features = false, features = ["libolm-compat", "precomputed-tables", "insecure-pk-encryption"] }
+zeroize = "1.9"
+serde_json = "1"
+
+[profile.release]
+# Unwinding across the C ABI is undefined behaviour; abort instead.
+panic = "abort"
+lto = true
+codegen-units = 1
+opt-level = 3
+debug = false
+
+[profile.dev]
+panic = "abort"

@@ -1,0 +1,5 @@
+build/
+crypto-shim/vendor/
+trees/
+*.o
+*.d

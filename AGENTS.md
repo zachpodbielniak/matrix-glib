@@ -1,0 +1,188 @@
+# AGENTS.md - matrix-glib
+
+Guide for agents and contributors working on matrix-glib: a Matrix client-server library for GLib/GObject, written in gnu89 C, licensed AGPL-3.0-or-later, and built to back the `lattice` Matrix client. Read this file before changing anything. Deeper material lives in `docs/` (org-mode); the entry point is `docs/index.org`.
+
+## Security first
+
+matrix-glib parses untrusted input from homeservers and federation peers on every sync, and it holds end-to-end encryption keys: device identity keys, Olm and Megolm session state, backup keys and cross-signing secrets. A parser bug is a remote bug; a leaked key is a permanent loss of confidentiality for every room the key ever touched. Every rule in this section is a hard rule. A change that breaks one is wrong even if the tests pass.
+
+### Crypto primitives
+
+- Crypto primitives are reached **only** through the `MatrixCryptoProvider` interface (`src/crypto/matrix-crypto-provider.h`) and the abstract classes it creates (`MatrixOlmAccount`, `MatrixOlmSession`, `MatrixMegolmSession`, `MatrixMegolmInboundSession`, `MatrixSas`, `MatrixPkDecryption`).
+- **Only** `src/crypto/vodozemac/matrix-crypto-vodozemac.c` may include `mvz.h` (the private C ABI of `crypto-shim/`). No other C file, test or tool includes it, links against `mvz_*` symbols directly, or reimplements an Olm/Megolm/SAS/PK primitive. This keeps the planned native-C provider a drop-in replacement.
+- Do not hand-roll crypto. Symmetric primitives the protocol needs outside vodozemac (AES-CTR, HMAC-SHA-256, HKDF, PBKDF2 for attachments, SSSS and key backup) come from OpenSSL `libcrypto`, wrapped behind the same provider pattern when they land.
+
+### Secrets
+
+- Secrets are wiped with the `matrix_secure_*` helpers (`src/util/matrix-secure.h`): `matrix_secure_wipe()` before freeing any buffer that held a key, pickle, passphrase or plaintext; `matrix_secure_free_string()` for secret strings (pickles, exported session keys, recovery keys). Never use a bare `memset()` before `free()`; the optimiser removes it.
+- Plaintexts and raw keys handed to callers are wipe-on-free `GBytes` (`matrix_secure_bytes_new()` / `matrix_secure_bytes_new_take()`), never plain `g_bytes_new()`.
+- Secrets are **never** logged (no `g_debug`/`g_message`/`g_warning` of a key, pickle, session key, plaintext or token, not even truncated or in `MATRIX_DEBUG` builds) and **never** placed in a `GError` message. Error text describes what failed, not with what. The shim's `mvz_last_error()` is guaranteed key-free; keep it that way.
+- Compare MACs, tags, fingerprints and any secret-derived value with `matrix_secure_equal()` (constant time). Never `memcmp()`/`strcmp()`/`g_strcmp0()` a secret.
+- Randomness for anything secret comes **only** from `matrix_secure_random()` (OpenSSL DRBG over the OS CSPRNG). Never `g_random_*()`, `rand()`, or `GRand`; they are not cryptographic.
+
+### Untrusted input
+
+- Validate everything that arrives from the network: NULL, size limits, base64 well-formedness, JSON shape and types, UTF-8. Return a `MATRIX_ERROR` code (`MATRIX_ERROR_INVALID_ARGUMENT`, `_DECODE`, `_PROTOCOL`, `_TOO_LARGE`, ...) through `GError`.
+- `g_return_if_fail()` / `g_return_val_if_fail()` are for **programmer errors** only (a NULL `self`, a NULL out-pointer). They must never be the check for untrusted data: under `G_DEBUG=fatal-criticals` (which `make tests` sets) they abort, and in release builds they turn attacker input into a log line. The abstract wrappers already follow this split; copy them.
+- Sizes from the network are bounded before allocation. Integer arithmetic on sizes is checked for overflow.
+
+### Transport
+
+- TLS certificate verification is **never** disabled, not behind an option, an environment variable or a debug build.
+- Plain `http://` is accepted **only** for loopback homeservers (`localhost`, `127.0.0.0/8`, `::1`), for local development and tests.
+
+### E2EE invariants (enforce as the E2EE layer lands)
+
+These are stricter than the spec allows and are not negotiable. See `docs/security/stricter-than-spec.org`.
+
+- Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
+- Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).
+- Forwarded room keys (`m.forwarded_room_key`) and imported/backup keys are unsigned; reject them by default unless they come from our own verified devices or a trusted, signed backup. `matrix_crypto_provider_import_megolm_inbound_session()` does no trust check; the caller must.
+- Verify that the Olm sender Curve25519 key of a to-device message matches the key of the device it claims to come from (and the `sender_key`/`keys.ed25519` inside the decrypted payload).
+- Share room keys only with verified or cross-signed devices by default; anything looser is an explicit, user-visible opt-in.
+
+### Storage
+
+- The local store is SQLCipher, via orm-glib built with `ENABLE_SQLCIPHER=1`. The database key and pickle keys live in the secret store (libsecret), never on disk in clear, never in config files.
+- Crypto state is persisted only as encrypted pickles (`*_pickle()` with a 32-byte key, `MATRIX_PICKLE_KEY_LEN`).
+
+### Build and supply chain
+
+- The hardening flags in `config.mk` (`-fstack-protector-strong`, `-fstack-clash-protection`, `-D_FORTIFY_SOURCE=3`, full RELRO + `-z now`, `-z noexecstack`, `-fcf-protection=full` on x86_64, `-mbranch-protection=standard` on aarch64) and `-Wl,--exclude-libs,ALL` on the shared library must never be removed or weakened.
+- The Rust side is pinned: `crypto-shim/Cargo.lock` is committed and every cargo invocation uses `--locked` (plus `--offline` against `crypto-shim/vendor/` after `make vendor`). `deps/vodozemac` is a submodule pinned to an upstream release tag (currently `0.12.0`). Shim release profile uses `panic = "abort"`; unwinding into C is undefined behaviour.
+
+### Tests
+
+- Tests are hermetic: no network, private `HOME`/`XDG_*`/`TMPDIR` per binary (the `make tests` sandbox). A test must never touch the user's real keyring, config or a real homeserver.
+- Any change to crypto, authentication or a parser needs **negative tests**: tampered ciphertexts and MACs, wrong keys, wrong pickle keys, garbage base64/JSON, truncated input, NULLs, oversized input. Happy-path-only tests for these areas are rejected.
+
+### Reporting vulnerabilities
+
+Report suspected vulnerabilities privately to the maintainer (Zach Podbielniak). Do not open a public issue, merge request or commit message describing an unfixed vulnerability.
+
+## Build and test
+
+All builds use GNU make and gcc; there is no meson. `make help` lists every target with its description (generated from the `.PHONY: target ## description` lines, so it cannot drift).
+
+```sh
+git submodule update --init         # deps/orm-glib and deps/vodozemac
+make                                # static + shared library, .pc, GIR/typelib (if g-ir-scanner exists)
+make tests                          # build and run the hermetic test suite (`make test` is an alias)
+make DEBUG=1 ASAN=1 UBSAN=1 tests   # debug + AddressSanitizer + UBSan (GIR is disabled automatically)
+make gir                            # build build/release/Matrix-1.0.gir and .typelib only
+make deps                           # build orm-glib (SQLCipher) and the vodozemac shim
+make vendor                         # vendor the shim's crates into crypto-shim/vendor (offline builds)
+make list-deps                      # print the distro build packages (DISTRO=fedora|debian|arch)
+make install-deps                   # install them; refuses on ostree/bootc hosts (prints the list instead)
+make docs-check                     # fail if a public header is not mentioned under docs/
+make check-submodules               # warn when a submodule is not at the recorded commit
+make version                        # print VERSION from config.mk
+make help                           # list targets and options
+```
+
+- Options: `DEBUG=1`, `ASAN=1`, `UBSAN=1`, `GIR=0|1`, `PREFIX=/path`, `ORM_GLIB_DIR=/path`, `VODOZEMAC_DIR=/path`, `CARGO=/path/to/cargo`.
+- Output goes to `build/release/` or `build/debug/`. Objects rebuild when flags change (a flags stamp), so switching `ASAN` on and off is safe.
+- `CARGO` defaults to `/usr/bin/cargo` when it exists, because a `cargo` earlier on `PATH` may be a distrobox/container wrapper that cannot see this tree or builds for the wrong root. Override with `CARGO=` only deliberately.
+- `install-deps` and `list-deps` are dispatched before `config.mk` runs `pkg-config`, so they work on a machine with nothing installed. On an immutable host (Silverblue, Immutablue, Hyacinth Macaw) use `make list-deps` and add the packages to the image build.
+- Fedora build packages: `gcc make pkgconf-pkg-config git glib2-devel libsoup3-devel json-glib-devel openssl-devel libsecret-devel sqlcipher-devel cargo rust gobject-introspection-devel`.
+
+## Layout and architecture
+
+```
+src/matrix-glib.h                   umbrella header (the only one consumers include)
+src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c}
+src/util/                           matrix-secure.{h,c} (wipe, constant-time compare, CSPRNG, secure GBytes)
+src/crypto/                         MatrixCryptoProvider interface + abstract classes:
+                                    matrix-crypto-provider, matrix-olm-account, matrix-olm-session,
+                                    matrix-megolm-session, matrix-megolm-inbound-session,
+                                    matrix-sas, matrix-pk-decryption
+src/crypto/vodozemac/               MatrixCryptoVodozemac: the default provider (only includer of mvz.h)
+crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
+deps/vodozemac/                     submodule, pinned to tag 0.12.0
+deps/orm-glib/                      submodule, pinned to tag v0.2.1 (built with SQLCipher)
+tests/                              GTest suites (test-*.c are picked up automatically)
+tools/install-deps.sh               distro package lists / installer
+docs/                               org-mode documentation
+```
+
+- **Layering.** Consumers see `matrix_*` only. Everything above `MatrixCryptoProvider` (the future device tracking, key sharing, trust and verification flows) is provider-independent. Providers implement the interface and subclass the abstract classes privately (the vodozemac subclasses `MatrixVzOlmAccount` etc. are file-static).
+- **Why abstract classes plus an interface.** The interface is the factory (create/unpickle/import, plus stateless operations such as `ed25519_verify` and `pk_encrypt`); each stateful object is an abstract `GObject` class with vfuncs, so callers hold a typed, ref-counted object with a stable public wrapper API, GIR sees ordinary classes, and a provider adds an implementation without changing a single caller.
+- **Linking.** The shared library links orm-glib and the shim statically with `-Wl,--exclude-libs,ALL`, so only `matrix_*` symbols are exported and nothing can interpose on `mvz_*`.
+- **Dependency overrides.** `ORM_GLIB_DIR` (default `deps/orm-glib`) and `VODOZEMAC_DIR` (default `deps/vodozemac`) are overridable so a consumer that vendors the same libraries (lattice) points matrix-glib at its own copy: one orm-glib build per process, never two copies registering the same GTypes.
+
+## Code style
+
+- C: `gnu89`, compiled with `gcc` only. Declarations at the top of a block.
+- Indent with **TAB**, displayed 4 wide. Never spaces for indentation.
+- Function definitions:
+
+  ```c
+  gchar *
+  matrix_olm_account_sign(
+  	MatrixOlmAccount *self,
+  	const gchar      *message,
+  	GError           **error
+  ){
+  	MatrixOlmAccountClass *klass;
+
+  	/* logic */
+  }
+  ```
+
+  Return type on its own line, name on the next, one parameter per line, `){` closing the parameter list.
+- Comments are `/* ... */` only, never `//`. Explain the logic; for longer functions, comment each logical chunk.
+- Every public symbol carries a GObject-Introspection doc comment with full annotations (`(transfer ...)`, `(nullable)`, `(out)`, `(array ...)`, `(element-type ...)`). `g-ir-scanner` runs with `--warn-all --warn-error`, so a missing annotation fails the build.
+- Every file starts with an SPDX header: `SPDX-License-Identifier: AGPL-3.0-or-later` plus the copyright line.
+- Prefix: every exported symbol is `matrix_*`, every type `Matrix*`, every macro `MATRIX_*`.
+- Headers: one umbrella header `matrix-glib.h`. Every other public header starts with the guard `#if !defined(MATRIX_INSIDE) && !defined(MATRIX_COMPILATION)` / `#error "Only <matrix-glib.h> can be included directly."`. A new public header must be added to the umbrella header, to `PUBLIC_HEADERS` in the Makefile, and mentioned under `docs/` (`make docs-check`).
+- Naming: `UPPER_SNAKE_CASE` for macros, `PascalCase` for types, `lower_snake_case` for everything else. No camelCase.
+- Prefer `g_autoptr()` / `g_autofree` and `g_steal_pointer()` for ownership.
+- **Zero warnings**: `make clean all`, `make tests` and the sanitizer build are warning-free. Fix the code; never silence a warning with `-Wno-*`, a pragma or a cast that hides a real type mismatch.
+- **Abstract wrappers**: every public wrapper validates its arguments (`g_return_val_if_fail` for `self`/out-pointers, `GError` for data), then calls the vfunc. A missing vfunc in a `GError`-returning method yields `MATRIX_ERROR_NOT_SUPPORTED`; for the few getters without a `GError` it is a `g_critical()` and a NULL/0 return. Never silently succeed.
+- **Enums are append-only**: `MatrixError` and `MatrixServerError` values are never reordered, renumbered or removed. The errcode table in `matrix-error.c` must stay index-aligned with `MatrixServerError` (a `G_STATIC_ASSERT` and `test-error.c` enforce it).
+- New public functions take `GError **error` as the last argument whenever they can fail on input.
+
+## Versioning and git tags
+
+The version lives in `config.mk` (`VERSION_MAJOR`, `VERSION_MINOR`, `VERSION_MICRO`); `make version` prints it, and the build generates `matrix-version-generated.h` from it. Every release on master carries an annotated tag `v<MAJOR>.<MINOR>.<MICRO>` on the commit that sets it. `v0.0.1` is the baseline: the tree as it stood when this section was written (crypto provider layer only).
+
+- **Micro** (+1): every change landing on master that changes what is built: bug fixes, patches, small features, new options, polish (`fix`, `perf`, small `feat`, `refactor`, `build`). Changes that touch only docs, tests or tooling (`docs`, `test`, `ci`, `chore`) do not bump; they ride along with the next release.
+- **Minor** (+1, micro back to 0): a major feature (a new protocol layer such as sync, auth, the E2EE machine, media), or anything that breaks compatibility: the C API or ABI, the GIR API, `MatrixError`/`MatrixServerError` codes or meanings, or the pickle/store format (including the SQLCipher schema).
+- **Major**: never bumped without asking the user first.
+- `API_VERSION` (`1.0`), the soname (`libmatrix-glib-1.0.so.<MAJOR>`), the pkg-config name `matrix-glib-1.0` and the GIR namespace `Matrix-1.0` are separate from the release version and change only with an incompatible API generation.
+
+One bump per landing, the highest kind it contains: a run of commits that lands together bumps once (minor if any is a major feature or a break, else micro).
+
+- **Every landing that changes the build is released at once**: bumped, tagged and pushed with its tag; nothing that changes the build waits on master untagged.
+- **Release gate** before tagging, all with zero warnings:
+
+  ```sh
+  make clean all
+  make tests
+  make DEBUG=1 ASAN=1 UBSAN=1 clean all tests
+  make docs-check
+  make gir
+  ```
+
+  A fix a later run needs lands as its own micro.
+- **Merging a worktree branch** (the usual case here): bump `config.mk` in the merge commit itself (`git merge --no-ff --no-commit`, edit, commit), so the tag marks the merge and the branch never carries a version. Working directly on master: bump in the change's own commit (or the last of a run), then tag that commit.
+
+  ```sh
+  $EDITOR config.mk                    # bump VERSION_MINOR or VERSION_MICRO
+  # run the release gate above
+  git commit                           # the message names the new version
+  git tag -a v0.1.0 -m 'v0.1.0'
+  git push origin master v0.1.0
+  ```
+
+- Tag only a commit whose `config.mk` matches the tag, after its build and tests pass. **Never move or delete a pushed tag**; a broken release is fixed by the next micro.
+- **Dependencies are pinned to tags.** `deps/orm-glib` (currently `v0.2.1`) and `deps/vodozemac` (currently `0.12.0`) are bumped deliberately to an upstream tag, with `crypto-shim/Cargo.lock` regenerated and reviewed in the same commit, as `build(deps): <dep> vX.Y.Z -- why`. The full release gate runs against the new pin before it lands. A change needed in orm-glib lands there first, tagged, and is then pinned here.
+- A version bump is always pushed together with its tag. Anything else still waits for the user to ask.
+
+## Workflow
+
+- Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `build`, `deps`, `docs`, `tests`.
+- Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
+- Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
+- Never commit secrets, `crypto-shim/vendor/` or `build/`.

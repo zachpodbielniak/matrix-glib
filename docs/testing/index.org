@@ -1,0 +1,89 @@
+#+title: Testing
+#+description: The hermetic test sandbox, what the current suites cover, how to add tests, and the negative-test requirement
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Running the tests
+
+#+begin_src sh
+make tests                            # release build; `make test` is an alias
+make DEBUG=1 ASAN=1 UBSAN=1 tests     # debug + AddressSanitizer + UndefinedBehaviorSanitizer
+./build/release/tests/test-crypto-vodozemac -p /crypto/megolm   # one GTest path, outside the sandbox
+#+end_src
+
+Both of the first two are part of the release gate and must pass with zero warnings (see =AGENTS.md=). The framework is GLib's GTest.
+
+* The hermetic sandbox
+
+=make tests= builds every =tests/test-*.c= (a wildcard: a new file is picked up automatically) and runs each binary in its own sandbox:
+
+1. A fresh directory from =mktemp -d "${TMPDIR:-/tmp}/matrix-glib-test.XXXXXX"= with =home/= and =tmp/= inside.
+2. The binary runs under =env -i=, so it inherits *nothing* from the caller's environment except =PATH=. It gets:
+   - =HOME= → =<sandbox>/home=
+   - =TMPDIR= and =XDG_RUNTIME_DIR= → =<sandbox>/tmp=
+   - =XDG_CONFIG_HOME=, =XDG_DATA_HOME=, =XDG_CACHE_HOME= → under =<sandbox>/home=
+   - =G_DEBUG=fatal-criticals= — any =g_critical()= or failed =g_return_if_fail()= aborts the test. This is why untrusted-data checks must use =GError=, never criticals.
+   - No =DBUS_SESSION_BUS_ADDRESS=: nothing can reach the user's keyring or session services.
+3. The sandbox is removed after the binary exits.
+4. The runner counts binaries: if fewer ran than exist (for example one failed to link), the run fails with "only N of M binaries ran" — a missing binary can never look like a pass. Any failing binary fails the run with "N of M binaries failed".
+
+Rules that keep tests hermetic:
+
+- *No network.* Tests never contact a homeserver or any remote host. Transport tests (planned) use an in-process =SoupServer= on loopback or canned responses.
+- *No real secrets or keyrings.* Use in-memory secret-store backends; keys are generated in the test.
+- *Fixtures* (canned server responses, test vectors) go under =tests/fixtures/=; the build passes =-DMATRIX_TEST_FIXTURES="<absolute path>"= to every test binary. The directory does not exist yet; create it with the first fixture.
+- Tests link the static library plus the orm-glib and shim archives, so they exercise exactly the code that ships.
+
+* What the suites cover
+
+** test-error.c
+
+| Test path | Checks |
+|-----------+--------|
+| =/error/errcode-roundtrip= | every =MatrixServerError= value maps to an =M_*= errcode and back to itself (via the registered =GEnum=), so the enum and the errcode table cannot drift |
+| =/error/errcode-edge-cases= | NULL, empty, trailing space, lower case and custom (=IO.EXAMPLE.CUSTOM=) errcodes map to =UNKNOWN=; a known code maps correctly; an out-of-range enum value maps to ="M_UNKNOWN"= |
+| =/error/domains= | the two quarks differ; the =MatrixError= =GEnum= covers every code; nick lookup works |
+| =/error/version= | =matrix_glib_get_version()= equals =MATRIX_GLIB_VERSION_STRING=; =MATRIX_GLIB_CHECK_VERSION= accepts 0.0.0 and rejects 999.0.0 |
+
+** test-crypto-vodozemac.c
+
+Contract tests for =MatrixCryptoProvider= written against the *abstract* API only (it never includes =mvz.h=), so the same file can later validate the native C provider. It exercises every primitive the way the E2EE layer will: two devices establish Olm, share a Megolm key, verify each other with SAS, and back up keys. The negative cases matter more than the happy paths.
+
+| Test path | Happy path | Negative cases |
+|-----------+------------+----------------|
+| =/crypto/provider/basics= | default provider is a singleton named ="vodozemac"= | |
+| =/crypto/account/keys-and-signing= | identity keys are 43-char unpadded base64; signatures verify | one changed byte → =SIGNATURE=; someone else's key → =SIGNATURE=; garbage key and short signature → error; NULL key → =INVALID_ARGUMENT= |
+| =/crypto/account/one-time-keys= | generate, list, publish (list becomes empty), fallback key lifecycle | more keys than the maximum → =INVALID_ARGUMENT= (refused, not truncated) |
+| =/crypto/olm/roundtrip= | pre-key establishment; both directions; session ids match; reply is type 1 | replaying a normal message → =CRYPTO=; bad base64 → =DECODE=; message type 7 → =DECODE=; NULL ciphertext → =INVALID_ARGUMENT= |
+| =/crypto/olm/matches-prekey= | a pre-key message matches its own session and not another | garbage → =DECODE= |
+| =/crypto/olm/inbound-wrong-identity= | | pre-key message attributed to the wrong identity key → no session, no plaintext, =CRYPTO= |
+| =/crypto/pickles= | account pickle round-trips; pickle does not contain the public key in clear | wrong pickle key → =PICKLE=; short key on unpickle and on pickle → =INVALID_ARGUMENT=; garbage pickle → =PICKLE= |
+| =/crypto/megolm= | outbound/inbound share; ids match; index tracking; export at index and import | session imported at index 1 cannot read index 0 → =UNKNOWN_MESSAGE_INDEX=; tampered ciphertext fails; garbage session key → =DECODE=; *same ciphertext decrypts twice with the same index* (pins the replay contract the E2EE layer must enforce) |
+| =/crypto/sas/agreement= | both sides derive identical emoji (each < 64) and decimals (1000..9191); MACs verify | derivation before agreement → =INVALID_ARGUMENT=; second agreement → =INVALID_ARGUMENT=; MAC over a different input → =SIGNATURE= |
+| =/crypto/sas/mitm-detected= | | a man in the middle produces different emoji on the two sides |
+| =/crypto/pk/backup= | encrypt to the public key, decrypt; restore from the 32-byte secret key gives the same public key | 1-byte secret key → =INVALID_ARGUMENT=; wrong MAC → error |
+| =/crypto/abstract/missing-vfunc= | | a subclass implementing nothing → =NOT_SUPPORTED=, not success |
+| =/crypto/secure/helpers= | random fill, constant-time equal, wipe zeroes, secure =GBytes= length | single flipped bit detected; =matrix_secure_free_string(NULL)= is safe |
+
+* Adding tests
+
+1. Create =tests/test-<area>.c= (it is picked up by the wildcard) with an SPDX header, =#include "matrix-glib.h"=, and a =main()= that calls =g_test_init()=, registers paths with =g_test_add_func()= / =g_test_add()=, and returns =g_test_run()=.
+2. Name paths =/<area>/<subject>/<case>=, matching the existing ones.
+3. Follow the project code style (gnu89, tabs, =/* */= comments, =g_autoptr()=); test code must also build without warnings, including under ASan/UBSan.
+4. Use fixtures (=g_test_add()= with setup/teardown) when several tests need the same objects, as =test-crypto-vodozemac.c= does with its two accounts.
+5. Test through the public API only. Crypto tests never include =mvz.h=.
+6. Free everything (ASan's leak checker runs in the sanitizer build), and free secrets the way production code must (=matrix_secure_free_string()= for pickles and session keys).
+
+* The negative-test requirement
+
+Any change to crypto, authentication or a parser must come with negative tests; happy-path-only tests for these areas are rejected in review. At minimum, cover whichever apply:
+
+- *Tampering*: one flipped byte in a ciphertext, MAC, signature or signed JSON.
+- *Wrong keys*: wrong pickle key, someone else's identity or signing key, a key of the wrong length.
+- *Garbage*: invalid base64, invalid UTF-8, malformed or wrongly typed JSON, truncated input, an unknown message type or algorithm.
+- *NULLs*: every pointer argument that can carry network data, expecting =MATRIX_ERROR_INVALID_ARGUMENT= — never a critical (which =G_DEBUG=fatal-criticals= would turn into an abort).
+- *Size limits*: oversized input fails with =MATRIX_ERROR_TOO_LARGE= before allocation.
+- *Protocol state*: operations out of order (as the SAS tests do), replays, downgrades.
+- *Error codes*: assert the exact domain and code with =g_assert_error()=, not just "an error happened", unless the provider legitimately reports more than one code.
+
+Every invariant in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]] names the test that proves it.

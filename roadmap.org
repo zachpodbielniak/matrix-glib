@@ -1,0 +1,160 @@
+#+title: matrix-glib roadmap
+#+description: Phased checklist from the crypto foundation to a full Matrix v1.17 client library
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+#+todo: TODO WIP | DONE
+
+* About this roadmap
+
+The target is the Matrix client-server specification *v1.17* plus the MSCs a modern client needs (listed per item). Phases are ordered by dependency, not by size: each one builds on the layers below it. An item becomes DONE only when its code, its negative tests and its documentation (including its row in [[file:docs/spec-coverage.org][docs/spec-coverage.org]]) have landed on master. Every phase that adds a protocol layer is a minor version bump (see =AGENTS.md=, "Versioning and git tags").
+
+Security rules from =AGENTS.md= apply to every item: untrusted input is validated and returns =MATRIX_ERROR= codes, secrets go through =matrix_secure_*=, and crypto goes through =MatrixCryptoProvider=.
+
+* Phase 0 — Foundation
+** DONE Build system
+Three-file GNU make layout (=config.mk= / =rules.mk= / =Makefile=), hardened flags, ASan/UBSan builds, flags stamp, hermetic =make tests=, GIR with =--warn-error=, =docs-check=, =install-deps= / =list-deps=, cargo with =--locked= and optional vendoring.
+** DONE Error domains
+=MATRIX_ERROR= (=MatrixError=) and =MATRIX_SERVER_ERROR= (=MatrixServerError=) with the full =errcode= mapping in both directions.
+** DONE Secure helpers
+=matrix_secure_wipe=, =matrix_secure_equal=, =matrix_secure_random=, =matrix_secure_bytes_new=, =matrix_secure_bytes_new_take=, =matrix_secure_free_string=.
+** DONE Crypto provider interface and vodozemac provider
+=MatrixCryptoProvider=, the abstract Olm/Megolm/SAS/PK classes, =MatrixCryptoVodozemac= over the =mvz= shim (vodozemac 0.12.0), contract and negative tests.
+** TODO HTTP transport on libsoup 3
+Async request layer, JSON bodies, typed errors from =errcode=, =M_LIMIT_EXCEEDED= / =Retry-After= rate limiting with backoff, response size limits, TLS always verified, =http://= only for loopback, cancellation.
+** TODO Server discovery
+=/.well-known/matrix/client= and =/_matrix/client/versions= (spec versions and =unstable_features=), capability probing.
+** TODO Local store on SQLCipher
+orm-glib with =ENABLE_SQLCIPHER=1=: accounts, sync tokens, rooms, events, crypto pickles; schema migrations; database key from the secret store.
+** TODO Secret store
+=MatrixSecretStore= abstraction with a libsecret default backend for access tokens, pickle keys and the store key; an in-memory backend for tests.
+
+* Phase 1 — Authentication
+** TODO Password login
+=m.login.password= with user id, localpart and third-party identifiers; device id and display name.
+** TODO SSO login
+=m.login.sso= with identity-provider list and the loopback redirect flow; =m.login.token=.
+** TODO OIDC / next-gen auth
+MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration, token refresh, account management URL.
+** TODO User-interactive authentication (UIA)
+Generic flow driver for =/delete_devices=, key uploads and other UIA-protected endpoints.
+** TODO Registration
+Registration flows including tokens, terms and captcha stages surfaced to the client.
+** TODO Soft logout and token refresh
+=soft_logout= handling, refresh tokens, re-login without losing crypto state.
+** TODO Multi-account
+Several sessions per process, each with its own store and secret-store namespace.
+
+* Phase 2 — Sync and rooms
+** TODO Sync v2
+=/sync= with filters, lazy-loaded members, incremental tokens, gap detection, to-device and device-list sections.
+** TODO Simplified sliding sync (MSC4186)
+Lists, room subscriptions, extensions (to-device, e2ee, account data, receipts, typing), =M_UNKNOWN_POS= recovery.
+** TODO Timeline and back-pagination
+=/messages=, =/context=, gap filling, event relations index.
+** TODO Account data
+Global and per-room account data, direct-message map, ignored users.
+
+* Phase 3 — Messaging
+** TODO Send queue and local echo
+Transaction ids, persistent outgoing queue, retry with backoff, local echo reconciliation.
+** TODO Replies
+=m.in_reply_to=, fallback stripping.
+** TODO Threads
+=m.thread= relations, thread roots, thread-aware receipts, threads list.
+** TODO Edits
+=m.replace=, edit history, latest-edit resolution with sender checks.
+** TODO Reactions
+=m.annotation= aggregation.
+** TODO Redactions
+Sending and applying redactions per room version.
+** TODO Pinned events
+=m.room.pinned_events=.
+** TODO Mentions
+Intentional mentions (=m.mentions=).
+** TODO Receipts and read markers
+Public, private and threaded receipts; =m.fully_read=; unread counts.
+** TODO Typing notifications
+** TODO Presence
+** TODO Search
+Server-side =/search=; local search for encrypted rooms over the store.
+
+* Phase 4 — Media
+** TODO Authenticated media (MSC3916)
+=/_matrix/client/v1/media/*= download, thumbnail and config with access tokens.
+** TODO Uploads
+Including async upload (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=), size limits from config.
+** TODO Thumbnails
+** TODO Blurhash
+** TODO Encrypted attachments
+AES-256-CTR + SHA-256 per the spec (=EncryptedFile=), hash verified before plaintext is released.
+** TODO Voice messages
+MSC3245 / MSC1767 audio with waveform.
+** TODO URL previews
+=/preview_url=, opt-in, never for encrypted rooms by default.
+
+* Phase 5 — Rooms and community
+** TODO Create rooms and DMs
+Presets, initial state, encryption on by default for DMs and private rooms.
+** TODO Invites, join, knock, leave, forget
+** TODO Room directory
+Public rooms list and server-side filtering; room aliases.
+** TODO Spaces
+=m.space.child= / =m.space.parent=, hierarchy API.
+** TODO Moderation
+Kick, ban, unban, reporting events and rooms.
+** TODO Power levels
+Reading, enforcing in the UI model, editing.
+** TODO Room upgrades
+Tombstones, predecessor/successor linking.
+
+* Phase 6 — Rich content
+** TODO Stickers and emote packs (MSC2545)
+=m.sticker= and image packs from room and account data.
+** TODO Polls (MSC3381)
+Start, respond, end, tallies.
+** TODO Location sharing
+Static and live location (MSC3488 / MSC3489).
+** TODO Push rules
+Evaluation of the full push-rule set locally (needed for encrypted rooms), editing.
+** TODO Pushers
+HTTP pushers (UnifiedPush-friendly).
+
+* Phase 7 — E2EE machine
+** TODO Device tracking
+=/keys/query=, device-list changes from sync, signature checks of device keys, outdated tracking.
+** TODO Olm to-device
+=/keys/claim=, one-time and fallback key upload and replenishment, session selection, sender-key verification against the claimed device, wedged-session recovery.
+** TODO Megolm with rotation
+Outbound session per room with =rotation_period_ms= / =rotation_period_msgs=, rotation on membership and device changes, room-key sharing, replay detection by (session, index) -> event id, refusal of =m.room.encryption= removal or downgrade.
+** TODO Key requests and forwarding policy
+=m.room_key_request= handling restricted to our own verified devices; forwarded keys rejected unless trusted.
+** TODO Unable-to-decrypt (UTD) handling
+Retry on new keys, withheld codes (=m.room_key.withheld=), reporting reasons to the client.
+
+* Phase 8 — Trust
+** TODO Cross-signing
+Master, self-signing and user-signing keys; signing devices and users; trust propagation.
+** TODO Secret storage (SSSS)
+=m.secret_storage= keys, passphrase (PBKDF2) and recovery key, AES-HMAC-SHA2 secrets.
+** TODO Server-side key backup
+=m.megolm_backup.v1.curve25519-aes-sha2= on =MatrixPkDecryption= / =matrix_crypto_provider_pk_encrypt()=; backup trusted only via signed =auth_data=.
+** TODO Secret sharing
+=m.secret.request= / =m.secret.send= to verified own devices only.
+** TODO SAS verification
+In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and decimals.
+** TODO QR code verification
+Reciprocate and scan modes.
+** TODO Dehydrated devices (MSC3814)
+
+* Phase 9 — MatrixRTC calls
+Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.
+** TODO MatrixRTC sessions (MSC4143)
+** TODO Call membership and signalling (MSC4195)
+** TODO Delayed events (MSC4140)
+** TODO Call notifications (MSC4075)
+** TODO LiveKit SFU integration
+Focus discovery, JWT service, end-to-end encrypted media keys.
+
+* Phase 10 — Native C crypto provider
+** TODO Native implementation of =MatrixCryptoProvider=
+A second provider in C (Olm, Megolm, SAS, PK) that passes the same contract tests as =MatrixCryptoVodozemac=, cross-checked against vodozemac for interoperability, before it can ever be made the default.

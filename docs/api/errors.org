@@ -1,0 +1,120 @@
+#+title: Errors
+#+description: The MATRIX_ERROR and MATRIX_SERVER_ERROR domains, their codes, and the errcode mapping
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Two domains
+
+Declared in =matrix-error.h= (=src/core/matrix-error.h=), implemented in =matrix-error.c=.
+
+| Domain | Quark | Enum | GType | Used for |
+|--------+-------+------+-------+----------|
+| =MATRIX_ERROR= | =matrix_error_quark()= ("matrix-error-quark") | =MatrixError= | =MATRIX_TYPE_ERROR= (=matrix_error_get_type()=) | failures inside matrix-glib: local validation, crypto, storage, transport |
+| =MATRIX_SERVER_ERROR= | =matrix_server_error_quark()= ("matrix-server-error-quark") | =MatrixServerError= | =MATRIX_TYPE_SERVER_ERROR= (=matrix_server_error_get_type()=) | standard errors the homeserver returns (=errcode= in a client-server API error body) |
+
+Both enums are registered as =GEnum= types (with nicks such as ="unknown-message-index"=) and appear in the GIR as error domains, so bindings can match them (=GLib.Error.matches(Matrix.error_quark(), Matrix.Error.SIGNATURE)= in Python).
+
+*Both enums are append-only.* Values are never reordered, renumbered or removed; adding a code is a compatibility-relevant change (minor bump, see =AGENTS.md=).
+
+* MatrixError
+
+| Code | Value | Meaning | Raised today by |
+|------+-------+---------+-----------------|
+| =MATRIX_ERROR_FAILED= | 0 | unspecified failure | unmapped shim status |
+| =MATRIX_ERROR_INVALID_ARGUMENT= | 1 | a caller-supplied value was invalid | NULL data arguments, pickle key not 32 bytes, backup secret key not 32 bytes, too many one-time keys, SAS used out of order, random request > =G_MAXINT= |
+| =MATRIX_ERROR_DECODE= | 2 | malformed encoded input (base64, JSON, wire format) | bad base64, bad Olm message type, malformed pre-key message, bad Megolm session/exported key, malformed signature |
+| =MATRIX_ERROR_CRYPTO= | 3 | a cryptographic operation failed (bad MAC, bad ciphertext, key agreement refused) | Olm decrypt of tampered/replayed messages, inbound session from wrong identity, CSPRNG failure |
+| =MATRIX_ERROR_PICKLE= | 4 | stored crypto state could not be decrypted or parsed | unpickle with a wrong key or garbage |
+| =MATRIX_ERROR_KEY= | 5 | a public or secret key was invalid | malformed Ed25519 key, non-contributory SAS key, invalid backup secret key |
+| =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX= | 6 | a Megolm message precedes the first ratchet index this session knows | Megolm decrypt / export before the first known index |
+| =MATRIX_ERROR_SIGNATURE= | 7 | a signature or MAC did not verify | =matrix_crypto_provider_ed25519_verify()=, =matrix_sas_verify_mac()= |
+| =MATRIX_ERROR_NOT_SUPPORTED= | 8 | not supported by this build or provider | abstract wrapper with a missing vfunc |
+| =MATRIX_ERROR_REPLAY= | 9 | a Megolm message index was reused for a different event | reserved for the E2EE layer (planned) |
+| =MATRIX_ERROR_UNTRUSTED= | 10 | data failed a trust policy (unverified device, unsigned forwarded key, encryption downgrade) | reserved for the E2EE layer (planned) |
+| =MATRIX_ERROR_HTTP= | 11 | transport-level failure talking to the homeserver | reserved for the transport (planned) |
+| =MATRIX_ERROR_PROTOCOL= | 12 | the server sent something the spec forbids | reserved for parsers (planned) |
+| =MATRIX_ERROR_STORE= | 13 | the local store failed | reserved for the store (planned) |
+| =MATRIX_ERROR_TOO_LARGE= | 14 | input exceeded a configured size limit | reserved for parsers and media (planned) |
+
+Error messages describe the failing operation and a key-free reason (e.g. ="Ed25519 verify: The signature was invalid: signature error"=). They never contain secrets; do not parse them, match on the code.
+
+* MatrixServerError
+
+=MatrixServerError= has one value per standard client-server =errcode=. Index equals enum value equals position in the internal errcode table; a =G_STATIC_ASSERT= in =matrix-error.c= keeps the table length equal to the enum, and =test-error.c= checks every value round-trips.
+
+| Enum value | errcode |
+|------------+---------|
+| =MATRIX_SERVER_ERROR_UNKNOWN= (0) | =M_UNKNOWN= (also any unknown, custom or NULL errcode) |
+| =MATRIX_SERVER_ERROR_FORBIDDEN= | =M_FORBIDDEN= |
+| =MATRIX_SERVER_ERROR_UNKNOWN_TOKEN= | =M_UNKNOWN_TOKEN= |
+| =MATRIX_SERVER_ERROR_MISSING_TOKEN= | =M_MISSING_TOKEN= |
+| =MATRIX_SERVER_ERROR_USER_LOCKED= | =M_USER_LOCKED= |
+| =MATRIX_SERVER_ERROR_USER_SUSPENDED= | =M_USER_SUSPENDED= |
+| =MATRIX_SERVER_ERROR_BAD_JSON= | =M_BAD_JSON= |
+| =MATRIX_SERVER_ERROR_NOT_JSON= | =M_NOT_JSON= |
+| =MATRIX_SERVER_ERROR_NOT_FOUND= | =M_NOT_FOUND= |
+| =MATRIX_SERVER_ERROR_LIMIT_EXCEEDED= | =M_LIMIT_EXCEEDED= (rate limited) |
+| =MATRIX_SERVER_ERROR_UNRECOGNIZED= | =M_UNRECOGNIZED= |
+| =MATRIX_SERVER_ERROR_UNAUTHORIZED= | =M_UNAUTHORIZED= |
+| =MATRIX_SERVER_ERROR_USER_DEACTIVATED= | =M_USER_DEACTIVATED= |
+| =MATRIX_SERVER_ERROR_USER_IN_USE= | =M_USER_IN_USE= |
+| =MATRIX_SERVER_ERROR_INVALID_USERNAME= | =M_INVALID_USERNAME= |
+| =MATRIX_SERVER_ERROR_ROOM_IN_USE= | =M_ROOM_IN_USE= |
+| =MATRIX_SERVER_ERROR_INVALID_ROOM_STATE= | =M_INVALID_ROOM_STATE= |
+| =MATRIX_SERVER_ERROR_UNSUPPORTED_ROOM_VERSION= | =M_UNSUPPORTED_ROOM_VERSION= |
+| =MATRIX_SERVER_ERROR_INCOMPATIBLE_ROOM_VERSION= | =M_INCOMPATIBLE_ROOM_VERSION= |
+| =MATRIX_SERVER_ERROR_BAD_STATE= | =M_BAD_STATE= |
+| =MATRIX_SERVER_ERROR_GUEST_ACCESS_FORBIDDEN= | =M_GUEST_ACCESS_FORBIDDEN= |
+| =MATRIX_SERVER_ERROR_CAPTCHA_NEEDED= | =M_CAPTCHA_NEEDED= |
+| =MATRIX_SERVER_ERROR_CAPTCHA_INVALID= | =M_CAPTCHA_INVALID= |
+| =MATRIX_SERVER_ERROR_MISSING_PARAM= | =M_MISSING_PARAM= |
+| =MATRIX_SERVER_ERROR_INVALID_PARAM= | =M_INVALID_PARAM= |
+| =MATRIX_SERVER_ERROR_TOO_LARGE= | =M_TOO_LARGE= |
+| =MATRIX_SERVER_ERROR_EXCLUSIVE= | =M_EXCLUSIVE= |
+| =MATRIX_SERVER_ERROR_RESOURCE_LIMIT_EXCEEDED= | =M_RESOURCE_LIMIT_EXCEEDED= |
+| =MATRIX_SERVER_ERROR_CANNOT_LEAVE_SERVER_NOTICE_ROOM= | =M_CANNOT_LEAVE_SERVER_NOTICE_ROOM= |
+| =MATRIX_SERVER_ERROR_THREEPID_IN_USE= | =M_THREEPID_IN_USE= |
+| =MATRIX_SERVER_ERROR_THREEPID_NOT_FOUND= | =M_THREEPID_NOT_FOUND= |
+| =MATRIX_SERVER_ERROR_THREEPID_AUTH_FAILED= | =M_THREEPID_AUTH_FAILED= |
+| =MATRIX_SERVER_ERROR_THREEPID_DENIED= | =M_THREEPID_DENIED= |
+| =MATRIX_SERVER_ERROR_SERVER_NOT_TRUSTED= | =M_SERVER_NOT_TRUSTED= |
+| =MATRIX_SERVER_ERROR_WEAK_PASSWORD= | =M_WEAK_PASSWORD= |
+| =MATRIX_SERVER_ERROR_UNSUPPORTED= | =M_UNSUPPORTED= |
+| =MATRIX_SERVER_ERROR_UNKNOWN_POS= | =M_UNKNOWN_POS= (sliding sync) |
+| =MATRIX_SERVER_ERROR_NOT_YET_UPLOADED= | =M_NOT_YET_UPLOADED= |
+| =MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA= (38) | =M_CANNOT_OVERWRITE_MEDIA= |
+
+* errcode mapping functions
+
+#+begin_src c
+MatrixServerError
+matrix_server_error_from_errcode(
+	const gchar *errcode
+);
+
+const gchar *
+matrix_server_error_to_errcode(
+	MatrixServerError code
+);
+#+end_src
+
+- =matrix_server_error_from_errcode()= — =errcode= is =(nullable)=. Matching is exact and case-sensitive. Unknown codes, custom (non-=M_=) codes, near misses (="M_FORBIDDEN "=, ="m_forbidden"=), the empty string and NULL all map to =MATRIX_SERVER_ERROR_UNKNOWN=. The caller keeps the original string in the error message so nothing is lost.
+- =matrix_server_error_to_errcode()= — returns the spec string =(transfer none)=; an out-of-range value returns ="M_UNKNOWN"=.
+
+Intended use in the (planned) transport: parse the error body's =errcode= and =error=, then
+
+#+begin_src c
+g_set_error(error, MATRIX_SERVER_ERROR,
+            matrix_server_error_from_errcode(errcode),
+            "%s: %s", errcode, server_message);
+#+end_src
+
+The =error= text from the server is untrusted and must be length-bounded before it is placed in a =GError=.
+
+* Choosing a code when adding code
+
+- Caller passed something invalid → =INVALID_ARGUMENT=. Remember: data that may come from the network is reported this way, not with =g_return_if_fail()=.
+- Bytes could not be parsed → =DECODE=; parsed but violates the spec → =PROTOCOL=; too big → =TOO_LARGE=.
+- A crypto check failed → =CRYPTO=, =SIGNATURE=, =KEY=, =PICKLE= or =UNKNOWN_MESSAGE_INDEX=, by cause.
+- A security policy rejected otherwise-valid data → =UNTRUSTED= or =REPLAY=.
+- If no code fits, append a new one at the end of the enum, the =GEnumValue= table and this page, in one commit.
