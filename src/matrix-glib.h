@@ -20,6 +20,8 @@
 #include "util/matrix-secure.h"
 #include "http/matrix-http.h"
 #include "core/matrix-discovery.h"
+#include "media/matrix-encrypted-file.h"
+#include "media/matrix-media-manager.h"
 #include "auth/matrix-session.h"
 #include "auth/matrix-auth-flow.h"
 #include "auth/matrix-login-password.h"

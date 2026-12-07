@@ -1,0 +1,1127 @@
+/* test-media.c - encrypted attachments, media manager, encrypted cache
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#include "mock-homeserver.c"
+
+#include <string.h>
+#include <sys/stat.h>
+#include <glib/gstdio.h>
+
+#define MARKER "PLAINTEXT-MARKER-7d1f4c"
+
+/* ── helpers ─────────────────────────────────────────────────────────── */
+
+/* Serves a fixed binary body (user_data: GBytes) as octet-stream. */
+static void
+serve_bytes(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	GBytes *bytes;
+	gsize len;
+	gconstpointer data;
+
+	bytes = (GBytes *)user_data;
+	data = g_bytes_get_data(bytes, &len);
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/octet-stream", SOUP_MEMORY_COPY, data, len);
+}
+
+/* Captures the raw upload body (user_data: GBytes **) and answers with a
+ * content URI. */
+static void
+capture_upload(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar reply[] = "{\"content_uri\":\"mxc://example.org/enc1\"}";
+	GBytes **slot;
+
+	slot = (GBytes **)user_data;
+	g_clear_pointer(slot, g_bytes_unref);
+	*slot = soup_message_body_flatten(soup_server_message_get_request_body(msg));
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, reply, strlen(reply));
+}
+
+static MatrixMediaManager *
+manager_new(
+	MockHomeserver   *mock,
+	MatrixServerInfo *info
+){
+	g_autoptr(MatrixHttp) http = NULL;
+
+	http = mock_http_new(mock);
+	matrix_http_set_access_token(http, "tok");
+	return matrix_media_manager_new(http, info);
+}
+
+static GBytes *
+run_download(
+	MatrixMediaManager *manager,
+	const gchar        *mxc,
+	GError            **error
+){
+	GAsyncResult *result;
+	GBytes *bytes;
+
+	result = NULL;
+	matrix_media_manager_download_async(manager, mxc, NULL, mock_store_result, &result);
+	mock_await(&result);
+	bytes = matrix_media_manager_download_finish(manager, result, error);
+	g_object_unref(result);
+	return bytes;
+}
+
+static GBytes *
+run_download_encrypted(
+	MatrixMediaManager  *manager,
+	MatrixEncryptedFile *file,
+	GError             **error
+){
+	GAsyncResult *result;
+	GBytes *bytes;
+
+	result = NULL;
+	matrix_media_manager_download_encrypted_async(manager, file, NULL, mock_store_result, &result);
+	mock_await(&result);
+	bytes = matrix_media_manager_download_encrypted_finish(manager, result, error);
+	g_object_unref(result);
+	return bytes;
+}
+
+static MatrixServerInfo *
+server_info_new(
+	const gchar *version
+){
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *json = NULL;
+	MatrixServerInfo *info;
+	GError *error;
+
+	json = g_strdup_printf("{\"versions\":[\"r0.6.1\",\"%s\"]}", version);
+	node = json_from_string(json, NULL);
+	error = NULL;
+	info = matrix_server_info_new_from_versions("https://example.org", node, &error);
+	g_assert_no_error(error);
+	return info;
+}
+
+static GBytes *
+bytes_from_string(
+	const gchar *text
+){
+	return g_bytes_new(text, strlen(text));
+}
+
+/* Scans every file under @dir for @needle. */
+static gboolean
+dir_contains(
+	const gchar *dir_path,
+	const gchar *needle
+){
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+
+	dir = g_dir_open(dir_path, 0, NULL);
+	g_assert_nonnull(dir);
+	while ((name = g_dir_read_name(dir)) != NULL)
+	{
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *contents = NULL;
+		gsize len;
+
+		path = g_build_filename(dir_path, name, NULL);
+		g_assert_true(g_file_get_contents(path, &contents, &len, NULL));
+		if (memmem(contents, len, needle, strlen(needle)) != NULL)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static guint64
+dir_total_size(
+	const gchar *dir_path,
+	guint       *n_files
+){
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+	guint64 total;
+
+	dir = g_dir_open(dir_path, 0, NULL);
+	g_assert_nonnull(dir);
+	total = 0;
+	*n_files = 0;
+	while ((name = g_dir_read_name(dir)) != NULL)
+	{
+		g_autofree gchar *path = NULL;
+		GStatBuf st;
+
+		path = g_build_filename(dir_path, name, NULL);
+		g_assert_cmpint(g_stat(path, &st), ==, 0);
+		g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+		total += (guint64)st.st_size;
+		(*n_files)++;
+	}
+	return total;
+}
+
+static void
+remove_dir(
+	const gchar *dir_path
+){
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+
+	dir = g_dir_open(dir_path, 0, NULL);
+	if (dir == NULL)
+		return;
+	while ((name = g_dir_read_name(dir)) != NULL)
+	{
+		g_autofree gchar *path = NULL;
+
+		path = g_build_filename(dir_path, name, NULL);
+		g_unlink(path);
+	}
+	g_rmdir(dir_path);
+}
+
+static GBytes *
+cache_key_new(void)
+{
+	guint8 key[MATRIX_MEDIA_CACHE_KEY_LEN];
+
+	g_assert_true(matrix_secure_random(key, sizeof(key), NULL));
+	return g_bytes_new(key, sizeof(key));
+}
+
+/* ── encrypted attachments ───────────────────────────────────────────── */
+
+static void
+test_encrypted_roundtrip(void)
+{
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(MatrixEncryptedFile) parsed = NULL;
+	g_autoptr(JsonObject) json = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree guchar *iv = NULL;
+	JsonObject *key;
+	const gchar *iv_text;
+	gsize iv_len;
+	guint i;
+
+	plain = bytes_from_string("hello " MARKER " attachment");
+	file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(file);
+	g_assert_null(matrix_encrypted_file_get_url(file));
+	g_assert_cmpuint(g_bytes_get_size(cipher), ==, g_bytes_get_size(plain));
+	g_assert_null(memmem(g_bytes_get_data(cipher, NULL), g_bytes_get_size(cipher), MARKER, strlen(MARKER)));
+
+	/* set_url validates. */
+	g_assert_false(matrix_encrypted_file_set_url(file, "https://example.org/x", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/abc", &error));
+	g_assert_no_error(error);
+
+	/* JSON shape per spec. */
+	json = matrix_encrypted_file_to_json(file);
+	g_assert_cmpstr(json_object_get_string_member(json, "v"), ==, "v2");
+	g_assert_cmpstr(json_object_get_string_member(json, "url"), ==, "mxc://example.org/abc");
+	key = json_object_get_object_member(json, "key");
+	g_assert_cmpstr(json_object_get_string_member(key, "kty"), ==, "oct");
+	g_assert_cmpstr(json_object_get_string_member(key, "alg"), ==, "A256CTR");
+	g_assert_true(json_object_get_boolean_member(key, "ext"));
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(key, "key_ops")), ==, 2);
+	g_assert_null(strchr(json_object_get_string_member(key, "k"), '='));
+	g_assert_null(strchr(json_object_get_string_member(key, "k"), '+'));
+
+	/* IV: low 64 bits are zero. */
+	iv_text = json_object_get_string_member(json, "iv");
+	g_assert_null(strchr(iv_text, '='));
+	{
+		g_autofree gchar *padded = g_strconcat(iv_text, "==", NULL);
+
+		iv = g_base64_decode(padded, &iv_len);
+	}
+	g_assert_cmpuint(iv_len, ==, 16);
+	for (i = 8; i < 16; i++)
+		g_assert_cmpuint(iv[i], ==, 0);
+
+	parsed = matrix_encrypted_file_new_from_json(json, &error);
+	g_assert_no_error(error);
+	out = matrix_encrypted_file_decrypt(parsed, cipher, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, plain));
+
+	/* Empty attachments work too. */
+	{
+		g_autoptr(GBytes) empty = g_bytes_new(NULL, 0);
+		g_autoptr(GBytes) empty_cipher = NULL;
+		g_autoptr(GBytes) empty_out = NULL;
+		g_autoptr(MatrixEncryptedFile) empty_file = NULL;
+
+		empty_file = matrix_encrypted_file_encrypt(empty, &empty_cipher, &error);
+		g_assert_no_error(error);
+		empty_out = matrix_encrypted_file_decrypt(empty_file, empty_cipher, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(g_bytes_get_size(empty_out), ==, 0);
+	}
+}
+
+static void
+test_encrypted_tampered(void)
+{
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) tampered = NULL;
+	g_autoptr(GBytes) truncated = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GError) error = NULL;
+	guint8 *copy;
+	gsize len;
+
+	plain = bytes_from_string("some attachment body " MARKER);
+	file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+	g_assert_no_error(error);
+
+	/* One flipped bit: the hash check fails before any decryption. */
+	copy = g_bytes_unref_to_data(g_bytes_ref(cipher), &len);
+	copy[3] ^= 0x01;
+	tampered = g_bytes_new_take(copy, len);
+	g_assert_null(matrix_encrypted_file_decrypt(file, tampered, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+	g_clear_error(&error);
+
+	truncated = g_bytes_new_from_bytes(cipher, 0, len - 1);
+	g_assert_null(matrix_encrypted_file_decrypt(file, truncated, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+}
+
+/*
+ * A well-formed but different key cannot be detected by the format: the
+ * hash binds the ciphertext only.  Decryption "succeeds" with garbage, so
+ * the key must come from an authenticated (encrypted) event.
+ */
+static void
+test_encrypted_wrong_key(void)
+{
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) other_cipher = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(MatrixEncryptedFile) other = NULL;
+	g_autoptr(MatrixEncryptedFile) mixed = NULL;
+	g_autoptr(JsonObject) json = NULL;
+	g_autoptr(JsonObject) other_json = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *key;
+
+	plain = bytes_from_string("wrong key test " MARKER);
+	file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+	g_assert_no_error(error);
+	other = matrix_encrypted_file_encrypt(plain, &other_cipher, &error);
+	g_assert_no_error(error);
+	matrix_encrypted_file_set_url(file, "mxc://example.org/a", NULL);
+	matrix_encrypted_file_set_url(other, "mxc://example.org/b", NULL);
+
+	/* Take file's hash and iv, but other's key. */
+	json = matrix_encrypted_file_to_json(file);
+	other_json = matrix_encrypted_file_to_json(other);
+	key = json_object_get_object_member(other_json, "key");
+	json_object_set_object_member(json, "key", json_object_ref(key));
+	mixed = matrix_encrypted_file_new_from_json(json, &error);
+	g_assert_no_error(error);
+	out = matrix_encrypted_file_decrypt(mixed, cipher, &error);
+	g_assert_no_error(error);
+	g_assert_false(g_bytes_equal(out, plain));
+	g_assert_null(memmem(g_bytes_get_data(out, NULL), g_bytes_get_size(out), MARKER, strlen(MARKER)));
+
+	/* The other file's ciphertext under this description: hash mismatch. */
+	g_clear_pointer(&out, g_bytes_unref);
+	out = matrix_encrypted_file_decrypt(file, other_cipher, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+}
+
+static void
+test_encrypted_malformed(void)
+{
+	static const struct
+	{
+		const gchar *json;
+		gint         code;
+	} cases[] = {
+#define KEY_OK "{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true}"
+#define IV_OK "\"AAECAwQFBgcAAAAAAAAAAA\""
+#define HASH_OK "{\"sha256\":\"47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU\"}"
+		/* Valid baseline is case 0. */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", 0 },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v1\"}", MATRIX_ERROR_NOT_SUPPORTED },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":" HASH_OK "}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"https://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_INVALID_ARGUMENT },
+		{ "{\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_INVALID_ARGUMENT },
+		/* kty */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"RSA\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* alg */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A128CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_NOT_SUPPORTED },
+		/* key_ops missing / incomplete / wrong type */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",5],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* ext false / missing */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\",\"ext\":false},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* k: bad base64, short, standard alphabet characters, wrong type */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"!!!notbase64!!!\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODw\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh+\",\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],\"alg\":\"A256CTR\",\"k\":32,\"ext\":true},\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* key not an object */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":\"secret\",\"iv\":" IV_OK ",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* iv wrong length / garbage */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":\"AAECAwQFBgc\",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":\"AAEC*wQFBgcAAAAAAAAAAA\",\"hashes\":" HASH_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		/* hashes missing / wrong length / not an object */
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":{\"sha256\":\"AAAA\"},\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":{\"sha512\":\"AAAA\"},\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+		{ "{\"url\":\"mxc://e.org/a\",\"key\":" KEY_OK ",\"iv\":" IV_OK ",\"hashes\":[],\"v\":\"v2\"}", MATRIX_ERROR_DECODE },
+#undef KEY_OK
+#undef IV_OK
+#undef HASH_OK
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(MatrixEncryptedFile) file = NULL;
+
+		node = json_from_string(cases[i].json, NULL);
+		g_assert_nonnull(node);
+		file = matrix_encrypted_file_new_from_json(json_node_get_object(node), &error);
+		if (cases[i].code == 0)
+		{
+			g_assert_no_error(error);
+			g_assert_nonnull(file);
+		}
+		else
+		{
+			if (file != NULL || error == NULL || error->code != cases[i].code)
+				g_error("case %u: expected error %d, got %s", i, cases[i].code,
+				        error != NULL ? error->message : "success");
+			g_assert_error(error, MATRIX_ERROR, cases[i].code);
+		}
+	}
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_null(matrix_encrypted_file_new_from_json(NULL, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+	}
+}
+
+/* ── uploads ─────────────────────────────────────────────────────────── */
+
+static void
+test_upload(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) data = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *uri = NULL;
+	const MockRequest *request;
+	GAsyncResult *result;
+
+	mock = mock_homeserver_new();
+	manager = manager_new(mock, NULL);
+	mock_homeserver_add_response(mock, "POST", "/_matrix/media/v3/upload", 200,
+	                             "{\"content_uri\":\"mxc://example.org/AbC_-1\"}", NULL, NULL);
+	data = bytes_from_string("png bytes");
+
+	result = NULL;
+	matrix_media_manager_upload_async(manager, data, "image/png", "a b.png", NULL, mock_store_result, &result);
+	mock_await(&result);
+	uri = matrix_media_manager_upload_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_no_error(error);
+	g_assert_cmpstr(uri, ==, "mxc://example.org/AbC_-1");
+	request = mock_homeserver_last(mock, "/_matrix/media/v3/upload");
+	g_assert_cmpstr(request->method, ==, "POST");
+	g_assert_cmpstr(request->content_type, ==, "image/png");
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+	g_assert_cmpstr(request->body, ==, "png bytes");
+	g_assert_nonnull(strstr(request->query, "filename=a%20b.png"));
+
+	/* A hostile content_uri in the answer is a protocol error. */
+	mock_homeserver_add_response(mock, "POST", "/_matrix/media/v3/upload", 200,
+	                             "{\"content_uri\":\"mxc://example.org/../../etc\"}", NULL, NULL);
+	g_clear_pointer(&uri, g_free);
+	matrix_media_manager_upload_async(manager, data, NULL, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	uri = matrix_media_manager_upload_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_null(uri);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	/* Over the cap: refused without a request. */
+	matrix_media_manager_set_max_upload_size(manager, 4);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+	matrix_media_manager_upload_async(manager, data, NULL, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	uri = matrix_media_manager_upload_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	g_clear_error(&error);
+
+	/* Header-injection attempts in the content type are refused. */
+	matrix_media_manager_set_max_upload_size(manager, 1024);
+	matrix_media_manager_upload_async(manager, data, "text/plain\r\nX-Evil: 1", NULL, NULL,
+	                                  mock_store_result, &result);
+	mock_await(&result);
+	uri = matrix_media_manager_upload_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+/* ── downloads ───────────────────────────────────────────────────────── */
+
+static void
+test_download_authenticated(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixServerInfo) info = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	const MockRequest *request;
+
+	mock = mock_homeserver_new();
+	body = g_bytes_new("\x89PNG\0\x01\x02", 7);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/evil.example/abc",
+	                            serve_bytes, body);
+
+	/* No server info: v1.11 assumed. */
+	manager = manager_new(mock, NULL);
+	g_assert_false(matrix_media_manager_uses_legacy_media(manager));
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->path, ==, "/_matrix/client/v1/media/download/example.org/abc");
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+
+	/* Media of a foreign server is still fetched from our homeserver. */
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://evil.example/abc", &error);
+	g_assert_no_error(error);
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->path, ==, "/_matrix/client/v1/media/download/evil.example/abc");
+	g_clear_object(&manager);
+
+	/* A v1.11 server: authenticated even with legacy allowed. */
+	info = server_info_new("v1.11");
+	manager = manager_new(mock, info);
+	g_assert_false(matrix_media_manager_uses_legacy_media(manager));
+	g_clear_object(&manager);
+	g_clear_pointer(&info, matrix_server_info_unref);
+	info = server_info_new("v1.17");
+	manager = manager_new(mock, info);
+	g_assert_false(matrix_media_manager_uses_legacy_media(manager));
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+static void
+test_download_legacy(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixServerInfo) info = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	const MockRequest *request;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("legacy");
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/media/v3/download/example.org/abc", serve_bytes, body);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/media/v3/thumbnail/example.org/abc", serve_bytes, body);
+
+	/* A pre-1.11 server: legacy, and without credentials. */
+	info = server_info_new("v1.10");
+	manager = manager_new(mock, info);
+	g_assert_true(matrix_media_manager_uses_legacy_media(manager));
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->path, ==, "/_matrix/media/v3/download/example.org/abc");
+	g_assert_null(request->authorization);
+	g_assert_nonnull(strstr(request->query, "allow_redirect=false"));
+
+	{
+		GAsyncResult *result = NULL;
+		g_autoptr(GBytes) thumb = NULL;
+
+		matrix_media_manager_thumbnail_async(manager, "mxc://example.org/abc", 32, 32,
+		                                     MATRIX_THUMBNAIL_METHOD_SCALE, NULL, mock_store_result, &result);
+		mock_await(&result);
+		thumb = matrix_media_manager_thumbnail_finish(manager, result, &error);
+		g_object_unref(result);
+		g_assert_no_error(error);
+		request = mock_homeserver_last(mock, NULL);
+		g_assert_cmpstr(request->path, ==, "/_matrix/media/v3/thumbnail/example.org/abc");
+		g_assert_null(request->authorization);
+	}
+
+	/* Legacy disabled: the authenticated endpoint is tried instead. */
+	matrix_media_manager_set_allow_legacy_media(manager, FALSE);
+	g_assert_false(matrix_media_manager_uses_legacy_media(manager));
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->path, ==, "/_matrix/client/v1/media/download/example.org/abc");
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+static void
+test_download_hostile_mxc(void)
+{
+	static const gchar * const bad[] = {
+		NULL, "", "mxc://", "mxc://example.org", "mxc://example.org/", "mxc:///abc",
+		"mxc://example.org/../../_matrix/client/v3/account/whoami", "mxc://example.org/a/b",
+		"mxc://example.org/abc?x=1", "mxc://example.org/abc#frag", "mxc://example.org/a%2Fb",
+		"https://example.org/abc", "MXC://example.org/abc", "mxc://exa mple.org/abc",
+		"mxc://user@example.org/abc", "mxc://example.org/ab.c",
+	};
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autofree gchar *huge = NULL;
+	guint i;
+
+	mock = mock_homeserver_new();
+	manager = manager_new(mock, NULL);
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download(manager, bad[i], &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	}
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(GBytes) out = NULL;
+		gchar *id;
+
+		id = g_strnfill(300, 'a');
+		huge = g_strconcat("mxc://example.org/", id, NULL);
+		g_free(id);
+		out = run_download(manager, huge, &error);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 0);
+	g_assert_true(matrix_mxc_uri_is_valid("mxc://example.org:8448/AbC-_9"));
+	g_assert_true(matrix_mxc_uri_is_valid("mxc://[::1]:8448/a"));
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+static void
+test_download_too_large(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *big;
+
+	mock = mock_homeserver_new();
+	big = g_strnfill(4096, 'x');
+	body = g_bytes_new_take(big, 4096);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/big",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+	matrix_media_manager_set_max_download_size(manager, 100);
+	out = run_download(manager, "mxc://example.org/big", &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+
+	/* Matrix error bodies still map to server errors. */
+	g_clear_error(&error);
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/v1/media/download/example.org/gone", 404,
+	                             "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"nope\"}", NULL, NULL);
+	out = run_download(manager, "mxc://example.org/gone", &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+static void
+test_thumbnail(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	const MockRequest *request;
+	GAsyncResult *result;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("thumb");
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/thumbnail/example.org/abc",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+
+	result = NULL;
+	matrix_media_manager_thumbnail_async(manager, "mxc://example.org/abc", 64, 32,
+	                                     MATRIX_THUMBNAIL_METHOD_CROP, NULL, mock_store_result, &result);
+	mock_await(&result);
+	out = matrix_media_manager_thumbnail_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+	g_assert_nonnull(strstr(request->query, "width=64"));
+	g_assert_nonnull(strstr(request->query, "height=32"));
+	g_assert_nonnull(strstr(request->query, "method=crop"));
+
+	/* Invalid sizes: refused without a request. */
+	matrix_media_manager_thumbnail_async(manager, "mxc://example.org/abc", 0, 32,
+	                                     MATRIX_THUMBNAIL_METHOD_CROP, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_null(matrix_media_manager_thumbnail_finish(manager, result, &error));
+	g_clear_object(&result);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 1);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+/* ── encrypted upload and download ───────────────────────────────────── */
+
+static void
+test_encrypted_upload_download(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GBytes) tampered = NULL;
+	g_autoptr(GError) error = NULL;
+	GBytes *uploaded;
+	const MockRequest *request;
+	GAsyncResult *result;
+	guint8 *copy;
+	gsize len;
+
+	mock = mock_homeserver_new();
+	uploaded = NULL;
+	mock_homeserver_add_handler(mock, "POST", "/_matrix/media/v3/upload", capture_upload, &uploaded);
+	manager = manager_new(mock, NULL);
+	plain = bytes_from_string("secret picture " MARKER);
+
+	result = NULL;
+	matrix_media_manager_upload_encrypted_async(manager, plain, "pic.png", NULL, mock_store_result, &result);
+	mock_await(&result);
+	file = matrix_media_manager_upload_encrypted_finish(manager, result, &error);
+	g_clear_object(&result);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_encrypted_file_get_url(file), ==, "mxc://example.org/enc1");
+	request = mock_homeserver_last(mock, "/_matrix/media/v3/upload");
+	g_assert_cmpstr(request->content_type, ==, "application/octet-stream");
+	g_assert_true(request->query == NULL || strstr(request->query, "filename") == NULL);
+	g_assert_nonnull(uploaded);
+	g_assert_null(memmem(g_bytes_get_data(uploaded, NULL), g_bytes_get_size(uploaded), MARKER, strlen(MARKER)));
+
+	/* Download the uploaded ciphertext and decrypt. */
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/enc1",
+	                            serve_bytes, uploaded);
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, plain));
+
+	/* The server returns altered ciphertext: rejected before decryption. */
+	copy = g_bytes_unref_to_data(g_bytes_ref(uploaded), &len);
+	copy[0] ^= 0x80;
+	tampered = g_bytes_new_take(copy, len);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/enc1",
+	                            serve_bytes, tampered);
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	g_bytes_unref(uploaded);
+}
+
+/* ── cache ───────────────────────────────────────────────────────────── */
+
+static void
+test_cache_hit_no_plaintext(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) secret = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *dir = NULL;
+	GStatBuf st;
+	guint n_files;
+	guint i;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("public image " MARKER);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+
+	/* Bad keys are refused. */
+	base = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	dir = g_build_filename(base, "cache", NULL);
+	{
+		g_autoptr(GBytes) short_key = g_bytes_new("0123456789abcdef", 16);
+
+		g_assert_false(matrix_media_manager_set_cache(manager, dir, short_key, 1 << 20, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+		g_clear_error(&error);
+	}
+
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 1 << 20, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(g_stat(dir, &st), ==, 0);
+	g_assert_cmpint(st.st_mode & 0777, ==, 0700);
+
+	/* First download fetches; the next ones are served from the cache. */
+	for (i = 0; i < 3; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download(manager, "mxc://example.org/abc", &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, body));
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 1);
+
+	/* Encrypted attachment through the cache: ciphertext only, wrapped. */
+	secret = bytes_from_string("e2ee " MARKER " e2ee");
+	file = matrix_encrypted_file_encrypt(secret, &cipher, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/enc", &error));
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/enc",
+	                            serve_bytes, cipher);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download_encrypted(manager, file, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, secret));
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	/* Nothing on disk reveals the plaintext, the ciphertext or the URI. */
+	dir_total_size(dir, &n_files);
+	g_assert_cmpuint(n_files, ==, 2);
+	g_assert_false(dir_contains(dir, MARKER));
+	g_assert_false(dir_contains(dir, "example.org"));
+	{
+		g_autofree gchar *needle = g_strndup(g_bytes_get_data(cipher, NULL), 12);
+
+		g_assert_false(dir_contains(dir, needle));
+	}
+
+	/* A second manager with another key cannot read the entries. */
+	{
+		g_autoptr(MatrixMediaManager) other = NULL;
+		g_autoptr(GBytes) other_key = cache_key_new();
+		g_autoptr(GBytes) out = NULL;
+
+		other = manager_new(mock, NULL);
+		g_assert_true(matrix_media_manager_set_cache(other, dir, other_key, 1 << 20, &error));
+		out = run_download(other, "mxc://example.org/abc", &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 3);
+	}
+
+	g_assert_true(matrix_media_manager_clear_cache(manager, &error));
+	dir_total_size(dir, &n_files);
+	g_assert_cmpuint(n_files, ==, 0);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+	g_rmdir(base);
+}
+
+static void
+test_cache_tampered(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GDir) listing = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *contents = NULL;
+	gsize len;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("tamper me " MARKER);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+	dir = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 1 << 20, &error));
+
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 1);
+
+	/* Flip a ciphertext byte in the single entry. */
+	listing = g_dir_open(dir, 0, NULL);
+	path = g_build_filename(dir, g_dir_read_name(listing), NULL);
+	g_assert_true(g_file_get_contents(path, &contents, &len, NULL));
+	contents[len / 2] ^= 0x01;
+	g_assert_true(g_file_set_contents(path, contents, (gssize)len, NULL));
+
+	/* The tag check fails: the entry is dropped and refetched. */
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	/* Truncated garbage: same. */
+	g_assert_true(g_file_set_contents(path, "MMC1", 4, NULL));
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 3);
+
+	/* And the refreshed entry is served from cache again. */
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 3);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+}
+
+static void
+test_cache_eviction(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) bodies = NULL;
+	g_autofree gchar *dir = NULL;
+	guint64 total;
+	guint n_files;
+	guint i;
+
+	mock = mock_homeserver_new();
+	bodies = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
+	for (i = 0; i < 6; i++)
+	{
+		g_autofree gchar *path = g_strdup_printf("/_matrix/client/v1/media/download/example.org/m%u", i);
+		GBytes *body;
+
+		body = g_bytes_new_take(g_strnfill(1000, (gchar)('a' + i)), 1000);
+		g_ptr_array_add(bodies, body);
+		mock_homeserver_add_handler(mock, "GET", path, serve_bytes, body);
+	}
+	manager = manager_new(mock, NULL);
+	dir = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 3200, &error));
+
+	for (i = 0; i < 6; i++)
+	{
+		g_autofree gchar *mxc = g_strdup_printf("mxc://example.org/m%u", i);
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download(manager, mxc, &error);
+		g_assert_no_error(error);
+		total = dir_total_size(dir, &n_files);
+		g_assert_cmpuint(total, <=, 3200);
+	}
+	g_assert_cmpuint(n_files, ==, 3);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 6);
+
+	/* The most recent entry is still cached, the oldest was evicted. */
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download(manager, "mxc://example.org/m5", &error);
+		g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 6);
+		g_clear_pointer(&out, g_bytes_unref);
+		out = run_download(manager, "mxc://example.org/m0", &error);
+		g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 7);
+	}
+
+	/* An entry larger than the whole cache is not stored. */
+	matrix_media_manager_set_cache(manager, dir, key, 500, &error);
+	g_assert_no_error(error);
+	matrix_media_manager_clear_cache(manager, NULL);
+	{
+		g_autoptr(GBytes) out = run_download(manager, "mxc://example.org/m1", &error);
+
+		g_assert_no_error(error);
+	}
+	dir_total_size(dir, &n_files);
+	g_assert_cmpuint(n_files, ==, 0);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+}
+
+/* ── URL previews ────────────────────────────────────────────────────── */
+
+static JsonNode *
+run_preview(
+	MatrixMediaManager *manager,
+	const gchar        *url,
+	gboolean            encrypted,
+	GError            **error
+){
+	GAsyncResult *result;
+	JsonNode *node;
+
+	result = NULL;
+	matrix_media_manager_preview_url_async(manager, url, 1234, encrypted, NULL, mock_store_result, &result);
+	mock_await(&result);
+	node = matrix_media_manager_preview_url_finish(manager, result, error);
+	g_object_unref(result);
+	return node;
+}
+
+static void
+test_preview_url(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	const MockRequest *request;
+
+	mock = mock_homeserver_new();
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/v1/media/preview_url", 200,
+	                             "{\"og:title\":\"Example\"}", NULL, NULL);
+	manager = manager_new(mock, NULL);
+
+	/* Off by default. */
+	node = run_preview(manager, "https://example.com/", FALSE, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+
+	/* Never for encrypted rooms, even when enabled. */
+	matrix_media_manager_set_allow_url_previews(manager, TRUE);
+	node = run_preview(manager, "https://example.com/", TRUE, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+
+	/* Only http(s). */
+	node = run_preview(manager, "file:///etc/passwd", FALSE, &error);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 0);
+
+	node = run_preview(manager, "https://example.com/a?b=c", FALSE, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(node), "og:title"), ==, "Example");
+	request = mock_homeserver_last(mock, NULL);
+	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
+	g_assert_nonnull(strstr(request->query, "url=https"));
+	g_assert_nonnull(strstr(request->query, "ts=1234"));
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/media/encrypted-file/roundtrip", test_encrypted_roundtrip);
+	g_test_add_func("/media/encrypted-file/tampered", test_encrypted_tampered);
+	g_test_add_func("/media/encrypted-file/wrong-key", test_encrypted_wrong_key);
+	g_test_add_func("/media/encrypted-file/malformed", test_encrypted_malformed);
+	g_test_add_func("/media/upload", test_upload);
+	g_test_add_func("/media/download/authenticated", test_download_authenticated);
+	g_test_add_func("/media/download/legacy", test_download_legacy);
+	g_test_add_func("/media/download/hostile-mxc", test_download_hostile_mxc);
+	g_test_add_func("/media/download/too-large", test_download_too_large);
+	g_test_add_func("/media/thumbnail", test_thumbnail);
+	g_test_add_func("/media/encrypted/upload-download", test_encrypted_upload_download);
+	g_test_add_func("/media/cache/hit-no-plaintext", test_cache_hit_no_plaintext);
+	g_test_add_func("/media/cache/tampered", test_cache_tampered);
+	g_test_add_func("/media/cache/eviction", test_cache_eviction);
+	g_test_add_func("/media/preview-url", test_preview_url);
+
+	return g_test_run();
+}

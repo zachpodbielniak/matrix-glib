@@ -1,0 +1,1224 @@
+/* matrix-media-manager.c - content repository: upload, download, cache
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Rules this file enforces:
+ *
+ *   - Every mxc:// URI is validated (matrix_mxc_uri_parse()) before a
+ *     request is built, and its parts are path-escaped, so a hostile URI
+ *     cannot steer a request.  Media is always fetched from the user's
+ *     own homeserver, never from the server named in the URI.
+ *   - Downloads and thumbnails use the authenticated endpoints
+ *     (/_matrix/client/v1/media, spec v1.11).  The unauthenticated legacy
+ *     /_matrix/media/v3 endpoints are used only when the server is known
+ *     (MatrixServerInfo) *not* to advertise v1.11 and the
+ *     allow-legacy-media property permits it; legacy requests never
+ *     carry the access token.  The transport attaches the token only to
+ *     the homeserver origin in any case.
+ *   - Uploads and downloads are size-capped before allocation (the
+ *     transport stops reading at the cap).
+ *   - Encrypted attachments are hash-verified before decryption (see
+ *     matrix-encrypted-file.c); the cache holds only AES-GCM-wrapped
+ *     blobs (see matrix-media-cache.c).
+ *   - URL previews leak the URL to the homeserver, so they are off by
+ *     default and always refused for encrypted rooms.
+ */
+
+#include "matrix-glib.h"
+#include "http/matrix-http-private.h"
+#include "media/matrix-media-cache-private.h"
+#include "util/matrix-util-private.h"
+
+#include <string.h>
+
+#define MAX_PREVIEW_URL_LEN (2048)
+#define MAX_CONTENT_TYPE_LEN (255)
+#define MAX_FILENAME_LEN (255)
+#define MAX_THUMBNAIL_DIM (4096)
+
+struct _MatrixMediaManager
+{
+	GObject           parent_instance;
+
+	MatrixHttp       *http;
+	MatrixServerInfo *server_info;
+	MatrixMediaCache *cache;
+	guint64           max_upload_size;
+	guint64           max_download_size;
+	gboolean          allow_legacy_media;
+	gboolean          allow_url_previews;
+};
+
+enum
+{
+	PROP_0,
+	PROP_HTTP,
+	PROP_SERVER_INFO,
+	PROP_MAX_UPLOAD_SIZE,
+	PROP_MAX_DOWNLOAD_SIZE,
+	PROP_ALLOW_LEGACY_MEDIA,
+	PROP_ALLOW_URL_PREVIEWS,
+	N_PROPS
+};
+
+static GParamSpec *properties[N_PROPS];
+
+G_DEFINE_FINAL_TYPE(MatrixMediaManager, matrix_media_manager, G_TYPE_OBJECT)
+
+/**
+ * matrix_thumbnail_method_get_type:
+ *
+ * Registers #MatrixThumbnailMethod.
+ *
+ * Returns: the #GType of #MatrixThumbnailMethod
+ */
+GType
+matrix_thumbnail_method_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_THUMBNAIL_METHOD_SCALE, "MATRIX_THUMBNAIL_METHOD_SCALE", "scale" },
+		{ MATRIX_THUMBNAIL_METHOD_CROP, "MATRIX_THUMBNAIL_METHOD_CROP", "crop" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+	{
+		GType type;
+
+		type = g_enum_register_static(g_intern_static_string("MatrixThumbnailMethod"), values);
+		g_once_init_leave(&type_id, type);
+	}
+	return (GType)type_id;
+}
+
+/* ── GObject ─────────────────────────────────────────────────────────── */
+
+static void
+matrix_media_manager_finalize(
+	GObject *object
+){
+	MatrixMediaManager *self;
+
+	self = MATRIX_MEDIA_MANAGER(object);
+	g_clear_object(&self->http);
+	g_clear_pointer(&self->server_info, matrix_server_info_unref);
+	g_clear_pointer(&self->cache, matrix_media_cache_free);
+	G_OBJECT_CLASS(matrix_media_manager_parent_class)->finalize(object);
+}
+
+static void
+matrix_media_manager_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixMediaManager *self;
+
+	self = MATRIX_MEDIA_MANAGER(object);
+	switch (prop_id)
+	{
+	case PROP_HTTP:
+		g_value_set_object(value, self->http);
+		break;
+	case PROP_SERVER_INFO:
+		g_value_set_boxed(value, self->server_info);
+		break;
+	case PROP_MAX_UPLOAD_SIZE:
+		g_value_set_uint64(value, self->max_upload_size);
+		break;
+	case PROP_MAX_DOWNLOAD_SIZE:
+		g_value_set_uint64(value, self->max_download_size);
+		break;
+	case PROP_ALLOW_LEGACY_MEDIA:
+		g_value_set_boolean(value, self->allow_legacy_media);
+		break;
+	case PROP_ALLOW_URL_PREVIEWS:
+		g_value_set_boolean(value, self->allow_url_previews);
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_media_manager_set_property(
+	GObject      *object,
+	guint         prop_id,
+	const GValue *value,
+	GParamSpec   *pspec
+){
+	MatrixMediaManager *self;
+
+	self = MATRIX_MEDIA_MANAGER(object);
+	switch (prop_id)
+	{
+	case PROP_HTTP:
+		self->http = g_value_dup_object(value);
+		break;
+	case PROP_SERVER_INFO:
+		self->server_info = g_value_dup_boxed(value);
+		break;
+	case PROP_MAX_UPLOAD_SIZE:
+		matrix_media_manager_set_max_upload_size(self, g_value_get_uint64(value));
+		break;
+	case PROP_MAX_DOWNLOAD_SIZE:
+		matrix_media_manager_set_max_download_size(self, g_value_get_uint64(value));
+		break;
+	case PROP_ALLOW_LEGACY_MEDIA:
+		matrix_media_manager_set_allow_legacy_media(self, g_value_get_boolean(value));
+		break;
+	case PROP_ALLOW_URL_PREVIEWS:
+		matrix_media_manager_set_allow_url_previews(self, g_value_get_boolean(value));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_media_manager_class_init(
+	MatrixMediaManagerClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->finalize = matrix_media_manager_finalize;
+	object_class->get_property = matrix_media_manager_get_property;
+	object_class->set_property = matrix_media_manager_set_property;
+
+	/**
+	 * MatrixMediaManager:http:
+	 *
+	 * The transport to the homeserver.
+	 */
+	properties[PROP_HTTP] =
+		g_param_spec_object("http", NULL, NULL, MATRIX_TYPE_HTTP,
+		                    G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixMediaManager:server-info:
+	 *
+	 * What the homeserver advertises, or %NULL (then v1.11 authenticated
+	 * media is assumed).
+	 */
+	properties[PROP_SERVER_INFO] =
+		g_param_spec_boxed("server-info", NULL, NULL, MATRIX_TYPE_SERVER_INFO,
+		                   G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixMediaManager:max-upload-size:
+	 *
+	 * Largest upload accepted, in bytes.
+	 */
+	properties[PROP_MAX_UPLOAD_SIZE] =
+		g_param_spec_uint64("max-upload-size", NULL, NULL, 1, G_MAXUINT64,
+		                    MATRIX_MEDIA_DEFAULT_MAX_SIZE,
+		                    G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixMediaManager:max-download-size:
+	 *
+	 * Largest download accepted, in bytes; the transport stops reading at
+	 * this cap.
+	 */
+	properties[PROP_MAX_DOWNLOAD_SIZE] =
+		g_param_spec_uint64("max-download-size", NULL, NULL, 1, G_MAXUINT64,
+		                    MATRIX_MEDIA_DEFAULT_MAX_SIZE,
+		                    G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixMediaManager:allow-legacy-media:
+	 *
+	 * Whether the unauthenticated `/_matrix/media/v3` endpoints may be
+	 * used for servers that do not advertise v1.11.  Never used for
+	 * servers that do, nor when no #MatrixServerInfo is known.
+	 */
+	properties[PROP_ALLOW_LEGACY_MEDIA] =
+		g_param_spec_boolean("allow-legacy-media", NULL, NULL, TRUE,
+		                     G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixMediaManager:allow-url-previews:
+	 *
+	 * Whether URL previews may be requested (they reveal the URL to the
+	 * homeserver).  Even when %TRUE, previews are refused for encrypted
+	 * rooms.
+	 */
+	properties[PROP_ALLOW_URL_PREVIEWS] =
+		g_param_spec_boolean("allow-url-previews", NULL, NULL, FALSE,
+		                     G_PARAM_READWRITE | G_PARAM_EXPLICIT_NOTIFY | G_PARAM_STATIC_STRINGS);
+
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+}
+
+static void
+matrix_media_manager_init(
+	MatrixMediaManager *self
+){
+	self->max_upload_size = MATRIX_MEDIA_DEFAULT_MAX_SIZE;
+	self->max_download_size = MATRIX_MEDIA_DEFAULT_MAX_SIZE;
+	self->allow_legacy_media = TRUE;
+	self->allow_url_previews = FALSE;
+}
+
+/**
+ * matrix_media_manager_new:
+ * @http: the transport to the homeserver
+ * @server_info: (nullable): what the homeserver advertises; decides
+ *   whether the legacy media endpoints may be used
+ *
+ * Creates a media manager.
+ *
+ * Returns: (transfer full): a new #MatrixMediaManager
+ */
+MatrixMediaManager *
+matrix_media_manager_new(
+	MatrixHttp       *http,
+	MatrixServerInfo *server_info
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(http), NULL);
+
+	return g_object_new(MATRIX_TYPE_MEDIA_MANAGER, "http", http, "server-info", server_info, NULL);
+}
+
+/* ── properties ──────────────────────────────────────────────────────── */
+
+/**
+ * matrix_media_manager_get_max_upload_size:
+ * @self: a #MatrixMediaManager
+ *
+ * Returns: the upload cap in bytes
+ */
+guint64
+matrix_media_manager_get_max_upload_size(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), 0);
+	return self->max_upload_size;
+}
+
+/**
+ * matrix_media_manager_set_max_upload_size:
+ * @self: a #MatrixMediaManager
+ * @max_upload_size: the cap in bytes (at least 1)
+ *
+ * Sets #MatrixMediaManager:max-upload-size.
+ */
+void
+matrix_media_manager_set_max_upload_size(
+	MatrixMediaManager *self,
+	guint64             max_upload_size
+){
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(max_upload_size > 0);
+
+	if (self->max_upload_size == max_upload_size)
+		return;
+	self->max_upload_size = max_upload_size;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_UPLOAD_SIZE]);
+}
+
+/**
+ * matrix_media_manager_get_max_download_size:
+ * @self: a #MatrixMediaManager
+ *
+ * Returns: the download cap in bytes
+ */
+guint64
+matrix_media_manager_get_max_download_size(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), 0);
+	return self->max_download_size;
+}
+
+/**
+ * matrix_media_manager_set_max_download_size:
+ * @self: a #MatrixMediaManager
+ * @max_download_size: the cap in bytes (at least 1)
+ *
+ * Sets #MatrixMediaManager:max-download-size.
+ */
+void
+matrix_media_manager_set_max_download_size(
+	MatrixMediaManager *self,
+	guint64             max_download_size
+){
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(max_download_size > 0);
+
+	if (self->max_download_size == max_download_size)
+		return;
+	self->max_download_size = max_download_size;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_DOWNLOAD_SIZE]);
+}
+
+/**
+ * matrix_media_manager_get_allow_legacy_media:
+ * @self: a #MatrixMediaManager
+ *
+ * Returns: whether legacy media may be used for pre-v1.11 servers
+ */
+gboolean
+matrix_media_manager_get_allow_legacy_media(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+	return self->allow_legacy_media;
+}
+
+/**
+ * matrix_media_manager_set_allow_legacy_media:
+ * @self: a #MatrixMediaManager
+ * @allow_legacy_media: the new value
+ *
+ * Sets #MatrixMediaManager:allow-legacy-media.
+ */
+void
+matrix_media_manager_set_allow_legacy_media(
+	MatrixMediaManager *self,
+	gboolean            allow_legacy_media
+){
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	allow_legacy_media = !!allow_legacy_media;
+	if (self->allow_legacy_media == allow_legacy_media)
+		return;
+	self->allow_legacy_media = allow_legacy_media;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ALLOW_LEGACY_MEDIA]);
+}
+
+/**
+ * matrix_media_manager_get_allow_url_previews:
+ * @self: a #MatrixMediaManager
+ *
+ * Returns: whether URL previews may be requested
+ */
+gboolean
+matrix_media_manager_get_allow_url_previews(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+	return self->allow_url_previews;
+}
+
+/**
+ * matrix_media_manager_set_allow_url_previews:
+ * @self: a #MatrixMediaManager
+ * @allow_url_previews: the new value
+ *
+ * Sets #MatrixMediaManager:allow-url-previews.
+ */
+void
+matrix_media_manager_set_allow_url_previews(
+	MatrixMediaManager *self,
+	gboolean            allow_url_previews
+){
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	allow_url_previews = !!allow_url_previews;
+	if (self->allow_url_previews == allow_url_previews)
+		return;
+	self->allow_url_previews = allow_url_previews;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ALLOW_URL_PREVIEWS]);
+}
+
+/* Does the server advertise spec v1.11 or later? */
+static gboolean
+server_has_authenticated_media(
+	MatrixServerInfo *info
+){
+	const gchar * const *versions;
+	guint i;
+
+	versions = matrix_server_info_get_versions(info);
+	for (i = 0; versions != NULL && versions[i] != NULL; i++)
+	{
+		guint64 major;
+		guint64 minor;
+		gchar *end;
+
+		if (versions[i][0] != 'v' || !g_ascii_isdigit(versions[i][1]))
+			continue;
+		major = g_ascii_strtoull(versions[i] + 1, &end, 10);
+		if (*end != '.' || !g_ascii_isdigit(end[1]))
+			continue;
+		minor = g_ascii_strtoull(end + 1, &end, 10);
+		if (*end != '\0')
+			continue;
+		if (major > 1 || (major == 1 && minor >= 11))
+			return TRUE;
+	}
+	return matrix_server_info_has_feature(info, "org.matrix.msc3916.stable");
+}
+
+/**
+ * matrix_media_manager_uses_legacy_media:
+ * @self: a #MatrixMediaManager
+ *
+ * Tells whether downloads go to the unauthenticated legacy endpoints:
+ * only when a #MatrixServerInfo is known, it does not advertise v1.11 (or
+ * `org.matrix.msc3916.stable`), and #MatrixMediaManager:allow-legacy-media
+ * is %TRUE.
+ *
+ * Returns: %TRUE if legacy media endpoints are used
+ */
+gboolean
+matrix_media_manager_uses_legacy_media(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+
+	return self->allow_legacy_media && self->server_info != NULL &&
+	       !server_has_authenticated_media(self->server_info);
+}
+
+/* ── cache ───────────────────────────────────────────────────────────── */
+
+/**
+ * matrix_media_manager_set_cache:
+ * @self: a #MatrixMediaManager
+ * @directory: (type filename): the cache directory (created 0700)
+ * @cache_key: exactly %MATRIX_MEDIA_CACHE_KEY_LEN bytes of secret key
+ *   material, kept per account in the secret store
+ * @max_bytes: size bound of the cache; least recently used entries are
+ *   evicted beyond it
+ * @error: return location for a #GError
+ *
+ * Enables the on-disk cache.  Entries are named by an HMAC of the mxc URI
+ * and stored AES-256-GCM encrypted, never in plaintext; a tampered entry
+ * is discarded and refetched.  Replaces any previous cache.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_media_manager_set_cache(
+	MatrixMediaManager *self,
+	const gchar        *directory,
+	GBytes             *cache_key,
+	guint64             max_bytes,
+	GError            **error
+){
+	MatrixMediaCache *cache;
+
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	cache = matrix_media_cache_new(directory, cache_key, max_bytes, error);
+	if (cache == NULL)
+		return FALSE;
+	g_clear_pointer(&self->cache, matrix_media_cache_free);
+	self->cache = cache;
+	return TRUE;
+}
+
+/**
+ * matrix_media_manager_clear_cache:
+ * @self: a #MatrixMediaManager
+ * @error: return location for a #GError
+ *
+ * Deletes every cache entry.  Without a cache this does nothing.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_media_manager_clear_cache(
+	MatrixMediaManager *self,
+	GError            **error
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+
+	if (self->cache == NULL)
+		return TRUE;
+	return matrix_media_cache_clear(self->cache, error);
+}
+
+/* ── upload ──────────────────────────────────────────────────────────── */
+
+/* A caller-supplied header-ish value: bounded printable ASCII/UTF-8. */
+static gboolean
+check_text(
+	const gchar *text,
+	gsize        max_len
+){
+	const gchar *p;
+
+	if (text == NULL || *text == '\0' || strlen(text) > max_len ||
+	    !g_utf8_validate(text, -1, NULL))
+		return FALSE;
+	for (p = text; *p != '\0'; p++)
+		if ((guchar)*p < 0x20 || (guchar)*p == 0x7f)
+			return FALSE;
+	return TRUE;
+}
+
+typedef struct
+{
+	MatrixEncryptedFile *file;      /* encrypted upload/download */
+	gchar               *cache_name;
+} MediaTaskData;
+
+static void
+media_task_data_free(
+	gpointer user_data
+){
+	MediaTaskData *data;
+
+	data = (MediaTaskData *)user_data;
+	g_clear_pointer(&data->file, matrix_encrypted_file_unref);
+	g_free(data->cache_name);
+	g_free(data);
+}
+
+static GTask *
+media_task_new(
+	MatrixMediaManager *self,
+	gpointer            source_tag,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, source_tag);
+	g_task_set_task_data(task, g_new0(MediaTaskData, 1), media_task_data_free);
+	return task;
+}
+
+static void
+on_uploaded(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	MediaTaskData *data;
+	GError *error;
+	const gchar *uri;
+
+	task = G_TASK(user_data);
+	data = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/* The server's answer is untrusted: it must be a valid mxc URI. */
+	uri = matrix_json_object_get_string(json_node_get_object(root), "content_uri");
+	if (!matrix_mxc_uri_is_valid(uri))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+		                        "Upload response lacks a valid content_uri");
+		return;
+	}
+	if (data->file != NULL)
+	{
+		matrix_encrypted_file_set_url(data->file, uri, NULL);
+		g_task_return_pointer(task, matrix_encrypted_file_ref(data->file),
+		                      (GDestroyNotify)matrix_encrypted_file_unref);
+		return;
+	}
+	g_task_return_pointer(task, g_strdup(uri), g_free);
+}
+
+/* POST /_matrix/media/v3/upload?filename=... for @task. */
+static void
+upload_start(
+	MatrixMediaManager *self,
+	GTask              *task,
+	GBytes             *body,
+	const gchar        *content_type,
+	const gchar        *filename
+){
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *url = NULL;
+	GError *error;
+
+	if ((guint64)g_bytes_get_size(body) > self->max_upload_size)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+		                        "Upload exceeds the %" G_GUINT64_FORMAT "-byte limit",
+		                        self->max_upload_size);
+		g_object_unref(task);
+		return;
+	}
+	if (content_type == NULL)
+		content_type = "application/octet-stream";
+	if (!check_text(content_type, MAX_CONTENT_TYPE_LEN) ||
+	    (filename != NULL && !check_text(filename, MAX_FILENAME_LEN)))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "Invalid content type or file name");
+		g_object_unref(task);
+		return;
+	}
+
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (filename != NULL)
+		g_hash_table_insert(query, (gpointer)"filename", (gpointer)filename);
+	error = NULL;
+	url = matrix_http_build_url(self->http, "/_matrix/media/v3/upload", query, &error);
+	if (url == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	matrix_http_send_internal(self->http, "POST", url, body, content_type, MATRIX_HTTP_FLAG_NONE,
+	                          NULL, g_task_get_cancellable(task), on_uploaded, task);
+}
+
+/**
+ * matrix_media_manager_upload_async:
+ * @self: a #MatrixMediaManager
+ * @data: the bytes to upload
+ * @content_type: (nullable): the MIME type (default
+ *   `application/octet-stream`)
+ * @filename: (nullable): the file name to record
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Uploads to the content repository (`POST /_matrix/media/v3/upload`).
+ * Data over #MatrixMediaManager:max-upload-size is refused with
+ * %MATRIX_ERROR_TOO_LARGE before any request.  Do not upload plaintext
+ * for an encrypted room; use matrix_media_manager_upload_encrypted_async().
+ */
+void
+matrix_media_manager_upload_async(
+	MatrixMediaManager *self,
+	GBytes             *data,
+	const gchar        *content_type,
+	const gchar        *filename,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(data != NULL);
+
+	task = media_task_new(self, matrix_media_manager_upload_async, cancellable, callback, user_data);
+	upload_start(self, task, data, content_type, filename);
+}
+
+/**
+ * matrix_media_manager_upload_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the validated `mxc://` URI
+ */
+gchar *
+matrix_media_manager_upload_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_media_manager_upload_encrypted_async:
+ * @self: a #MatrixMediaManager
+ * @plaintext: the attachment
+ * @filename: (nullable): ignored for privacy (the ciphertext is uploaded
+ *   without a name); kept for API symmetry
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Encrypts @plaintext as an encrypted attachment (AES-256-CTR, SHA-256)
+ * and uploads the ciphertext as `application/octet-stream`.
+ */
+void
+matrix_media_manager_upload_encrypted_async(
+	MatrixMediaManager *self,
+	GBytes             *plaintext,
+	const gchar        *filename,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GBytes) ciphertext = NULL;
+	MediaTaskData *data;
+	GError *error;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(plaintext != NULL);
+
+	task = media_task_new(self, matrix_media_manager_upload_encrypted_async, cancellable,
+	                      callback, user_data);
+	data = g_task_get_task_data(task);
+	error = NULL;
+	data->file = matrix_encrypted_file_encrypt(plaintext, &ciphertext, &error);
+	if (data->file == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	upload_start(self, task, ciphertext, "application/octet-stream", NULL);
+}
+
+/**
+ * matrix_media_manager_upload_encrypted_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the encrypted-file description
+ *   with its URL set; put it (matrix_encrypted_file_to_json()) only in an
+ *   encrypted event
+ */
+MatrixEncryptedFile *
+matrix_media_manager_upload_encrypted_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* ── download ────────────────────────────────────────────────────────── */
+
+/* Completes @task with @bytes, decrypting first for encrypted files. */
+static void
+return_media(
+	GTask  *task,
+	GBytes *bytes
+){
+	MediaTaskData *data;
+
+	data = g_task_get_task_data(task);
+	if (data->file != NULL)
+	{
+		GError *error;
+		GBytes *plain;
+
+		error = NULL;
+		plain = matrix_encrypted_file_decrypt(data->file, bytes, &error);
+		if (plain == NULL)
+			g_task_return_error(task, error);
+		else
+			g_task_return_pointer(task, plain, (GDestroyNotify)g_bytes_unref);
+		return;
+	}
+	g_task_return_pointer(task, g_bytes_ref(bytes), (GDestroyNotify)g_bytes_unref);
+}
+
+static void
+on_downloaded(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	MatrixMediaManager *self;
+	MediaTaskData *data;
+	GError *error;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	data = g_task_get_task_data(task);
+	error = NULL;
+	bytes = matrix_http_raw_finish(MATRIX_HTTP(source), result, NULL, NULL, &error);
+	if (bytes == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+
+	/* Cache what came over the wire (ciphertext for encrypted files). */
+	if (self->cache != NULL)
+	{
+		g_autoptr(GError) cache_error = NULL;
+
+		if (!matrix_media_cache_store(self->cache, data->cache_name, bytes, &cache_error))
+			g_debug("media cache: store failed: %s", cache_error->message);
+	}
+	return_media(task, bytes);
+}
+
+/*
+ * Fetches @mxc_uri (a thumbnail when @width > 0) for @task: cache first,
+ * then the authenticated (or, per policy, legacy) endpoint.
+ */
+static void
+fetch_start(
+	MatrixMediaManager   *self,
+	GTask                *task,
+	const gchar          *mxc_uri,
+	guint                 width,
+	guint                 height,
+	MatrixThumbnailMethod method
+){
+	g_autofree gchar *server = NULL;
+	g_autofree gchar *media_id = NULL;
+	g_autofree gchar *server_escaped = NULL;
+	g_autofree gchar *media_escaped = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *url = NULL;
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *width_str = NULL;
+	g_autofree gchar *height_str = NULL;
+	MediaTaskData *data;
+	MatrixHttpFlags flags;
+	gboolean legacy;
+	GError *error;
+
+	data = g_task_get_task_data(task);
+	error = NULL;
+	if (!matrix_mxc_uri_parse(mxc_uri, &server, &media_id, &error))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+
+	/* Cache name: the URI plus the thumbnail parameters. */
+	if (width > 0)
+		data->cache_name = g_strdup_printf("thumbnail:%u:%u:%d:%s", width, height, (gint)method, mxc_uri);
+	else
+		data->cache_name = g_strdup_printf("download:%s", mxc_uri);
+	if (self->cache != NULL)
+	{
+		g_autoptr(GBytes) cached = NULL;
+
+		cached = matrix_media_cache_lookup(self->cache, data->cache_name);
+		if (cached != NULL)
+		{
+			return_media(task, cached);
+			g_object_unref(task);
+			return;
+		}
+	}
+
+	/* Build the request: authenticated v1 unless policy says legacy. */
+	legacy = matrix_media_manager_uses_legacy_media(self);
+	server_escaped = matrix_http_escape_path_segment(server);
+	media_escaped = matrix_http_escape_path_segment(media_id);
+	path = g_strdup_printf("%s/%s/%s/%s",
+	                       legacy ? "/_matrix/media/v3" : "/_matrix/client/v1/media",
+	                       width > 0 ? "thumbnail" : "download", server_escaped, media_escaped);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (width > 0)
+	{
+		width_str = g_strdup_printf("%u", width);
+		height_str = g_strdup_printf("%u", height);
+		g_hash_table_insert(query, (gpointer)"width", width_str);
+		g_hash_table_insert(query, (gpointer)"height", height_str);
+		g_hash_table_insert(query, (gpointer)"method",
+		                    (gpointer)(method == MATRIX_THUMBNAIL_METHOD_CROP ? "crop" : "scale"));
+	}
+	if (legacy)
+		g_hash_table_insert(query, (gpointer)"allow_redirect", (gpointer)"false");
+	url = matrix_http_build_url(self->http, path, query, &error);
+	if (url == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+
+	/* Legacy media is unauthenticated by definition: no token, ever. */
+	flags = legacy ? MATRIX_HTTP_FLAG_NO_AUTH : MATRIX_HTTP_FLAG_NONE;
+	matrix_http_send_raw_internal(self->http, "GET", url, NULL, NULL, flags, self->max_download_size,
+	                              g_task_get_cancellable(task), on_downloaded, task);
+}
+
+/**
+ * matrix_media_manager_download_async:
+ * @self: a #MatrixMediaManager
+ * @mxc_uri: the content URI
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Downloads media from the user's homeserver, authenticated
+ * (`GET /_matrix/client/v1/media/download/{serverName}/{mediaId}`), or
+ * from the legacy endpoint per matrix_media_manager_uses_legacy_media().
+ * The URI is validated first (%MATRIX_ERROR_INVALID_ARGUMENT, no
+ * request); bodies over #MatrixMediaManager:max-download-size fail with
+ * %MATRIX_ERROR_TOO_LARGE.  The cache, if set, is consulted first.
+ */
+void
+matrix_media_manager_download_async(
+	MatrixMediaManager *self,
+	const gchar        *mxc_uri,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = media_task_new(self, matrix_media_manager_download_async, cancellable, callback, user_data);
+	fetch_start(self, task, mxc_uri, 0, 0, MATRIX_THUMBNAIL_METHOD_SCALE);
+}
+
+/**
+ * matrix_media_manager_download_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the media bytes
+ */
+GBytes *
+matrix_media_manager_download_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_media_manager_thumbnail_async:
+ * @self: a #MatrixMediaManager
+ * @mxc_uri: the content URI
+ * @width: desired width in pixels (1..4096)
+ * @height: desired height in pixels (1..4096)
+ * @method: how to fit the thumbnail
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Fetches a server-generated thumbnail
+ * (`GET /_matrix/client/v1/media/thumbnail/...`), with the same
+ * validation, policy, cap and cache as
+ * matrix_media_manager_download_async().  Encrypted media has no server
+ * thumbnails; use the event's encrypted `thumbnail_file` instead.
+ */
+void
+matrix_media_manager_thumbnail_async(
+	MatrixMediaManager   *self,
+	const gchar          *mxc_uri,
+	guint                 width,
+	guint                 height,
+	MatrixThumbnailMethod method,
+	GCancellable         *cancellable,
+	GAsyncReadyCallback   callback,
+	gpointer              user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = media_task_new(self, matrix_media_manager_thumbnail_async, cancellable, callback, user_data);
+	if (width == 0 || height == 0 || width > MAX_THUMBNAIL_DIM || height > MAX_THUMBNAIL_DIM ||
+	    (method != MATRIX_THUMBNAIL_METHOD_SCALE && method != MATRIX_THUMBNAIL_METHOD_CROP))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "Invalid thumbnail size or method");
+		g_object_unref(task);
+		return;
+	}
+	fetch_start(self, task, mxc_uri, width, height, method);
+}
+
+/**
+ * matrix_media_manager_thumbnail_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the thumbnail bytes
+ */
+GBytes *
+matrix_media_manager_thumbnail_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_media_manager_download_encrypted_async:
+ * @self: a #MatrixMediaManager
+ * @file: the encrypted-file description from the (decrypted) event
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Downloads the ciphertext at the file's URL, verifies its SHA-256 hash
+ * and only then decrypts.  The cache, if set, stores the ciphertext
+ * (itself wrapped in AES-GCM), never the plaintext.
+ */
+void
+matrix_media_manager_download_encrypted_async(
+	MatrixMediaManager  *self,
+	MatrixEncryptedFile *file,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	MediaTaskData *data;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(file != NULL);
+
+	task = media_task_new(self, matrix_media_manager_download_encrypted_async, cancellable,
+	                      callback, user_data);
+	data = g_task_get_task_data(task);
+	data->file = matrix_encrypted_file_ref(file);
+	fetch_start(self, task, matrix_encrypted_file_get_url(file), 0, 0, MATRIX_THUMBNAIL_METHOD_SCALE);
+}
+
+/**
+ * matrix_media_manager_download_encrypted_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Errors include %MATRIX_ERROR_SIGNATURE when the ciphertext does not
+ * match its hash.
+ *
+ * Returns: (transfer full) (nullable): the plaintext (wipe-on-free)
+ */
+GBytes *
+matrix_media_manager_download_encrypted_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* ── URL previews ────────────────────────────────────────────────────── */
+
+static void
+on_preview(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	JsonNode *root;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
+/**
+ * matrix_media_manager_preview_url_async:
+ * @self: a #MatrixMediaManager
+ * @url: the `http(s)://` URL to preview
+ * @ts: the preferred point in time in milliseconds, or a negative value
+ * @room_is_encrypted: whether the URL comes from an encrypted room
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Requests OpenGraph data (`GET /_matrix/client/v1/media/preview_url`).
+ * Previews reveal the URL to the homeserver, so this fails with
+ * %MATRIX_ERROR_NOT_SUPPORTED unless #MatrixMediaManager:allow-url-previews
+ * is %TRUE, and always with %MATRIX_ERROR_UNTRUSTED for an encrypted
+ * room, without any request.
+ */
+void
+matrix_media_manager_preview_url_async(
+	MatrixMediaManager *self,
+	const gchar        *url,
+	gint64              ts,
+	gboolean            room_is_encrypted,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *request_url = NULL;
+	g_autofree gchar *ts_str = NULL;
+	GError *error;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = media_task_new(self, matrix_media_manager_preview_url_async, cancellable, callback, user_data);
+	if (room_is_encrypted)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "URL previews are never requested for encrypted rooms");
+		g_object_unref(task);
+		return;
+	}
+	if (!self->allow_url_previews)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		                        "URL previews are disabled");
+		g_object_unref(task);
+		return;
+	}
+	if (url == NULL || !check_text(url, MAX_PREVIEW_URL_LEN) ||
+	    (!g_str_has_prefix(url, "https://") && !g_str_has_prefix(url, "http://")))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "Only http(s) URLs can be previewed");
+		g_object_unref(task);
+		return;
+	}
+
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(query, (gpointer)"url", (gpointer)url);
+	if (ts >= 0)
+	{
+		ts_str = g_strdup_printf("%" G_GINT64_FORMAT, ts);
+		g_hash_table_insert(query, (gpointer)"ts", ts_str);
+	}
+	error = NULL;
+	request_url = matrix_http_build_url(self->http, "/_matrix/client/v1/media/preview_url", query, &error);
+	if (request_url == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	matrix_http_send_internal(self->http, "GET", request_url, NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL,
+	                          cancellable, on_preview, task);
+}
+
+/**
+ * matrix_media_manager_preview_url_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the OpenGraph object as returned
+ *   by the server (untrusted; validate what you display)
+ */
+JsonNode *
+matrix_media_manager_preview_url_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
