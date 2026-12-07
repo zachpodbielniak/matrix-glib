@@ -1,0 +1,139 @@
+#+title: Authentication
+#+description: MatrixSession, the MatrixAuthFlow interface, password, login-token/SSO and OAuth 2.0 (OIDC-native) login, refresh, logout and user-interactive authentication
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+Authentication produces a =MatrixSession=: who we are (homeserver, user id, device id) and the credentials (access token, optional refresh token and expiry). Every way of obtaining one implements the =MatrixAuthFlow= interface, so a client drives password, SSO and OAuth 2.0 login the same way:
+
+#+begin_src c
+static void
+on_login(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixSession) session = matrix_auth_flow_login_finish(MATRIX_AUTH_FLOW(source), result, &error);
+	if (session == NULL)
+		return;   /* e.g. MATRIX_SERVER_ERROR_FORBIDDEN for a wrong password */
+	matrix_http_set_access_token(http, matrix_session_get_access_token(session));
+	/* persist: matrix_session_to_json() into a MatrixSecretStore */
+}
+
+g_autoptr(MatrixLoginPassword) flow = matrix_login_password_new("@alice:example.org", password);
+matrix_login_password_set_device_display_name(flow, "lattice on laptop");
+matrix_auth_flow_login_async(MATRIX_AUTH_FLOW(flow), http, NULL, on_login, NULL);
+#+end_src
+
+Login never reads or changes the =MatrixHttp= access token; the caller applies the session. Every login asks for a refresh token (=refresh_token: true=).
+
+Headers: =matrix-session.h=, =matrix-auth-flow.h=, =matrix-login-password.h=, =matrix-login-token.h=, =matrix-login-oidc.h=, =matrix-uia.h= (all under =src/auth/=).
+
+* MatrixSession
+
+=src/auth/matrix-session.h=. A boxed type (=matrix_session_copy= / =matrix_session_free=, =g_autoptr= supported). Freeing or replacing a token wipes it; =matrix_session_free()= wipes the whole struct.
+
+| Function | Notes |
+|----------+-------|
+| =matrix_session_new(homeserver, user_id, device_id, access_token)= | from trusted values |
+| =matrix_session_new_from_login_response(homeserver, json, error)= | validates a =/login= response: =user_id= a valid user id (=@local:server=, ≤ 255 bytes), =access_token= and =device_id= non-empty bounded strings without control characters, =refresh_token= (optional) the same, =expires_in_ms= (optional) a non-negative integer; anything else → =MATRIX_ERROR_PROTOCOL= |
+| =get_homeserver/user_id/device_id/access_token/refresh_token/expires_in_ms= | =expires_in_ms= is -1 when the token does not expire |
+| =set_access_token/refresh_token/expires_in_ms= | old tokens are wiped |
+| =get_oidc_issuer/get_oidc_client_id=, =set_oidc()= | for OAuth 2.0 sessions, needed to refresh and revoke |
+| =matrix_session_to_json()= | versioned JSON (={"version":1,...}=) in a wipe-on-free =GBytes=, for a =MatrixSecretStore= |
+| =matrix_session_new_from_json(bytes, error)= | strict inverse; wrong version, invalid homeserver URL, bad fields → =MATRIX_ERROR_DECODE=; over 64 KiB → =MATRIX_ERROR_TOO_LARGE= |
+| =matrix_session_refresh_async(session, http, ...)= / =_finish= | legacy refresh: =POST /_matrix/client/v3/refresh=; returns a *new* session (a rotated refresh token replaces the old one, an absent one keeps it) |
+
+The JSON form contains the tokens. It must only ever be written to a secret store, never to a file in clear.
+
+* MatrixAuthFlow
+
+=src/auth/matrix-auth-flow.h=. A =GInterface=:
+
+| vfunc | wrapper |
+|-------+---------|
+| =get_name= | =matrix_auth_flow_get_name()=: the login type (=m.login.password=, =m.login.token=, =m.login.oauth2=) |
+| =login_async= / =login_finish= | =matrix_auth_flow_login_async(flow, http, cancellable, callback, user_data)= / =matrix_auth_flow_login_finish()= → =MatrixSession= |
+
+A missing vfunc yields =MATRIX_ERROR_NOT_SUPPORTED=, never a silent success.
+
+Account-level calls in the same header:
+
+- =matrix_auth_get_login_flows_async(http, ...)= / =_finish= → the distinct login types from =GET /_matrix/client/v3/login=, in server order (malformed entries skipped, ≤ 64 flows).
+- =matrix_auth_logout_async(http, ...)= / =_finish=: =POST /_matrix/client/v3/logout=; on success the token is also cleared from =http=. Without a token it fails locally with =MATRIX_ERROR_INVALID_ARGUMENT=.
+
+* Password login — MatrixLoginPassword
+
+=matrix_login_password_new(user, password)=; =user= is a full user id or a localpart. Optional =set_device_display_name()= (=initial_device_display_name=) and =set_device_id()= (log in as an existing device and keep its crypto identity).
+
+The body is =m.login.password= with an =m.id.user= identifier. The password is held until the object is finalised and then wiped; the serialised request body is a wipe-on-free buffer and the JSON tree is wiped after sending. An empty password, or a user/device id with control characters or over 255 bytes, fails locally with =MATRIX_ERROR_INVALID_ARGUMENT=. A wrong password is the server's =MATRIX_SERVER_ERROR_FORBIDDEN=; the password never appears in the error.
+
+* SSO login — MatrixLoginToken
+
+1. =matrix_sso_get_redirect_url(homeserver, redirect_url, idp_id, error)= builds =.../_matrix/client/v3/login/sso/redirect[/{idpId}]?redirectUrl=...= (both escaped). Open it in a browser.
+2. The browser comes back to =redirect_url= (typically a loopback listener the client runs) with =?loginToken=...=. =matrix_sso_parse_login_token(callback_url, error)= extracts it (=MATRIX_ERROR_PROTOCOL= if absent); wipe it with =matrix_secure_free_string()=.
+3. =matrix_login_token_new(token)= and run it as a flow (=m.login.token=). The token is wiped at finalisation.
+
+* OAuth 2.0 / OIDC-native login — MatrixLoginOidc
+
+The client-server OAuth 2.0 API (MSC3861/MSC2965, in the spec since v1.15). The client is a *public native client*: authorization code grant with PKCE S256, a loopback redirect URI, no client secret.
+
+** Sequence
+
+#+begin_src c
+oidc = matrix_login_oidc_new("http://127.0.0.1:43123/callback", "lattice", "https://lattice.example");
+matrix_login_oidc_discover_async(oidc, http, ...);           /* 1. metadata      */
+matrix_login_oidc_register_client_async(oidc, http, ...);    /* 2. client id     */
+url = matrix_login_oidc_build_authorization_url(oidc, NULL, &error);  /* 3. browser */
+/* ... browser comes back to the loopback listener with ?code=...&state=... */
+matrix_login_oidc_set_redirect_response(oidc, full_redirect_url, &error);  /* 4. */
+matrix_auth_flow_login_async(MATRIX_AUTH_FLOW(oidc), http, ...);           /* 5. */
+#+end_src
+
+1. *Discovery* — =GET /_matrix/client/v1/auth_metadata=; on 404 or =M_UNRECOGNIZED=, once more at =/_matrix/client/unstable/org.matrix.msc2965/auth_metadata=. =issuer=, =authorization_endpoint= and =token_endpoint= are required, =registration_endpoint=, =revocation_endpoint= and =account_management_uri= optional; every one must pass the transport URL policy (https; http only for an allowed loopback host), else =MATRIX_ERROR_PROTOCOL=. =code_challenge_methods_supported= must contain =S256= (no fallback to =plain=) and, when listed, =response_types_supported= must contain =code= and =grant_types_supported= =authorization_code=; otherwise =MATRIX_ERROR_NOT_SUPPORTED=.
+2. *Registration* — RFC 7591 =POST registration_endpoint= with =client_name=, =client_uri=, =application_type: native=, =token_endpoint_auth_method: none=, the redirect URI, grant types =authorization_code= and =refresh_token=, response type =code=. The =client_id= should be persisted and reused with =matrix_login_oidc_set_client_id()=.
+3. *Authorization URL* — a fresh attempt each time: 32 CSPRNG bytes of PKCE verifier (43 base64url characters), 16-byte =state= and =nonce=, and a device id (given, or 10 random =A-Z0-9= characters). Parameters: =response_type=code=, =client_id=, =redirect_uri=, =scope=urn:matrix:client:api:* urn:matrix:client:device:<device_id>=, =state=, =nonce=, =code_challenge= (=matrix_oidc_compute_code_challenge()=, unpadded base64url SHA-256 per RFC 7636), =code_challenge_method=S256=, =response_mode=query=.
+4. *Redirect* — =matrix_login_oidc_set_redirect_response()= requires the response to arrive on the registered redirect URI (same scheme, host, port, path; else =MATRIX_ERROR_UNTRUSTED=) and passes it to =matrix_oidc_parse_redirect(redirect, expected_state, &code, error)=:
+   - =state= is compared first and in constant time; missing or different → =MATRIX_ERROR_UNTRUSTED= (a CSRF or mix-up: the response was not for our request);
+   - =error=...= → =MATRIX_ERROR_FAILED= with the sanitised error code;
+   - no valid =code= → =MATRIX_ERROR_PROTOCOL=.
+   Query and fragment response modes are both accepted. The state is single-use.
+5. *Exchange* — =POST token_endpoint= (form): =grant_type=authorization_code=, =code=, =code_verifier=, =redirect_uri=, =client_id=. Code and verifier leave the object at this point and are wiped (a second login without a new attempt fails with =MATRIX_ERROR_INVALID_ARGUMENT=). The token response must have a bounded =access_token=, =token_type= =Bearer= (case-insensitive), optionally =refresh_token= and =expires_in= (0..10 years). Then =GET /_matrix/client/v3/account/whoami= *with the new token*: =user_id= must be valid, and a returned =device_id= must equal the one we requested, else =MATRIX_ERROR_UNTRUSTED=. The session records issuer and client id.
+
+** Refresh and revocation
+
+- =matrix_login_oidc_refresh_async(oidc, http, session, ...)= / =_finish=: =refresh_token= grant at the token endpoint; returns a new session (rotation honoured).
+- =matrix_login_oidc_revoke_async(oidc, http, token, token_type_hint, ...)= / =_finish=: RFC 7009 at the revocation endpoint (an empty 200 is success).
+- =matrix_login_oidc_get_account_management_uri()= exposes the server's account page for the UI.
+
+* User-interactive authentication — MatrixUia
+
+=src/auth/matrix-uia.h=. Endpoints like =/delete_devices=, =/keys/device_signing/upload= or =/account/password= answer the first request with 401 and a challenge.
+
+** Parsing
+
+=matrix_uia_new_from_response(json, error)= validates the challenge: =flows= a non-empty array (≤ 32) of objects whose =stages= are arrays (≤ 16) of bounded printable strings; optional string =session=, =completed= string array, =params= object, =errcode=/=error=. Malformed → =MATRIX_ERROR_PROTOCOL=. Accessors: =get_session=, =get_n_flows=, =get_flow(i)=, =get_completed=, =get_params(stage)= (untrusted JSON), =get_errcode=, =get_next_stage= (from the first flow containing every completed stage, its first uncompleted stage).
+
+Auth dictionaries: =matrix_uia_build_password_auth(uia, user, password)= and =matrix_uia_build_dummy_auth(uia)= (both carry the session id).
+
+** The loop
+
+#+begin_src c
+static JsonNode *
+on_stage(MatrixUia *uia, const gchar *stage, gpointer user_data)
+{
+	if (matrix_uia_get_errcode(uia) != NULL)
+		return NULL;                      /* wrong password: give up */
+	if (g_strcmp0(stage, "m.login.password") == 0)
+		return matrix_uia_build_password_auth(uia, user_id, password);
+	return NULL;                          /* a stage we cannot do */
+}
+
+matrix_uia_request_async(http, "POST", "/_matrix/client/v3/delete_devices", body,
+                         on_stage, NULL, NULL, cancellable, on_done, NULL);
+#+end_src
+
+=matrix_uia_request_async()= sends the request with =MATRIX_HTTP_FLAG_ACCEPT_UIA=; on each 401 challenge it asks the stage callback for the next stage's =auth= dictionary and retries with the original body plus =auth=. The caller's body is never modified (it is deep-copied; a shallow =json_node_copy()= would share strings, and the copy is wiped after sending because it carries the password). It gives up after =MATRIX_UIA_MAX_ROUNDS= (8) challenges with =MATRIX_ERROR_PROTOCOL=, when no offered flow can be continued (=MATRIX_ERROR_PROTOCOL=), or when the callback returns =NULL=: with the challenge's =errcode= mapped to =MATRIX_SERVER_ERROR= if it had one (a wrong password gives =M_FORBIDDEN=), else =MATRIX_ERROR_FAILED=.
+
+* Tests
+
+=tests/test-auth.c=: session JSON round trip, invalid stored sessions, JSON wiping, login-response validation, password success and failure (wrong password, malformed response, bad arguments that never reach the network), token/SSO, login flows, logout, legacy refresh, UIA (success, wrong password, impossible flow, endless challenges, malformed challenges, stage selection), PKCE against the RFC 7636 vector, redirect parsing (mismatched, missing, prefix and longer states; refusal; fragment mode), the full OAuth flow against the mock (fallback discovery, registration, verifier ↔ challenge check at the token endpoint, single-use state and code, refresh, revocation) and its negative paths (no S256, plain-http endpoint, token bound to another device).

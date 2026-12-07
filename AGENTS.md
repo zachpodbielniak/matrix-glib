@@ -90,8 +90,14 @@ make help                           # list targets and options
 
 ```
 src/matrix-glib.h                   umbrella header (the only one consumers include)
-src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c}
-src/util/                           matrix-secure.{h,c} (wipe, constant-time compare, CSPRNG, secure GBytes)
+src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c},
+                                    matrix-discovery.{h,c} (.well-known + /versions, MatrixServerInfo)
+src/util/                           matrix-secure.{h,c} (wipe, constant-time compare, CSPRNG, secure GBytes),
+                                    matrix-util-private.{h,c} (internal JSON/base64url/validation helpers)
+src/http/                           MatrixHttp: libsoup 3 transport, URL policy, error mapping, rate limiting
+src/auth/                           MatrixSession, MatrixAuthFlow (password, login token/SSO, OAuth 2.0), MatrixUia
+src/secret/                         MatrixSecretStore: libsecret, passphrase file, memory
+src/store/                          MatrixStore: SQLCipher via orm-glib (migrations), memory
 src/crypto/                         MatrixCryptoProvider interface + abstract classes:
                                     matrix-crypto-provider, matrix-olm-account, matrix-olm-session,
                                     matrix-megolm-session, matrix-megolm-inbound-session,
@@ -100,7 +106,8 @@ src/crypto/vodozemac/               MatrixCryptoVodozemac: the default provider 
 crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
 deps/orm-glib/                      submodule, pinned to tag v0.2.1 (built with SQLCipher)
-tests/                              GTest suites (test-*.c are picked up automatically)
+tests/                              GTest suites (test-*.c are picked up automatically);
+                                    mock-homeserver.{h,c}: in-process SoupServer, #included by suites
 tools/install-deps.sh               distro package lists / installer
 docs/                               org-mode documentation
 ```
@@ -182,7 +189,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 ## Workflow
 
 - Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
-- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `build`, `deps`, `docs`, `tests`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `build`, `deps`, `docs`, `tests`.
 - Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
 - Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
 - Never commit secrets, `crypto-shim/vendor/` or `build/`.

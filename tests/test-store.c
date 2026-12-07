@@ -1,0 +1,387 @@
+/* test-store.c - MatrixStore contract, memory and SQLCipher backends
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#include "matrix-glib.h"
+
+#include <string.h>
+#include <sys/stat.h>
+#include <glib/gstdio.h>
+
+/* SQL-injection-shaped identifiers: stored and returned verbatim. */
+#define EVIL_ROOM  "!r'; DROP TABLE kv; --:example.org"
+#define EVIL_TYPE  "m.\" OR 1=1 --"
+#define EVIL_KEY   "') OR ('1'='1"
+
+static GBytes *
+test_key(
+	guint8 fill
+){
+	guint8 key[MATRIX_STORE_KEY_LEN];
+
+	memset(key, fill, sizeof(key));
+	return matrix_secure_bytes_new(key, sizeof(key));
+}
+
+static void
+assert_strv(
+	gchar      **got,
+	const gchar *first,
+	...
+){
+	va_list ap;
+	const gchar *expected;
+	guint i;
+
+	g_assert_nonnull(got);
+	va_start(ap, first);
+	for (i = 0, expected = first; expected != NULL; i++, expected = va_arg(ap, const gchar *))
+		g_assert_cmpstr(got[i], ==, expected);
+	va_end(ap);
+	g_assert_null(got[i]);
+	g_strfreev(got);
+}
+
+static void
+check_kv(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *value = NULL;
+
+	value = matrix_store_get_sync_token(store, &error);
+	g_assert_no_error(error);
+	g_assert_null(value);
+	g_assert_true(matrix_store_set_sync_token(store, "s72594_4483_1934", &error));
+	g_assert_true(matrix_store_set_filter_id(store, "filter-1", &error));
+	g_assert_no_error(error);
+	value = matrix_store_get_sync_token(store, &error);
+	g_assert_cmpstr(value, ==, "s72594_4483_1934");
+	g_clear_pointer(&value, g_free);
+	value = matrix_store_get_filter_id(store, &error);
+	g_assert_cmpstr(value, ==, "filter-1");
+	g_clear_pointer(&value, g_free);
+	g_assert_true(matrix_store_set_sync_token(store, "s2", &error));
+	value = matrix_store_get_sync_token(store, &error);
+	g_assert_cmpstr(value, ==, "s2");
+	g_clear_pointer(&value, g_free);
+	g_assert_true(matrix_store_set_sync_token(store, NULL, &error));
+	value = matrix_store_get_sync_token(store, &error);
+	g_assert_no_error(error);
+	g_assert_null(value);
+
+	g_assert_true(matrix_store_set_value(store, EVIL_KEY, "v'\"; --", &error));
+	value = matrix_store_get_value(store, EVIL_KEY, &error);
+	g_assert_cmpstr(value, ==, "v'\"; --");
+}
+
+static void
+check_account_data(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *value = NULL;
+
+	g_assert_true(matrix_store_set_account_data(store, NULL, "m.direct", "{\"global\":1}", &error));
+	g_assert_true(matrix_store_set_account_data(store, EVIL_ROOM, "m.direct", "{\"room\":1}", &error));
+	g_assert_no_error(error);
+	value = matrix_store_get_account_data(store, NULL, "m.direct", &error);
+	g_assert_cmpstr(value, ==, "{\"global\":1}");
+	g_clear_pointer(&value, g_free);
+	value = matrix_store_get_account_data(store, EVIL_ROOM, "m.direct", &error);
+	g_assert_cmpstr(value, ==, "{\"room\":1}");
+	g_clear_pointer(&value, g_free);
+	g_assert_true(matrix_store_set_account_data(store, NULL, "m.direct", NULL, &error));
+	value = matrix_store_get_account_data(store, NULL, "m.direct", &error);
+	g_assert_null(value);
+	value = matrix_store_get_account_data(store, EVIL_ROOM, "m.direct", &error);
+	g_assert_cmpstr(value, ==, "{\"room\":1}");
+}
+
+static void
+check_state(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *value = NULL;
+
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, "m.room.name", "", "{\"n\":1}", &error));
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, "m.room.member", "@b:x", "{\"b\":1}", &error));
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, "m.room.member", "@a:x", "{\"a\":1}", &error));
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, EVIL_TYPE, EVIL_KEY, "{\"evil\":1}", &error));
+	g_assert_true(matrix_store_set_state_event(store, "!other:x", "m.room.name", "", "{\"o\":1}", &error));
+	g_assert_no_error(error);
+
+	value = matrix_store_get_state_event(store, EVIL_ROOM, "m.room.name", "", &error);
+	g_assert_cmpstr(value, ==, "{\"n\":1}");
+	g_clear_pointer(&value, g_free);
+	value = matrix_store_get_state_event(store, EVIL_ROOM, EVIL_TYPE, EVIL_KEY, &error);
+	g_assert_cmpstr(value, ==, "{\"evil\":1}");
+	g_clear_pointer(&value, g_free);
+
+	/* Replace, then list (ordered by type, state key). */
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, "m.room.name", "", "{\"n\":2}", &error));
+	assert_strv(matrix_store_get_state_events(store, EVIL_ROOM, "m.room.member", &error),
+	            "{\"a\":1}", "{\"b\":1}", NULL);
+	assert_strv(matrix_store_get_state_events(store, EVIL_ROOM, NULL, &error),
+	            "{\"evil\":1}", "{\"a\":1}", "{\"b\":1}", "{\"n\":2}", NULL);
+	assert_strv(matrix_store_get_state_events(store, "!empty:x", NULL, &error), NULL);
+
+	g_assert_true(matrix_store_set_state_event(store, EVIL_ROOM, "m.room.member", "@a:x", NULL, &error));
+	assert_strv(matrix_store_get_state_events(store, EVIL_ROOM, "m.room.member", &error), "{\"b\":1}", NULL);
+	g_assert_no_error(error);
+}
+
+static void
+check_timeline(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *token = NULL;
+	gint64 pos;
+	gint64 oldest;
+	gint64 first;
+
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$1", "e1", FALSE, &first, &error));
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$2", "e2", FALSE, &pos, &error));
+	g_assert_cmpint(pos, ==, first + 1);
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$3'--", "e3", FALSE, &pos, &error));
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$0", "e0", TRUE, &pos, &error));
+	g_assert_cmpint(pos, ==, first - 1);
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$-1", "e-1", TRUE, NULL, &error));
+	g_assert_true(matrix_store_add_timeline_event(store, "!other:x", "$x", "ox", FALSE, NULL, &error));
+	g_assert_no_error(error);
+
+	/* Newest three, oldest first; then page back from the oldest. */
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 3, &oldest, &error),
+	            "e1", "e2", "e3", NULL);
+	g_assert_cmpint(oldest, ==, first);
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, oldest, 3, &oldest, &error),
+	            "e-1", "e0", NULL);
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, oldest, 3, &oldest, &error), NULL);
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 0, NULL, &error), NULL);
+
+	/* Re-adding an event updates it in place (e.g. redaction). */
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$2", "e2-redacted", FALSE, &pos, &error));
+	g_assert_cmpint(pos, ==, first + 1);
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 100, NULL, &error),
+	            "e-1", "e0", "e1", "e2-redacted", "e3", NULL);
+	assert_strv(matrix_store_get_timeline(store, "!other:x", G_MAXINT64, 100, NULL, &error), "ox", NULL);
+
+	g_assert_true(matrix_store_set_pagination_token(store, EVIL_ROOM, "t_prev", &error));
+	token = matrix_store_get_pagination_token(store, EVIL_ROOM, &error);
+	g_assert_cmpstr(token, ==, "t_prev");
+	g_clear_pointer(&token, g_free);
+	g_assert_true(matrix_store_set_pagination_token(store, EVIL_ROOM, NULL, &error));
+	token = matrix_store_get_pagination_token(store, EVIL_ROOM, &error);
+	g_assert_null(token);
+	g_assert_no_error(error);
+}
+
+static void
+check_pickles(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pickle = NULL;
+
+	g_assert_true(matrix_store_set_pickle(store, "olm_session", "b", "PICKLE-B", &error));
+	g_assert_true(matrix_store_set_pickle(store, "olm_session", "a", "PICKLE-A", &error));
+	g_assert_true(matrix_store_set_pickle(store, "olm_account", "me", "ACCOUNT", &error));
+	g_assert_true(matrix_store_set_pickle(store, EVIL_TYPE, EVIL_KEY, "X", &error));
+	g_assert_no_error(error);
+	pickle = matrix_store_get_pickle(store, "olm_session", "a", &error);
+	g_assert_cmpstr(pickle, ==, "PICKLE-A");
+	g_clear_pointer(&pickle, g_free);
+	pickle = matrix_store_get_pickle(store, EVIL_TYPE, EVIL_KEY, &error);
+	g_assert_cmpstr(pickle, ==, "X");
+	g_clear_pointer(&pickle, g_free);
+	assert_strv(matrix_store_list_pickle_ids(store, "olm_session", &error), "a", "b", NULL);
+	g_assert_true(matrix_store_set_pickle(store, "olm_session", "a", NULL, &error));
+	assert_strv(matrix_store_list_pickle_ids(store, "olm_session", &error), "b", NULL);
+	assert_strv(matrix_store_list_pickle_ids(store, "none", &error), NULL);
+	g_assert_no_error(error);
+}
+
+static void
+check_invalid(
+	MatrixStore *store
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *big = NULL;
+
+	g_assert_null(matrix_store_get_value(store, "", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_store_set_state_event(store, "", "t", "", "{}", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_store_set_account_data(store, "", "t", "{}", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_store_set_value(store, "k", "bad \xff utf8", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_store_add_timeline_event(store, "!r:x", "$e", NULL, FALSE, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_store_get_state_event(store, "!r:x", "t", NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	big = g_strnfill(MATRIX_STORE_MAX_VALUE + 1, 'x');
+	g_assert_false(matrix_store_set_pickle(store, "k", "i", big, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+}
+
+static void
+check_contract(
+	MatrixStore *store
+){
+	check_kv(store);
+	check_account_data(store);
+	check_state(store);
+	check_timeline(store);
+	check_pickles(store);
+	check_invalid(store);
+}
+
+static void
+test_memory(void)
+{
+	g_autoptr(MatrixStoreMemory) store = NULL;
+
+	store = matrix_store_memory_new();
+	check_contract(MATRIX_STORE(store));
+}
+
+static gchar *
+db_path(void)
+{
+	g_autofree gchar *base = NULL;
+
+	base = g_dir_make_tmp("matrix-store-XXXXXX", NULL);
+	g_assert_nonnull(base);
+	return g_build_filename(base, "state", "store.db", NULL);
+}
+
+static void
+test_sql_contract(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *contents = NULL;
+	gsize len;
+	GStatBuf st;
+
+	path = db_path();
+	key = test_key(0x42);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(store);
+	check_contract(MATRIX_STORE(store));
+	g_clear_object(&store);
+
+	/* Permissions and encryption at rest. */
+	dir = g_path_get_dirname(path);
+	g_assert_cmpint(g_stat(dir, &st), ==, 0);
+	g_assert_cmpint(st.st_mode & 0777, ==, 0700);
+	g_assert_cmpint(g_stat(path, &st), ==, 0);
+	g_assert_cmpint(st.st_mode & 0777, ==, 0600);
+	g_assert_true(g_file_get_contents(path, &contents, &len, NULL));
+	g_assert_cmpuint(len, >=, 16);
+	g_assert_false(memcmp(contents, "SQLite format 3", 16) == 0);
+	g_assert_null(g_strstr_len(contents, (gssize)len, "PICKLE-B"));
+	g_assert_null(g_strstr_len(contents, (gssize)len, "s72594"));
+}
+
+static void
+test_sql_reopen_and_migrations(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *value = NULL;
+	guint i;
+
+	path = db_path();
+	key = test_key(0x07);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_store_sql_get_schema_version(store, &error), ==, MATRIX_STORE_SQL_SCHEMA_VERSION);
+	g_assert_true(matrix_store_set_sync_token(MATRIX_STORE(store), "persisted", &error));
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$e", "{}", FALSE, NULL, &error));
+	g_clear_object(&store);
+
+	/* Opening again re-runs the migrator: nothing to do, nothing lost. */
+	for (i = 0; i < 3; i++)
+	{
+		store = matrix_store_sql_new(path, key, &error);
+		g_assert_no_error(error);
+		g_assert_cmpint(matrix_store_sql_get_schema_version(store, &error), ==, MATRIX_STORE_SQL_SCHEMA_VERSION);
+		value = matrix_store_get_sync_token(MATRIX_STORE(store), &error);
+		g_assert_cmpstr(value, ==, "persisted");
+		g_clear_pointer(&value, g_free);
+		assert_strv(matrix_store_get_timeline(MATRIX_STORE(store), "!r:x", G_MAXINT64, 10, NULL, &error),
+		            "{}", NULL);
+		g_clear_object(&store);
+	}
+}
+
+static void
+test_sql_keys(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GBytes) wrong = NULL;
+	g_autoptr(GBytes) short_key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+
+	path = db_path();
+
+	/* Never unencrypted: no key, short key. */
+	g_assert_null(matrix_store_sql_new(path, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	short_key = g_bytes_new("0123456789", 10);
+	g_assert_null(matrix_store_sql_new(path, short_key, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	key = test_key(0x11);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_store_set_pickle(MATRIX_STORE(store), "olm_account", "me", "P", &error));
+	g_clear_object(&store);
+
+	/* The wrong key does not open the database. */
+	wrong = test_key(0x12);
+	g_assert_null(matrix_store_sql_new(path, wrong, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+
+	/* A file that is not a store at all. */
+	g_assert_true(g_file_set_contents(path, "definitely not a database, just some bytes here", -1, NULL));
+	g_assert_null(matrix_store_sql_new(path, key, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+}
+
+int
+main(
+	int   argc,
+	char *argv[]
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/store/memory", test_memory);
+	g_test_add_func("/store/sql/contract", test_sql_contract);
+	g_test_add_func("/store/sql/reopen-and-migrations", test_sql_reopen_and_migrations);
+	g_test_add_func("/store/sql/keys", test_sql_keys);
+	return g_test_run();
+}

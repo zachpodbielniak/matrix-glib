@@ -29,7 +29,23 @@ GIT_SHA := $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)$(shel
 LIB_SOURCES = \
 	src/core/matrix-error.c \
 	src/core/matrix-version.c \
+	src/core/matrix-discovery.c \
 	src/util/matrix-secure.c \
+	src/util/matrix-util-private.c \
+	src/http/matrix-http.c \
+	src/auth/matrix-session.c \
+	src/auth/matrix-auth-flow.c \
+	src/auth/matrix-login-password.c \
+	src/auth/matrix-login-token.c \
+	src/auth/matrix-login-oidc.c \
+	src/auth/matrix-uia.c \
+	src/secret/matrix-secret-store.c \
+	src/secret/matrix-secret-store-memory.c \
+	src/secret/matrix-secret-store-libsecret.c \
+	src/secret/matrix-secret-store-passphrase.c \
+	src/store/matrix-store.c \
+	src/store/matrix-store-memory.c \
+	src/store/matrix-store-sql.c \
 	src/crypto/matrix-crypto-provider.c \
 	src/crypto/matrix-olm-account.c \
 	src/crypto/matrix-olm-session.c \
@@ -44,7 +60,22 @@ PUBLIC_HEADERS = \
 	src/core/matrix-types.h \
 	src/core/matrix-error.h \
 	src/core/matrix-version.h \
+	src/core/matrix-discovery.h \
 	src/util/matrix-secure.h \
+	src/http/matrix-http.h \
+	src/auth/matrix-session.h \
+	src/auth/matrix-auth-flow.h \
+	src/auth/matrix-login-password.h \
+	src/auth/matrix-login-token.h \
+	src/auth/matrix-login-oidc.h \
+	src/auth/matrix-uia.h \
+	src/secret/matrix-secret-store.h \
+	src/secret/matrix-secret-store-memory.h \
+	src/secret/matrix-secret-store-libsecret.h \
+	src/secret/matrix-secret-store-passphrase.h \
+	src/store/matrix-store.h \
+	src/store/matrix-store-memory.h \
+	src/store/matrix-store-sql.h \
 	src/crypto/matrix-crypto-provider.h \
 	src/crypto/matrix-olm-account.h \
 	src/crypto/matrix-olm-session.h \
@@ -136,9 +167,10 @@ $(GIR_FILE): $(LIB_SHARED) $(PUBLIC_HEADERS) $(LIB_SOURCES)
 		--namespace=$(GIR_NAMESPACE) --nsversion=$(API_VERSION) \
 		--identifier-prefix=Matrix --symbol-prefix=matrix \
 		--library=matrix-glib-$(API_VERSION) --library-path=$(OUTDIR) \
-		--include=GLib-2.0 --include=GObject-2.0 --include=Gio-2.0 \
-		--pkg=glib-2.0 --pkg=gobject-2.0 --pkg=gio-2.0 \
-		--c-include=matrix-glib.h -DMATRIX_COMPILATION -Isrc -I$(OUTDIR) \
+		--include=GLib-2.0 --include=GObject-2.0 --include=Gio-2.0 --include=Json-1.0 \
+		--pkg=glib-2.0 --pkg=gobject-2.0 --pkg=gio-2.0 --pkg=json-glib-1.0 \
+		--pkg=libsoup-3.0 --pkg=libsecret-1 --pkg=libcrypto \
+		--c-include=matrix-glib.h -DMATRIX_COMPILATION -Isrc -I$(OUTDIR) -I$(ORM_GLIB_DIR)/src \
 		--output=$@ $(PUBLIC_HEADERS) $(LIB_SOURCES)
 
 $(TYPELIB_FILE): $(GIR_FILE)

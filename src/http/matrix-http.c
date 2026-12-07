@@ -1,0 +1,1613 @@
+/* matrix-http.c - client-server API transport on libsoup 3
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Every byte matrix-glib exchanges with a homeserver goes through this
+ * file, so the transport rules live here and nowhere else:
+ *
+ *   - https only; plain http only for loopback hosts and only when the
+ *     object was created with allow_insecure_loopback.  TLS verification
+ *     is libsoup's default and is never relaxed.
+ *   - The access token is sent only to the homeserver's origin.
+ *     libsoup's automatic redirects are disabled for every message, so a
+ *     3xx can never carry the Authorization header elsewhere; the one
+ *     redirect discovery may follow is followed by hand, without
+ *     credentials, after re-validating the target.
+ *   - Response bodies are read in chunks against a size cap, then parsed
+ *     as JSON; anything that is not a JSON object is a protocol error.
+ *   - Rate limiting (429 / M_LIMIT_EXCEEDED) is retried a bounded number
+ *     of times with capped exponential back-off and jitter, honouring
+ *     retry_after_ms / Retry-After, and the wait is cancellable.
+ *   - Tokens never reach a log line or a GError message; buffers that
+ *     carried request or response bodies are wiped.
+ */
+
+#include "matrix-glib.h"
+#include "http/matrix-http-private.h"
+#include "util/matrix-util-private.h"
+
+#include <string.h>
+#include <libsoup/soup.h>
+
+#define READ_CHUNK_SIZE   (64 * 1024)
+#define BACKOFF_BASE_MS   (500)
+
+struct _MatrixHttp
+{
+	GObject      parent_instance;
+
+	SoupSession *session;
+	gchar       *homeserver;
+	GUri        *homeserver_uri;
+	gchar       *access_token;
+	gchar       *user_agent;
+	guint64      max_response_size;
+	guint        max_retries;
+	gboolean     allow_insecure_loopback;
+};
+
+enum
+{
+	PROP_0,
+	PROP_HOMESERVER,
+	PROP_ACCESS_TOKEN,
+	PROP_USER_AGENT,
+	PROP_ALLOW_INSECURE_LOOPBACK,
+	PROP_MAX_RESPONSE_SIZE,
+	PROP_MAX_RETRIES,
+	N_PROPS
+};
+
+enum
+{
+	SIGNAL_TOKEN_INVALID,
+	N_SIGNALS
+};
+
+static GParamSpec *properties[N_PROPS];
+static guint signals[N_SIGNALS];
+
+G_DEFINE_FINAL_TYPE(MatrixHttp, matrix_http, G_TYPE_OBJECT)
+
+/**
+ * matrix_http_flags_get_type:
+ *
+ * Registers #MatrixHttpFlags.
+ *
+ * Returns: the #GType of #MatrixHttpFlags
+ */
+GType
+matrix_http_flags_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GFlagsValue values[] = {
+		{ MATRIX_HTTP_FLAG_NONE, "MATRIX_HTTP_FLAG_NONE", "none" },
+		{ MATRIX_HTTP_FLAG_NO_AUTH, "MATRIX_HTTP_FLAG_NO_AUTH", "no-auth" },
+		{ MATRIX_HTTP_FLAG_ACCEPT_UIA, "MATRIX_HTTP_FLAG_ACCEPT_UIA", "accept-uia" },
+		{ MATRIX_HTTP_FLAG_FOLLOW_REDIRECT, "MATRIX_HTTP_FLAG_FOLLOW_REDIRECT", "follow-redirect" },
+		{ MATRIX_HTTP_FLAG_NO_RETRY, "MATRIX_HTTP_FLAG_NO_RETRY", "no-retry" },
+		{ MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY, "MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY", "allow-empty-body" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+	{
+		GType id;
+
+		id = g_flags_register_static(g_intern_static_string("MatrixHttpFlags"), values);
+		g_once_init_leave(&type_id, id);
+	}
+	return (GType)type_id;
+}
+
+/* ── URL policy ──────────────────────────────────────────────────────── */
+
+/*
+ * matrix_http_host_is_loopback:
+ * "localhost", any 127.0.0.0/8 address or ::1.  Names other than the
+ * literal "localhost" are never trusted to resolve to loopback.
+ */
+gboolean
+matrix_http_host_is_loopback(
+	const gchar *host
+){
+	g_autoptr(GInetAddress) address = NULL;
+	g_autofree gchar *bare = NULL;
+	gsize len;
+
+	if (host == NULL || *host == '\0')
+		return FALSE;
+	if (g_ascii_strcasecmp(host, "localhost") == 0)
+		return TRUE;
+
+	/* GUri may hand back an IPv6 literal with or without brackets. */
+	len = strlen(host);
+	if (host[0] == '[' && len > 2 && host[len - 1] == ']')
+		bare = g_strndup(host + 1, len - 2);
+	else
+		bare = g_strdup(host);
+
+	address = g_inet_address_new_from_string(bare);
+	if (address == NULL)
+		return FALSE;
+	return g_inet_address_get_is_loopback(address);
+}
+
+static gint
+uri_effective_port(
+	GUri *uri
+){
+	gint port;
+
+	port = g_uri_get_port(uri);
+	if (port > 0)
+		return port;
+	return g_ascii_strcasecmp(g_uri_get_scheme(uri), "https") == 0 ? 443 : 80;
+}
+
+/* Same scheme, host (case-insensitive) and effective port. */
+static gboolean
+uri_same_origin(
+	GUri *a,
+	GUri *b
+){
+	if (a == NULL || b == NULL)
+		return FALSE;
+	if (g_ascii_strcasecmp(g_uri_get_scheme(a), g_uri_get_scheme(b)) != 0)
+		return FALSE;
+	if (g_uri_get_host(a) == NULL || g_uri_get_host(b) == NULL ||
+	    g_ascii_strcasecmp(g_uri_get_host(a), g_uri_get_host(b)) != 0)
+		return FALSE;
+	return uri_effective_port(a) == uri_effective_port(b);
+}
+
+static GUri *
+parse_checked_url(
+	const gchar *url,
+	gboolean     allow_insecure_loopback,
+	GError     **error
+){
+	g_autoptr(GUri) uri = NULL;
+	const gchar *scheme;
+	const gchar *host;
+
+	if (url == NULL || *url == '\0')
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "URL is empty");
+		return NULL;
+	}
+	uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+	if (uri == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "URL is not well-formed");
+		return NULL;
+	}
+
+	scheme = g_uri_get_scheme(uri);
+	host = g_uri_get_host(uri);
+	if (host == NULL || *host == '\0')
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "URL has no host");
+		return NULL;
+	}
+	/* Credentials embedded in a URL would be sent in the clear to logs. */
+	if (g_uri_get_userinfo(uri) != NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "URL must not contain user information");
+		return NULL;
+	}
+
+	if (g_ascii_strcasecmp(scheme, "https") == 0)
+		return g_steal_pointer(&uri);
+
+	if (g_ascii_strcasecmp(scheme, "http") == 0)
+	{
+		if (!matrix_http_host_is_loopback(host))
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "Plain http:// is refused for non-loopback hosts; use https://");
+			return NULL;
+		}
+		if (!allow_insecure_loopback)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "Plain http:// to a loopback host requires allow-insecure-loopback");
+			return NULL;
+		}
+		return g_steal_pointer(&uri);
+	}
+
+	g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+	                    "Unsupported URL scheme; only https:// is accepted");
+	return NULL;
+}
+
+/**
+ * matrix_http_check_url:
+ * @url: an absolute URL
+ * @allow_insecure_loopback: accept `http://` for loopback hosts
+ * @error: return location for a #GError
+ *
+ * Applies the transport policy to @url: it must be an absolute `https://`
+ * URL with a host and no user information, or a `http://` URL whose host
+ * is `localhost`, in 127.0.0.0/8 or `::1` when @allow_insecure_loopback is
+ * %TRUE.  Everything else fails with %MATRIX_ERROR_INVALID_ARGUMENT.
+ *
+ * Returns: %TRUE if @url may be used
+ */
+gboolean
+matrix_http_check_url(
+	const gchar *url,
+	gboolean     allow_insecure_loopback,
+	GError     **error
+){
+	g_autoptr(GUri) uri = NULL;
+
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	uri = parse_checked_url(url, allow_insecure_loopback, error);
+	return uri != NULL;
+}
+
+/* ── GObject boilerplate ─────────────────────────────────────────────── */
+
+static void
+matrix_http_finalize(
+	GObject *object
+){
+	MatrixHttp *self;
+
+	self = MATRIX_HTTP(object);
+	g_clear_object(&self->session);
+	g_clear_pointer(&self->homeserver, g_free);
+	g_clear_pointer(&self->homeserver_uri, g_uri_unref);
+	g_clear_pointer(&self->access_token, matrix_secure_free_string);
+	g_clear_pointer(&self->user_agent, g_free);
+
+	G_OBJECT_CLASS(matrix_http_parent_class)->finalize(object);
+}
+
+static void
+matrix_http_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixHttp *self;
+
+	self = MATRIX_HTTP(object);
+	switch (prop_id)
+	{
+	case PROP_HOMESERVER:
+		g_value_set_string(value, self->homeserver);
+		break;
+	case PROP_USER_AGENT:
+		g_value_set_string(value, self->user_agent);
+		break;
+	case PROP_ALLOW_INSECURE_LOOPBACK:
+		g_value_set_boolean(value, self->allow_insecure_loopback);
+		break;
+	case PROP_MAX_RESPONSE_SIZE:
+		g_value_set_uint64(value, self->max_response_size);
+		break;
+	case PROP_MAX_RETRIES:
+		g_value_set_uint(value, self->max_retries);
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+		break;
+	}
+}
+
+static void
+matrix_http_set_property(
+	GObject      *object,
+	guint         prop_id,
+	const GValue *value,
+	GParamSpec   *pspec
+){
+	MatrixHttp *self;
+
+	self = MATRIX_HTTP(object);
+	switch (prop_id)
+	{
+	case PROP_ACCESS_TOKEN:
+		matrix_http_set_access_token(self, g_value_get_string(value));
+		break;
+	case PROP_USER_AGENT:
+		matrix_http_set_user_agent(self, g_value_get_string(value));
+		break;
+	case PROP_ALLOW_INSECURE_LOOPBACK:
+		self->allow_insecure_loopback = g_value_get_boolean(value);
+		break;
+	case PROP_MAX_RESPONSE_SIZE:
+		matrix_http_set_max_response_size(self, g_value_get_uint64(value));
+		break;
+	case PROP_MAX_RETRIES:
+		matrix_http_set_max_retries(self, g_value_get_uint(value));
+		break;
+	default:
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+		break;
+	}
+}
+
+static void
+matrix_http_class_init(
+	MatrixHttpClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->finalize = matrix_http_finalize;
+	object_class->get_property = matrix_http_get_property;
+	object_class->set_property = matrix_http_set_property;
+
+	/**
+	 * MatrixHttp:homeserver:
+	 *
+	 * The homeserver base URL, without a trailing slash.  Set by
+	 * matrix_http_new(), which validates it.
+	 */
+	properties[PROP_HOMESERVER] =
+		g_param_spec_string("homeserver", NULL, NULL, NULL,
+		                    G_PARAM_READABLE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixHttp:access-token:
+	 *
+	 * The access token sent as `Authorization: Bearer` to the homeserver
+	 * origin.  Write-only: the token can never be read back through the
+	 * property system (or dumped by a property inspector).
+	 */
+	properties[PROP_ACCESS_TOKEN] =
+		g_param_spec_string("access-token", NULL, NULL, NULL,
+		                    G_PARAM_WRITABLE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixHttp:user-agent:
+	 *
+	 * The `User-Agent` header value.
+	 */
+	properties[PROP_USER_AGENT] =
+		g_param_spec_string("user-agent", NULL, NULL, NULL,
+		                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixHttp:allow-insecure-loopback:
+	 *
+	 * Whether plain `http://` is accepted for loopback hosts (local
+	 * development and tests).  Never affects non-loopback hosts.
+	 */
+	properties[PROP_ALLOW_INSECURE_LOOPBACK] =
+		g_param_spec_boolean("allow-insecure-loopback", NULL, NULL, FALSE,
+		                     G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixHttp:max-response-size:
+	 *
+	 * Largest response body accepted, in bytes; enforced while reading.
+	 */
+	properties[PROP_MAX_RESPONSE_SIZE] =
+		g_param_spec_uint64("max-response-size", NULL, NULL, 1, G_MAXUINT32,
+		                    MATRIX_HTTP_DEFAULT_MAX_RESPONSE_SIZE,
+		                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+	/**
+	 * MatrixHttp:max-retries:
+	 *
+	 * How many times a rate-limited request is retried.
+	 */
+	properties[PROP_MAX_RETRIES] =
+		g_param_spec_uint("max-retries", NULL, NULL, 0, 16,
+		                  MATRIX_HTTP_DEFAULT_MAX_RETRIES,
+		                  G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+
+	/**
+	 * MatrixHttp::token-invalid:
+	 * @self: the #MatrixHttp
+	 * @soft_logout: %TRUE if the server set `soft_logout`, meaning the
+	 *   session can be restored by refreshing or re-authenticating without
+	 *   discarding the device (and its crypto state)
+	 *
+	 * Emitted when an authenticated request fails with `M_UNKNOWN_TOKEN`.
+	 * A client typically refreshes the token (matrix_session_refresh_async()
+	 * or matrix_login_oidc_refresh_async()) on soft logout, and signs out
+	 * otherwise.  The failing request still completes with the error.
+	 */
+	signals[SIGNAL_TOKEN_INVALID] =
+		g_signal_new("token-invalid", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST,
+		             0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_BOOLEAN);
+}
+
+static void
+matrix_http_init(
+	MatrixHttp *self
+){
+	self->max_response_size = MATRIX_HTTP_DEFAULT_MAX_RESPONSE_SIZE;
+	self->max_retries = MATRIX_HTTP_DEFAULT_MAX_RETRIES;
+	self->user_agent = g_strdup("matrix-glib/" MATRIX_GLIB_VERSION_STRING);
+	self->session = soup_session_new_with_options("user-agent", self->user_agent, NULL);
+}
+
+/**
+ * matrix_http_new:
+ * @homeserver: the homeserver base URL, e.g. `https://matrix.example.org`
+ * @allow_insecure_loopback: accept `http://` for a loopback homeserver
+ * @error: return location for a #GError
+ *
+ * Creates a transport bound to @homeserver.  The URL must pass
+ * matrix_http_check_url(); a trailing slash is removed.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixHttp, or %NULL if
+ *   @homeserver is refused
+ */
+MatrixHttp *
+matrix_http_new(
+	const gchar *homeserver,
+	gboolean     allow_insecure_loopback,
+	GError     **error
+){
+	g_autoptr(MatrixHttp) self = NULL;
+	g_autoptr(GUri) uri = NULL;
+	gchar *normalised;
+	gsize len;
+
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	uri = parse_checked_url(homeserver, allow_insecure_loopback, error);
+	if (uri == NULL)
+		return NULL;
+	if (g_uri_get_query(uri) != NULL || g_uri_get_fragment(uri) != NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "Homeserver URL must not carry a query or fragment");
+		return NULL;
+	}
+
+	normalised = g_strdup(homeserver);
+	len = strlen(normalised);
+	while (len > 0 && normalised[len - 1] == '/')
+		normalised[--len] = '\0';
+
+	self = g_object_new(MATRIX_TYPE_HTTP,
+	                    "allow-insecure-loopback", allow_insecure_loopback,
+	                    NULL);
+	self->homeserver = normalised;
+	self->homeserver_uri = g_steal_pointer(&uri);
+	return g_steal_pointer(&self);
+}
+
+/**
+ * matrix_http_get_homeserver:
+ * @self: a #MatrixHttp
+ *
+ * Gets the homeserver base URL, without a trailing slash.
+ *
+ * Returns: (transfer none) (nullable): the homeserver URL
+ */
+const gchar *
+matrix_http_get_homeserver(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	return self->homeserver;
+}
+
+/**
+ * matrix_http_get_allow_insecure_loopback:
+ * @self: a #MatrixHttp
+ *
+ * Gets #MatrixHttp:allow-insecure-loopback.
+ *
+ * Returns: whether `http://` is accepted for loopback hosts
+ */
+gboolean
+matrix_http_get_allow_insecure_loopback(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), FALSE);
+	return self->allow_insecure_loopback;
+}
+
+/**
+ * matrix_http_set_access_token:
+ * @self: a #MatrixHttp
+ * @access_token: (nullable): the new access token, or %NULL to clear it
+ *
+ * Replaces the access token.  The previous token is wiped.  There is
+ * deliberately no getter.
+ */
+void
+matrix_http_set_access_token(
+	MatrixHttp  *self,
+	const gchar *access_token
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+
+	g_clear_pointer(&self->access_token, matrix_secure_free_string);
+	if (access_token != NULL && *access_token != '\0')
+		self->access_token = g_strdup(access_token);
+}
+
+/**
+ * matrix_http_has_access_token:
+ * @self: a #MatrixHttp
+ *
+ * Tells whether an access token is configured, without revealing it.
+ *
+ * Returns: %TRUE if requests will be authenticated
+ */
+gboolean
+matrix_http_has_access_token(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), FALSE);
+	return self->access_token != NULL;
+}
+
+/**
+ * matrix_http_get_user_agent:
+ * @self: a #MatrixHttp
+ *
+ * Gets the `User-Agent` header value.
+ *
+ * Returns: (transfer none): the user agent
+ */
+const gchar *
+matrix_http_get_user_agent(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	return self->user_agent;
+}
+
+/**
+ * matrix_http_set_user_agent:
+ * @self: a #MatrixHttp
+ * @user_agent: (nullable): the new user agent, or %NULL for the default
+ *
+ * Sets the `User-Agent` header value.
+ */
+void
+matrix_http_set_user_agent(
+	MatrixHttp  *self,
+	const gchar *user_agent
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+
+	g_free(self->user_agent);
+	self->user_agent = g_strdup(user_agent != NULL ? user_agent
+	                            : "matrix-glib/" MATRIX_GLIB_VERSION_STRING);
+	g_object_set(self->session, "user-agent", self->user_agent, NULL);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_USER_AGENT]);
+}
+
+/**
+ * matrix_http_get_max_response_size:
+ * @self: a #MatrixHttp
+ *
+ * Gets #MatrixHttp:max-response-size.
+ *
+ * Returns: the response body cap in bytes
+ */
+guint64
+matrix_http_get_max_response_size(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), 0);
+	return self->max_response_size;
+}
+
+/**
+ * matrix_http_set_max_response_size:
+ * @self: a #MatrixHttp
+ * @max_response_size: the cap in bytes (at least 1)
+ *
+ * Sets #MatrixHttp:max-response-size.
+ */
+void
+matrix_http_set_max_response_size(
+	MatrixHttp *self,
+	guint64     max_response_size
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	g_return_if_fail(max_response_size > 0);
+
+	self->max_response_size = max_response_size;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_RESPONSE_SIZE]);
+}
+
+/**
+ * matrix_http_get_max_retries:
+ * @self: a #MatrixHttp
+ *
+ * Gets #MatrixHttp:max-retries.
+ *
+ * Returns: how many times a rate-limited request is retried
+ */
+guint
+matrix_http_get_max_retries(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), 0);
+	return self->max_retries;
+}
+
+/**
+ * matrix_http_set_max_retries:
+ * @self: a #MatrixHttp
+ * @max_retries: retries after a rate-limited response (at most 16)
+ *
+ * Sets #MatrixHttp:max-retries.
+ */
+void
+matrix_http_set_max_retries(
+	MatrixHttp *self,
+	guint       max_retries
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	g_return_if_fail(max_retries <= 16);
+
+	self->max_retries = max_retries;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_RETRIES]);
+}
+
+/* ── Helpers ─────────────────────────────────────────────────────────── */
+
+/**
+ * matrix_http_escape_path_segment:
+ * @segment: a raw path segment such as a room id, event id, user id or
+ *   event type
+ *
+ * Percent-encodes @segment for use as one path component: everything
+ * except the RFC 3986 unreserved characters is escaped, so `!`, `$`,
+ * `:`, `@`, `/`, `?` and `#` in identifiers can never change the
+ * request's path structure.
+ *
+ * Returns: (transfer full): the escaped segment
+ */
+gchar *
+matrix_http_escape_path_segment(
+	const gchar *segment
+){
+	g_return_val_if_fail(segment != NULL, NULL);
+	return g_uri_escape_string(segment, NULL, FALSE);
+}
+
+/**
+ * matrix_http_new_transaction_id:
+ *
+ * Generates a transaction id for `PUT .../send/{eventType}/{txnId}` and
+ * similar idempotent endpoints.  The id combines the wall clock, a
+ * process-wide counter and CSPRNG bytes, and uses only URL-safe
+ * characters (`A-Z a-z 0-9 . _ -`).
+ *
+ * Returns: (transfer full): a new transaction id
+ */
+gchar *
+matrix_http_new_transaction_id(void)
+{
+	static gint counter = 0;
+	g_autofree gchar *random_part = NULL;
+	gint n;
+
+	n = g_atomic_int_add(&counter, 1);
+	random_part = matrix_random_token(9, NULL);
+	return g_strdup_printf("m%" G_GINT64_FORMAT ".%d.%s", g_get_real_time(), n,
+	                       random_part != NULL ? random_part : "0");
+}
+
+/**
+ * matrix_http_compute_backoff_ms:
+ * @attempt: zero-based retry number
+ * @server_retry_after_ms: the delay the server asked for, or a negative
+ *   value if it gave none
+ *
+ * Computes how long to wait before retrying a rate-limited request.  A
+ * server-supplied delay is honoured as is; otherwise the delay is
+ * exponential (500 ms doubled per attempt) plus up to 50 % jitter.
+ * Either way the result never exceeds %MATRIX_HTTP_MAX_RETRY_DELAY_MS.
+ *
+ * Returns: the delay in milliseconds
+ */
+guint
+matrix_http_compute_backoff_ms(
+	guint  attempt,
+	gint64 server_retry_after_ms
+){
+	guint64 delay;
+	guint32 jitter;
+
+	if (server_retry_after_ms >= 0)
+		return (guint)MIN(server_retry_after_ms, (gint64)MATRIX_HTTP_MAX_RETRY_DELAY_MS);
+
+	delay = (guint64)BACKOFF_BASE_MS << MIN(attempt, 16u);
+	delay = MIN(delay, (guint64)MATRIX_HTTP_MAX_RETRY_DELAY_MS);
+	jitter = 0;
+	if (!matrix_secure_random((guint8 *)&jitter, sizeof(jitter), NULL))
+		jitter = 0;
+	delay += jitter % (delay / 2 + 1);
+	return (guint)MIN(delay, (guint64)MATRIX_HTTP_MAX_RETRY_DELAY_MS);
+}
+
+static gint
+compare_strings(
+	gconstpointer a,
+	gconstpointer b
+){
+	return g_strcmp0(*(const gchar * const *)a, *(const gchar * const *)b);
+}
+
+/* Encodes a query/form table deterministically (sorted keys). */
+static gchar *
+encode_params(
+	GHashTable *params
+){
+	g_autoptr(GPtrArray) keys = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	GString *out;
+	guint i;
+
+	keys = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, params);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		g_ptr_array_add(keys, key);
+	g_ptr_array_sort(keys, compare_strings);
+
+	out = g_string_new(NULL);
+	for (i = 0; i < keys->len; i++)
+	{
+		const gchar *k;
+		const gchar *v;
+
+		k = g_ptr_array_index(keys, i);
+		v = g_hash_table_lookup(params, k);
+		if (out->len > 0)
+			g_string_append_c(out, '&');
+		g_string_append_uri_escaped(out, k, NULL, FALSE);
+		g_string_append_c(out, '=');
+		g_string_append_uri_escaped(out, v != NULL ? v : "", NULL, FALSE);
+	}
+	return g_string_free(out, FALSE);
+}
+
+/*
+ * matrix_http_build_url:
+ * @path must be absolute, already percent-encoded per segment, and free
+ * of query, fragment, whitespace and control characters; the result must
+ * stay on the homeserver origin.
+ */
+gchar *
+matrix_http_build_url(
+	MatrixHttp  *self,
+	const gchar *path,
+	GHashTable  *query,
+	GError     **error
+){
+	g_autofree gchar *url = NULL;
+	g_autoptr(GUri) uri = NULL;
+	const gchar *p;
+
+	if (self->homeserver == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "No homeserver configured");
+		return NULL;
+	}
+	if (path == NULL || path[0] != '/')
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "Request path must start with '/'");
+		return NULL;
+	}
+	for (p = path; *p != '\0'; p++)
+	{
+		if ((guchar)*p <= 0x20 || (guchar)*p >= 0x7f || *p == '?' || *p == '#' || *p == '\\')
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "Request path contains a character that must be percent-encoded");
+			return NULL;
+		}
+	}
+
+	if (query != NULL && g_hash_table_size(query) > 0)
+	{
+		g_autofree gchar *encoded = NULL;
+
+		encoded = encode_params(query);
+		url = g_strconcat(self->homeserver, path, "?", encoded, NULL);
+	}
+	else
+		url = g_strconcat(self->homeserver, path, NULL);
+
+	uri = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+	if (uri == NULL || !uri_same_origin(uri, self->homeserver_uri))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "Request path escapes the homeserver origin");
+		return NULL;
+	}
+	return g_steal_pointer(&url);
+}
+
+/* ── The request state machine ───────────────────────────────────────── */
+
+typedef struct
+{
+	MatrixHttp      *self;
+	gchar           *method;
+	GUri            *uri;
+	GBytes          *body;
+	gchar           *content_type;
+	gchar           *token;       /* secret: wiped */
+	MatrixHttpFlags  flags;
+	guint            attempt;
+	guint            redirects;
+	guint            status;
+	SoupMessage     *msg;
+	GInputStream    *stream;
+	guint8          *buf;         /* response body: wiped */
+	gsize            len;
+	gsize            cap;
+	GSource         *timeout_source;
+	GSource         *cancel_source;
+} RequestData;
+
+static void
+request_data_clear_sources(
+	RequestData *data
+){
+	if (data->timeout_source != NULL)
+	{
+		g_source_destroy(data->timeout_source);
+		g_clear_pointer(&data->timeout_source, g_source_unref);
+	}
+	if (data->cancel_source != NULL)
+	{
+		g_source_destroy(data->cancel_source);
+		g_clear_pointer(&data->cancel_source, g_source_unref);
+	}
+}
+
+static void
+request_data_reset_buffer(
+	RequestData *data
+){
+	if (data->buf != NULL)
+	{
+		matrix_secure_wipe(data->buf, data->cap);
+		g_clear_pointer(&data->buf, g_free);
+	}
+	data->len = 0;
+	data->cap = 0;
+}
+
+static void
+request_data_free(
+	gpointer user_data
+){
+	RequestData *data;
+
+	data = (RequestData *)user_data;
+	request_data_clear_sources(data);
+	request_data_reset_buffer(data);
+	g_clear_object(&data->self);
+	g_clear_pointer(&data->method, g_free);
+	g_clear_pointer(&data->uri, g_uri_unref);
+	g_clear_pointer(&data->body, g_bytes_unref);
+	g_clear_pointer(&data->content_type, g_free);
+	g_clear_pointer(&data->token, matrix_secure_free_string);
+	g_clear_object(&data->msg);
+	g_clear_object(&data->stream);
+	g_free(data);
+}
+
+static void start_attempt(GTask *task);
+
+static void
+return_http_error(
+	GTask       *task,
+	GError      *error
+){
+	RequestData *data;
+
+	data = g_task_get_task_data(task);
+	request_data_reset_buffer(data);
+	g_task_return_error(task, error);
+	g_object_unref(task);
+}
+
+static void
+on_stream_closed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_input_stream_close_finish(G_INPUT_STREAM(source), result, NULL);
+}
+
+static void
+close_stream(
+	RequestData *data
+){
+	if (data->stream == NULL)
+		return;
+	g_input_stream_close_async(data->stream, G_PRIORITY_DEFAULT, NULL, on_stream_closed, NULL);
+	g_clear_object(&data->stream);
+}
+
+static gboolean
+on_retry_timeout(
+	gpointer user_data
+){
+	GTask *task;
+	RequestData *data;
+
+	task = G_TASK(user_data);
+	data = g_task_get_task_data(task);
+	request_data_clear_sources(data);
+	start_attempt(task);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_retry_cancelled(
+	GCancellable *cancellable,
+	gpointer      user_data
+){
+	GTask *task;
+	RequestData *data;
+	GError *error;
+
+	task = G_TASK(user_data);
+	data = g_task_get_task_data(task);
+	request_data_clear_sources(data);
+	error = NULL;
+	g_cancellable_set_error_if_cancelled(cancellable, &error);
+	return_http_error(task, error);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * Waits @delay_ms on the task's main context, then retries.  A cancel
+ * during the wait completes the task at once with G_IO_ERROR_CANCELLED.
+ */
+static void
+schedule_retry(
+	GTask *task,
+	guint  delay_ms
+){
+	RequestData *data;
+	GCancellable *cancellable;
+	GMainContext *context;
+
+	data = g_task_get_task_data(task);
+	context = g_task_get_context(task);
+	cancellable = g_task_get_cancellable(task);
+
+	data->timeout_source = g_timeout_source_new(delay_ms);
+	g_source_set_callback(data->timeout_source, on_retry_timeout, task, NULL);
+	g_source_attach(data->timeout_source, context);
+
+	if (cancellable != NULL)
+	{
+		data->cancel_source = g_cancellable_source_new(cancellable);
+		g_source_set_callback(data->cancel_source, G_SOURCE_FUNC(on_retry_cancelled), task, NULL);
+		g_source_attach(data->cancel_source, context);
+	}
+}
+
+/* Retry-After in delta-seconds form; HTTP-dates are not trusted. */
+static gint64
+parse_retry_after_header(
+	SoupMessage *msg
+){
+	const gchar *value;
+	guint64 seconds;
+	gchar *end;
+
+	value = soup_message_headers_get_one(soup_message_get_response_headers(msg), "Retry-After");
+	if (value == NULL)
+		return -1;
+	while (*value == ' ')
+		value++;
+	if (!g_ascii_isdigit(*value))
+		return -1;
+	seconds = g_ascii_strtoull(value, &end, 10);
+	if (end == value || seconds > 3600)
+		return seconds > 3600 ? MATRIX_HTTP_MAX_RETRY_DELAY_MS : -1;
+	return (gint64)seconds * 1000;
+}
+
+/*
+ * Builds the GError for a non-success response.  Matrix error bodies keep
+ * the server's (sanitised) text; anything else becomes MATRIX_ERROR_HTTP.
+ */
+static GError *
+error_from_response(
+	RequestData *data,
+	JsonNode    *root
+){
+	JsonObject *object;
+	const gchar *errcode;
+
+	object = root != NULL ? json_node_get_object(root) : NULL;
+	errcode = matrix_json_object_get_string(object, "errcode");
+	if (errcode != NULL)
+	{
+		g_autofree gchar *safe_code = NULL;
+		g_autofree gchar *safe_text = NULL;
+		MatrixServerError code;
+
+		code = matrix_server_error_from_errcode(errcode);
+		safe_code = matrix_sanitize_server_text(errcode);
+		safe_text = matrix_sanitize_server_text(matrix_json_object_get_string(object, "error"));
+
+		/* Tell the client its token is gone (and whether to refresh). */
+		if (code == MATRIX_SERVER_ERROR_UNKNOWN_TOKEN && data->token != NULL)
+		{
+			JsonNode *soft;
+			gboolean soft_logout;
+
+			soft = json_object_get_member(object, "soft_logout");
+			soft_logout = soft != NULL && JSON_NODE_HOLDS_VALUE(soft) &&
+			              json_node_get_value_type(soft) == G_TYPE_BOOLEAN &&
+			              json_node_get_boolean(soft);
+			g_signal_emit(data->self, signals[SIGNAL_TOKEN_INVALID], 0, soft_logout);
+		}
+
+		return g_error_new(MATRIX_SERVER_ERROR, (gint)code, "%s: %s (HTTP %u)",
+		                   safe_code, safe_text, data->status);
+	}
+	/* OAuth 2.0 endpoints report {"error": "...", "error_description": "..."}. */
+	if (matrix_json_object_get_string(object, "error") != NULL)
+	{
+		g_autofree gchar *safe_code = NULL;
+		g_autofree gchar *safe_text = NULL;
+
+		safe_code = matrix_sanitize_server_text(matrix_json_object_get_string(object, "error"));
+		safe_text = matrix_sanitize_server_text(matrix_json_object_get_string(object, "error_description"));
+		return g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP, "HTTP %u: %s%s%s", data->status,
+		                   safe_code, *safe_text != '\0' ? ": " : "", safe_text);
+	}
+	return g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP, "Homeserver returned HTTP %u%s",
+	                   data->status,
+	                   SOUP_STATUS_IS_SUCCESSFUL(data->status) ? "" : " without a Matrix error body");
+}
+
+static void
+finish_response(
+	GTask *task
+){
+	RequestData *data;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) parse_error = NULL;
+	JsonObject *object;
+	gboolean rate_limited;
+
+	data = g_task_get_task_data(task);
+
+	g_debug("%s %s -> HTTP %u (%u bytes)", data->method, g_uri_get_path(data->uri),
+	        data->status, (guint)data->len);
+
+	if (data->len > 0)
+		root = matrix_json_parse_object((const gchar *)data->buf, data->len, &parse_error);
+	request_data_reset_buffer(data);
+	object = root != NULL ? json_node_get_object(root) : NULL;
+
+	/* Rate limiting: bounded, cancellable retries. */
+	rate_limited = data->status == 429 ||
+	               g_strcmp0(matrix_json_object_get_string(object, "errcode"), "M_LIMIT_EXCEEDED") == 0;
+	if (rate_limited && !(data->flags & MATRIX_HTTP_FLAG_NO_RETRY) &&
+	    data->attempt < data->self->max_retries)
+	{
+		gint64 retry_after;
+		guint delay;
+
+		if (!matrix_json_object_get_int(object, "retry_after_ms", &retry_after) || retry_after < 0)
+			retry_after = parse_retry_after_header(data->msg);
+		delay = matrix_http_compute_backoff_ms(data->attempt, retry_after);
+		g_debug("%s %s rate limited; retry %u in %u ms", data->method,
+		        g_uri_get_path(data->uri), data->attempt + 1, delay);
+		data->attempt++;
+		schedule_retry(task, delay);
+		return;
+	}
+
+	if (SOUP_STATUS_IS_SUCCESSFUL(data->status))
+	{
+		if (root == NULL && parse_error == NULL && (data->flags & MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY))
+		{
+			root = json_node_new(JSON_NODE_OBJECT);
+			json_node_take_object(root, json_object_new());
+		}
+		if (root == NULL)
+		{
+			return_http_error(task, parse_error != NULL ? g_steal_pointer(&parse_error)
+			                  : g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+			                                        "Response is not a JSON object"));
+			return;
+		}
+		g_task_return_pointer(task, g_steal_pointer(&root), (GDestroyNotify)matrix_json_node_free_wiped);
+		g_object_unref(task);
+		return;
+	}
+
+	/* A UIA challenge is data, not an error, when the caller asks for it. */
+	if (data->status == SOUP_STATUS_UNAUTHORIZED && (data->flags & MATRIX_HTTP_FLAG_ACCEPT_UIA) &&
+	    object != NULL && json_object_has_member(object, "flows") &&
+	    JSON_NODE_HOLDS_ARRAY(json_object_get_member(object, "flows")))
+	{
+		g_task_return_pointer(task, g_steal_pointer(&root), (GDestroyNotify)matrix_json_node_free_wiped);
+		g_object_unref(task);
+		return;
+	}
+
+	return_http_error(task, error_from_response(data, root));
+	if (root != NULL)
+		matrix_json_wipe(root);
+}
+
+static void
+on_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	RequestData *data;
+	g_autoptr(GBytes) chunk = NULL;
+	GError *error;
+	gsize size;
+
+	task = G_TASK(user_data);
+	data = g_task_get_task_data(task);
+	error = NULL;
+
+	chunk = g_input_stream_read_bytes_finish(G_INPUT_STREAM(source), result, &error);
+	if (chunk == NULL)
+	{
+		close_stream(data);
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		{
+			GError *wrapped;
+
+			wrapped = g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+			                      "Reading the response failed: %s", error->message);
+			g_error_free(error);
+			error = wrapped;
+		}
+		return_http_error(task, error);
+		return;
+	}
+
+	size = g_bytes_get_size(chunk);
+	if (size == 0)
+	{
+		close_stream(data);
+		finish_response(task);
+		return;
+	}
+
+	/* The cap is enforced on what arrives, not on what was announced. */
+	if ((guint64)data->len + size > data->self->max_response_size)
+	{
+		close_stream(data);
+		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+		                                    "Response exceeds the %" G_GUINT64_FORMAT "-byte limit",
+		                                    data->self->max_response_size));
+		return;
+	}
+	if (data->len + size > data->cap)
+	{
+		guint8 *grown;
+		gsize cap;
+
+		/* Grow geometrically, never past the cap, and never leave an
+		 * unwiped copy of the old buffer behind. */
+		cap = MAX(data->cap * 2, data->len + size);
+		cap = (gsize)MIN((guint64)cap, data->self->max_response_size);
+		grown = g_malloc(cap);
+		if (data->len > 0)
+			memcpy(grown, data->buf, data->len);
+		if (data->buf != NULL)
+		{
+			matrix_secure_wipe(data->buf, data->cap);
+			g_free(data->buf);
+		}
+		data->buf = grown;
+		data->cap = cap;
+	}
+	memcpy(data->buf + data->len, g_bytes_get_data(chunk, NULL), size);
+	data->len += size;
+
+	g_input_stream_read_bytes_async(data->stream, READ_CHUNK_SIZE, G_PRIORITY_DEFAULT,
+	                                g_task_get_cancellable(task), on_read, task);
+}
+
+/* Follows one redirect by hand; never with credentials. */
+static gboolean
+follow_redirect(
+	GTask *task
+){
+	RequestData *data;
+	const gchar *location;
+	g_autoptr(GUri) target = NULL;
+	g_autofree gchar *target_str = NULL;
+	GError *error;
+
+	data = g_task_get_task_data(task);
+	location = soup_message_headers_get_one(soup_message_get_response_headers(data->msg), "Location");
+	error = NULL;
+	if (location == NULL)
+	{
+		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                                    "Redirect (HTTP %u) without a Location", data->status));
+		return TRUE;
+	}
+	target = g_uri_parse_relative(data->uri, location, G_URI_FLAGS_ENCODED, NULL);
+	if (target == NULL)
+	{
+		return_http_error(task, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                                            "Redirect target is not a valid URL"));
+		return TRUE;
+	}
+	target_str = g_uri_to_string(target);
+	g_clear_pointer(&target, g_uri_unref);
+	target = parse_checked_url(target_str, data->self->allow_insecure_loopback, &error);
+	if (target == NULL)
+	{
+		GError *wrapped;
+
+		wrapped = g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP, "Redirect refused: %s", error->message);
+		g_error_free(error);
+		return_http_error(task, wrapped);
+		return TRUE;
+	}
+
+	g_uri_unref(data->uri);
+	data->uri = g_steal_pointer(&target);
+	data->redirects++;
+	start_attempt(task);
+	return TRUE;
+}
+
+static void
+on_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	RequestData *data;
+	GError *error;
+	goffset announced;
+
+	task = G_TASK(user_data);
+	data = g_task_get_task_data(task);
+	error = NULL;
+
+	data->stream = soup_session_send_finish(SOUP_SESSION(source), result, &error);
+	if (data->stream == NULL)
+	{
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		{
+			GError *wrapped;
+
+			wrapped = g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+			                      "Request to the homeserver failed: %s", error->message);
+			g_error_free(error);
+			error = wrapped;
+		}
+		return_http_error(task, error);
+		return;
+	}
+
+	data->status = soup_message_get_status(data->msg);
+
+	/* Redirects: one hop, unauthenticated, only when asked for. */
+	if (SOUP_STATUS_IS_REDIRECTION(data->status))
+	{
+		close_stream(data);
+		if ((data->flags & MATRIX_HTTP_FLAG_FOLLOW_REDIRECT) && data->token == NULL &&
+		    data->redirects == 0)
+		{
+			follow_redirect(task);
+			return;
+		}
+		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                                    "Unexpected redirect (HTTP %u); redirects are not followed",
+		                                    data->status));
+		return;
+	}
+
+	/* Refuse early when the server announces too much. */
+	announced = soup_message_headers_get_content_length(soup_message_get_response_headers(data->msg));
+	if (announced > 0 && (guint64)announced > data->self->max_response_size)
+	{
+		close_stream(data);
+		return_http_error(task, g_error_new(MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+		                                    "Response exceeds the %" G_GUINT64_FORMAT "-byte limit",
+		                                    data->self->max_response_size));
+		return;
+	}
+
+	request_data_reset_buffer(data);
+	g_input_stream_read_bytes_async(data->stream, READ_CHUNK_SIZE, G_PRIORITY_DEFAULT,
+	                                g_task_get_cancellable(task), on_read, task);
+}
+
+static void
+start_attempt(
+	GTask *task
+){
+	RequestData *data;
+	SoupMessageHeaders *headers;
+
+	data = g_task_get_task_data(task);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+
+	g_clear_object(&data->msg);
+	data->msg = soup_message_new_from_uri(data->method, data->uri);
+	if (data->msg == NULL)
+	{
+		return_http_error(task, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                                            "Cannot build an HTTP request for this URL"));
+		return;
+	}
+	/* libsoup must never follow a redirect on its own: see the file header. */
+	soup_message_add_flags(data->msg, SOUP_MESSAGE_NO_REDIRECT);
+
+	headers = soup_message_get_request_headers(data->msg);
+	soup_message_headers_replace(headers, "Accept", "application/json");
+
+	/* Credentials go to the homeserver origin and nowhere else. */
+	if (data->token != NULL && data->redirects == 0 &&
+	    uri_same_origin(data->uri, data->self->homeserver_uri))
+	{
+		gchar *value;
+
+		value = g_strconcat("Bearer ", data->token, NULL);
+		soup_message_headers_replace(headers, "Authorization", value);
+		matrix_secure_free_string(value);
+	}
+
+	if (data->body != NULL)
+		soup_message_set_request_body_from_bytes(data->msg, data->content_type, data->body);
+
+	soup_session_send_async(data->self->session, data->msg, G_PRIORITY_DEFAULT,
+	                        g_task_get_cancellable(task), on_sent, task);
+}
+
+/*
+ * matrix_http_send_internal:
+ * The single entry point every public request function funnels into.
+ */
+void
+matrix_http_send_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GBytes             *body,
+	const gchar        *content_type,
+	MatrixHttpFlags     flags,
+	const gchar        *token_override,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+	RequestData *data;
+	GUri *uri;
+	GError *error;
+	const gchar *token;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_http_send_internal);
+
+	data = g_new0(RequestData, 1);
+	data->self = g_object_ref(self);
+	data->method = g_ascii_strup(method, -1);
+	data->flags = flags;
+	g_task_set_task_data(task, data, request_data_free);
+
+	error = NULL;
+	uri = parse_checked_url(url, self->allow_insecure_loopback, &error);
+	if (uri == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	data->uri = uri;
+
+	if (body != NULL)
+	{
+		data->body = g_bytes_ref(body);
+		data->content_type = g_strdup(content_type != NULL ? content_type : "application/json");
+	}
+
+	/* Decide once whether this request may carry credentials. */
+	token = token_override != NULL ? token_override : self->access_token;
+	if (token != NULL && !(flags & (MATRIX_HTTP_FLAG_NO_AUTH | MATRIX_HTTP_FLAG_FOLLOW_REDIRECT)) &&
+	    uri_same_origin(uri, self->homeserver_uri))
+		data->token = g_strdup(token);
+
+	start_attempt(task);
+}
+
+/**
+ * matrix_http_request_async:
+ * @self: a #MatrixHttp
+ * @method: the HTTP method, e.g. `GET`
+ * @path: the request path on the homeserver, starting with `/`; every
+ *   variable segment must be escaped with matrix_http_escape_path_segment()
+ * @query: (nullable) (element-type utf8 utf8): query parameters (raw,
+ *   encoded here)
+ * @body: (nullable): a JSON request body
+ * @flags: #MatrixHttpFlags
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the request completes
+ * @user_data: data for @callback
+ *
+ * Sends a client-server API request to the homeserver.  The access token
+ * (if any, and unless %MATRIX_HTTP_FLAG_NO_AUTH) is attached.  Complete
+ * with matrix_http_request_finish().
+ */
+void
+matrix_http_request_async(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonNode           *body,
+	MatrixHttpFlags     flags,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *url = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	GError *error;
+
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	g_return_if_fail(method != NULL);
+
+	error = NULL;
+	url = matrix_http_build_url(self, path, query, &error);
+	if (url == NULL)
+	{
+		g_task_report_error(self, callback, user_data, matrix_http_send_internal, error);
+		return;
+	}
+	if (body != NULL)
+		bytes = matrix_json_to_secure_bytes(body);
+	matrix_http_send_internal(self, method, url, bytes, "application/json", flags, NULL,
+	                          cancellable, callback, user_data);
+}
+
+/**
+ * matrix_http_request_url_async:
+ * @self: a #MatrixHttp
+ * @method: the HTTP method
+ * @url: an absolute URL (it must pass matrix_http_check_url() with this
+ *   object's #MatrixHttp:allow-insecure-loopback)
+ * @form: (nullable) (element-type utf8 utf8): fields sent as an
+ *   `application/x-www-form-urlencoded` body (OAuth endpoints)
+ * @body: (nullable): a JSON body; ignored when @form is given
+ * @flags: #MatrixHttpFlags
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the request completes
+ * @user_data: data for @callback
+ *
+ * Sends a request to an absolute URL, such as a `.well-known` document or
+ * an OAuth 2.0 endpoint.  The access token is attached only if @url is on
+ * the homeserver's origin.  Complete with matrix_http_request_finish().
+ */
+void
+matrix_http_request_url_async(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GHashTable         *form,
+	JsonNode           *body,
+	MatrixHttpFlags     flags,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GBytes) bytes = NULL;
+	const gchar *content_type;
+
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	g_return_if_fail(method != NULL);
+
+	content_type = "application/json";
+	if (form != NULL)
+	{
+		gchar *encoded;
+
+		encoded = encode_params(form);
+		bytes = matrix_secure_bytes_new_take(encoded, strlen(encoded));
+		content_type = "application/x-www-form-urlencoded";
+	}
+	else if (body != NULL)
+		bytes = matrix_json_to_secure_bytes(body);
+
+	matrix_http_send_internal(self, method, url, bytes, content_type, flags, NULL,
+	                          cancellable, callback, user_data);
+}
+
+/**
+ * matrix_http_request_finish:
+ * @self: a #MatrixHttp
+ * @result: the #GAsyncResult
+ * @status: (out) (optional): the final HTTP status, or 0 if no response
+ *   arrived
+ * @error: return location for a #GError
+ *
+ * Finishes a request.  Errors: %MATRIX_SERVER_ERROR (mapped from the
+ * response's `errcode`, with the server's text sanitised), or
+ * %MATRIX_ERROR_HTTP (transport failure, non-JSON error response,
+ * redirect), %MATRIX_ERROR_PROTOCOL (a success response that is not a
+ * JSON object), %MATRIX_ERROR_TOO_LARGE (body over the cap),
+ * %MATRIX_ERROR_INVALID_ARGUMENT (URL refused by the transport policy),
+ * or %G_IO_ERROR_CANCELLED.
+ *
+ * Returns: (transfer full) (nullable): the response body (a JSON object)
+ */
+JsonNode *
+matrix_http_request_finish(
+	MatrixHttp   *self,
+	GAsyncResult *result,
+	guint        *status,
+	GError      **error
+){
+	RequestData *data;
+
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	data = g_task_get_task_data(G_TASK(result));
+	if (status != NULL)
+		*status = data != NULL ? data->status : 0;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_http_request_url_finish:
+ * @self: a #MatrixHttp
+ * @result: the #GAsyncResult
+ * @status: (out) (optional): the final HTTP status, or 0 if no response
+ *   arrived
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_http_request_url_async(); identical to
+ * matrix_http_request_finish().
+ *
+ * Returns: (transfer full) (nullable): the response body (a JSON object)
+ */
+JsonNode *
+matrix_http_request_url_finish(
+	MatrixHttp   *self,
+	GAsyncResult *result,
+	guint        *status,
+	GError      **error
+){
+	return matrix_http_request_finish(self, result, status, error);
+}

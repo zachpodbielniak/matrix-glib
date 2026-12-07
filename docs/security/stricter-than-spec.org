@@ -47,21 +47,37 @@ SAS MACs are verified with a constant-time comparison (=matrix_sas_verify_mac()=
 
 =matrix_crypto_provider_ed25519_verify()= uses vodozemac's strict verification; a malformed key, malformed signature or non-verifying signature each fail with a distinct error code, never with a silent FALSE.
 
-** 10. TLS always verified; =http://= only for loopback — planned (phase 0 transport)
+** 10. TLS always verified; =http://= only for loopback — enforced
 
-Certificate verification cannot be disabled by any option, environment variable or build type. A homeserver URL with =http://= is refused unless its host is =localhost=, =127.0.0.0/8= or =::1=.
+Certificate verification cannot be disabled by any option, environment variable or build type. A homeserver URL with =http://= is refused unless its host is =localhost=, =127.0.0.0/8= or =::1= and the =MatrixHttp= was created with =allow_insecure_loopback=; URLs with user information are refused. The same policy covers discovered base URLs, OAuth endpoints and redirect targets. Tests: =/http/url-policy=, =/http/http-refused-non-loopback=, =/discovery/http-base-url-rejected=, =/auth/oidc/negative=.
 
-** 11. Bounded input — planned (all parsers)
+** 11. Bounded input — enforced for transport, discovery, auth and storage; planned for sync and later parsers
 
-Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked.
+Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked. Today: response bodies are capped while read (16 MiB default, 64 KiB for =.well-known=, 256 KiB for =/versions=), and every JSON field the auth layer reads is type-checked and length-bounded. Tests: =/http/body-cap=, =/discovery/garbage=, =/auth/session/login-response-validation=.
 
 ** 12. Secrets never in logs or errors — enforced
 
 See [[file:secret-handling.org][secret-handling.org]].
 
-** 13. Encrypted at rest — planned (phase 0 store)
+** 13. Encrypted at rest — enforced (store, secret files)
 
-The local store is SQLCipher; crypto objects are persisted only as encrypted pickles; all keys live in the secret store. No plaintext message content, key or token is written to disk in clear, including caches and logs.
+The local store is SQLCipher; crypto objects are persisted only as encrypted pickles; all keys live in the secret store. No plaintext message content, key or token is written to disk in clear, including caches and logs. =MatrixStoreSql= refuses to open without a 32-byte key (there is no unencrypted mode), creates the database 0600 in a 0700 directory and enables =secure_delete=; =MatrixSecretStorePassphrase= files are 0600 in a 0700 directory and authenticated-encrypted. Tests: =/store/sql/contract=, =/store/sql/keys=, =/secret-store/passphrase/contract=.
+
+** 14. Credentials never follow a redirect — enforced
+
+libsoup's automatic redirects are disabled for every request. An authenticated request that is redirected fails; the access token is attached only to the homeserver's own origin (scheme, host, port), so an absolute URL on another origin is sent without it. The single redirect discovery may follow is unauthenticated and re-validated. Error: =MATRIX_ERROR_HTTP=. Test: =/http/token-not-cross-origin=.
+
+** 15. Server text is sanitised — enforced
+
+The =error= text of a Matrix (or OAuth) error body is kept in the =GError= message only after invalid UTF-8 is repaired, control and Unicode format characters (bidi overrides) are removed and the length is capped at 512 characters, so a homeserver cannot inject terminal escapes or spoofed text into logs and dialogs. Test: =/http/error-mapping=.
+
+** 16. OAuth 2.0: PKCE S256 only, constant-time state, device binding — enforced
+
+Authorization servers that do not advertise PKCE =S256= are refused (=MATRIX_ERROR_NOT_SUPPORTED=); =plain= is never used. The authorization response's =state= is compared in constant time before anything else and must arrive on the registered redirect URI (=MATRIX_ERROR_UNTRUSTED=); state, verifier and code are single-use and wiped. After the code exchange, =/whoami= must report the device id the client requested (=MATRIX_ERROR_UNTRUSTED= otherwise). Tests: =/auth/oidc/parse-redirect=, =/auth/oidc/full-flow=, =/auth/oidc/negative=.
+
+** 17. Stored-secret parameters are not attacker-controlled — enforced
+
+A passphrase secret file is accepted only with exactly the version-1 scrypt parameters (N=2^17, r=8, p=1), so a tampered header cannot make the reader spend unbounded memory or time; the header and the (account, name) binding are authenticated as AES-GCM additional data. Errors: =MATRIX_ERROR_DECODE= (structure), =MATRIX_ERROR_CRYPTO= (wrong passphrase or tampering). Test: =/secret-store/passphrase/negative=.
 
 * Adding an invariant
 

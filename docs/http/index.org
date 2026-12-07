@@ -1,0 +1,164 @@
+#+title: HTTP transport and server discovery
+#+description: MatrixHttp (libsoup 3 transport with the transport security policy, error mapping, rate limiting) and homeserver discovery (MatrixServerInfo)
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+Every byte matrix-glib exchanges with a homeserver or an OAuth 2.0 authorization server goes through one object, =MatrixHttp= (=src/http/matrix-http.h=). It wraps a =SoupSession= (libsoup 3) and owns the transport rules, so they exist in exactly one place:
+
+- https only; plain http only for loopback hosts, and only when asked for;
+- TLS verification is libsoup's default and is never relaxed;
+- the access token goes to the homeserver origin and nowhere else;
+- responses are size-capped while they are read, and must be JSON objects;
+- Matrix error bodies become typed =MATRIX_SERVER_ERROR= errors;
+- rate limits are retried with bounded, cancellable back-off;
+- tokens are never logged, never in a =GError=, and request/response buffers are wiped.
+
+Server discovery (=src/core/matrix-discovery.h=) sits on top of it: =.well-known/matrix/client= plus =/_matrix/client/versions=, producing a =MatrixServerInfo=.
+
+* MatrixHttp
+
+** Creating one
+
+#+begin_src c
+g_autoptr(GError) error = NULL;
+g_autoptr(MatrixHttp) http = matrix_http_new("https://matrix.example.org", FALSE, &error);
+if (http == NULL)
+	g_printerr("refused: %s\n", error->message);   /* MATRIX_ERROR_INVALID_ARGUMENT */
+#+end_src
+
+=matrix_http_new(homeserver, allow_insecure_loopback, error)= validates the URL with =matrix_http_check_url()= and strips a trailing slash. The URL must:
+
+- be absolute with a host;
+- carry no user information (=https://user:pw@host= is refused, credentials in URLs end up in logs);
+- carry no query or fragment;
+- use =https://=, or =http://= when the host is =localhost=, in =127.0.0.0/8= or =::1= *and* =allow_insecure_loopback= is =TRUE= (local development, the test suite's mock homeserver). =http://localhost.example.org= or =http://10.0.0.1= are always refused.
+
+** Properties
+
+| Property | Type | Access | Meaning |
+|----------+------+--------+---------|
+| =homeserver= | string | read | base URL, no trailing slash |
+| =access-token= | string | *write-only* | the bearer token; there is no getter, so property dumps and inspectors cannot read it |
+| =user-agent= | string | read/write | =User-Agent= header (default =matrix-glib/<version>=) |
+| =allow-insecure-loopback= | boolean | read, construct-only | see above |
+| =max-response-size= | guint64 | read/write | response body cap, default =MATRIX_HTTP_DEFAULT_MAX_RESPONSE_SIZE= (16 MiB) |
+| =max-retries= | guint | read/write | rate-limit retries, default =MATRIX_HTTP_DEFAULT_MAX_RETRIES= (3), at most 16 |
+
+=matrix_http_set_access_token()= replaces (and wipes) the token; =matrix_http_has_access_token()= tells whether one is set without revealing it.
+
+** Requests
+
+#+begin_src c
+static void
+on_done(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	g_autoptr(GError) error = NULL;
+	guint status = 0;
+	g_autoptr(JsonNode) body = matrix_http_request_finish(MATRIX_HTTP(source), result, &status, &error);
+	/* body is a JSON object, or NULL with a typed error */
+}
+
+g_autofree gchar *room = matrix_http_escape_path_segment("!abc:example.org");
+g_autofree gchar *path = g_strconcat("/_matrix/client/v3/rooms/", room, "/joined_members", NULL);
+matrix_http_request_async(http, "GET", path, NULL, NULL, MATRIX_HTTP_FLAG_NONE, cancellable, on_done, NULL);
+#+end_src
+
+- =matrix_http_request_async(self, method, path, query, body, flags, cancellable, callback, user_data)= targets the homeserver. =path= must start with =/= and every variable segment must be escaped with =matrix_http_escape_path_segment()=, which percent-encodes everything except RFC 3986 unreserved characters, so =/=, =?=, =#=, =:=, =@=, =!=, =$= inside a room or event id can never change the path structure. A path with a raw =?=, =#=, =\=, whitespace, control or non-ASCII byte is refused (=MATRIX_ERROR_INVALID_ARGUMENT=) before anything is sent, as is a path that would leave the homeserver origin. =query= is a =GHashTable= of raw strings (encoded here, keys sorted). =body= is a =JsonNode=.
+- =matrix_http_request_url_async(self, method, url, form, body, flags, ...)= targets an absolute URL (=.well-known=, OAuth endpoints). =form= sends =application/x-www-form-urlencoded=. The URL must pass the same policy as the homeserver. Finish with =matrix_http_request_url_finish()= (identical to =matrix_http_request_finish()=).
+- =matrix_http_request_finish(self, result, &status, error)= returns the response JSON object (transfer full) and the final HTTP status.
+
+** Flags (=MatrixHttpFlags=)
+
+| Flag | Effect |
+|------+--------|
+| =MATRIX_HTTP_FLAG_NONE= | default: token attached (homeserver origin only), JSON object expected |
+| =MATRIX_HTTP_FLAG_NO_AUTH= | never send =Authorization= (login, discovery, OAuth endpoints) |
+| =MATRIX_HTTP_FLAG_ACCEPT_UIA= | a 401 whose body has a =flows= array is returned as data (status 401) instead of an error; used by =matrix_uia_request_async()= |
+| =MATRIX_HTTP_FLAG_FOLLOW_REDIRECT= | follow *one* redirect to a URL that passes the policy; implies =NO_AUTH= |
+| =MATRIX_HTTP_FLAG_NO_RETRY= | do not retry rate-limited responses |
+| =MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY= | an empty 2xx body yields ={}= (RFC 7009 revocation) |
+
+** Credentials and redirects
+
+libsoup's automatic redirect handling is disabled on every message (=SOUP_MESSAGE_NO_REDIRECT=). An authenticated request that receives a 3xx fails with =MATRIX_ERROR_HTTP=; the token can therefore never be replayed to whatever host a redirect names. The only redirect ever followed is the single hop =MATRIX_HTTP_FLAG_FOLLOW_REDIRECT= allows, which by construction carries no credentials and whose target is re-validated (an =https= page redirecting to =http://example.org= is refused).
+
+The =Authorization: Bearer= header is attached only when the request URL has the same scheme, host and effective port as the homeserver. =matrix_http_request_url_async()= to another origin is sent without it even if a token is set.
+
+** Response handling
+
+1. The body is read in 64 KiB chunks. A =Content-Length= above the cap fails at once; a chunked body is checked as it arrives. Both fail with =MATRIX_ERROR_TOO_LARGE=. The buffer grows geometrically without leaving unwiped copies and is wiped when done.
+2. 429, or any response whose =errcode= is =M_LIMIT_EXCEEDED=: retried (see below).
+3. 2xx: the body must be valid UTF-8 JSON and an object, otherwise =MATRIX_ERROR_PROTOCOL=.
+4. 401 with =flows= and =MATRIX_HTTP_FLAG_ACCEPT_UIA=: returned as data.
+5. Anything else is an error:
+   - a JSON object with a string =errcode= → =MATRIX_SERVER_ERROR=, code from =matrix_server_error_from_errcode()= (custom errcodes map to =MATRIX_SERVER_ERROR_UNKNOWN=); the message is ="<errcode>: <error> (HTTP <status>)"= with both texts sanitised: invalid UTF-8 repaired, control and format characters (including bidi overrides) removed, capped at 512 characters;
+   - an OAuth 2.0 error object (=error=, =error_description=) → =MATRIX_ERROR_HTTP= with the sanitised texts;
+   - anything else (HTML error page, empty body, =errcode= that is not a string) → =MATRIX_ERROR_HTTP= without server text.
+6. Transport failures (connection refused, TLS failure) → =MATRIX_ERROR_HTTP=; cancellation → =G_IO_ERROR_CANCELLED=.
+
+** Rate limiting
+
+A rate-limited response is retried up to =max-retries= times. The wait comes from =matrix_http_compute_backoff_ms(attempt, server_retry_after_ms)=:
+
+- the server's =retry_after_ms= (JSON body) or =Retry-After= header (delta-seconds; HTTP-dates are ignored) is honoured as given;
+- otherwise 500 ms doubled per attempt plus up to 50 % jitter from the CSPRNG;
+- never more than =MATRIX_HTTP_MAX_RETRY_DELAY_MS= (60 s), whatever the server asks.
+
+The wait is a =GSource= on the task's main context paired with a =GCancellable= source: cancelling during a 50-second wait completes the request immediately with =G_IO_ERROR_CANCELLED=. When retries are exhausted the result is the server error (=MATRIX_SERVER_ERROR_LIMIT_EXCEEDED=).
+
+** Token invalidation and refresh
+
+When an authenticated request fails with =M_UNKNOWN_TOKEN= the object emits =token-invalid(gboolean soft_logout)= before completing the request with the error. On =soft_logout= a client refreshes (=matrix_session_refresh_async()= or =matrix_login_oidc_refresh_async()=, see [[file:../auth/index.org][auth]]) and applies the new token with =matrix_http_set_access_token()=; otherwise it signs out.
+
+** Logging
+
+=g_debug()= lines carry the method, the URL *path* (never the query) and the status. Tokens, bodies and query strings are never logged.
+
+** Transaction ids
+
+=matrix_http_new_transaction_id()= returns ="m<µs-since-epoch>.<counter>.<12 base64url CSPRNG chars>"=: unique within the process and across restarts, URL-safe (=A-Z a-z 0-9 . _ -=).
+
+* Server discovery
+
+=src/core/matrix-discovery.h=.
+
+#+begin_src c
+static void
+on_resolved(GObject *source, GAsyncResult *result, gpointer user_data)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixServerInfo) info = matrix_discovery_resolve_finish(result, &error);
+	if (info != NULL && matrix_server_info_supports(info, "v1.17"))
+		g_print("homeserver at %s\n", matrix_server_info_get_base_url(info));
+}
+
+matrix_discovery_resolve_async("@alice:example.org", FALSE, NULL, on_resolved, NULL);
+#+end_src
+
+** Algorithm
+
+1. =matrix_discovery_server_name_from_input()= takes a server name (=example.org=, =example.org:8448=, =[::1]:8008=) or a user id and validates the server-name grammar (hostname, IPv4, bracketed IPv6, optional port ≤ 65535, ≤ 255 bytes), lower-casing it. Invalid input fails with =MATRIX_ERROR_INVALID_ARGUMENT= without network access.
+2. =GET https://<server>/.well-known/matrix/client=, unauthenticated, at most one redirect, no retries, capped at =MATRIX_DISCOVERY_MAX_WELL_KNOWN_SIZE= (64 KiB). With =allow_insecure_loopback= and a loopback server name the request uses http.
+   - 404: no delegation; the base URL is =https://<server>=.
+   - any other failure, a body that is not a JSON object, or no string =m.homeserver.base_url=: discovery fails (the spec's FAIL_PROMPT). This is deliberately not a silent fallback.
+3. =base_url= must pass =matrix_http_check_url()=: an =http://= base URL on a real host, a URL with credentials or garbage fails with =MATRIX_ERROR_PROTOCOL= before anything is sent to it. Trailing slashes are removed.
+4. =GET <base_url>/_matrix/client/versions= (cap =MATRIX_DISCOVERY_MAX_VERSIONS_SIZE=, 256 KiB). Failure is fatal (FAIL_ERROR).
+
+** MatrixServerInfo
+
+A reference-counted, immutable boxed type (=matrix_server_info_ref/unref=, =g_autoptr= supported).
+
+| Function | Returns |
+|----------+---------|
+| =matrix_server_info_new_from_versions(base_url, json, error)= | parses a =/versions= body: =versions= must be an array (≤ 256) of non-empty strings (≤ 64 bytes); =unstable_features= keeps only boolean members (≤ 4096) |
+| =matrix_server_info_get_base_url()= | the validated base URL |
+| =matrix_server_info_get_versions()= | the versions, server order, =NULL=-terminated |
+| =matrix_server_info_get_unstable_features()= | =GHashTable= name → boolean |
+| =matrix_server_info_supports(version)= | exact match in =versions= |
+| =matrix_server_info_has_feature(name)= | advertised *and* =true= |
+
+* Tests
+
+=tests/test-http.c= and =tests/test-discovery.c=, against the in-process mock homeserver (=tests/mock-homeserver.c=); see [[file:../testing/index.org][testing]].

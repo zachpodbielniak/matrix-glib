@@ -9,9 +9,9 @@ A Matrix client-server library for GLib/GObject. It speaks the client-server API
 
 Everything public is a =matrix_*= function, a =Matrix*= type or a =MATRIX_*= macro, reached through one umbrella header, =matrix-glib.h=, and introspectable as the GIR namespace =Matrix-1.0=.
 
-* Status at v0.0.1
+* Status at v0.1.0
 
-The library currently contains its foundation and nothing that talks to a network:
+The library contains its foundation, the transport and authentication layers, and persistent storage:
 
 | Area | State | Where |
 |------+-------+-------|
@@ -21,7 +21,11 @@ The library currently contains its foundation and nothing that talks to a networ
 | Secret-handling helpers | done | =src/util/matrix-secure.h= |
 | Crypto provider interface + abstract classes | done | =src/crypto/= |
 | vodozemac provider + Rust shim | done | =src/crypto/vodozemac/=, =crypto-shim/= |
-| HTTP transport, auth, sync, rooms, E2EE machine, store | planned | [[file:../../roadmap.org][roadmap.org]] |
+| HTTP transport (libsoup 3) and server discovery | done | =src/http/=, =src/core/matrix-discovery.h= |
+| Authentication (password, SSO, OAuth 2.0, UIA, refresh, logout) | done | =src/auth/= |
+| Secret stores (libsecret, passphrase file, memory) | done | =src/secret/= |
+| Encrypted local store (SQLCipher via orm-glib) | done | =src/store/= |
+| Sync, rooms, messaging, E2EE machine, trust | planned | [[file:../../roadmap.org][roadmap.org]] |
 
 * How the pieces fit
 
@@ -30,7 +34,11 @@ The library currently contains its foundation and nothing that talks to a networ
                  |                                         |
                  +-------------- matrix-glib.h / Matrix-1.0 -+
                                      |
-     (planned) client, sync, rooms, E2EE machine, trust, store, transport
+     (planned) client, sync, rooms, E2EE machine, trust
+                                     |
+   auth/ (MatrixSession, MatrixAuthFlow, UIA)   store/ (MatrixStore, SQLCipher)   secret/ (MatrixSecretStore)
+                                     |
+   http/ (MatrixHttp, libsoup 3)   core/matrix-discovery
                                      |
    core/ (errors, version)   util/ (matrix_secure_*)   crypto/ (MatrixCryptoProvider + abstract classes)
                                                                  |

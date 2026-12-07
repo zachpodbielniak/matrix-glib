@@ -13,7 +13,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 - [[file:secret-handling.org][secret-handling.org]] — the =matrix_secure_*= helpers (=matrix-secure.h=) and the rules for keys, pickles and plaintexts.
 - [[file:stricter-than-spec.org][stricter-than-spec.org]] — invariants matrix-glib enforces beyond what the Matrix specification requires.
 
-* Summary of controls in place at v0.0.1
+* Summary of controls in place at v0.1.0
 
 - Crypto primitives only through =MatrixCryptoProvider=; =mvz.h= included by one file.
 - Audited primitives (vodozemac 0.12.0), pinned by submodule tag and =Cargo.lock= with =--locked=.
@@ -22,6 +22,9 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 - Data arguments validated with =GError= codes, never with criticals; pickle keys size-checked.
 - Error messages never contain key material (=mvz_last_error()= is key-free by contract).
 - Hardened build: stack protector, stack-clash protection, =_FORTIFY_SOURCE=3=, full RELRO, non-executable stack, CET or PAC/BTI, exported symbols limited to =matrix_*=, Rust =panic = "abort"=.
+- Transport: https only (http only for opted-in loopback), TLS never relaxed, no automatic redirects, the access token only to the homeserver origin, response bodies capped while read, server error text sanitised, tokens never logged; see [[file:../http/index.org][http]].
+- Authentication: passwords, login tokens, PKCE verifiers, codes and tokens wiped after use; OAuth 2.0 with PKCE S256 only, constant-time =state= check, device binding via =/whoami=; see [[file:../auth/index.org][auth]].
+- At rest: SQLCipher store with a mandatory 32-byte key (0600 file, 0700 directory, =secure_delete=); secrets in libsecret or in scrypt + AES-256-GCM files with authenticated headers; see [[file:../storage/index.org][storage]] and [[file:../secrets/index.org][secrets]].
 - Hermetic tests with mandatory negative cases; ASan/UBSan builds in the release gate.
 
 * Reporting a vulnerability

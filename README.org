@@ -15,20 +15,24 @@ The design goals, in order:
 
 * Status
 
-*v0.0.1 — crypto provider layer only.* What exists today:
+*v0.1.0 — foundation, transport, authentication and storage.* What exists today:
 
 - Error domains =MATRIX_ERROR= and =MATRIX_SERVER_ERROR=, with the complete client-server =errcode= mapping.
 - Version information (=MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=).
 - Secret-handling helpers (=matrix_secure_*=).
 - The =MatrixCryptoProvider= interface, the abstract crypto classes (Olm account and session, Megolm outbound and inbound session, SAS, PK decryption for key backup) and the vodozemac-backed default provider =MatrixCryptoVodozemac=.
-- A hermetic GTest suite with negative tests for every primitive.
+- =MatrixHttp=: the libsoup 3 transport — https only (http only for opted-in loopback), verified TLS, the access token only to the homeserver origin and never across a redirect, response size caps, typed errors from =errcode= with sanitised server text, bounded and cancellable =M_LIMIT_EXCEEDED= / =Retry-After= back-off, percent-encoded path segments, transaction ids.
+- Server discovery: =.well-known/matrix/client= and =/_matrix/client/versions= into =MatrixServerInfo=.
+- Authentication: =MatrixSession= (wiped on free, JSON for a secret store), the =MatrixAuthFlow= interface with password, login-token/SSO and OAuth 2.0 (MSC3861: discovery, dynamic registration, PKCE S256, refresh, revocation) flows, user-interactive auth, login flow listing, logout, soft-logout signalling and token refresh.
+- Secret stores: libsecret (schema =org.lattice.Matrix=), a passphrase-encrypted file store (scrypt N=2^17 + AES-256-GCM) and an in-memory store.
+- The local store: =MatrixStore= with an SQLCipher backend through orm-glib (mandatory 32-byte key, versioned migrations, parameterised queries, 0600/0700 permissions) and an in-memory backend.
+- A hermetic GTest suite with negative tests for every primitive, an in-process mock homeserver for the protocol layers, and ASan/UBSan builds.
 
-There is no HTTP transport, login, sync or room model yet. Those are the protocol layers on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks them feature by feature against the target spec version, Matrix v1.17.
+There is no sync or room model yet. Those are the protocol layers on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks them feature by feature against the target spec version, Matrix v1.17.
 
 * Planned features
 
-- HTTP transport on libsoup 3 with rate-limit handling, =/versions= and =.well-known= discovery.
-- Authentication: password, SSO, OIDC (MSC2965 / MSC3861 with PKCE), user-interactive auth, registration, soft logout, multiple accounts.
+- Authentication: registration, device management, multiple accounts.
 - Sync v2 with filters and lazy-loaded members, and simplified sliding sync (MSC4186).
 - Messaging: local echo and a send queue, replies, threads, edits, reactions, redactions, pins, mentions, receipts, typing, presence, search.
 - Media: authenticated media (MSC3916), uploads, thumbnails, blurhash, encrypted attachments, voice messages, URL previews.
@@ -36,7 +40,6 @@ There is no HTTP transport, login, sync or room model yet. Those are the protoco
 - Rich content: stickers and MSC2545 emote packs, polls (MSC3381), location, push rules, pushers.
 - The full E2EE machine: device tracking, Olm to-device, Megolm rotation, key requests and forwarding policy, unable-to-decrypt handling.
 - Trust: cross-signing, SSSS, key backup, secret sharing, SAS and QR verification, dehydrated devices (MSC3814).
-- An encrypted local store (SQLCipher via orm-glib) with keys in libsecret.
 - MatrixRTC calls as a separate optional library, and eventually a native C crypto provider.
 
 * Build dependencies

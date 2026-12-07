@@ -1,0 +1,145 @@
+#+title: Build
+#+description: Make targets, options, dependency overrides, hardening flags, cargo and vendoring, and GIR generation for matrix-glib
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Layout of the build system
+
+Three files, the same pattern as lattice and clawtilla:
+
+- =config.mk= — /describes/ the build: version, install paths, toolchain, warnings, hardening, build type, pkg-config dependencies, vendored dependency paths, cargo flags, library names, GIR settings.
+- =rules.mk= — generic rules: object directory stamp, flags stamp, compile and test-link rules, =clean=, =clean-deps=, =clean-all=, =help=.
+- =Makefile= — the explicit source and public header lists and the targets. Sources are listed by hand: the same list feeds the archive, the shared library and =g-ir-scanner=, and a wildcard would silently pick up scratch files. Test sources are the exception (=tests/test-*.c= is a wildcard).
+
+Output goes to =build/<type>/= where =<type>= is =release= or =debug=: objects in =obj/=, test binaries in =tests/=, plus =libmatrix-glib-1.0.a=, =libmatrix-glib-1.0.so.<VERSION>= with its =.so.<MAJOR>= and =.so= links, =matrix-glib-1.0.pc=, =matrix-version-generated.h=, and =Matrix-1.0.gir= / =.typelib=. Cargo builds into =build/cargo/=.
+
+* Targets
+
+=make help= prints this list from the =.PHONY: target ## description= lines, so it cannot drift.
+
+| Target | What it does |
+|--------+--------------|
+| =all= (default) | =check-deps=, static and shared library, pkg-config file, and the typelib when =GIR=1= |
+| =check-deps= | names every missing pkg-config package and missing submodule instead of failing with "glib.h: No such file" |
+| =deps= | builds orm-glib (static, SQLCipher on) and the vodozemac shim |
+| =vendor= | =cargo vendor --locked= the shim's crates into =crypto-shim/vendor/= |
+| =gir= | builds =Matrix-1.0.gir= and =Matrix-1.0.typelib= |
+| =tests= / =test= | builds and runs every =tests/test-*.c= in the hermetic sandbox (see [[file:../testing/index.org][testing]]) |
+| =install= | installs libraries, headers (under =include/matrix-glib-1.0/=), the generated version header, the =.pc= file and GIR/typelib under =PREFIX= (honours =DESTDIR=) |
+| =uninstall= | removes what =install= put there |
+| =version= | prints =VERSION= from =config.mk= |
+| =check-submodules= | warns when a submodule is not at the commit recorded in the superproject |
+| =docs-check= | fails if a public header's basename does not appear under =docs/= |
+| =install-deps= | installs distro build packages; refuses on ostree/bootc hosts |
+| =list-deps= | prints distro build packages (set =DISTRO= to =fedora=, =debian= or =arch= to override detection) |
+| =clean= | removes =build/<type>/= (deps and cargo output kept) |
+| =clean-deps= | cleans orm-glib and removes =build/cargo/= |
+| =clean-all= | =clean-deps= plus all of =build/= |
+| =help= | lists targets and options |
+
+=install-deps= and =list-deps= are dispatched before =config.mk= is included, so they work on a machine where =pkg-config= cannot yet find anything. =clean= combined with other goals (=make clean all -j=) is serialised with =.NOTPARALLEL= so the clean cannot race the build.
+
+* Options
+
+| Variable | Default | Effect |
+|----------+---------+--------|
+| =DEBUG= | =0= | =1=: =-O0 -g3 -DMATRIX_DEBUG=, output in =build/debug/=; =0=: =-O2 -g -DNDEBUG -D_FORTIFY_SOURCE=3= |
+| =ASAN= | =0= | =1=: =-fsanitize=address -fno-omit-frame-pointer= |
+| =UBSAN= | =0= | =1=: =-fsanitize=undefined -fno-sanitize-recover=undefined= |
+| =GIR= | auto | =1= when =g-ir-scanner= is on =PATH= and no sanitizer is on; =GIR=1= forces it, =GIR=0= disables it |
+| =PREFIX= | =/usr/local= | install prefix; =LIBDIR= defaults to =$(PREFIX)/lib64= |
+| =INCLUDEDIR=, =LIBDIR=, =DATADIR= | under =PREFIX= | individual install directories |
+| =DESTDIR= | empty | staging root for packaging |
+| =ORM_GLIB_DIR= | =deps/orm-glib= | orm-glib checkout to build and link |
+| =VODOZEMAC_DIR= | =deps/vodozemac= | vodozemac checkout checked by =check-deps= |
+| =CARGO= | =/usr/bin/cargo= if present, else =cargo= | cargo binary |
+| =GIT_SHA= | from git | short commit, suffixed =-UNSTAGED= for a dirty tree |
+
+Objects rebuild when the flags change, not only when sources change: =build/<type>/.build-flags= records =CC=, =CFLAGS= and =LDFLAGS=, and every object depends on it. Switching =ASAN= on and off therefore never links stale instrumented objects. Dependencies are tracked with =-MMD -MP=.
+
+* Compiler flags
+
+- Standard and compiler: =-std=gnu89=, =gcc= only.
+- Warnings: =-Wall -Wextra -Wformat=2 -Wformat-security -Wshadow -Wmissing-prototypes -Wstrict-prototypes -Wnull-dereference -Wno-unused-parameter=. The build must be warning-free; new warnings are fixed in the code, never silenced with more =-Wno-*= flags.
+- Defines: =-DMATRIX_COMPILATION= (lets the sources include individual headers), =-DG_LOG_DOMAIN="Matrix"=, =-DGLIB_VERSION_MIN_REQUIRED=GLIB_VERSION_2_80=.
+- System include directories from pkg-config are passed as =-isystem= so third-party headers cannot add warnings; orm-glib's headers likewise.
+
+* Hardening flags
+
+matrix-glib parses untrusted input on every sync, so every build, release or debug, carries:
+
+| Flag | Purpose |
+|------+---------|
+| =-fstack-protector-strong= | stack canaries on functions with arrays or address-taken locals |
+| =-fstack-clash-protection= | probes large stack allocations so they cannot jump the guard page |
+| =-U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3= | checked libc string and memory functions (release builds; it needs optimisation, and the =-U= avoids a redefinition warning against distro defaults) |
+| =-Wl,-z,relro,-z,now= | full RELRO: GOT read-only after immediate binding |
+| =-Wl,-z,noexecstack= | non-executable stack |
+| =-fcf-protection=full= | Intel CET (x86_64 only) |
+| =-mbranch-protection=standard= | PAC/BTI (aarch64 only, e.g. Asahi) |
+| =-Wl,--exclude-libs,ALL= | shared library exports only =matrix_*=; nothing can interpose on the shim |
+| shim =panic = "abort"=, =lto = true= | no unwinding across the C ABI |
+
+Control-flow flags are chosen by =uname -m=; other architectures get neither rather than a flag gcc rejects. These flags must never be removed (see =AGENTS.md=).
+
+* System dependencies
+
+=PKG_DEPS= is =glib-2.0 gobject-2.0 gio-2.0 gmodule-2.0 libsoup-3.0 json-glib-1.0 libcrypto libsecret-1 sqlcipher=. One missing package would blank the whole pkg-config result, which is why =check-deps= tests them one by one and names the missing ones. =make list-deps= prints the distro package names; on Fedora:
+
+#+begin_src sh
+gcc make pkgconf-pkg-config git glib2-devel libsoup3-devel json-glib-devel openssl-devel libsecret-devel sqlcipher-devel cargo rust gobject-introspection-devel
+#+end_src
+
+On an ostree/bootc host (Silverblue, Immutablue, Hyacinth Macaw) =make install-deps= refuses and prints this list for the image build.
+
+* Vendored dependencies and overrides
+
+Both are git submodules pinned to upstream release tags:
+
+| Submodule | Tag | Built as |
+|-----------+-----+----------|
+| =deps/orm-glib= | =v0.2.1= | =$(ORM_GLIB_DIR)/build/release/liborm-glib-0.2.a= via =make -C $(ORM_GLIB_DIR) lib ENABLE_SQLITE=1 ENABLE_SQLCIPHER=1 ENABLE_POSTGRES=0 ENABLE_MYSQL=0 BUILD_GIR=0 BUILD_TESTS=0 BUILD_EXAMPLES=0 DEBUG=0 ASAN=0 UBSAN=0= |
+| =deps/vodozemac= | =0.12.0= | through the shim, =build/cargo/release/libmvz.a= |
+
+orm-glib is always built in release mode without sanitizers, whatever the matrix-glib build type, so its archive is shared between build types.
+
+*Overriding*: a consumer that vendors the same libraries passes its own paths so the process has one copy of each:
+
+#+begin_src sh
+make ORM_GLIB_DIR=/path/to/lattice/deps/orm-glib
+#+end_src
+
+=make check-submodules= warns when a submodule has drifted from the recorded commit. Bumping a pin is a deliberate =build(deps): ...= commit (see =AGENTS.md=, "Versioning and git tags").
+
+* Cargo, the shim and vendoring
+
+The shim (=crypto-shim/=, crate =mvz=) is a Rust =staticlib= with three dependencies: vodozemac (path dependency on =deps/vodozemac=, =default-features = false=, features =libolm-compat=, =precomputed-tables=, =insecure-pk-encryption=), =zeroize= and =serde_json=. It is rebuilt when =Cargo.toml=, =Cargo.lock= or =src/lib.rs= changes:
+
+#+begin_src sh
+$(CARGO) build --release --locked --manifest-path crypto-shim/Cargo.toml --target-dir build/cargo
+#+end_src
+
+- =--locked= is always passed: =Cargo.lock= records a checksum for every crate, so the crypto dependency graph cannot drift silently. Changing it is a reviewed =build(deps)= change.
+- =make vendor= runs =cargo vendor --locked= into =crypto-shim/vendor/= (git-ignored). When that directory exists, the build adds =--offline= and redirects crates.io to the vendored sources, so it needs no network.
+- =CARGO= defaults to =/usr/bin/cargo= when it exists, because a =cargo= earlier on =PATH= may be a distrobox or container wrapper that cannot see this tree or builds for a different root.
+- The shim's release profile uses =panic = "abort"=, =lto = true=, =codegen-units = 1=, =opt-level = 3=; the dev profile also aborts on panic.
+- A Rust staticlib needs a few system libraries at link time; =MVZ_NATIVE_LIBS= is =-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc=.
+- =insecure-pk-encryption= is required for the =m.megolm_backup.v1.curve25519-aes-sha2= backup scheme, which does not authenticate ciphertexts; matrix-glib establishes backup trust separately through signatures (see [[file:../security/stricter-than-spec.org][stricter-than-spec.org]]).
+
+* Libraries, pkg-config and install
+
+- =API_VERSION= is =1.0=: the library is =libmatrix-glib-1.0=, the soname =libmatrix-glib-1.0.so.<MAJOR>=, the pkg-config module =matrix-glib-1.0=, the header directory =include/matrix-glib-1.0/=.
+- =matrix-glib.pc.in= is filled by =sed=. =Requires=: =glib-2.0 gobject-2.0 gio-2.0 libsoup-3.0 json-glib-1.0=; =Requires.private=: =gmodule-2.0 libcrypto libsecret-1 sqlcipher=.
+- The static archive contains only matrix-glib's objects; static consumers also link =liborm-glib-0.2.a= and =libmvz.a= (the test rule shows how). The shared library contains both.
+- =matrix-version-generated.h= is generated from =config.mk= and installed next to the headers; =matrix-version.h= includes it.
+
+* GObject Introspection
+
+When enabled, =g-ir-scanner= runs over =PUBLIC_HEADERS= and =LIB_SOURCES= against the freshly built shared library:
+
+- namespace =Matrix=, version =1.0=, identifier prefix =Matrix=, symbol prefix =matrix=, includes =GLib-2.0=, =GObject-2.0=, =Gio-2.0= and =Json-1.0= (=JsonNode= appears in the HTTP, discovery and auth APIs), =--c-include=matrix-glib.h=; the scanner also gets the libsoup, libsecret and libcrypto cflags and the orm-glib include path so it can preprocess the sources (none of those types appear in the public API);
+- only =-I=/=-D= flags are passed (the scanner runs cpp and rejects =-std=gnu89= and the hardening flags);
+- =--warn-all --warn-error=: a missing or wrong annotation fails the build, which is how GI compliance is kept rather than hoped for;
+- disabled automatically for =ASAN=1= / =UBSAN=1= builds, where the scanner's dump binary aborts with "ASan runtime does not come first".
+
+=g-ir-compiler= then produces =Matrix-1.0.typelib=. Usage from Python and GJS is in [[file:../api/gir.org][gir.org]].

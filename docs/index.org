@@ -5,7 +5,7 @@
 
 * About
 
-matrix-glib is a Matrix client-server library for GLib/GObject (gnu89 C, AGPL-3.0-or-later) that backs the lattice Matrix client. This tree documents what exists in the code today (v0.0.1: the crypto provider layer) and the rules every later layer must follow. Planned features are described only in [[file:../roadmap.org][roadmap.org]] and [[file:spec-coverage.org][spec-coverage.org]].
+matrix-glib is a Matrix client-server library for GLib/GObject (gnu89 C, AGPL-3.0-or-later) that backs the lattice Matrix client. This tree documents what exists in the code today (v0.1.0: the crypto provider layer, the HTTP transport and server discovery, authentication, secret stores and the encrypted local store) and the rules every later layer must follow. Planned features are described only in [[file:../roadmap.org][roadmap.org]] and [[file:spec-coverage.org][spec-coverage.org]].
 
 Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it holds the hard rules (security, style, versioning, workflow).
 
@@ -14,6 +14,10 @@ Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it h
 - [[file:overview/index.org][Overview]] — what the library is, what exists, how the pieces fit, glossary.
 - [[file:architecture/index.org][Architecture]] — layering, public headers, the provider pattern, ownership rules, why abstract classes plus an interface.
 - [[file:build/index.org][Build]] — make targets, options, dependency overrides, hardening flags, cargo and vendoring, GIR.
+- [[file:http/index.org][HTTP and discovery]] — =MatrixHttp= (=matrix-http.h=): transport policy, requests, error mapping, rate limiting, token handling; =.well-known= and =/versions= discovery (=matrix-discovery.h=, =MatrixServerInfo=).
+- [[file:auth/index.org][Authentication]] — =MatrixSession=, =MatrixAuthFlow=, password, SSO/login token and OAuth 2.0 (PKCE) login, refresh, logout, user-interactive auth.
+- [[file:secrets/index.org][Secret stores]] — =MatrixSecretStore= with libsecret, passphrase-file (scrypt + AES-256-GCM) and in-memory backends.
+- [[file:storage/index.org][Local store]] — =MatrixStore=, the SQLCipher backend via orm-glib with versioned migrations, and the in-memory backend.
 - [[file:e2ee/index.org][E2EE]] — the crypto layer.
   - [[file:e2ee/crypto-provider.org][crypto-provider.org]] — =MatrixCryptoProvider= and every abstract class, with signatures and examples.
   - [[file:e2ee/vodozemac-shim.org][vodozemac-shim.org]] — the =mvz.h= C ABI and its conventions.

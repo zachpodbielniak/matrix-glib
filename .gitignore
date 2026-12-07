@@ -1,4 +1,4 @@
-build/
+/build/
 crypto-shim/vendor/
 trees/
 *.o

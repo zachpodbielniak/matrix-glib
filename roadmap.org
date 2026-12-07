@@ -19,28 +19,28 @@ Three-file GNU make layout (=config.mk= / =rules.mk= / =Makefile=), hardened fla
 =matrix_secure_wipe=, =matrix_secure_equal=, =matrix_secure_random=, =matrix_secure_bytes_new=, =matrix_secure_bytes_new_take=, =matrix_secure_free_string=.
 ** DONE Crypto provider interface and vodozemac provider
 =MatrixCryptoProvider=, the abstract Olm/Megolm/SAS/PK classes, =MatrixCryptoVodozemac= over the =mvz= shim (vodozemac 0.12.0), contract and negative tests.
-** TODO HTTP transport on libsoup 3
+** DONE HTTP transport on libsoup 3
 Async request layer, JSON bodies, typed errors from =errcode=, =M_LIMIT_EXCEEDED= / =Retry-After= rate limiting with backoff, response size limits, TLS always verified, =http://= only for loopback, cancellation.
-** TODO Server discovery
-=/.well-known/matrix/client= and =/_matrix/client/versions= (spec versions and =unstable_features=), capability probing.
-** TODO Local store on SQLCipher
+** DONE Server discovery
+=/.well-known/matrix/client= and =/_matrix/client/versions= (spec versions and =unstable_features=). =/capabilities= probing moves to phase 2 with the client object.
+** DONE Local store on SQLCipher
 orm-glib with =ENABLE_SQLCIPHER=1=: accounts, sync tokens, rooms, events, crypto pickles; schema migrations; database key from the secret store.
-** TODO Secret store
-=MatrixSecretStore= abstraction with a libsecret default backend for access tokens, pickle keys and the store key; an in-memory backend for tests.
+** DONE Secret store
+=MatrixSecretStore= abstraction with a libsecret default backend for access tokens, pickle keys and the store key; a passphrase-encrypted file backend (scrypt + AES-256-GCM) for systems without a keyring; an in-memory backend for tests.
 
 * Phase 1 — Authentication
-** TODO Password login
+** DONE Password login
 =m.login.password= with user id, localpart and third-party identifiers; device id and display name.
-** TODO SSO login
+** DONE SSO login
 =m.login.sso= with identity-provider list and the loopback redirect flow; =m.login.token=.
-** TODO OIDC / next-gen auth
+** DONE OIDC / next-gen auth
 MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration, token refresh, account management URL.
-** TODO User-interactive authentication (UIA)
+** DONE User-interactive authentication (UIA)
 Generic flow driver for =/delete_devices=, key uploads and other UIA-protected endpoints.
 ** TODO Registration
 Registration flows including tokens, terms and captcha stages surfaced to the client.
-** TODO Soft logout and token refresh
-=soft_logout= handling, refresh tokens, re-login without losing crypto state.
+** DONE Soft logout and token refresh
+=soft_logout= handling (=MatrixHttp::token-invalid=), refresh tokens (=/refresh= and the OAuth 2.0 =refresh_token= grant), re-login as an existing device id without losing crypto state.
 ** TODO Multi-account
 Several sessions per process, each with its own store and secret-store namespace.
 

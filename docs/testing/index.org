@@ -29,10 +29,26 @@ Both of the first two are part of the release gate and must pass with zero warni
 
 Rules that keep tests hermetic:
 
-- *No network.* Tests never contact a homeserver or any remote host. Transport tests (planned) use an in-process =SoupServer= on loopback or canned responses.
+- *No network.* Tests never contact a homeserver or any remote host. Protocol tests use the in-process mock homeserver (below), a =SoupServer= on a random =127.0.0.1= port.
 - *No real secrets or keyrings.* Use in-memory secret-store backends; keys are generated in the test.
 - *Fixtures* (canned server responses, test vectors) go under =tests/fixtures/=; the build passes =-DMATRIX_TEST_FIXTURES="<absolute path>"= to every test binary. The directory does not exist yet; create it with the first fixture.
 - Tests link the static library plus the orm-glib and shim archives, so they exercise exactly the code that ships.
+
+* The mock homeserver
+
+=tests/mock-homeserver.h= / =tests/mock-homeserver.c= provide a scripted homeserver. The Makefile builds each =tests/test-*.c= on its own, so a suite that needs the mock does =#include "mock-homeserver.c"=; every helper is =static G_GNUC_UNUSED=, which keeps suites that use only some of them warning-free.
+
+| Helper | Purpose |
+|--------+---------|
+| =mock_homeserver_new()= / =_free()= | start/stop a =SoupServer= on =127.0.0.1:<random>= |
+| =mock_homeserver_get_url()= | ="http://127.0.0.1:<port>"= |
+| =mock_homeserver_add_response(mock, method, path, status, body, header, value)= | queue a canned response; responses are served FIFO and the last one is sticky until a new one is scripted |
+| =mock_homeserver_add_handler(mock, method, path, func, data)= | answer with custom code (chunked bodies, form checks, PKCE verification) |
+| =mock_homeserver_count()= / =_last()= | assert what arrived: method, decoded path, raw query, body, =Authorization=, =Content-Type= |
+| =mock_http_new(mock)= | a =MatrixHttp= for the mock (=allow_insecure_loopback=) |
+| =mock_store_result()= + =mock_await()= | run an async call to completion on the default main context (60 s guard) |
+
+Unscripted routes answer 404 =M_UNRECOGNIZED=, like a real homeserver.
 
 * What the suites cover
 
@@ -44,6 +60,46 @@ Rules that keep tests hermetic:
 | =/error/errcode-edge-cases= | NULL, empty, trailing space, lower case and custom (=IO.EXAMPLE.CUSTOM=) errcodes map to =UNKNOWN=; a known code maps correctly; an out-of-range enum value maps to ="M_UNKNOWN"= |
 | =/error/domains= | the two quarks differ; the =MatrixError= =GEnum= covers every code; nick lookup works |
 | =/error/version= | =matrix_glib_get_version()= equals =MATRIX_GLIB_VERSION_STRING=; =MATRIX_GLIB_CHECK_VERSION= accepts 0.0.0 and rejects 999.0.0 |
+
+** test-http.c
+
+| Test path | Checks |
+|-----------+--------|
+| =/http/url-policy= | https accepted; http only for loopback with the opt-in; userinfo, other schemes, relative and empty URLs refused; trailing slash stripped |
+| =/http/token-write-only= | =access-token= is write-only in the property system; set/clear |
+| =/http/request-success= | JSON in/out, =Authorization= sent, path segment escaping, query encoding, =NO_AUTH= |
+| =/http/bad-paths= | paths without =/=, with spaces, =?=, =#=, =\= or non-ASCII refused before sending |
+| =/http/error-mapping= | =errcode= → =MATRIX_SERVER_ERROR= with sanitised text (no ESC, newline, bidi override); custom errcode → =UNKNOWN=; HTML/empty/non-string errcode → =HTTP=; array, garbage, empty and invalid-UTF-8 2xx bodies → =PROTOCOL=; =token-invalid= with and without =soft_logout=; token never in messages; UIA 401 only as data with the flag |
+| =/http/backoff= | server delay honoured, 60 s cap, exponential growth with ≤ 50 % jitter |
+| =/http/rate-limit= | 429 + =Retry-After=, =M_LIMIT_EXCEEDED= + =retry_after_ms=, exhaustion after =max-retries=, =NO_RETRY= |
+| =/http/rate-limit-cancel= | a 50 s server-requested wait is cancelled promptly |
+| =/http/body-cap= | announced and chunked bodies over the cap → =TOO_LARGE=; under the cap read whole |
+| =/http/token-not-cross-origin= | authenticated redirect not followed; absolute URL on another origin sent without the token; followed redirect carries no token; one hop only; https→http redirect refused |
+| =/http/http-refused-non-loopback= | request-time policy on absolute URLs |
+| =/http/transaction-ids= | 2000 ids unique and URL-safe |
+
+** test-discovery.c
+
+| Test path | Checks |
+|-----------+--------|
+| =/discovery/valid= | delegation via =base_url=, versions and unstable features parsed, user id input, no credentials |
+| =/discovery/no-well-known= | 404 falls back to the server name |
+| =/discovery/redirect= | one redirect followed |
+| =/discovery/http-base-url-rejected= | http on a real host, other schemes, userinfo, garbage =base_url= → =PROTOCOL=, no request to it |
+| =/discovery/garbage= | malformed =.well-known= and =/versions= → =PROTOCOL=; 500 is fatal; oversized =.well-known= → =TOO_LARGE= |
+| =/discovery/bad-input= | invalid server names and user ids → =INVALID_ARGUMENT= without network |
+
+** test-auth.c
+
+Sessions (JSON round trip, invalid stored sessions, JSON wiping, login-response validation), password login (success with body checks, wrong password, malformed response, local argument errors), login token and SSO URLs, login flows and logout, legacy refresh, UIA (full flow, wrong password, impossible flow, endless challenges, malformed challenges, stage selection), OAuth 2.0 (RFC 7636 vector, redirect parsing negatives, full flow with verifier ↔ challenge verification at the mock token endpoint, refresh, revocation, no-S256, plain-http endpoint, wrong device). Details in [[file:../auth/index.org][auth]].
+
+** test-secret-store.c
+
+The shared contract on the memory and passphrase backends; passphrase permissions, wrong passphrase and every tampering case; libsecret offline behaviour. Details in [[file:../secrets/index.org][secrets]].
+
+** test-store.c
+
+The shared =MatrixStore= contract on both backends with SQL-injection-shaped identifiers; SQLCipher permissions and encryption at rest, idempotent migrations over reopen, missing/short/wrong keys. Details in [[file:../storage/index.org][storage]].
 
 ** test-crypto-vodozemac.c
 

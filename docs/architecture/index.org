@@ -38,6 +38,21 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-types.h= | =src/core/= | forward typedefs of all crypto types, =MATRIX_PICKLE_KEY_LEN= (32) | this page, [[file:../e2ee/crypto-provider.org][crypto-provider.org]] |
 | =matrix-error.h= | =src/core/= | =MATRIX_ERROR=, =MatrixError=, =MATRIX_SERVER_ERROR=, =MatrixServerError=, errcode mapping | [[file:../api/errors.org][errors.org]] |
 | =matrix-version.h= | =src/core/= | =MATRIX_GLIB_CHECK_VERSION=, =matrix_glib_get_version()=; includes the generated =matrix-version-generated.h= | [[file:../api/versioning.org][versioning.org]] |
+| =matrix-discovery.h= | =src/core/= | =matrix_discovery_resolve_async()=, =MatrixServerInfo= | [[file:../http/index.org][http]] |
+| =matrix-http.h= | =src/http/= | =MatrixHttp=, =MatrixHttpFlags=, path escaping, transaction ids, back-off | [[file:../http/index.org][http]] |
+| =matrix-session.h= | =src/auth/= | =MatrixSession= (boxed), JSON form, legacy refresh | [[file:../auth/index.org][auth]] |
+| =matrix-auth-flow.h= | =src/auth/= | =MatrixAuthFlow= interface, =/login= flows, logout | auth |
+| =matrix-login-password.h= | =src/auth/= | =MatrixLoginPassword= | auth |
+| =matrix-login-token.h= | =src/auth/= | =MatrixLoginToken=, SSO redirect URL and callback parsing | auth |
+| =matrix-login-oidc.h= | =src/auth/= | =MatrixLoginOidc=, PKCE challenge, redirect validation | auth |
+| =matrix-uia.h= | =src/auth/= | =MatrixUia=, =matrix_uia_request_async()= | auth |
+| =matrix-secret-store.h= | =src/secret/= | =MatrixSecretStore= interface | [[file:../secrets/index.org][secrets]] |
+| =matrix-secret-store-memory.h= | =src/secret/= | =MatrixSecretStoreMemory= | secrets |
+| =matrix-secret-store-libsecret.h= | =src/secret/= | =MatrixSecretStoreLibsecret=, =MATRIX_SECRET_SCHEMA_NAME= | secrets |
+| =matrix-secret-store-passphrase.h= | =src/secret/= | =MatrixSecretStorePassphrase= | secrets |
+| =matrix-store.h= | =src/store/= | =MatrixStore= interface | [[file:../storage/index.org][storage]] |
+| =matrix-store-memory.h= | =src/store/= | =MatrixStoreMemory= | storage |
+| =matrix-store-sql.h= | =src/store/= | =MatrixStoreSql= (SQLCipher) | storage |
 | =matrix-secure.h= | =src/util/= | =matrix_secure_wipe/equal/random/bytes_new/bytes_new_take/free_string= | [[file:../security/secret-handling.org][secret-handling.org]] |
 | =matrix-crypto-provider.h= | =src/crypto/= | =MatrixCryptoProvider= interface | [[file:../e2ee/crypto-provider.org][crypto-provider.org]] |
 | =matrix-olm-account.h= | =src/crypto/= | =MatrixOlmAccount= | crypto-provider.org |
@@ -49,6 +64,8 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-crypto-vodozemac.h= | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac=, =matrix_crypto_vodozemac_new()=, =matrix_crypto_provider_get_default()= | crypto-provider.org |
 
 =mvz.h= (=crypto-shim/include/=) is *not* a public header: it is neither installed nor introspected. See [[file:../e2ee/vodozemac-shim.org][vodozemac-shim.org]].
+
+Private helpers live in non-installed headers (=src/util/matrix-util-private.h=, =src/http/matrix-http-private.h=, =src/auth/matrix-auth-private.h=); their functions are =G_GNUC_INTERNAL=, so they never reach the shared library's dynamic symbol table or the GIR.
 
 Adding a public header means: add it to =matrix-glib.h=, to =PUBLIC_HEADERS= in the =Makefile= (which feeds install and =g-ir-scanner=), give it the inclusion guard, and mention it under =docs/= so =make docs-check= passes.
 

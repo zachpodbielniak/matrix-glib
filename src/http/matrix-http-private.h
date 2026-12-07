@@ -1,0 +1,51 @@
+/* matrix-http-private.h - internal entry points of MatrixHttp
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef MATRIX_HTTP_PRIVATE_H
+#define MATRIX_HTTP_PRIVATE_H
+
+#include "http/matrix-http.h"
+
+G_BEGIN_DECLS
+
+/*
+ * Sends a request to an absolute, already validated @url.  @body is the
+ * raw request body (ideally a wipe-on-free GBytes) with @content_type.
+ * @token_override, when non-NULL, is sent instead of the configured
+ * access token (still only to the homeserver origin).
+ */
+G_GNUC_INTERNAL void
+matrix_http_send_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *url,
+	GBytes             *body,
+	const gchar        *content_type,
+	MatrixHttpFlags     flags,
+	const gchar        *token_override,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+/* Builds homeserver + @path (+ encoded @query); NULL with an error if
+ * @path is malformed. */
+G_GNUC_INTERNAL gchar *
+matrix_http_build_url(
+	MatrixHttp  *self,
+	const gchar *path,
+	GHashTable  *query,
+	GError     **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_http_host_is_loopback(
+	const gchar *host
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_HTTP_PRIVATE_H */

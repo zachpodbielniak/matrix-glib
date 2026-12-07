@@ -1,0 +1,757 @@
+/* matrix-store-sql.c - MatrixStore on SQLCipher (orm-glib)
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * The local store is always encrypted: opening requires a 32-byte raw
+ * SQLCipher key (from the secret store), and there is no unencrypted
+ * mode.  The database file is created 0600 inside a 0700 directory.  The
+ * schema is owned by orm-glib's OrmMigrator: versioned, checksummed
+ * migrations with up and down SQL, applied idempotently on every open.
+ * Every statement with data in it is parameterised; no value is ever
+ * spliced into SQL text.
+ */
+
+#include "matrix-glib.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <glib/gstdio.h>
+#include <orm.h>
+
+/**
+ * MatrixStoreSql:
+ *
+ * The persistent #MatrixStore: an SQLCipher database through orm-glib,
+ * keyed with a 32-byte key, schema managed by versioned migrations.
+ */
+struct _MatrixStoreSql
+{
+	GObject        parent_instance;
+
+	OrmEngine     *engine;
+	OrmConnection *connection;
+};
+
+static void matrix_store_sql_iface_init(MatrixStoreInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(MatrixStoreSql, matrix_store_sql, G_TYPE_OBJECT,
+                              G_IMPLEMENT_INTERFACE(MATRIX_TYPE_STORE, matrix_store_sql_iface_init))
+
+/* ── Schema ──────────────────────────────────────────────────────────── */
+
+/*
+ * One statement per migration (orm_migration_new() runs exactly one).
+ * Append only: never edit a shipped migration, its checksum is recorded.
+ */
+static const struct
+{
+	gint64       version;
+	const gchar *name;
+	const gchar *up;
+	const gchar *down;
+} schema[] = {
+	{ 1, "kv",
+	  "CREATE TABLE kv (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)",
+	  "DROP TABLE kv" },
+	{ 2, "account_data",
+	  "CREATE TABLE account_data (room_id TEXT NOT NULL, type TEXT NOT NULL, content TEXT NOT NULL, "
+	  "PRIMARY KEY (room_id, type))",
+	  "DROP TABLE account_data" },
+	{ 3, "state_events",
+	  "CREATE TABLE state_events (room_id TEXT NOT NULL, type TEXT NOT NULL, state_key TEXT NOT NULL, "
+	  "event TEXT NOT NULL, PRIMARY KEY (room_id, type, state_key))",
+	  "DROP TABLE state_events" },
+	{ 4, "timeline",
+	  "CREATE TABLE timeline (room_id TEXT NOT NULL, position INTEGER NOT NULL, event_id TEXT NOT NULL, "
+	  "event TEXT NOT NULL, PRIMARY KEY (room_id, position), UNIQUE (room_id, event_id))",
+	  "DROP TABLE timeline" },
+	{ 5, "room_tokens",
+	  "CREATE TABLE room_tokens (room_id TEXT PRIMARY KEY NOT NULL, prev_batch TEXT NOT NULL)",
+	  "DROP TABLE room_tokens" },
+	{ 6, "pickles",
+	  "CREATE TABLE pickles (kind TEXT NOT NULL, id TEXT NOT NULL, pickle TEXT NOT NULL, "
+	  "PRIMARY KEY (kind, id))",
+	  "DROP TABLE pickles" },
+};
+
+G_STATIC_ASSERT(G_N_ELEMENTS(schema) == MATRIX_STORE_SQL_SCHEMA_VERSION);
+
+static OrmMigrator *
+new_migrator(
+	OrmConnection *connection,
+	GError       **error
+){
+	OrmMigration *migrations[G_N_ELEMENTS(schema)];
+	OrmMigrator *migrator;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(schema); i++)
+		migrations[i] = orm_migration_new(schema[i].version, schema[i].name, schema[i].up, schema[i].down);
+	migrator = orm_migrator_new(connection, (OrmMigration * const *)migrations, G_N_ELEMENTS(schema), error);
+	for (i = 0; i < G_N_ELEMENTS(schema); i++)
+		orm_migration_free(migrations[i]);
+	return migrator;
+}
+
+/* ── Helpers ─────────────────────────────────────────────────────────── */
+
+/* orm-glib errors become MATRIX_ERROR_STORE (no values in them: every
+ * statement is parameterised). */
+static void
+store_error(
+	GError     **error,
+	GError      *orm_error,
+	const gchar *what
+){
+	g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Store %s failed: %s", what,
+	            orm_error != NULL ? orm_error->message : "unknown error");
+	g_clear_error(&orm_error);
+}
+
+static GList *
+param_str(
+	GList       *params,
+	const gchar *value
+){
+	return g_list_append(params, orm_value_new_string(value));
+}
+
+static GList *
+param_int(
+	GList  *params,
+	gint64  value
+){
+	return g_list_append(params, orm_value_new_integer(value));
+}
+
+/* Runs a parameterised statement; consumes @params. */
+static gboolean
+sql_exec(
+	MatrixStoreSql *self,
+	const gchar    *sql,
+	GList          *params,
+	const gchar    *what,
+	GError        **error
+){
+	GError *local_error;
+	gboolean ok;
+
+	local_error = NULL;
+	ok = orm_connection_execute_with_params(self->connection, sql, params, &local_error);
+	g_list_free_full(params, (GDestroyNotify)orm_value_free);
+	if (!ok)
+		store_error(error, local_error, what);
+	return ok;
+}
+
+/* Runs a parameterised query; consumes @params. */
+static OrmResult *
+sql_query(
+	MatrixStoreSql *self,
+	const gchar    *sql,
+	GList          *params,
+	const gchar    *what,
+	GError        **error
+){
+	GError *local_error;
+	OrmResult *result;
+
+	local_error = NULL;
+	result = orm_connection_query_prepared(self->connection, sql, params, &local_error);
+	g_list_free_full(params, (GDestroyNotify)orm_value_free);
+	if (result == NULL)
+		store_error(error, local_error, what);
+	return result;
+}
+
+/* First column of the first row as a string; NULL (no error) if none. */
+static gchar *
+sql_query_string(
+	MatrixStoreSql *self,
+	const gchar    *sql,
+	GList          *params,
+	const gchar    *what,
+	GError        **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	OrmRow *row;
+
+	result = sql_query(self, sql, params, what, error);
+	if (result == NULL || !orm_result_next(result))
+		return NULL;
+	row = orm_result_get_row(result);
+	if (row == NULL || orm_row_is_null(row, 0))
+		return NULL;
+	return g_strdup(orm_row_get_string(row, 0));
+}
+
+/* All values of the first column, as a NULL-terminated array. */
+static gchar **
+sql_query_strv(
+	MatrixStoreSql *self,
+	const gchar    *sql,
+	GList          *params,
+	const gchar    *what,
+	GError        **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GPtrArray *out;
+
+	result = sql_query(self, sql, params, what, error);
+	if (result == NULL)
+		return NULL;
+	out = g_ptr_array_new();
+	while (orm_result_next(result))
+	{
+		OrmRow *row;
+
+		row = orm_result_get_row(result);
+		if (row != NULL && !orm_row_is_null(row, 0))
+			g_ptr_array_add(out, g_strdup(orm_row_get_string(row, 0)));
+	}
+	g_ptr_array_add(out, NULL);
+	return (gchar **)g_ptr_array_free(out, FALSE);
+}
+
+/* ── Opening ─────────────────────────────────────────────────────────── */
+
+static void
+matrix_store_sql_dispose(
+	GObject *object
+){
+	MatrixStoreSql *self;
+
+	self = MATRIX_STORE_SQL(object);
+	if (self->connection != NULL)
+	{
+		orm_connection_close(self->connection);
+		g_clear_object(&self->connection);
+	}
+	if (self->engine != NULL)
+	{
+		orm_engine_clear_encryption_key(self->engine);
+		g_clear_object(&self->engine);
+	}
+	G_OBJECT_CLASS(matrix_store_sql_parent_class)->dispose(object);
+}
+
+static void
+matrix_store_sql_class_init(
+	MatrixStoreSqlClass *klass
+){
+	G_OBJECT_CLASS(klass)->dispose = matrix_store_sql_dispose;
+}
+
+static void
+matrix_store_sql_init(
+	MatrixStoreSql *self
+){
+	(void)self;
+}
+
+/* 0700 parent directory and a 0600 database file before SQLite opens it. */
+static gboolean
+prepare_paths(
+	const gchar *path,
+	gboolean    *existed,
+	GError     **error
+){
+	g_autofree gchar *dir = NULL;
+	GStatBuf st;
+	gint fd;
+
+	dir = g_path_get_dirname(path);
+	if (g_mkdir_with_parents(dir, 0700) != 0 || g_chmod(dir, 0700) != 0)
+	{
+		gint saved;
+
+		saved = errno;
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Cannot prepare the store directory: %s",
+		            g_strerror(saved));
+		return FALSE;
+	}
+
+	*existed = g_stat(path, &st) == 0 && st.st_size > 0;
+	fd = g_open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	if (fd < 0 || fchmod(fd, 0600) != 0)
+	{
+		gint saved;
+
+		saved = errno;
+		if (fd >= 0)
+			close(fd);
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Cannot create the store file: %s",
+		            g_strerror(saved));
+		return FALSE;
+	}
+	close(fd);
+	return TRUE;
+}
+
+/**
+ * matrix_store_sql_new:
+ * @path: the database file (its directory is created 0700 if needed)
+ * @key: the %MATRIX_STORE_KEY_LEN-byte SQLCipher key, typically from a
+ *   #MatrixSecretStore
+ * @error: return location for a #GError
+ *
+ * Opens (or creates) the encrypted store and brings its schema up to
+ * %MATRIX_STORE_SQL_SCHEMA_VERSION.  There is no unencrypted mode: a
+ * missing or wrong-sized key fails with %MATRIX_ERROR_INVALID_ARGUMENT,
+ * a build without SQLCipher with %MATRIX_ERROR_NOT_SUPPORTED.  An
+ * existing database that does not open with @key (wrong key, or not a
+ * store) fails with %MATRIX_ERROR_KEY.
+ *
+ * Returns: (transfer full) (nullable): the open store
+ */
+MatrixStoreSql *
+matrix_store_sql_new(
+	const gchar *path,
+	GBytes      *key,
+	GError     **error
+){
+	g_autoptr(MatrixStoreSql) self = NULL;
+	g_autoptr(OrmMigrator) migrator = NULL;
+	GError *local_error;
+	gconstpointer key_data;
+	gsize key_len;
+	gboolean existed;
+
+	g_return_val_if_fail(path != NULL, NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	key_data = key != NULL ? g_bytes_get_data(key, &key_len) : NULL;
+	if (key_data == NULL || key_len != MATRIX_STORE_KEY_LEN)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		            "The store needs a %d-byte encryption key; it is never opened unencrypted",
+		            MATRIX_STORE_KEY_LEN);
+		return NULL;
+	}
+	if (!orm_engine_supports_encryption())
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		                    "orm-glib was built without SQLCipher; refusing an unencrypted store");
+		return NULL;
+	}
+	if (!prepare_paths(path, &existed, error))
+		return NULL;
+
+	self = g_object_new(MATRIX_TYPE_STORE_SQL, NULL);
+	local_error = NULL;
+	self->engine = orm_engine_new_sqlite(path, &local_error);
+	if (self->engine == NULL ||
+	    !orm_engine_set_encryption_key(self->engine, key_data, key_len, &local_error))
+	{
+		store_error(error, local_error, "open");
+		return NULL;
+	}
+
+	/* SQLCipher verifies the key when the connection opens. */
+	self->connection = orm_engine_connect(self->engine, &local_error);
+	if (self->connection == NULL)
+	{
+		if (existed)
+		{
+			g_clear_error(&local_error);
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_KEY,
+			                    "Cannot open the store: wrong key, or not a matrix-glib store");
+		}
+		else
+			store_error(error, local_error, "open");
+		return NULL;
+	}
+
+	/* Deleted rows (tokens, pickles) are overwritten, not left in free pages. */
+	if (!orm_connection_execute(self->connection, "PRAGMA secure_delete = ON", &local_error))
+	{
+		store_error(error, local_error, "configuration");
+		return NULL;
+	}
+
+	migrator = new_migrator(self->connection, &local_error);
+	if (migrator == NULL || !orm_migrator_up(migrator, 0, &local_error))
+	{
+		store_error(error, local_error, "schema migration");
+		return NULL;
+	}
+	return g_steal_pointer(&self);
+}
+
+/**
+ * matrix_store_sql_get_schema_version:
+ * @self: a #MatrixStoreSql
+ * @error: return location for a #GError
+ *
+ * Gets the highest applied migration, after validating every applied
+ * migration's checksum.
+ *
+ * Returns: the schema version, or -1 on error
+ */
+gint64
+matrix_store_sql_get_schema_version(
+	MatrixStoreSql *self,
+	GError        **error
+){
+	g_autoptr(OrmMigrator) migrator = NULL;
+	g_autoptr(GArray) applied = NULL;
+	g_autoptr(GArray) pending = NULL;
+	GError *local_error;
+	gint64 version;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_STORE_SQL(self), -1);
+	g_return_val_if_fail(error == NULL || *error == NULL, -1);
+
+	local_error = NULL;
+	migrator = new_migrator(self->connection, &local_error);
+	if (migrator == NULL || !orm_migrator_status(migrator, &applied, &pending, &local_error))
+	{
+		store_error(error, local_error, "schema status");
+		return -1;
+	}
+	version = 0;
+	for (i = 0; i < applied->len; i++)
+		version = MAX(version, g_array_index(applied, gint64, i));
+	return version;
+}
+
+/* ── MatrixStore ─────────────────────────────────────────────────────── */
+
+static gchar *
+sql_get_value(
+	MatrixStore *store,
+	const gchar *key,
+	GError     **error
+){
+	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT value FROM kv WHERE key = ?",
+	                        param_str(NULL, key), "read", error);
+}
+
+static gboolean
+sql_set_value(
+	MatrixStore *store,
+	const gchar *key,
+	const gchar *value,
+	GError     **error
+){
+	if (value == NULL)
+		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM kv WHERE key = ?",
+		                param_str(NULL, key), "write", error);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT INTO kv (key, value) VALUES (?, ?) "
+	                "ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+	                param_str(param_str(NULL, key), value), "write", error);
+}
+
+static gchar *
+sql_get_account_data(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *type,
+	GError     **error
+){
+	return sql_query_string(MATRIX_STORE_SQL(store),
+	                        "SELECT content FROM account_data WHERE room_id = ? AND type = ?",
+	                        param_str(param_str(NULL, room_id), type), "read", error);
+}
+
+static gboolean
+sql_set_account_data(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *type,
+	const gchar *content,
+	GError     **error
+){
+	GList *params;
+
+	params = param_str(param_str(NULL, room_id), type);
+	if (content == NULL)
+		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM account_data WHERE room_id = ? AND type = ?",
+		                params, "write", error);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT INTO account_data (room_id, type, content) VALUES (?, ?, ?) "
+	                "ON CONFLICT (room_id, type) DO UPDATE SET content = excluded.content",
+	                param_str(params, content), "write", error);
+}
+
+static gchar *
+sql_get_state_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *type,
+	const gchar *state_key,
+	GError     **error
+){
+	return sql_query_string(MATRIX_STORE_SQL(store),
+	                        "SELECT event FROM state_events WHERE room_id = ? AND type = ? AND state_key = ?",
+	                        param_str(param_str(param_str(NULL, room_id), type), state_key), "read", error);
+}
+
+static gboolean
+sql_set_state_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *type,
+	const gchar *state_key,
+	const gchar *event,
+	GError     **error
+){
+	GList *params;
+
+	params = param_str(param_str(param_str(NULL, room_id), type), state_key);
+	if (event == NULL)
+		return sql_exec(MATRIX_STORE_SQL(store),
+		                "DELETE FROM state_events WHERE room_id = ? AND type = ? AND state_key = ?",
+		                params, "write", error);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT INTO state_events (room_id, type, state_key, event) VALUES (?, ?, ?, ?) "
+	                "ON CONFLICT (room_id, type, state_key) DO UPDATE SET event = excluded.event",
+	                param_str(params, event), "write", error);
+}
+
+static gchar **
+sql_get_state_events(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *type,
+	GError     **error
+){
+	if (type == NULL)
+		return sql_query_strv(MATRIX_STORE_SQL(store),
+		                      "SELECT event FROM state_events WHERE room_id = ? ORDER BY type, state_key",
+		                      param_str(NULL, room_id), "read", error);
+	return sql_query_strv(MATRIX_STORE_SQL(store),
+	                      "SELECT event FROM state_events WHERE room_id = ? AND type = ? ORDER BY state_key",
+	                      param_str(param_str(NULL, room_id), type), "read", error);
+}
+
+/* Position lookup helper: first column as an integer; FALSE if no row. */
+static gboolean
+sql_query_int(
+	MatrixStoreSql *self,
+	const gchar    *sql,
+	GList          *params,
+	gint64         *out,
+	gboolean       *failed,
+	GError        **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	OrmRow *row;
+
+	*failed = FALSE;
+	result = sql_query(self, sql, params, "read", error);
+	if (result == NULL)
+	{
+		*failed = TRUE;
+		return FALSE;
+	}
+	if (!orm_result_next(result))
+		return FALSE;
+	row = orm_result_get_row(result);
+	if (row == NULL || orm_row_is_null(row, 0))
+		return FALSE;
+	*out = orm_row_get_integer(row, 0);
+	return TRUE;
+}
+
+static gboolean
+sql_add_timeline_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *event_id,
+	const gchar *event,
+	gboolean     prepend,
+	gint64      *position,
+	GError     **error
+){
+	MatrixStoreSql *self;
+	g_autoptr(OrmTransaction) transaction = NULL;
+	GError *local_error;
+	gboolean failed;
+	gboolean ok;
+	gint64 edge;
+
+	self = MATRIX_STORE_SQL(store);
+	local_error = NULL;
+
+	/* Read the edge and insert atomically. */
+	transaction = orm_connection_begin_transaction(self->connection, &local_error);
+	if (transaction == NULL)
+	{
+		store_error(error, local_error, "transaction");
+		return FALSE;
+	}
+
+	if (sql_query_int(self, "SELECT position FROM timeline WHERE room_id = ? AND event_id = ?",
+	                  param_str(param_str(NULL, room_id), event_id), position, &failed, error))
+	{
+		/* Known event: new JSON, same place. */
+		ok = sql_exec(self, "UPDATE timeline SET event = ? WHERE room_id = ? AND event_id = ?",
+		              param_str(param_str(param_str(NULL, event), room_id), event_id), "write", error);
+	}
+	else if (failed)
+		ok = FALSE;
+	else
+	{
+		if (sql_query_int(self, prepend ? "SELECT MIN(position) FROM timeline WHERE room_id = ?"
+		                                : "SELECT MAX(position) FROM timeline WHERE room_id = ?",
+		                  param_str(NULL, room_id), &edge, &failed, error))
+			*position = prepend ? edge - 1 : edge + 1;
+		else
+			*position = 0;
+		ok = !failed &&
+		     sql_exec(self, "INSERT INTO timeline (room_id, position, event_id, event) VALUES (?, ?, ?, ?)",
+		              param_str(param_str(param_int(param_str(NULL, room_id), *position), event_id), event),
+		              "write", error);
+	}
+
+	if (!ok)
+	{
+		orm_transaction_rollback(transaction, NULL);
+		return FALSE;
+	}
+	if (!orm_transaction_commit(transaction, &local_error))
+	{
+		store_error(error, local_error, "commit");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static gchar **
+sql_get_timeline(
+	MatrixStore *store,
+	const gchar *room_id,
+	gint64       before,
+	guint        limit,
+	gint64      *oldest_position,
+	GError     **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GPtrArray *out;
+	guint i;
+
+	*oldest_position = before;
+	result = sql_query(MATRIX_STORE_SQL(store),
+	                   "SELECT event, position FROM timeline WHERE room_id = ? AND position < ? "
+	                   "ORDER BY position DESC LIMIT ?",
+	                   param_int(param_int(param_str(NULL, room_id), before), limit), "read", error);
+	if (result == NULL)
+		return NULL;
+
+	out = g_ptr_array_new();
+	while (orm_result_next(result))
+	{
+		OrmRow *row;
+
+		row = orm_result_get_row(result);
+		if (row == NULL || orm_row_is_null(row, 0))
+			continue;
+		g_ptr_array_add(out, g_strdup(orm_row_get_string(row, 0)));
+		*oldest_position = orm_row_get_integer(row, 1);
+	}
+
+	/* Newest-first from SQL; callers get oldest first. */
+	for (i = 0; i < out->len / 2; i++)
+	{
+		gpointer tmp;
+
+		tmp = out->pdata[i];
+		out->pdata[i] = out->pdata[out->len - 1 - i];
+		out->pdata[out->len - 1 - i] = tmp;
+	}
+	g_ptr_array_add(out, NULL);
+	return (gchar **)g_ptr_array_free(out, FALSE);
+}
+
+static gchar *
+sql_get_pagination_token(
+	MatrixStore *store,
+	const gchar *room_id,
+	GError     **error
+){
+	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT prev_batch FROM room_tokens WHERE room_id = ?",
+	                        param_str(NULL, room_id), "read", error);
+}
+
+static gboolean
+sql_set_pagination_token(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *token,
+	GError     **error
+){
+	if (token == NULL)
+		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM room_tokens WHERE room_id = ?",
+		                param_str(NULL, room_id), "write", error);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT INTO room_tokens (room_id, prev_batch) VALUES (?, ?) "
+	                "ON CONFLICT (room_id) DO UPDATE SET prev_batch = excluded.prev_batch",
+	                param_str(param_str(NULL, room_id), token), "write", error);
+}
+
+static gchar *
+sql_get_pickle(
+	MatrixStore *store,
+	const gchar *kind,
+	const gchar *id,
+	GError     **error
+){
+	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT pickle FROM pickles WHERE kind = ? AND id = ?",
+	                        param_str(param_str(NULL, kind), id), "read", error);
+}
+
+static gboolean
+sql_set_pickle(
+	MatrixStore *store,
+	const gchar *kind,
+	const gchar *id,
+	const gchar *pickle,
+	GError     **error
+){
+	GList *params;
+
+	params = param_str(param_str(NULL, kind), id);
+	if (pickle == NULL)
+		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM pickles WHERE kind = ? AND id = ?",
+		                params, "write", error);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT INTO pickles (kind, id, pickle) VALUES (?, ?, ?) "
+	                "ON CONFLICT (kind, id) DO UPDATE SET pickle = excluded.pickle",
+	                param_str(params, pickle), "write", error);
+}
+
+static gchar **
+sql_list_pickle_ids(
+	MatrixStore *store,
+	const gchar *kind,
+	GError     **error
+){
+	return sql_query_strv(MATRIX_STORE_SQL(store), "SELECT id FROM pickles WHERE kind = ? ORDER BY id",
+	                      param_str(NULL, kind), "read", error);
+}
+
+static void
+matrix_store_sql_iface_init(
+	MatrixStoreInterface *iface
+){
+	iface->get_value = sql_get_value;
+	iface->set_value = sql_set_value;
+	iface->get_account_data = sql_get_account_data;
+	iface->set_account_data = sql_set_account_data;
+	iface->get_state_event = sql_get_state_event;
+	iface->set_state_event = sql_set_state_event;
+	iface->get_state_events = sql_get_state_events;
+	iface->add_timeline_event = sql_add_timeline_event;
+	iface->get_timeline = sql_get_timeline;
+	iface->get_pagination_token = sql_get_pagination_token;
+	iface->set_pagination_token = sql_set_pagination_token;
+	iface->get_pickle = sql_get_pickle;
+	iface->set_pickle = sql_set_pickle;
+	iface->list_pickle_ids = sql_list_pickle_ids;
+}
