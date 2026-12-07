@@ -1,0 +1,174 @@
+#+title: Media
+#+description: MatrixMediaManager (upload, authenticated download, thumbnails, URL previews, encrypted on-disk cache) and MatrixEncryptedFile (encrypted attachments)
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+The media layer talks to the homeserver's content repository. It has two public headers:
+
+| Header | Declares |
+|--------+----------|
+| =matrix-media-manager.h= (=src/media/=) | =MatrixMediaManager=, =MatrixThumbnailMethod=, =MATRIX_MEDIA_DEFAULT_MAX_SIZE=, =MATRIX_MEDIA_CACHE_KEY_LEN= |
+| =matrix-encrypted-file.h= (=src/media/=) | =MatrixEncryptedFile= (boxed, refcounted), =MATRIX_ENCRYPTED_FILE_MAX_SIZE= |
+
+A private helper, =src/media/matrix-media-cache.c= (=matrix-media-cache-private.h=, =G_GNUC_INTERNAL=), implements the encrypted on-disk cache. The transport is =MatrixHttp=; media requests use its internal raw-body entry point (=matrix_http_send_raw_internal()=), which returns the body as a wipe-on-free =GBytes= under a per-request size cap and still maps Matrix error bodies to =MATRIX_SERVER_ERROR=.
+
+Spec references (v1.17): "Content repository" (authenticated media, v1.11 / MSC3916), "Sending encrypted attachments", "URL previews". Identifier validation (=matrix_mxc_uri_parse()=) lives in =matrix-ids.h=.
+
+* MatrixMediaManager
+
+** Construction and properties
+
+#+begin_src c
+MatrixMediaManager *matrix_media_manager_new (MatrixHttp *http, MatrixServerInfo *server_info /* nullable */);
+#+end_src
+
+| Property | Type | Default | Meaning |
+|----------+------+---------+---------|
+| =http= | =MatrixHttp= | (construct-only) | transport to the homeserver |
+| =server-info= | =MatrixServerInfo= | =NULL= (construct-only) | what =/versions= advertised; decides the legacy-media policy |
+| =max-upload-size= | =guint64= | 100 MiB | uploads above it fail with =MATRIX_ERROR_TOO_LARGE= before any request |
+| =max-download-size= | =guint64= | 100 MiB | the transport stops reading at this cap (=MATRIX_ERROR_TOO_LARGE=); an announced =Content-Length= above it fails before reading |
+| =allow-legacy-media= | =gboolean= | =TRUE= | may the unauthenticated =/_matrix/media/v3= endpoints be used for pre-v1.11 servers |
+| =allow-url-previews= | =gboolean= | =FALSE= | may =preview_url= be requested at all |
+
+** Operations
+
+All are =GTask=-based async pairs; finish functions return =NULL= with a =GError= on failure.
+
+| Call | Request | Result |
+|------+---------+--------|
+| =matrix_media_manager_upload_async(self, data, content_type, filename, ...)= | =POST /_matrix/media/v3/upload?filename=...= with the raw body and =Content-Type= | the validated =mxc://= URI from =content_uri= |
+| =matrix_media_manager_download_async(self, mxc_uri, ...)= | =GET /_matrix/client/v1/media/download/{serverName}/{mediaId}= (authenticated) | the body as =GBytes= |
+| =matrix_media_manager_thumbnail_async(self, mxc_uri, width, height, method, ...)= | =GET /_matrix/client/v1/media/thumbnail/{serverName}/{mediaId}?width&height&method= | the thumbnail bytes |
+| =matrix_media_manager_upload_encrypted_async(self, plaintext, filename, ...)= | encrypts, then uploads the ciphertext as =application/octet-stream= without a file name | a =MatrixEncryptedFile= with its URL set |
+| =matrix_media_manager_download_encrypted_async(self, file, ...)= | downloads the ciphertext at =file.url=, verifies, decrypts | plaintext (wipe-on-free =GBytes=) |
+| =matrix_media_manager_preview_url_async(self, url, ts, room_is_encrypted, ...)= | =GET /_matrix/client/v1/media/preview_url?url&ts= | the OpenGraph object (untrusted JSON) |
+| =matrix_media_manager_set_cache(self, directory, cache_key, max_bytes, error)= | — | enables the encrypted cache |
+| =matrix_media_manager_clear_cache(self, error)= | — | deletes every entry |
+| =matrix_media_manager_uses_legacy_media(self)= | — | whether downloads go to the legacy endpoints |
+
+#+begin_src c
+static void
+on_downloaded(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+
+	bytes = matrix_media_manager_download_finish(MATRIX_MEDIA_MANAGER(source), result, &error);
+	if (bytes == NULL)
+		g_warning("download failed: %s", error->message);
+}
+
+matrix_media_manager_download_async(manager, "mxc://example.org/AbCdEf", NULL, on_downloaded, NULL);
+#+end_src
+
+** Validation and transport policy
+
+- Every =mxc://= URI is parsed with =matrix_mxc_uri_parse()= before a request is built: the server must be a valid server name and the media id 1..255 characters of =[A-Za-z0-9_-]=. Path traversal (=../=), extra slashes, query strings, fragments, percent escapes, user info, other schemes and oversized ids fail with =MATRIX_ERROR_INVALID_ARGUMENT= and no request. Both parts are path-escaped anyway.
+- Media is always fetched from the user's own homeserver; the server named in the URI is only a path segment. The access token is attached by =MatrixHttp= only to the homeserver origin.
+- *Authenticated media first.* Downloads and thumbnails use =/_matrix/client/v1/media= with the access token. The legacy =/_matrix/media/v3/{download,thumbnail}= endpoints are used only when (a) a =MatrixServerInfo= is known, (b) it advertises neither v1.11 or later nor =org.matrix.msc3916.stable=, and (c) =allow-legacy-media= is =TRUE=. Legacy requests are sent with =MATRIX_HTTP_FLAG_NO_AUTH= (never with the token) and =allow_redirect=false=. With no server info, v1.11 is assumed.
+- Upload content types and file names must be bounded printable text (no control characters), so a caller cannot inject headers.
+- Thumbnail sizes must be 1..4096 pixels; the method is =scale= or =crop= (=MatrixThumbnailMethod=).
+- Server answers are untrusted: an upload's =content_uri= must itself be a valid =mxc://= URI (=MATRIX_ERROR_PROTOCOL= otherwise).
+
+** URL previews
+
+Previews reveal the URL (and the fact that it was posted) to the homeserver. =matrix_media_manager_preview_url_async()= therefore fails without a request:
+
+- with =MATRIX_ERROR_UNTRUSTED= whenever =room_is_encrypted= is =TRUE=, whatever the settings;
+- with =MATRIX_ERROR_NOT_SUPPORTED= unless =allow-url-previews= is =TRUE= (default =FALSE=);
+- with =MATRIX_ERROR_INVALID_ARGUMENT= for anything but a bounded =http://= or =https://= URL.
+
+** Async upload (create + upload)
+
+The asynchronous upload flow (=POST /_matrix/media/v1/create=, then =PUT /_matrix/media/v3/upload/{serverName}/{mediaId}=, v1.7) is not implemented yet; uploads use the one-shot =POST /_matrix/media/v3/upload=. The error codes it needs (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=) are already mapped in =MatrixServerError=.
+
+* MatrixEncryptedFile — encrypted attachments
+
+Implements "Sending encrypted attachments" (=EncryptedFile=, version =v2=).
+
+#+begin_src c
+MatrixEncryptedFile *matrix_encrypted_file_encrypt (GBytes *plaintext, GBytes **ciphertext, GError **error);
+GBytes              *matrix_encrypted_file_decrypt (MatrixEncryptedFile *self, GBytes *ciphertext, GError **error);
+MatrixEncryptedFile *matrix_encrypted_file_new_from_json (JsonObject *file, GError **error);
+JsonObject          *matrix_encrypted_file_to_json (MatrixEncryptedFile *self);
+const gchar         *matrix_encrypted_file_get_url (MatrixEncryptedFile *self);
+gboolean             matrix_encrypted_file_set_url (MatrixEncryptedFile *self, const gchar *url, GError **error);
+MatrixEncryptedFile *matrix_encrypted_file_ref (MatrixEncryptedFile *self);
+void                 matrix_encrypted_file_unref (MatrixEncryptedFile *self);
+#+end_src
+
+** Encryption
+
+- AES-256-CTR (OpenSSL EVP) with a fresh 256-bit key from =matrix_secure_random()=.
+- The 128-bit counter block: the top 64 bits are random, the low 64 bits start at zero, so the counter can never carry into the random half.
+- =hashes.sha256= is the SHA-256 of the *ciphertext*.
+- The key is published as a JWK: ={"kty":"oct","key_ops":["encrypt","decrypt"],"alg":"A256CTR","k":<unpadded base64url>,"ext":true}=; =iv= and =hashes.sha256= are unpadded standard base64; =v= is ="v2"=.
+- The key lives in the boxed struct and is wiped (=matrix_secure_wipe()=) when the last reference is dropped. =matrix_encrypted_file_to_json()= contains the key: it belongs only inside an encrypted event.
+
+** Strict parsing
+
+=matrix_encrypted_file_new_from_json()= rejects:
+
+| Problem | Error |
+|---------+-------|
+| =v= missing | =MATRIX_ERROR_DECODE= |
+| =v= other than =v2= | =MATRIX_ERROR_NOT_SUPPORTED= |
+| =url= missing or not a valid =mxc://= URI | =MATRIX_ERROR_INVALID_ARGUMENT= |
+| =key= not an object; =kty= not =oct=; =ext= not =true=; =key_ops= missing, not strings or lacking =encrypt= or =decrypt= | =MATRIX_ERROR_DECODE= |
+| =alg= other than =A256CTR= | =MATRIX_ERROR_NOT_SUPPORTED= |
+| =k= not unpadded base64url of exactly 32 bytes (standard-alphabet characters are refused) | =MATRIX_ERROR_DECODE= |
+| =iv= not base64 of exactly 16 bytes | =MATRIX_ERROR_DECODE= |
+| =hashes.sha256= missing or not base64 of exactly 32 bytes | =MATRIX_ERROR_DECODE= |
+
+The base64 decoder checks the alphabet itself (=g_base64_decode()= silently skips invalid characters) and requires the exact decoded length.
+
+** Decryption: hash before plaintext
+
+=matrix_encrypted_file_decrypt()= computes SHA-256 over the ciphertext and compares it to =hashes.sha256= with =matrix_secure_equal()= (constant time) *before* decrypting a single byte. A mismatch (tampered, truncated or substituted ciphertext) is =MATRIX_ERROR_SIGNATURE= and yields no plaintext. The plaintext is returned as a wipe-on-free =GBytes=.
+
+What the format cannot detect: the hash covers the ciphertext, not the key. A well-formed but *wrong* key decrypts to unrelated bytes without an error. The key's authenticity comes from the Megolm-encrypted event that carries the JWK; =test-media.c= pins this behaviour (=/media/encrypted-file/wrong-key=).
+
+* Encrypted on-disk cache
+
+#+begin_src c
+gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *directory,
+                                         GBytes *cache_key, guint64 max_bytes, GError **error);
+#+end_src
+
+- =cache_key= must be exactly =MATRIX_MEDIA_CACHE_KEY_LEN= (32) bytes (=MATRIX_ERROR_KEY= otherwise). Keep it per account in the =MatrixSecretStore=, never on disk.
+- Two subkeys are derived with HKDF-SHA-256 (separate =info= labels): one names entries, one encrypts them.
+- *Names*: an entry's file name is the hex HMAC-SHA-256 of its logical name (=download:<mxc>= or =thumbnail:<w>:<h>:<method>:<mxc>=), so the directory listing reveals neither URIs nor servers.
+- *Contents*: =MMC1= || 12-byte random nonce || AES-256-GCM ciphertext || 16-byte tag, with the magic and the file name as associated data, so an entry cannot be altered or swapped for another without the tag check failing.
+- *No plaintext on disk, ever.* Ordinary media is stored GCM-encrypted; encrypted attachments are cached as their (already encrypted) ciphertext, wrapped again in GCM, and are hash-verified and decrypted on every read.
+- A corrupt, truncated or tampered entry (tag failure, bad magic, oversized file) is deleted and treated as a miss, so the media is refetched.
+- The directory is created 0700 and every file 0600 (=g_file_set_contents_full()=, atomic replace).
+- *Bounded LRU.* After each store, entries are sorted by modification time (bumped on every hit with =utimensat()=) and the oldest are deleted until the total is at most =max_bytes=. An item larger than the whole cache is not cached.
+- Cache reads and writes are synchronous file I/O on the calling thread.
+
+* Tests
+
+=tests/test-media.c= (hermetic, mock homeserver on 127.0.0.1):
+
+| Test | What it proves |
+|------+----------------|
+| =/media/encrypted-file/roundtrip= | encrypt/decrypt, JWK shape, unpadded encodings, IV low 64 bits zero, empty files |
+| =/media/encrypted-file/tampered= | flipped bit or truncation: =MATRIX_ERROR_SIGNATURE= before decryption |
+| =/media/encrypted-file/wrong-key= | a valid but different key yields garbage (undetectable by design); another file's ciphertext fails the hash |
+| =/media/encrypted-file/malformed= | 22 malformed descriptions (version, url, kty, alg, key_ops, ext, k, iv, hashes) rejected with the documented codes |
+| =/media/upload= | request shape (method, path, =Content-Type=, =filename=, =Authorization=); hostile =content_uri= rejected; size cap and header injection refused without a request |
+| =/media/download/authenticated= | v1 path with the token; foreign-server media still fetched from the homeserver; v1.11+/no info never legacy |
+| =/media/download/legacy= | pre-1.11 server: legacy download and thumbnail *without* =Authorization=; disabled legacy falls back to v1 |
+| =/media/download/hostile-mxc= | 17 hostile URIs rejected with zero requests |
+| =/media/download/too-large= | download cap (=MATRIX_ERROR_TOO_LARGE=), error bodies mapped |
+| =/media/thumbnail= | query parameters and size validation |
+| =/media/encrypted/upload-download= | uploaded bytes never contain the plaintext; download decrypts; altered ciphertext rejected |
+| =/media/cache/hit-no-plaintext= | cache hits avoid requests; no file contains the plaintext marker, the ciphertext or the server name; 0700/0600; another key cannot read entries; bad key length refused |
+| =/media/cache/tampered= | tampered and truncated entries discarded and refetched |
+| =/media/cache/eviction= | total size stays within the bound, LRU order, oversized items not cached |
+| =/media/preview-url= | off by default, refused for encrypted rooms, http(s) only, request shape |
