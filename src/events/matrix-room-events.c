@@ -180,12 +180,54 @@ matrix_redaction_event_get_reason(
 
 struct _MatrixEncryptedEvent
 {
-	MatrixEvent  parent_instance;
+	MatrixEvent              parent_instance;
 
-	MatrixEvent *decrypted;
+	MatrixEvent             *decrypted;
+	MatrixEventVerification  verification;
+	gchar                   *sender_device_id;
+	GError                  *decryption_error;
 };
 
 G_DEFINE_FINAL_TYPE(MatrixEncryptedEvent, matrix_encrypted_event, MATRIX_TYPE_EVENT)
+
+enum
+{
+	ENC_PROP_0,
+	ENC_PROP_DECRYPTED,
+	ENC_PROP_VERIFICATION,
+	ENC_N_PROPS
+};
+
+static GParamSpec *enc_properties[ENC_N_PROPS];
+
+/**
+ * matrix_event_verification_get_type:
+ *
+ * Registers #MatrixEventVerification.
+ *
+ * Returns: the #GType of #MatrixEventVerification
+ */
+GType
+matrix_event_verification_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_EVENT_VERIFICATION_PENDING, "MATRIX_EVENT_VERIFICATION_PENDING", "pending" },
+		{ MATRIX_EVENT_VERIFICATION_VERIFIED, "MATRIX_EVENT_VERIFICATION_VERIFIED", "verified" },
+		{ MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE, "MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE",
+		  "unverified-device" },
+		{ MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE, "MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE", "unknown-device" },
+		{ MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED, "MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED",
+		  "untrusted-forwarded" },
+		{ MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE, "MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE", "undecryptable" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+		g_once_init_leave(&type_id,
+		                  g_enum_register_static(g_intern_static_string("MatrixEventVerification"), values));
+	return (GType)type_id;
+}
 
 /* The algorithm is what decryption dispatches on; nothing works without it. */
 static gboolean
@@ -215,11 +257,67 @@ matrix_encrypted_event_dispose(
 }
 
 static void
+matrix_encrypted_event_finalize(
+	GObject *object
+){
+	MatrixEncryptedEvent *self;
+
+	self = MATRIX_ENCRYPTED_EVENT(object);
+	g_free(self->sender_device_id);
+	g_clear_error(&self->decryption_error);
+	G_OBJECT_CLASS(matrix_encrypted_event_parent_class)->finalize(object);
+}
+
+static void
+matrix_encrypted_event_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixEncryptedEvent *self;
+
+	self = MATRIX_ENCRYPTED_EVENT(object);
+	switch (prop_id)
+	{
+	case ENC_PROP_DECRYPTED:    g_value_set_object(value, self->decrypted); break;
+	case ENC_PROP_VERIFICATION: g_value_set_enum(value, self->verification); break;
+	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
+	}
+}
+
+static void
 matrix_encrypted_event_class_init(
 	MatrixEncryptedEventClass *klass
 ){
-	G_OBJECT_CLASS(klass)->dispose = matrix_encrypted_event_dispose;
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->dispose = matrix_encrypted_event_dispose;
+	object_class->finalize = matrix_encrypted_event_finalize;
+	object_class->get_property = matrix_encrypted_event_get_property;
 	MATRIX_EVENT_CLASS(klass)->validate = matrix_encrypted_event_validate;
+
+	/**
+	 * MatrixEncryptedEvent:decrypted:
+	 *
+	 * The decrypted event, or %NULL.  Notified when the E2EE layer
+	 * decrypts the event (also later, when a missing key arrives).
+	 */
+	enc_properties[ENC_PROP_DECRYPTED] =
+		g_param_spec_object("decrypted", NULL, NULL, MATRIX_TYPE_EVENT,
+		                    G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+
+	/**
+	 * MatrixEncryptedEvent:verification:
+	 *
+	 * The #MatrixEventVerification of the decrypted content.
+	 */
+	enc_properties[ENC_PROP_VERIFICATION] =
+		g_param_spec_enum("verification", NULL, NULL, MATRIX_TYPE_EVENT_VERIFICATION,
+		                  MATRIX_EVENT_VERIFICATION_PENDING,
+		                  G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	g_object_class_install_properties(object_class, ENC_N_PROPS, enc_properties);
 }
 
 static void
@@ -343,7 +441,91 @@ matrix_encrypted_event_set_decrypted(
 ){
 	g_return_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self));
 	g_return_if_fail(decrypted == NULL || MATRIX_IS_EVENT(decrypted));
-	g_set_object(&self->decrypted, decrypted);
+	if (g_set_object(&self->decrypted, decrypted))
+		g_object_notify_by_pspec(G_OBJECT(self), enc_properties[ENC_PROP_DECRYPTED]);
+}
+
+/**
+ * matrix_encrypted_event_get_verification:
+ * @self: a #MatrixEncryptedEvent
+ *
+ * Returns: how far the attached plaintext can be trusted
+ */
+MatrixEventVerification
+matrix_encrypted_event_get_verification(
+	MatrixEncryptedEvent *self
+){
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self), MATRIX_EVENT_VERIFICATION_PENDING);
+	return self->verification;
+}
+
+/**
+ * matrix_encrypted_event_get_decryption_error:
+ * @self: a #MatrixEncryptedEvent
+ *
+ * The reason decryption failed: %MATRIX_ERROR_KEY (no key yet; a request
+ * may be pending), %MATRIX_ERROR_UNTRUSTED (key withheld, or refused by
+ * policy), %MATRIX_ERROR_REPLAY, %MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX,
+ * %MATRIX_ERROR_PROTOCOL (malformed or for another room),
+ * %MATRIX_ERROR_NOT_SUPPORTED (algorithm) or %MATRIX_ERROR_CRYPTO.
+ *
+ * Returns: (transfer none) (nullable): the error, or %NULL
+ */
+const GError *
+matrix_encrypted_event_get_decryption_error(
+	MatrixEncryptedEvent *self
+){
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self), NULL);
+	return self->decryption_error;
+}
+
+/**
+ * matrix_encrypted_event_get_sender_device_id:
+ * @self: a #MatrixEncryptedEvent
+ *
+ * The device the E2EE layer attributed the event to after decryption,
+ * from the device list (not the deprecated, unauthenticated `device_id`
+ * field of the content).
+ *
+ * Returns: (nullable): the device id, or %NULL when unknown
+ */
+const gchar *
+matrix_encrypted_event_get_sender_device_id(
+	MatrixEncryptedEvent *self
+){
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self), NULL);
+	return self->sender_device_id;
+}
+
+/*
+ * matrix_encrypted_event_set_result_internal:
+ * Records the outcome of a decryption attempt and notifies.
+ */
+void
+matrix_encrypted_event_set_result_internal(
+	MatrixEncryptedEvent   *self,
+	MatrixEvent            *decrypted,
+	MatrixEventVerification verification,
+	const gchar            *sender_device_id,
+	const GError           *error
+){
+	gboolean verification_changed;
+
+	g_return_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self));
+
+	g_object_freeze_notify(G_OBJECT(self));
+	g_clear_error(&self->decryption_error);
+	if (error != NULL)
+		self->decryption_error = g_error_copy(error);
+	g_free(self->sender_device_id);
+	self->sender_device_id = g_strdup(sender_device_id);
+	verification_changed = self->verification != verification;
+	self->verification = verification;
+	if (g_set_object(&self->decrypted, decrypted))
+		g_object_notify_by_pspec(G_OBJECT(self), enc_properties[ENC_PROP_DECRYPTED]);
+	if (verification_changed)
+		g_object_notify_by_pspec(G_OBJECT(self), enc_properties[ENC_PROP_VERIFICATION]);
+	g_object_thaw_notify(G_OBJECT(self));
 }
 
 /* ── MatrixStateEvent ────────────────────────────────────────────────── */

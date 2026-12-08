@@ -13,6 +13,7 @@
 
 #include "events/matrix-event-types.h"
 #include "events/matrix-event.h"
+#include "events/matrix-room-events.h"
 #include <json-glib/json-glib.h>
 
 G_BEGIN_DECLS
@@ -128,6 +129,15 @@ matrix_event_reactions_changed_internal(
 G_GNUC_INTERNAL JsonObject *
 matrix_event_get_object_internal(
 	MatrixEvent *self
+);
+
+G_GNUC_INTERNAL void
+matrix_encrypted_event_set_result_internal(
+	MatrixEncryptedEvent   *self,
+	MatrixEvent            *decrypted,
+	MatrixEventVerification verification,
+	const gchar            *sender_device_id,
+	const GError           *error
 );
 
 G_GNUC_INTERNAL gboolean

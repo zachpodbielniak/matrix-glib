@@ -1,0 +1,858 @@
+/* matrix-crypto-ssss.c - secret storage (SSSS) and secret sharing
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Secret storage keeps our private keys (cross-signing seeds, the key
+ * backup key) in account data, encrypted with m.secret_storage.v1.aes-
+ * hmac-sha2 under a key only the user holds (a recovery key, or one
+ * derived from a passphrase with PBKDF2-SHA-512, 500000 iterations for
+ * new keys).  The primitives are in matrix-secret-storage.c; this file
+ * moves secrets between the server, the machine and the secret store.
+ *   - A key is used only if its description carries a key check and the
+ *     check passes; a secret is decrypted only after its MAC verifies.
+ *   - Every secret obtained (from storage or from another device) is
+ *     validated against the public key it must match before use.
+ * Secret sharing (m.secret.request / m.secret.send) works only between
+ * our own verified devices, and secrets travel only Olm-encrypted: a
+ * plaintext m.secret.send is dropped (matrix-crypto-machine.c) and an
+ * m.secret.send for a request we did not make is refused.
+ */
+
+#include "e2ee/matrix-crypto-machine-private.h"
+
+#include <string.h>
+
+static const gchar *const SECRET_NAMES[] = {
+	MATRIX_SECRET_CROSS_SIGNING_MASTER,
+	MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING,
+	MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING,
+	MATRIX_SECRET_MEGOLM_BACKUP,
+	NULL
+};
+
+/* The account data path for @type. */
+static gchar *
+account_data_path(
+	MatrixCryptoMachine *self,
+	const gchar         *type
+){
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *escaped = NULL;
+
+	user = matrix_http_escape_path_segment(self->user_id);
+	escaped = matrix_http_escape_path_segment(type);
+	return g_strconcat("/_matrix/client/v3/user/", user, "/account_data/", escaped, NULL);
+}
+
+/* Imports a decoded secret by its spec name. */
+static gboolean
+import_secret(
+	MatrixCryptoMachine *self,
+	const gchar         *name,
+	const gchar         *encoded,
+	GError             **error
+){
+	g_autoptr(GBytes) raw = NULL;
+	guint8 *bytes;
+	gsize len;
+
+	bytes = matrix_unpadded_base64_decode(encoded, MATRIX_PICKLE_KEY_LEN, &len, error);
+	if (bytes == NULL)
+		return FALSE;
+	raw = matrix_secure_bytes_new_take(bytes, len);
+	if (len != MATRIX_PICKLE_KEY_LEN)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE, "A secret key must be 32 bytes");
+		return FALSE;
+	}
+	if (strcmp(name, MATRIX_SECRET_MEGOLM_BACKUP) == 0)
+		return matrix_crypto_machine_import_backup_key_internal(self, raw, error);
+	return matrix_crypto_machine_import_cross_signing_seed_internal(self, name, raw, error);
+}
+
+/* ── Sequential account data writes ──────────────────────────────────── */
+
+typedef struct
+{
+	GPtrArray *paths;    /* gchar* */
+	GPtrArray *bodies;   /* JsonNode* */
+	guint      next;
+	gchar     *result;   /* the recovery key (secret) */
+} WriteData;
+
+static void
+write_data_free(
+	gpointer data
+){
+	WriteData *wd;
+
+	wd = data;
+	g_ptr_array_unref(wd->paths);
+	g_ptr_array_unref(wd->bodies);
+	matrix_secure_free_string(wd->result);
+	g_free(wd);
+}
+
+static void write_next(GTask *task);
+
+static void
+on_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	g_autoptr(JsonNode) root = NULL;
+	GError *error;
+
+	task = user_data;
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	write_next(task);
+}
+
+static void
+write_next(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	WriteData *wd;
+	guint i;
+
+	self = g_task_get_source_object(task);
+	wd = g_task_get_task_data(task);
+	if (wd->next >= wd->paths->len)
+	{
+		gchar *recovery;
+
+		recovery = wd->result;
+		wd->result = NULL;
+		g_task_return_pointer(task, recovery, (GDestroyNotify)matrix_secure_free_string);
+		g_object_unref(task);
+		return;
+	}
+	i = wd->next++;
+	matrix_crypto_machine_request_internal(self, "PUT", g_ptr_array_index(wd->paths, i), NULL,
+	                                       g_ptr_array_index(wd->bodies, i), on_written, task);
+}
+
+/* Queues one account data write. */
+static void
+queue_write(
+	MatrixCryptoMachine *self,
+	WriteData           *wd,
+	const gchar         *type,
+	JsonObject          *content
+){
+	JsonNode *node;
+
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, content);
+	g_ptr_array_add(wd->paths, account_data_path(self, type));
+	g_ptr_array_add(wd->bodies, node);
+}
+
+/* Queues the encrypted copy of every secret we hold. */
+static gboolean
+queue_secrets(
+	MatrixCryptoMachine *self,
+	WriteData           *wd,
+	GBytes              *key,
+	const gchar         *key_id,
+	GError             **error
+){
+	guint i;
+
+	for (i = 0; SECRET_NAMES[i] != NULL; i++)
+	{
+		g_autoptr(GBytes) raw = NULL;
+		g_autoptr(GBytes) encoded_bytes = NULL;
+		g_autoptr(JsonObject) content = NULL;
+		JsonObject *encrypted;
+		JsonObject *per_key;
+		gchar *encoded;
+
+		raw = matrix_crypto_machine_get_local_secret_internal(self, SECRET_NAMES[i]);
+		if (raw == NULL)
+			continue;
+		encoded = matrix_unpadded_base64_encode(g_bytes_get_data(raw, NULL), g_bytes_get_size(raw));
+		encoded_bytes = matrix_secure_bytes_new(encoded, strlen(encoded));
+		matrix_secure_free_string(encoded);
+		per_key = matrix_secret_storage_encrypt(key, SECRET_NAMES[i], encoded_bytes, error);
+		if (per_key == NULL)
+			return FALSE;
+		content = json_object_new();
+		encrypted = json_object_new();
+		json_object_set_object_member(encrypted, key_id, per_key);
+		json_object_set_object_member(content, "encrypted", encrypted);
+		queue_write(self, wd, SECRET_NAMES[i], content);
+	}
+	return TRUE;
+}
+
+/**
+ * matrix_crypto_machine_create_secret_storage_async:
+ * @self: a #MatrixCryptoMachine
+ * @passphrase: (nullable): a passphrase to derive the key from, or %NULL
+ *   for a random key
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Creates a new default secret storage key and stores every secret this
+ * device holds (cross-signing keys, backup key) encrypted under it.  A
+ * passphrase key uses PBKDF2-SHA-512 with a random salt and
+ * %MATRIX_SECRET_STORAGE_PBKDF2_ITERATIONS iterations.  The recovery key
+ * (returned by the finish function) is the only way back if the
+ * passphrase is forgotten.
+ */
+void
+matrix_crypto_machine_create_secret_storage_async(
+	MatrixCryptoMachine *self,
+	const gchar         *passphrase,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	WriteData *wd;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(JsonObject) description = NULL;
+	g_autoptr(JsonObject) default_key = NULL;
+	g_autofree gchar *salt = NULL;
+	g_autofree gchar *key_id = NULL;
+	g_autofree gchar *type = NULL;
+	GError *error;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_create_secret_storage_async);
+	error = NULL;
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The machine is not started");
+		g_object_unref(task);
+		return;
+	}
+
+	/* 1. The key. */
+	if (passphrase != NULL)
+	{
+		salt = matrix_random_token(24, &error);
+		if (salt == NULL)
+			goto fail;
+		key = matrix_secret_storage_derive_passphrase_key(passphrase, salt,
+		                                                  MATRIX_SECRET_STORAGE_PBKDF2_ITERATIONS, &error);
+	}
+	else
+	{
+		guint8 *raw;
+
+		raw = g_malloc(MATRIX_SECRET_STORAGE_KEY_LEN);
+		if (matrix_secure_random(raw, MATRIX_SECRET_STORAGE_KEY_LEN, &error))
+			key = matrix_secure_bytes_new_take(raw, MATRIX_SECRET_STORAGE_KEY_LEN);
+		else
+			g_free(raw);
+	}
+	if (key == NULL)
+		goto fail;
+	key_id = matrix_random_token(16, &error);
+	if (key_id == NULL)
+		goto fail;
+	description = matrix_secret_storage_create_key_description(key, NULL, salt,
+	                                                           MATRIX_SECRET_STORAGE_PBKDF2_ITERATIONS, &error);
+	if (description == NULL)
+		goto fail;
+
+	/* 2. Writes: key description, default key, then each secret. */
+	wd = g_new0(WriteData, 1);
+	wd->paths = g_ptr_array_new_with_free_func(g_free);
+	wd->bodies = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
+	g_task_set_task_data(task, wd, write_data_free);
+	type = g_strconcat("m.secret_storage.key.", key_id, NULL);
+	queue_write(self, wd, type, description);
+	default_key = json_object_new();
+	json_object_set_string_member(default_key, "key", key_id);
+	queue_write(self, wd, "m.secret_storage.default_key", default_key);
+	if (!queue_secrets(self, wd, key, key_id, &error))
+		goto fail;
+	wd->result = matrix_recovery_key_encode(key, &error);
+	if (wd->result == NULL)
+		goto fail;
+
+	/* Keep the key for this session (new secrets, e.g. a backup key). */
+	g_clear_pointer(&self->ssss_key, g_bytes_unref);
+	self->ssss_key = g_bytes_ref(key);
+	g_free(self->ssss_key_id);
+	self->ssss_key_id = g_strdup(key_id);
+	write_next(task);
+	return;
+
+fail:
+	g_task_return_error(task, error);
+	g_object_unref(task);
+}
+
+/**
+ * matrix_crypto_machine_create_secret_storage_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_crypto_machine_create_secret_storage_async().
+ *
+ * Returns: (transfer full) (nullable): the recovery key (secret: show it
+ *   once, then free it with matrix_secure_free_string()), or %NULL
+ */
+gchar *
+matrix_crypto_machine_create_secret_storage_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* ── Unlocking ───────────────────────────────────────────────────────── */
+
+typedef struct
+{
+	gchar  *recovery_key;   /* secret */
+	gchar  *passphrase;     /* secret */
+	gchar  *key_id;
+	GBytes *key;
+	guint   next_secret;
+	guint   imported;
+} UnlockData;
+
+static void
+unlock_data_free(
+	gpointer data
+){
+	UnlockData *ud;
+
+	ud = data;
+	matrix_secure_free_string(ud->recovery_key);
+	matrix_secure_free_string(ud->passphrase);
+	g_free(ud->key_id);
+	g_clear_pointer(&ud->key, g_bytes_unref);
+	g_free(ud);
+}
+
+static void fetch_next_secret(GTask *task);
+
+static void
+on_secret_fetched(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	UnlockData *ud;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) secret = NULL;
+	g_autofree gchar *text = NULL;
+	JsonObject *encrypted;
+	const gchar *name;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	ud = g_task_get_task_data(task);
+	name = SECRET_NAMES[ud->next_secret - 1];
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	encrypted = root != NULL ? matrix_json_get_object(matrix_json_get_object(json_node_get_object(root),
+	                                                                         "encrypted"), ud->key_id) : NULL;
+	if (encrypted == NULL)
+	{
+		/* Not stored (or not under this key): nothing to import. */
+		fetch_next_secret(task);
+		return;
+	}
+	secret = matrix_secret_storage_decrypt(ud->key, name, encrypted, &error);
+	if (secret == NULL)
+	{
+		/* The key check passed, so a MAC failure here is tampering. */
+		g_autofree gchar *msg = NULL;
+
+		msg = g_strdup_printf("Secret %s in secret storage failed its check: %s", name, error->message);
+		matrix_crypto_machine_security_warning_internal(self, error->code, msg);
+		fetch_next_secret(task);
+		return;
+	}
+	text = g_strndup(g_bytes_get_data(secret, NULL), g_bytes_get_size(secret));
+	g_clear_error(&error);
+	if (import_secret(self, name, text, &error))
+		ud->imported++;
+	else
+	{
+		g_autofree gchar *msg = NULL;
+
+		msg = g_strdup_printf("Secret %s was not imported: %s", name, error->message);
+		matrix_crypto_machine_security_warning_internal(self, error->code, msg);
+	}
+	matrix_secure_wipe(text, strlen(text));
+	fetch_next_secret(task);
+}
+
+static void
+fetch_next_secret(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	UnlockData *ud;
+	g_autofree gchar *path = NULL;
+
+	self = g_task_get_source_object(task);
+	ud = g_task_get_task_data(task);
+	if (SECRET_NAMES[ud->next_secret] == NULL)
+	{
+		g_clear_pointer(&self->ssss_key, g_bytes_unref);
+		self->ssss_key = g_bytes_ref(ud->key);
+		g_free(self->ssss_key_id);
+		self->ssss_key_id = g_strdup(ud->key_id);
+		matrix_crypto_machine_recompute_trust_internal(self);
+		matrix_crypto_machine_emit_devices_changed_internal(self, self->user_id);
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	path = account_data_path(self, SECRET_NAMES[ud->next_secret++]);
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_secret_fetched, task);
+}
+
+static void
+on_own_identity_fresh(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_ensure_devices_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: own key query failed: %s", error->message);
+	fetch_next_secret(user_data);
+}
+
+static void
+on_key_description(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	UnlockData *ud;
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *description;
+	JsonObject *pp;
+	GError *error;
+	const gchar *users[2];
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	ud = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	if (root == NULL)
+		goto fail;
+	description = json_node_get_object(root);
+
+	/* Derive the candidate key. */
+	if (ud->recovery_key != NULL)
+		ud->key = matrix_recovery_key_decode(ud->recovery_key, &error);
+	else
+	{
+		gint64 iterations;
+		const gchar *salt;
+
+		pp = matrix_json_get_object(description, "passphrase");
+		salt = pp != NULL ? matrix_json_object_get_string(pp, "salt") : NULL;
+		if (pp == NULL || g_strcmp0(matrix_json_object_get_string(pp, "algorithm"), "m.pbkdf2") != 0 ||
+		    salt == NULL || !matrix_json_object_get_int(pp, "iterations", &iterations) || iterations <= 0 ||
+		    iterations > MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS)
+		{
+			error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+			                            "The secret storage key cannot be derived from a passphrase");
+			goto fail;
+		}
+		ud->key = matrix_secret_storage_derive_passphrase_key(ud->passphrase, salt, (guint)iterations, &error);
+	}
+	if (ud->key == NULL)
+		goto fail;
+
+	/* The key check must pass before any secret is touched. */
+	if (!matrix_secret_storage_check_key(ud->key, description, &error))
+		goto fail;
+
+	/* Our published identity is what imported seeds are checked against. */
+	users[0] = self->user_id;
+	users[1] = NULL;
+	matrix_crypto_machine_ensure_devices_async_internal(self, users, NULL, on_own_identity_fresh, task);
+	return;
+
+fail:
+	g_task_return_error(task, error);
+	g_object_unref(task);
+}
+
+static void
+on_default_key(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	UnlockData *ud;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *type = NULL;
+	g_autofree gchar *path = NULL;
+	const gchar *key_id;
+	GError *error;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	ud = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	key_id = root != NULL ? matrix_json_object_get_string(json_node_get_object(root), "key") : NULL;
+	if (key_id == NULL || *key_id == '\0' || strlen(key_id) > 255)
+	{
+		if (error == NULL)
+			error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "No default secret storage key");
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	ud->key_id = g_strdup(key_id);
+	type = g_strconcat("m.secret_storage.key.", key_id, NULL);
+	path = account_data_path(self, type);
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_key_description, task);
+}
+
+/**
+ * matrix_crypto_machine_unlock_secret_storage_async:
+ * @self: a #MatrixCryptoMachine
+ * @recovery_key: (nullable): the recovery key
+ * @passphrase: (nullable): the passphrase (exactly one of the two)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Opens the default secret storage key and imports the secrets stored
+ * under it: cross-signing keys (accepted only if they match our published
+ * identity) and the key backup key (only if it matches the backup).  A
+ * wrong key fails with %MATRIX_ERROR_SIGNATURE before any secret is
+ * decrypted; a recovery key with a typo fails with %MATRIX_ERROR_DECODE.
+ */
+void
+matrix_crypto_machine_unlock_secret_storage_async(
+	MatrixCryptoMachine *self,
+	const gchar         *recovery_key,
+	const gchar         *passphrase,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	UnlockData *ud;
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_unlock_secret_storage_async);
+	if (!self->ready || (recovery_key == NULL) == (passphrase == NULL))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "Give exactly one of a recovery key and a passphrase");
+		g_object_unref(task);
+		return;
+	}
+	ud = g_new0(UnlockData, 1);
+	ud->recovery_key = g_strdup(recovery_key);
+	ud->passphrase = g_strdup(passphrase);
+	g_task_set_task_data(task, ud, unlock_data_free);
+	path = account_data_path(self, "m.secret_storage.default_key");
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_default_key, task);
+}
+
+/**
+ * matrix_crypto_machine_unlock_secret_storage_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_crypto_machine_unlock_secret_storage_async().
+ *
+ * Returns: %TRUE if the key was right (secrets that failed their own
+ *   checks are reported through #MatrixCryptoMachine::security-warning)
+ */
+gboolean
+matrix_crypto_machine_unlock_secret_storage_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* ── Storing one more secret ─────────────────────────────────────────── */
+
+static void
+on_single_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
+	if (root == NULL)
+		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
+}
+
+/* Writes the secret @name to secret storage, if it is open. */
+void
+matrix_crypto_machine_store_in_ssss_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *name
+){
+	g_autoptr(GBytes) raw = NULL;
+	g_autoptr(GBytes) encoded_bytes = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *path = NULL;
+	JsonObject *encrypted;
+	JsonObject *per_key;
+	gchar *encoded;
+
+	if (self->ssss_key == NULL)
+		return;
+	raw = matrix_crypto_machine_get_local_secret_internal(self, name);
+	if (raw == NULL)
+		return;
+	encoded = matrix_unpadded_base64_encode(g_bytes_get_data(raw, NULL), g_bytes_get_size(raw));
+	encoded_bytes = matrix_secure_bytes_new(encoded, strlen(encoded));
+	matrix_secure_free_string(encoded);
+	per_key = matrix_secret_storage_encrypt(self->ssss_key, name, encoded_bytes, NULL);
+	if (per_key == NULL)
+		return;
+	content = json_object_new();
+	encrypted = json_object_new();
+	json_object_set_object_member(encrypted, self->ssss_key_id, per_key);
+	json_object_set_object_member(content, "encrypted", encrypted);
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, content);
+	path = account_data_path(self, name);
+	matrix_crypto_machine_request_internal(self, "PUT", path, NULL, node, on_single_written, NULL);
+}
+
+/* ── Secret sharing ──────────────────────────────────────────────────── */
+
+static gboolean
+is_known_secret(
+	const gchar *name
+){
+	return name != NULL && g_strv_contains(SECRET_NAMES, name);
+}
+
+static void
+on_secret_request_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_send_to_device_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: secret request failed: %s", error->message);
+}
+
+/**
+ * matrix_crypto_machine_request_secrets:
+ * @self: a #MatrixCryptoMachine
+ * @error: return location for a #GError
+ *
+ * Asks our own verified devices for the secrets this device lacks
+ * (cross-signing keys, backup key) with `m.secret.request`.  Replies are
+ * accepted only Olm-encrypted from those devices and only if the secret
+ * matches the public key it belongs to.
+ *
+ * Returns: %TRUE if a request was sent; %MATRIX_ERROR_UNTRUSTED when we
+ *   have no verified device to ask
+ */
+gboolean
+matrix_crypto_machine_request_secrets(
+	MatrixCryptoMachine *self,
+	GError             **error
+){
+	g_autoptr(JsonObject) messages = NULL;
+	MatrixUserDevices *own;
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+	own = self->ready ? matrix_crypto_machine_lookup_user_internal(self, self->user_id) : NULL;
+	if (own == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED, "No verified device to ask");
+		return FALSE;
+	}
+	for (i = 0; SECRET_NAMES[i] != NULL; i++)
+	{
+		g_autoptr(GBytes) have = NULL;
+		g_autoptr(JsonObject) content = NULL;
+		g_autofree gchar *request_id = NULL;
+		JsonObject *per_user;
+
+		have = matrix_crypto_machine_get_local_secret_internal(self, SECRET_NAMES[i]);
+		if (have != NULL)
+			continue;
+		request_id = matrix_http_new_transaction_id();
+		content = json_object_new();
+		json_object_set_string_member(content, "name", SECRET_NAMES[i]);
+		json_object_set_string_member(content, "action", "request");
+		json_object_set_string_member(content, "requesting_device_id", self->device_id);
+		json_object_set_string_member(content, "request_id", request_id);
+
+		messages = json_object_new();
+		per_user = json_object_new();
+		g_hash_table_iter_init(&iter, own->devices);
+		while (g_hash_table_iter_next(&iter, NULL, &value))
+		{
+			MatrixDevice *device;
+
+			device = value;
+			if (g_strcmp0(device->device_id, self->device_id) != 0 && matrix_device_is_verified(device))
+				json_object_set_object_member(per_user, device->device_id, json_object_ref(content));
+		}
+		if (json_object_get_size(per_user) == 0)
+		{
+			json_object_unref(per_user);
+			g_clear_pointer(&messages, json_object_unref);
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED, "No verified device to ask");
+			return FALSE;
+		}
+		json_object_set_object_member(messages, self->user_id, per_user);
+		g_hash_table_replace(self->secret_requests, g_strdup(request_id), g_strdup(SECRET_NAMES[i]));
+		matrix_crypto_machine_send_to_device_internal(self, "m.secret.request", messages, on_secret_request_sent,
+		                                              NULL);
+		g_clear_pointer(&messages, json_object_unref);
+	}
+	return TRUE;
+}
+
+static void
+on_secret_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: could not send a secret: %s", error->message);
+}
+
+/* Answers m.secret.request: own verified devices only, Olm only. */
+void
+matrix_crypto_machine_handle_secret_request_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+){
+	g_autoptr(GBytes) raw = NULL;
+	g_autoptr(JsonObject) reply = NULL;
+	g_autoptr(GPtrArray) devices = NULL;
+	MatrixDevice *device;
+	const gchar *name;
+	const gchar *requesting;
+	const gchar *request_id;
+	gchar *encoded;
+
+	if (g_strcmp0(matrix_json_object_get_string(content, "action"), "request") != 0)
+		return;
+	name = matrix_json_object_get_string(content, "name");
+	requesting = matrix_json_object_get_string(content, "requesting_device_id");
+	request_id = matrix_json_object_get_string(content, "request_id");
+	if (g_strcmp0(sender, self->user_id) != 0 || !is_known_secret(name) || requesting == NULL ||
+	    request_id == NULL || strlen(request_id) > 255 || g_strcmp0(requesting, self->device_id) == 0)
+		return;
+	device = matrix_crypto_machine_get_device(self, sender, requesting);
+	if (device == NULL || !matrix_device_is_verified(device))
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+		                                                "Refused a secret request from an unverified device");
+		return;
+	}
+	raw = matrix_crypto_machine_get_local_secret_internal(self, name);
+	if (raw == NULL)
+		return;
+	encoded = matrix_unpadded_base64_encode(g_bytes_get_data(raw, NULL), g_bytes_get_size(raw));
+	reply = json_object_new();
+	json_object_set_string_member(reply, "request_id", request_id);
+	json_object_set_string_member(reply, "secret", encoded);
+	matrix_secure_free_string(encoded);
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, device);
+	matrix_crypto_machine_send_olm_async_internal(self, devices, "m.secret.send", reply, on_secret_sent, NULL);
+	matrix_e2ee_json_wipe_object(reply);
+}
+
+/* Accepts an Olm-decrypted m.secret.send for one of our requests. */
+void
+matrix_crypto_machine_handle_secret_send_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	JsonObject          *content
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *name = NULL;
+	g_autofree gchar *stolen_id = NULL;
+	const gchar *request_id;
+	const gchar *secret;
+
+	request_id = matrix_json_object_get_string(content, "request_id");
+	secret = matrix_json_object_get_string(content, "secret");
+	if (request_id == NULL || secret == NULL)
+		return;
+	if (g_strcmp0(sender, self->user_id) != 0 || !matrix_device_is_verified(device) ||
+	    !g_hash_table_steal_extended(self->secret_requests, request_id, (gpointer *)&stolen_id,
+	                                 (gpointer *)&name))
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+		                                                "Refused a secret that was not requested from one of "
+		                                                "our own verified devices");
+		return;
+	}
+	if (!import_secret(self, name, secret, &error))
+	{
+		g_autofree gchar *msg = NULL;
+
+		msg = g_strdup_printf("Refused the shared secret %s: %s", name, error->message);
+		matrix_crypto_machine_security_warning_internal(self, error->code, msg);
+		return;
+	}
+	if (strcmp(name, MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING) == 0)
+		matrix_crypto_machine_sign_own_device_internal(self, self->device_id);
+	matrix_crypto_machine_emit_devices_changed_internal(self, self->user_id);
+}

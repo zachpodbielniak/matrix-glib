@@ -563,6 +563,49 @@ apply_relation(
 	}
 }
 
+/* An encrypted item was decrypted (possibly later, when its key came):
+ * tell list observers the item changed. */
+static void
+on_item_decrypted(
+	GObject    *object,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	MatrixTimeline *self;
+	guint i;
+
+	self = MATRIX_TIMELINE(user_data);
+	for (i = 0; i < self->items->len; i++)
+	{
+		if (g_ptr_array_index(self->items, i) == (gpointer)object)
+		{
+			g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
+			return;
+		}
+	}
+}
+
+/* Lets the E2EE layer see @event (decryption, in-room verification)
+ * before it becomes visible. */
+static void
+process_crypto(
+	MatrixTimeline *self,
+	MatrixEvent    *event,
+	gboolean        live
+){
+	MatrixClient *client;
+	MatrixEncryptor *encryptor;
+
+	if (self->room == NULL)
+		return;
+	client = matrix_room_get_client_internal(self->room);
+	encryptor = client != NULL ? matrix_client_get_encryptor(client) : NULL;
+	if (MATRIX_IS_ENCRYPTED_EVENT(event))
+		g_signal_connect_object(event, "notify::decrypted", G_CALLBACK(on_item_decrypted), self, 0);
+	if (encryptor != NULL)
+		matrix_encryptor_process_event(encryptor, self->room, event, live);
+}
+
 /* Indexes @event by id (and transaction id for echoes). */
 static void
 index_event(
@@ -777,12 +820,14 @@ matrix_timeline_append_live_internal(
 		echo = find_echo(self, event);
 		if (echo != NULL)
 		{
+			process_crypto(self, event, TRUE);
 			replace_echo(self, echo, event);
 			g_ptr_array_add(added, event);
 			continue;
 		}
 		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
 			continue;
+		process_crypto(self, event, TRUE);
 		index_event(self, event);
 		g_ptr_array_add(added, event);
 		if (!is_hidden(event))
@@ -916,6 +961,7 @@ read_store(
 			g_object_unref(event);
 			continue;
 		}
+		process_crypto(self, event, FALSE);
 		index_event(self, event);
 		g_ptr_array_insert(batch, 0, event);
 	}
@@ -1146,6 +1192,7 @@ on_messages(
 		if (self->store_state == STORE_CONTIGUOUS &&
 		    !persist_event(self, store, event, TRUE, &local_error))
 			g_debug("Could not persist a paginated event: %s", local_error->message);
+		process_crypto(self, event, FALSE);
 		index_event(self, event);
 		g_ptr_array_insert(batch, 0, event);
 	}

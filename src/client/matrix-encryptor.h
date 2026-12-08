@@ -26,6 +26,7 @@ G_DECLARE_INTERFACE(MatrixEncryptor, matrix_encryptor, MATRIX, ENCRYPTOR, GObjec
  * @parent_iface: the parent interface
  * @encrypt_async: implements matrix_encryptor_encrypt_async()
  * @encrypt_finish: implements matrix_encryptor_encrypt_finish()
+ * @process_event: implements matrix_encryptor_process_event() (optional)
  *
  * Encrypts the content of an outgoing room event for an encrypted room.
  * The E2EE layer (Megolm sessions, key sharing) implements this; the
@@ -40,6 +41,7 @@ struct _MatrixEncryptorInterface
 	                      JsonObject *content, GCancellable *cancellable,
 	                      GAsyncReadyCallback callback, gpointer user_data);
 	JsonObject *(*encrypt_finish)(MatrixEncryptor *self, GAsyncResult *result, GError **error);
+	void (*process_event)(MatrixEncryptor *self, MatrixRoom *room, MatrixEvent *event, gboolean live);
 };
 
 void
@@ -58,6 +60,14 @@ matrix_encryptor_encrypt_finish(
 	MatrixEncryptor *self,
 	GAsyncResult    *result,
 	GError         **error
+);
+
+void
+matrix_encryptor_process_event(
+	MatrixEncryptor *self,
+	MatrixRoom      *room,
+	MatrixEvent     *event,
+	gboolean         live
 );
 
 G_END_DECLS

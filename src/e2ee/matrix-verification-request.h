@@ -1,0 +1,177 @@
+/* matrix-verification-request.h - interactive key verification (SAS)
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef MATRIX_VERIFICATION_REQUEST_H
+#define MATRIX_VERIFICATION_REQUEST_H
+
+#if !defined(MATRIX_INSIDE) && !defined(MATRIX_COMPILATION)
+#error "Only <matrix-glib.h> can be included directly."
+#endif
+
+#include <glib-object.h>
+
+G_BEGIN_DECLS
+
+/**
+ * MATRIX_VERIFICATION_TIMEOUT_MS:
+ *
+ * A verification that has not finished this long after its request is
+ * cancelled with `m.timeout` (10 minutes, as the spec requires).
+ */
+#define MATRIX_VERIFICATION_TIMEOUT_MS (10 * 60 * 1000)
+
+/**
+ * MATRIX_SAS_EMOJI_COUNT:
+ *
+ * The number of emoji a SAS shows.
+ */
+#define MATRIX_SAS_EMOJI_COUNT (7)
+
+/**
+ * MatrixVerificationState:
+ * @MATRIX_VERIFICATION_STATE_REQUESTED: a request was sent or received
+ *   and is waiting for `m.key.verification.ready`
+ * @MATRIX_VERIFICATION_STATE_READY: both sides are ready; either may
+ *   start SAS
+ * @MATRIX_VERIFICATION_STATE_STARTED: SAS was started and keys are being
+ *   exchanged
+ * @MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED: the short authentication
+ *   string is available: show the emoji/decimals and ask the user to
+ *   confirm or deny
+ * @MATRIX_VERIFICATION_STATE_CONFIRMED: the user confirmed; waiting for
+ *   the other side's MAC
+ * @MATRIX_VERIFICATION_STATE_DONE: both MACs verified; the other device
+ *   (and its user's master key, if it was MACed) is now verified
+ * @MATRIX_VERIFICATION_STATE_CANCELLED: cancelled by either side, by a
+ *   protocol error or by the timeout; see the cancel code
+ *
+ * The state of a #MatrixVerificationRequest.  DONE and CANCELLED are
+ * final.
+ */
+typedef enum
+{
+	MATRIX_VERIFICATION_STATE_REQUESTED,
+	MATRIX_VERIFICATION_STATE_READY,
+	MATRIX_VERIFICATION_STATE_STARTED,
+	MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED,
+	MATRIX_VERIFICATION_STATE_CONFIRMED,
+	MATRIX_VERIFICATION_STATE_DONE,
+	MATRIX_VERIFICATION_STATE_CANCELLED
+} MatrixVerificationState;
+
+GType
+matrix_verification_state_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_VERIFICATION_STATE (matrix_verification_state_get_type ())
+
+#define MATRIX_TYPE_VERIFICATION_REQUEST (matrix_verification_request_get_type ())
+
+G_DECLARE_FINAL_TYPE(MatrixVerificationRequest, matrix_verification_request, MATRIX, VERIFICATION_REQUEST, GObject)
+
+MatrixVerificationState
+matrix_verification_request_get_state(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_flow_id(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_room_id(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_other_user_id(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_other_device_id(
+	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_is_we_started(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_cancel_code(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_verification_request_get_cancel_reason(
+	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_accept(
+	MatrixVerificationRequest *self,
+	GError                   **error
+);
+
+gboolean
+matrix_verification_request_start_sas(
+	MatrixVerificationRequest *self,
+	GError                   **error
+);
+
+gchar **
+matrix_verification_request_get_sas_emoji(
+	MatrixVerificationRequest *self
+);
+
+gchar **
+matrix_verification_request_get_sas_emoji_descriptions(
+	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_get_sas_emoji_indices(
+	MatrixVerificationRequest *self,
+	guint8                    *indices
+);
+
+gboolean
+matrix_verification_request_get_sas_decimals(
+	MatrixVerificationRequest *self,
+	guint16                   *first,
+	guint16                   *second,
+	guint16                   *third
+);
+
+gboolean
+matrix_verification_request_confirm_sas(
+	MatrixVerificationRequest *self,
+	GError                   **error
+);
+
+void
+matrix_verification_request_mismatch_sas(
+	MatrixVerificationRequest *self
+);
+
+void
+matrix_verification_request_cancel(
+	MatrixVerificationRequest *self
+);
+
+const gchar *
+matrix_sas_emoji_get_symbol(
+	guint index
+);
+
+const gchar *
+matrix_sas_emoji_get_description(
+	guint index
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_VERIFICATION_REQUEST_H */

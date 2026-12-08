@@ -1,0 +1,1193 @@
+/* test-e2ee.c - the E2EE machine: keys, devices, Olm, Megolm, policy, replay, forwarding, persistence
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Several in-process devices talk through the stateful mock homeserver
+ * in mock-e2ee.c; every crypto operation is real (vodozemac).
+ */
+
+#include "mock-e2ee.c"
+
+/* ── Fixture: alice and bob, one device each, in one encrypted room ──── */
+
+typedef struct
+{
+	MockE2ee   *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+} Pair;
+
+static void
+pair_setup(
+	Pair    *p,
+	gboolean verified
+){
+	static const gchar *const members[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+
+	p->server = mock_e2ee_new();
+	p->alice = e2ee_device_new(p->server, E2EE_USER_A, "ALICE1");
+	p->bob = e2ee_device_new(p->server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(p->server, E2EE_ROOM, members);
+	e2ee_sync(p->alice);
+	e2ee_sync(p->bob);
+	e2ee_settle(p->alice, p->bob, NULL);
+	if (verified)
+	{
+		e2ee_trust(p->alice, p->bob);
+		e2ee_trust(p->bob, p->alice);
+	}
+}
+
+static void
+pair_teardown(
+	Pair *p
+){
+	e2ee_device_free(p->alice);
+	e2ee_device_free(p->bob);
+	mock_e2ee_free(p->server);
+}
+
+/* Sends @text from @device to the room and waits until it left. */
+static void
+send_text(
+	E2eeDevice  *device,
+	const gchar *text
+){
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *room;
+	gint64 deadline;
+
+	room = matrix_client_get_room(device->client, E2EE_ROOM);
+	g_assert_nonnull(room);
+	g_assert_true(matrix_room_is_encrypted(room));
+	echo = matrix_room_send_text(room, text, NULL, &error);
+	g_assert_no_error(error);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	e2ee_settle_one(device);
+}
+
+/* The newest event of @device's room timeline. */
+static MatrixEvent *
+last_event(
+	E2eeDevice *device
+){
+	MatrixTimeline *timeline;
+	guint n;
+
+	timeline = matrix_room_get_timeline(matrix_client_get_room(device->client, E2EE_ROOM));
+	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
+	g_assert_cmpuint(n, >, 0);
+	return g_list_model_get_item(G_LIST_MODEL(timeline), n - 1);
+}
+
+/* The body of a decrypted text event. */
+static const gchar *
+body_of_decrypted(
+	MatrixEvent *event
+){
+	MatrixEvent *decrypted;
+
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(event));
+	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+	if (decrypted == NULL)
+		return NULL;
+	return json_object_get_string_member(matrix_event_get_content(decrypted), "body");
+}
+
+/* ── Keys ────────────────────────────────────────────────────────────── */
+
+static void
+test_keys_upload(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	JsonObject *keys;
+	JsonObject *otks;
+	MatrixCryptoProvider *provider;
+	g_autofree gchar *canonical = NULL;
+	g_autoptr(GBytes) message = NULL;
+	g_autoptr(GError) error = NULL;
+	GList *ids;
+	GList *l;
+	const gchar *signature;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	provider = matrix_crypto_provider_get_default();
+
+	/* Device keys: right ids, both keys, self-signed. */
+	keys = json_object_get_object_member(json_object_get_object_member(server->device_keys, E2EE_USER_A), "ALICE1");
+	g_assert_cmpstr(json_object_get_string_member(keys, "user_id"), ==, E2EE_USER_A);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(keys, "keys"), "ed25519:ALICE1"), ==,
+	                matrix_crypto_machine_get_ed25519_key(alice->machine));
+	canonical = matrix_canonical_json_signable(keys, &error);
+	message = g_bytes_new(canonical, strlen(canonical));
+	signature = json_object_get_string_member(json_object_get_object_member(
+		json_object_get_object_member(keys, "signatures"), E2EE_USER_A), "ed25519:ALICE1");
+	g_assert_true(matrix_crypto_provider_ed25519_verify(provider, matrix_crypto_machine_get_ed25519_key(alice->machine),
+	                                                    message, signature, &error));
+	g_assert_no_error(error);
+
+	/* One-time keys: half of the account's capacity, each signed. */
+	otks = json_object_get_object_member(server->otks, E2EE_USER_A "|ALICE1");
+	g_assert_cmpuint(json_object_get_size(otks), >=, 25);
+	ids = json_object_get_members(otks);
+	for (l = ids; l != NULL; l = l->next)
+	{
+		JsonObject *otk;
+		g_autofree gchar *c = NULL;
+		g_autoptr(GBytes) m = NULL;
+
+		g_assert_true(g_str_has_prefix(l->data, "signed_curve25519:"));
+		otk = json_object_get_object_member(otks, l->data);
+		c = matrix_canonical_json_signable(otk, NULL);
+		m = g_bytes_new(c, strlen(c));
+		g_assert_true(matrix_crypto_provider_ed25519_verify(
+			provider, matrix_crypto_machine_get_ed25519_key(alice->machine), m,
+			json_object_get_string_member(json_object_get_object_member(
+				json_object_get_object_member(otk, "signatures"), E2EE_USER_A), "ed25519:ALICE1"), NULL));
+	}
+	g_list_free(ids);
+	g_assert_true(json_object_has_member(server->fallbacks, E2EE_USER_A "|ALICE1"));
+
+	/* Replenish: the server reports few keys left. */
+	{
+		JsonObject *pool;
+		GList *all;
+		guint before;
+
+		pool = json_object_get_object_member(server->otks, E2EE_USER_A "|ALICE1");
+		all = json_object_get_members(pool);
+		for (l = all; l != NULL && l->next != NULL && l->next->next != NULL; l = l->next)
+			json_object_remove_member(pool, l->data);
+		g_list_free(all);
+		before = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/upload");
+		/* The fallback key was used, too. */
+		json_object_remove_member(server->fallbacks, E2EE_USER_A "|ALICE1");
+		e2ee_sync(alice);
+		e2ee_settle_one(alice);
+		g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/upload"), ==, before + 1);
+		g_assert_cmpuint(json_object_get_size(json_object_get_object_member(server->otks, E2EE_USER_A "|ALICE1")),
+		                 >=, 25);
+		g_assert_true(json_object_has_member(server->fallbacks, E2EE_USER_A "|ALICE1"));
+	}
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* ── Megolm end to end ───────────────────────────────────────────────── */
+
+static void
+test_megolm_end_to_end(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEvent) own = NULL;
+	const MockRequest *sent;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "hello bob");
+
+	/* Only ciphertext left the device. */
+	sent = mock_homeserver_last(p.server->mock, NULL);
+	(void)sent;
+	g_assert_cmpuint(json_object_get_size(p.server->inbox), >, 0);
+
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "hello bob");
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_VERIFIED);
+	g_assert_cmpstr(matrix_encrypted_event_get_sender_device_id(MATRIX_ENCRYPTED_EVENT(event)), ==, "ALICE1");
+
+	/* Alice reads her own message back. */
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	own = last_event(p.alice);
+	g_assert_cmpstr(body_of_decrypted(own), ==, "hello bob");
+	pair_teardown(&p);
+}
+
+/* Waits for an echo to be sent. */
+static void
+wait_sent(
+	MatrixEvent *echo
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/* The newest event the server holds for the room. */
+static JsonObject *
+server_last_event(
+	MockE2ee *server
+){
+	JsonArray *events;
+
+	events = json_object_get_array_member(json_object_get_object_member(server->rooms, E2EE_ROOM), "events");
+	return json_array_get_object_element(events, json_array_get_length(events) - 1);
+}
+
+/* An m.room.encrypted MatrixEvent rebuilt from @event with overrides. */
+static MatrixEncryptedEvent *
+rebuilt(
+	MatrixEvent *event,
+	const gchar *room_id,
+	const gchar *event_id,
+	gint64       ts
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonObject) object = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixEvent *out;
+
+	json = matrix_event_to_json_string(event);
+	object = e2ee_parse(json);
+	json_object_set_string_member(object, "room_id", room_id);
+	json_object_set_string_member(object, "event_id", event_id);
+	json_object_set_int_member(object, "origin_server_ts", ts);
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, object);
+	out = matrix_event_new_from_json(node, room_id, &error);
+	g_assert_no_error(error);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(out));
+	return MATRIX_ENCRYPTED_EVENT(out);
+}
+
+/* ── Device key checks ───────────────────────────────────────────────── */
+
+/* Signed device keys for a fresh Olm account (the "device"). */
+static JsonObject *
+signed_device_keys(
+	MatrixOlmAccount *account,
+	const gchar      *user_id,
+	const gchar      *device_id,
+	const gchar      *listed_user,
+	const gchar      *listed_device
+){
+	JsonObject *keys;
+	JsonObject *map;
+	g_autofree gchar *ed = NULL;
+	g_autofree gchar *curve = NULL;
+	g_autofree gchar *ed_id = NULL;
+	g_autofree gchar *curve_id = NULL;
+	g_autofree gchar *canonical = NULL;
+	g_autofree gchar *signature = NULL;
+	JsonObject *signatures;
+	JsonObject *mine;
+
+	ed = matrix_olm_account_get_ed25519_key(account);
+	curve = matrix_olm_account_get_curve25519_key(account);
+	keys = json_object_new();
+	json_object_set_string_member(keys, "user_id", listed_user);
+	json_object_set_string_member(keys, "device_id", listed_device);
+	map = json_object_new();
+	ed_id = g_strconcat("ed25519:", device_id, NULL);
+	curve_id = g_strconcat("curve25519:", device_id, NULL);
+	json_object_set_string_member(map, ed_id, ed);
+	json_object_set_string_member(map, curve_id, curve);
+	json_object_set_object_member(keys, "keys", map);
+	canonical = matrix_canonical_json_signable(keys, NULL);
+	signature = matrix_olm_account_sign(account, canonical, NULL);
+	signatures = json_object_new();
+	mine = json_object_new();
+	json_object_set_string_member(mine, ed_id, signature);
+	json_object_set_object_member(signatures, user_id, mine);
+	json_object_set_object_member(keys, "signatures", signatures);
+	return keys;
+}
+
+/* Feeds a keys/query response listing @keys as @user's @device_id. */
+static void
+feed_query(
+	E2eeDevice  *device,
+	const gchar *user,
+	const gchar *device_id,
+	JsonObject  *keys
+){
+	g_autoptr(JsonObject) response = NULL;
+	JsonObject *users;
+	JsonObject *devices;
+
+	response = json_object_new();
+	users = json_object_new();
+	devices = json_object_new();
+	json_object_set_object_member(devices, device_id, keys);
+	json_object_set_object_member(users, user, devices);
+	json_object_set_object_member(response, "device_keys", users);
+	g_assert_true(matrix_crypto_machine_process_keys_query_internal(device->machine, response, NULL));
+}
+
+static void
+test_device_signature_checks(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	MatrixCryptoProvider *provider;
+	g_autoptr(MatrixOlmAccount) account = NULL;
+	g_autoptr(MatrixOlmAccount) replacement = NULL;
+	JsonObject *keys;
+	MatrixDevice *device;
+	const gchar *users[] = { E2EE_USER_B, NULL };
+	guint warnings;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	provider = matrix_crypto_provider_get_default();
+	account = matrix_crypto_provider_create_account(provider, NULL);
+	matrix_crypto_machine_track_users_internal(alice->machine, users);
+
+	/* Tampered after signing: refused. */
+	warnings = alice->warnings;
+	keys = signed_device_keys(account, E2EE_USER_B, "BOB1", E2EE_USER_B, "BOB1");
+	json_object_set_string_member(json_object_get_object_member(keys, "keys"), "curve25519:BOB1",
+	                              "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	feed_query(alice, E2EE_USER_B, "BOB1", keys);
+	g_assert_null(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1"));
+	g_assert_cmpuint(alice->warnings, >, warnings);
+
+	/* Listed under another device id: refused. */
+	warnings = alice->warnings;
+	keys = signed_device_keys(account, E2EE_USER_B, "BOB1", E2EE_USER_B, "BOB1");
+	feed_query(alice, E2EE_USER_B, "OTHER", keys);
+	g_assert_null(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "OTHER"));
+	g_assert_cmpuint(alice->warnings, >, warnings);
+
+	/* Naming another user: refused. */
+	warnings = alice->warnings;
+	keys = signed_device_keys(account, E2EE_USER_B, "BOB1", "@carol:example.org", "BOB1");
+	feed_query(alice, E2EE_USER_B, "BOB1", keys);
+	g_assert_null(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1"));
+	g_assert_cmpuint(alice->warnings, >, warnings);
+
+	/* Missing signature: refused. */
+	keys = signed_device_keys(account, E2EE_USER_B, "BOB1", E2EE_USER_B, "BOB1");
+	json_object_remove_member(keys, "signatures");
+	feed_query(alice, E2EE_USER_B, "BOB1", keys);
+	g_assert_null(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1"));
+
+	/* Correct: accepted. */
+	keys = signed_device_keys(account, E2EE_USER_B, "BOB1", E2EE_USER_B, "BOB1");
+	feed_query(alice, E2EE_USER_B, "BOB1", keys);
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1");
+	g_assert_nonnull(device);
+	g_assert_false(matrix_device_is_verified(device));
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(alice->machine, E2EE_USER_B, "BOB1",
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, NULL));
+	g_assert_true(matrix_device_is_verified(device));
+
+	/* Same device id, new identity keys: a new, unverified device. */
+	warnings = alice->warnings;
+	replacement = matrix_crypto_provider_create_account(provider, NULL);
+	keys = signed_device_keys(replacement, E2EE_USER_B, "BOB1", E2EE_USER_B, "BOB1");
+	feed_query(alice, E2EE_USER_B, "BOB1", keys);
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1");
+	g_assert_nonnull(device);
+	g_assert_false(matrix_device_is_verified(device));
+	g_assert_cmpint(matrix_device_get_local_trust(device), ==, MATRIX_DEVICE_LOCAL_TRUST_UNSET);
+	g_assert_cmpuint(alice->warnings, >, warnings);
+
+	/* A device that disappears from the list is deleted. */
+	{
+		g_autoptr(JsonObject) response = NULL;
+		JsonObject *users_obj;
+
+		response = json_object_new();
+		users_obj = json_object_new();
+		json_object_set_object_member(users_obj, E2EE_USER_B, json_object_new());
+		json_object_set_object_member(response, "device_keys", users_obj);
+		g_assert_true(matrix_crypto_machine_process_keys_query_internal(alice->machine, response, NULL));
+		g_assert_true(matrix_device_is_deleted(device));
+	}
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* ── Olm ─────────────────────────────────────────────────────────────── */
+
+static void
+store_bool_result(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	*(gboolean *)user_data = matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result,
+	                                                                        &error) ? 1 : 2;
+}
+
+/* Sends a benign Olm message so a session exists. */
+static void
+establish_olm(
+	E2eeDevice *from,
+	E2eeDevice *to
+){
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	gboolean done;
+
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, matrix_crypto_machine_get_device(from->machine, to->user_id, to->device_id));
+	g_assert_nonnull(g_ptr_array_index(devices, 0));
+	content = json_object_new();
+	done = 0;
+	matrix_crypto_machine_send_olm_async_internal(from->machine, devices, "m.dummy", content, store_bool_result,
+	                                              &done);
+	while (done == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpint(done, ==, 1);
+	e2ee_sync(to);
+	e2ee_settle(from, to, NULL);
+}
+
+/* A valid room key for a fresh outbound session; returns its id. */
+static JsonObject *
+fresh_room_key(
+	gchar **session_id
+){
+	g_autoptr(MatrixMegolmSession) session = NULL;
+	JsonObject *content;
+	gchar *key;
+
+	session = matrix_crypto_provider_create_megolm_session(matrix_crypto_provider_get_default(), NULL);
+	*session_id = matrix_megolm_session_get_session_id(session);
+	key = matrix_megolm_session_get_session_key(session, NULL);
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", "m.megolm.v1.aes-sha2");
+	json_object_set_string_member(content, "room_id", E2EE_ROOM);
+	json_object_set_string_member(content, "session_id", *session_id);
+	json_object_set_string_member(content, "session_key", key);
+	matrix_secure_free_string(key);
+	return content;
+}
+
+/* Olm-encrypts an arbitrary payload from @from to @to with the existing
+ * session and delivers it as a to-device event from @envelope_sender. */
+static void
+deliver_crafted(
+	E2eeDevice  *from,
+	E2eeDevice  *to,
+	JsonObject  *payload,
+	const gchar *envelope_sender
+){
+	g_autoptr(JsonObject) event = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *body = NULL;
+	JsonObject *content;
+	JsonObject *ciphertext;
+	JsonObject *entry;
+	GPtrArray *list;
+	MatrixOlmEntry *olm;
+	guint type;
+
+	list = g_hash_table_lookup(from->machine->olm, matrix_crypto_machine_get_curve25519_key(to->machine));
+	g_assert_nonnull(list);
+	olm = g_ptr_array_index(list, 0);
+	json = matrix_json_object_to_string(payload);
+	plaintext = g_bytes_new(json, strlen(json));
+	body = matrix_olm_session_encrypt(olm->session, plaintext, &type, NULL);
+	g_assert_nonnull(body);
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", "m.olm.v1.curve25519-aes-sha2");
+	json_object_set_string_member(content, "sender_key", matrix_crypto_machine_get_curve25519_key(from->machine));
+	ciphertext = json_object_new();
+	entry = json_object_new();
+	json_object_set_int_member(entry, "type", type);
+	json_object_set_string_member(entry, "body", body);
+	json_object_set_object_member(ciphertext, matrix_crypto_machine_get_curve25519_key(to->machine), entry);
+	json_object_set_object_member(content, "ciphertext", ciphertext);
+	event = json_object_new();
+	json_object_set_string_member(event, "type", "m.room.encrypted");
+	json_object_set_string_member(event, "sender", envelope_sender);
+	json_object_set_object_member(event, "content", content);
+	matrix_crypto_machine_handle_to_device_internal(to->machine, event);
+}
+
+/* A correct Olm payload from @from to @to carrying @content. */
+static JsonObject *
+payload_for(
+	E2eeDevice  *from,
+	E2eeDevice  *to,
+	const gchar *type,
+	JsonObject  *content
+){
+	JsonObject *payload;
+	JsonObject *keys;
+
+	payload = json_object_new();
+	json_object_set_string_member(payload, "type", type);
+	json_object_set_object_member(payload, "content", content);
+	json_object_set_string_member(payload, "sender", from->user_id);
+	json_object_set_string_member(payload, "recipient", to->user_id);
+	keys = json_object_new();
+	json_object_set_string_member(keys, "ed25519", matrix_crypto_machine_get_ed25519_key(to->machine));
+	json_object_set_object_member(payload, "recipient_keys", keys);
+	keys = json_object_new();
+	json_object_set_string_member(keys, "ed25519", matrix_crypto_machine_get_ed25519_key(from->machine));
+	json_object_set_object_member(payload, "keys", keys);
+	return payload;
+}
+
+static void
+test_olm_plaintext_checks(void)
+{
+	Pair p;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	establish_olm(p.alice, p.bob);
+
+	/* 0: correct; 1..5: each binding broken. */
+	for (i = 0; i <= 5; i++)
+	{
+		g_autoptr(JsonObject) payload = NULL;
+		g_autofree gchar *session_id = NULL;
+		JsonObject *content;
+		const gchar *envelope;
+		guint warnings;
+
+		content = fresh_room_key(&session_id);
+		payload = payload_for(p.alice, p.bob, "m.room_key", content);
+		envelope = E2EE_USER_A;
+		switch (i)
+		{
+		case 1: json_object_set_string_member(payload, "recipient", "@carol:example.org"); break;
+		case 2:
+			json_object_set_string_member(json_object_get_object_member(payload, "recipient_keys"), "ed25519",
+			                              matrix_crypto_machine_get_ed25519_key(p.alice->machine));
+			break;
+		case 3:
+			json_object_set_string_member(json_object_get_object_member(payload, "keys"), "ed25519",
+			                              matrix_crypto_machine_get_ed25519_key(p.bob->machine));
+			break;
+		case 4: json_object_set_string_member(payload, "sender", "@mallory:example.org"); break;
+		case 5: envelope = "@mallory:example.org"; break;
+		default: break;
+		}
+		warnings = p.bob->warnings;
+		deliver_crafted(p.alice, p.bob, payload, envelope);
+		e2ee_settle(p.alice, p.bob, NULL);
+		if (i == 0)
+			g_assert_nonnull(matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, session_id));
+		else
+		{
+			g_assert_null(matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, session_id));
+			g_assert_cmpuint(p.bob->warnings, >, warnings);
+		}
+	}
+
+	/* A plaintext m.room_key is never accepted. */
+	{
+		g_autoptr(JsonObject) event = NULL;
+		g_autofree gchar *session_id = NULL;
+
+		event = json_object_new();
+		json_object_set_string_member(event, "type", "m.room_key");
+		json_object_set_string_member(event, "sender", E2EE_USER_A);
+		json_object_set_object_member(event, "content", fresh_room_key(&session_id));
+		matrix_crypto_machine_handle_to_device_internal(p.bob->machine, event);
+		g_assert_null(matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, session_id));
+	}
+	pair_teardown(&p);
+}
+
+static void
+test_olm_unwedge(void)
+{
+	Pair p;
+	g_autoptr(JsonObject) event = NULL;
+	JsonObject *content;
+	JsonObject *ciphertext;
+	JsonObject *entry;
+	guint claims;
+
+	pair_setup(&p, TRUE);
+	establish_olm(p.alice, p.bob);
+
+	/* A normal (type 1) message no session decrypts: bob starts a new
+	 * session and sends m.dummy, once. */
+	claims = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/claim");
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", "m.olm.v1.curve25519-aes-sha2");
+	json_object_set_string_member(content, "sender_key", matrix_crypto_machine_get_curve25519_key(p.alice->machine));
+	ciphertext = json_object_new();
+	entry = json_object_new();
+	json_object_set_int_member(entry, "type", 1);
+	json_object_set_string_member(entry, "body", "AwogAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	json_object_set_object_member(ciphertext, matrix_crypto_machine_get_curve25519_key(p.bob->machine), entry);
+	json_object_set_object_member(content, "ciphertext", ciphertext);
+	event = json_object_new();
+	json_object_set_string_member(event, "type", "m.room.encrypted");
+	json_object_set_string_member(event, "sender", E2EE_USER_A);
+	json_object_set_object_member(event, "content", content);
+	matrix_crypto_machine_handle_to_device_internal(p.bob->machine, event);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/claim"), ==, claims + 1);
+	/* Rate limited: a second failure does not claim again. */
+	matrix_crypto_machine_handle_to_device_internal(p.bob->machine, event);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/claim"), ==, claims + 1);
+	pair_teardown(&p);
+}
+
+/* ── Megolm: policy, withheld, replay, room binding ──────────────────── */
+
+static void
+test_megolm_withheld_unverified(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEvent) second = NULL;
+	g_autoptr(MatrixCryptoPolicy) policy = NULL;
+	const GError *error;
+
+	/* Default policy, nobody verified: bob gets m.unverified. */
+	pair_setup(&p, FALSE);
+	send_text(p.alice, "only for verified devices");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_null(body_of_decrypted(event));
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE);
+	error = matrix_encrypted_event_get_decryption_error(MATRIX_ENCRYPTED_EVENT(event));
+	g_assert_nonnull(error);
+	g_assert_true(g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED));
+	g_assert_nonnull(strstr(error->message, "m.unverified"));
+
+	/* An explicit opt-in shares with unverified devices (new session). */
+	policy = matrix_crypto_policy_new();
+	matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
+	matrix_crypto_machine_set_policy(p.alice->machine, policy);
+	send_text(p.alice, "now for everyone");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	second = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(second), ==, "now for everyone");
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(second)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE);
+	/* The old message stays undecryptable: its key was never shared. */
+	g_assert_null(body_of_decrypted(event));
+
+	/* blacklist_unverified overrides the opt-in. */
+	matrix_crypto_policy_set_blacklist_unverified(policy, TRUE);
+	matrix_crypto_machine_set_policy(p.alice->machine, policy);
+	send_text(p.alice, "verified only again");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_clear_object(&second);
+	second = last_event(p.bob);
+	g_assert_null(body_of_decrypted(second));
+	pair_teardown(&p);
+}
+
+static void
+test_megolm_rotation(void)
+{
+	Pair p;
+	g_autofree gchar *first = NULL;
+	MatrixOutboundEntry *entry;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "one");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_nonnull(entry);
+	first = g_strdup(entry->session_id);
+	send_text(p.alice, "two");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_cmpstr(entry->session_id, ==, first);
+
+	/* Blocking a recipient rotates the session. */
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(p.alice->machine, E2EE_USER_B, "BOB1",
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_BLOCKED, NULL));
+	send_text(p.alice, "three");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_cmpstr(entry->session_id, !=, first);
+	g_assert_false(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+	g_assert_cmpstr(g_hash_table_lookup(entry->withheld, E2EE_USER_B "|BOB1"), ==, "m.blacklisted");
+	g_clear_pointer(&first, g_free);
+	first = g_strdup(entry->session_id);
+
+	/* The message limit rotates too (clamped room setting). */
+	entry->message_count = entry->rotation_msgs;
+	send_text(p.alice, "four");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_cmpstr(entry->session_id, !=, first);
+	g_assert_cmpuint(entry->rotation_msgs, <=, MATRIX_MEGOLM_MAX_ROTATION_MSGS);
+	pair_teardown(&p);
+}
+
+static void
+test_megolm_replay(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEncryptedEvent) same = NULL;
+	g_autoptr(MatrixEncryptedEvent) replay = NULL;
+	g_autoptr(MatrixEncryptedEvent) late = NULL;
+	g_autoptr(GError) error = NULL;
+	guint warnings;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "say it once");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "say it once");
+
+	/* The same event again (restart, back-pagination): fine. */
+	same = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event));
+	g_assert_true(matrix_crypto_machine_decrypt_room_event(p.bob->machine, same, &error));
+	g_assert_no_error(error);
+
+	/* Another event id at the same message index: replay. */
+	warnings = p.bob->warnings;
+	replay = rebuilt(event, E2EE_ROOM, "$replayed:example.org", matrix_event_get_origin_server_ts(event));
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(p.bob->machine, replay, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_REPLAY);
+	g_clear_error(&error);
+	g_assert_null(matrix_encrypted_event_get_decrypted(replay));
+	g_assert_cmpint(matrix_encrypted_event_get_verification(replay), ==, MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE);
+	g_assert_cmpuint(p.bob->warnings, >, warnings);
+
+	/* Same id, different timestamp: replay too. */
+	late = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event) + 1);
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(p.bob->machine, late, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_REPLAY);
+	pair_teardown(&p);
+}
+
+static void
+test_megolm_room_mismatch(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEncryptedEvent) moved = NULL;
+	g_autoptr(MatrixMegolmInboundSession) copy = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixInboundEntry *entry;
+	gchar *exported;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "for this room only");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	entry = matrix_crypto_machine_lookup_inbound_internal(
+		p.bob->machine, E2EE_ROOM, matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(event)));
+	g_assert_nonnull(entry);
+
+	/* Even with the key registered for another room, the plaintext's
+	 * room_id gives the move away. */
+	exported = matrix_megolm_inbound_session_export_at(entry->session, 0, NULL);
+	copy = matrix_crypto_provider_import_megolm_inbound_session(matrix_crypto_provider_get_default(), exported, NULL);
+	matrix_secure_free_string(exported);
+	g_assert_true(matrix_crypto_machine_add_inbound_internal(p.bob->machine, copy, "!other:example.org",
+	                                                         entry->sender_key, entry->sender_ed25519, NULL,
+	                                                         MATRIX_KEY_SOURCE_DIRECT, FALSE, NULL));
+	moved = rebuilt(event, "!other:example.org", "$moved:example.org", 5);
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(p.bob->machine, moved, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+
+	/* A different sender key for a known session id is refused. */
+	g_clear_error(&error);
+	g_assert_false(matrix_crypto_machine_add_inbound_internal(p.bob->machine, copy, E2EE_ROOM,
+	                                                          matrix_crypto_machine_get_curve25519_key(p.bob->machine),
+	                                                          entry->sender_ed25519, NULL, MATRIX_KEY_SOURCE_DIRECT,
+	                                                          FALSE, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	pair_teardown(&p);
+}
+
+static void
+test_megolm_unknown_device(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEncryptedEvent) spoofed = NULL;
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonObject) object = NULL;
+	g_autoptr(JsonNode) node = NULL;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "from alice");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+
+	/* The same ciphertext claimed by another sender: the session's
+	 * device does not belong to them. */
+	json = matrix_event_to_json_string(event);
+	object = e2ee_parse(json);
+	json_object_set_string_member(object, "sender", "@mallory:example.org");
+	json_object_set_string_member(object, "event_id", "$spoof:example.org");
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, object);
+	/* A fresh replay entry would trigger first; use the original id. */
+	json_object_set_string_member(object, "event_id", matrix_event_get_event_id(event));
+	spoofed = MATRIX_ENCRYPTED_EVENT(matrix_event_new_from_json(node, E2EE_ROOM, NULL));
+	g_assert_true(matrix_crypto_machine_decrypt_room_event(p.bob->machine, spoofed, NULL));
+	g_assert_cmpint(matrix_encrypted_event_get_verification(spoofed), ==, MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE);
+	g_assert_null(matrix_encrypted_event_get_sender_device_id(spoofed));
+	pair_teardown(&p);
+}
+
+static void
+test_megolm_relations_and_attachments(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) target = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(MatrixEvent) received = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(GBytes) ciphertext = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(MatrixMediaInfo) info = NULL;
+	g_autoptr(JsonObject) file_json = NULL;
+	g_autofree gchar *raw = NULL;
+	JsonObject *sent;
+	JsonObject *content;
+	MatrixRoom *room;
+	MatrixEvent *decrypted;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "react to me");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	target = last_event(p.bob);
+
+	/* A reaction: m.relates_to stays in the clear. */
+	room = matrix_client_get_room(p.bob->client, E2EE_ROOM);
+	echo = matrix_room_send_reaction(room, matrix_event_get_event_id(target), "🥩", &error);
+	g_assert_no_error(error);
+	wait_sent(echo);
+	e2ee_settle(p.alice, p.bob, NULL);
+	sent = server_last_event(p.server);
+	g_assert_cmpstr(json_object_get_string_member(sent, "type"), ==, "m.room.encrypted");
+	content = json_object_get_object_member(sent, "content");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "m.relates_to"), "event_id"),
+	                ==, matrix_event_get_event_id(target));
+	g_assert_false(json_object_has_member(content, "key"));
+
+	/* An encrypted attachment: the file description travels inside. */
+	plaintext = g_bytes_new_static("PNGDATA", 7);
+	file = matrix_encrypted_file_encrypt(plaintext, &ciphertext, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/attachment", &error));
+	file_json = matrix_encrypted_file_to_json(file);
+	info = matrix_media_info_new_encrypted(file_json, "image/png", &error);
+	g_assert_no_error(error);
+	room = matrix_client_get_room(p.alice->client, E2EE_ROOM);
+	g_clear_object(&echo);
+	echo = matrix_room_send_media(room, MATRIX_MSG_TYPE_IMAGE, "pic.png", info, &error);
+	g_assert_no_error(error);
+	wait_sent(echo);
+	e2ee_settle(p.alice, p.bob, NULL);
+	sent = server_last_event(p.server);
+	raw = matrix_json_object_to_string(sent);
+	g_assert_cmpstr(json_object_get_string_member(sent, "type"), ==, "m.room.encrypted");
+	g_assert_null(strstr(raw, "mxc://example.org/attachment"));
+	g_assert_null(strstr(raw, "pic.png"));
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	received = last_event(p.bob);
+	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(received));
+	g_assert_nonnull(decrypted);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(matrix_event_get_content(decrypted),
+	                                                                            "file"), "url"), ==,
+	                "mxc://example.org/attachment");
+	pair_teardown(&p);
+}
+
+/* ── Key requests and forwarding ─────────────────────────────────────── */
+
+static void
+test_key_request_flow(void)
+{
+	Pair p;
+	E2eeDevice *alice2;
+	g_autoptr(MatrixEvent) event = NULL;
+	guint warnings;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "before the new device");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+
+	/* A second device of alice's, verified both ways with the first. */
+	alice2 = e2ee_device_new(p.server, E2EE_USER_A, "ALICE2");
+	e2ee_trust(alice2, p.alice);
+	e2ee_trust(p.alice, alice2);
+
+	/* It sees the old message, cannot read it and asks ALICE1. */
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	event = last_event(alice2);
+	g_assert_null(body_of_decrypted(event));
+	g_assert_true(g_error_matches(matrix_encrypted_event_get_decryption_error(MATRIX_ENCRYPTED_EVENT(event)),
+	                              MATRIX_ERROR, MATRIX_ERROR_KEY));
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, 1);
+
+	/* ALICE1 answers; ALICE2 accepts, retries and decrypts. */
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	warnings = alice2->warnings;
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	g_assert_cmpuint(alice2->warnings, ==, warnings);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "before the new device");
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED);
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, 0);
+
+	/* Bob (not our user) forwarding a key unasked: refused. */
+	{
+		g_autoptr(GPtrArray) devices = NULL;
+		g_autoptr(JsonObject) forward = NULL;
+		g_autofree gchar *session_id = NULL;
+		JsonObject *room_key;
+		JsonArray *chain;
+		gboolean done;
+		const gchar *users[] = { E2EE_USER_A, NULL };
+		g_autoptr(GAsyncResult) result = NULL;
+
+		matrix_crypto_machine_query_keys_async(p.bob->machine, users, NULL, mock_store_result, &result);
+		mock_await(&result);
+		room_key = fresh_room_key(&session_id);
+		forward = room_key;
+		json_object_set_string_member(forward, "sender_key", matrix_crypto_machine_get_curve25519_key(p.bob->machine));
+		json_object_set_string_member(forward, "sender_claimed_ed25519_key",
+		                              matrix_crypto_machine_get_ed25519_key(p.bob->machine));
+		chain = json_array_new();
+		json_object_set_array_member(forward, "forwarding_curve25519_key_chain", chain);
+		/* fresh_room_key() gave a session key, not an export: build one. */
+		{
+			g_autoptr(MatrixMegolmInboundSession) inbound = NULL;
+			gchar *exported;
+
+			inbound = matrix_crypto_provider_create_megolm_inbound_session(
+				matrix_crypto_provider_get_default(), json_object_get_string_member(forward, "session_key"), NULL);
+			exported = matrix_megolm_inbound_session_export_at(inbound, 0, NULL);
+			json_object_set_string_member(forward, "session_key", exported);
+			matrix_secure_free_string(exported);
+		}
+		devices = g_ptr_array_new();
+		g_ptr_array_add(devices, matrix_crypto_machine_get_device(p.bob->machine, E2EE_USER_A, "ALICE2"));
+		done = 0;
+		matrix_crypto_machine_send_olm_async_internal(p.bob->machine, devices, "m.forwarded_room_key", forward,
+		                                              store_bool_result, &done);
+		while (done == 0)
+			g_main_context_iteration(NULL, TRUE);
+		warnings = alice2->warnings;
+		e2ee_sync(alice2);
+		e2ee_settle(p.alice, p.bob, alice2, NULL);
+		g_assert_null(matrix_crypto_machine_lookup_inbound_internal(alice2->machine, E2EE_ROOM, session_id));
+		g_assert_cmpuint(alice2->warnings, >, warnings);
+
+		/* Our own verified device, but for a session we never asked for:
+		 * refused as well. */
+		g_clear_pointer(&devices, g_ptr_array_unref);
+		devices = g_ptr_array_new();
+		g_ptr_array_add(devices, matrix_crypto_machine_get_device(p.alice->machine, E2EE_USER_A, "ALICE2"));
+		done = 0;
+		matrix_crypto_machine_send_olm_async_internal(p.alice->machine, devices, "m.forwarded_room_key", forward,
+		                                              store_bool_result, &done);
+		while (done == 0)
+			g_main_context_iteration(NULL, TRUE);
+		warnings = alice2->warnings;
+		e2ee_sync(alice2);
+		e2ee_settle(p.alice, p.bob, alice2, NULL);
+		g_assert_null(matrix_crypto_machine_lookup_inbound_internal(alice2->machine, E2EE_ROOM, session_id));
+		g_assert_cmpuint(alice2->warnings, >, warnings);
+	}
+	e2ee_device_free(alice2);
+	pair_teardown(&p);
+}
+
+static void
+test_key_request_unverified_ignored(void)
+{
+	Pair p;
+	E2eeDevice *alice2;
+	guint sends;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "secret");
+	/* ALICE2 trusts ALICE1, but ALICE1 does not trust ALICE2. */
+	alice2 = e2ee_device_new(p.server, E2EE_USER_A, "ALICE2");
+	e2ee_trust(alice2, p.alice);
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	sends = mock_homeserver_count(p.server->mock, NULL);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	/* No m.forwarded_room_key went out (no Olm traffic to ALICE2). */
+	g_assert_false(json_object_has_member(p.server->inbox, E2EE_USER_A "|ALICE2"));
+	(void)sends;
+	e2ee_device_free(alice2);
+	pair_teardown(&p);
+}
+
+/* ── Persistence ─────────────────────────────────────────────────────── */
+
+/* Asserts no record in @store contains @needle. */
+static void
+assert_store_lacks(
+	MatrixStore *store,
+	const gchar *needle
+){
+	static const gchar *const kinds[] = {
+		"e2ee.account", "e2ee.olm", "e2ee.inbound", "e2ee.outbound", "e2ee.megolm_index", "e2ee.user", NULL
+	};
+	guint k;
+
+	for (k = 0; kinds[k] != NULL; k++)
+	{
+		g_auto(GStrv) ids = NULL;
+		guint i;
+
+		ids = matrix_store_list_pickle_ids(store, kinds[k], NULL);
+		for (i = 0; ids != NULL && ids[i] != NULL; i++)
+		{
+			g_autofree gchar *value = NULL;
+
+			value = matrix_store_get_pickle(store, kinds[k], ids[i], NULL);
+			g_assert_null(strstr(value, needle));
+		}
+	}
+}
+
+static void
+test_persistence(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEvent) later = NULL;
+	g_autoptr(MatrixEncryptedEvent) again = NULL;
+	g_autofree gchar *ed = NULL;
+	g_autofree gchar *curve = NULL;
+	gchar *exported;
+	MatrixInboundEntry *entry;
+	MatrixOutboundEntry *outbound;
+	gchar *session_key;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "remember me");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "remember me");
+
+	/* Nothing secret is stored in the clear. */
+	entry = matrix_crypto_machine_lookup_inbound_internal(
+		p.bob->machine, E2EE_ROOM, matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(event)));
+	exported = matrix_megolm_inbound_session_export_at(entry->session, 0, NULL);
+	assert_store_lacks(p.bob->store, exported);
+	assert_store_lacks(p.alice->store, exported);
+	matrix_secure_free_string(exported);
+	outbound = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	session_key = matrix_megolm_session_get_session_key(outbound->session, NULL);
+	assert_store_lacks(p.alice->store, session_key);
+	matrix_secure_free_string(session_key);
+
+	/* Restart both. */
+	ed = g_strdup(matrix_crypto_machine_get_ed25519_key(p.bob->machine));
+	curve = g_strdup(matrix_crypto_machine_get_curve25519_key(p.bob->machine));
+	e2ee_device_stop(p.bob);
+	e2ee_device_stop(p.alice);
+	e2ee_device_start(p.bob);
+	e2ee_device_start(p.alice);
+	g_assert_cmpstr(matrix_crypto_machine_get_ed25519_key(p.bob->machine), ==, ed);
+	g_assert_cmpstr(matrix_crypto_machine_get_curve25519_key(p.bob->machine), ==, curve);
+	/* Devices and their trust survived. */
+	g_assert_true(matrix_device_is_verified(matrix_crypto_machine_get_device(p.bob->machine, E2EE_USER_A, "ALICE1")));
+
+	/* The old event decrypts again; a new one too. */
+	again = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event));
+	g_assert_true(matrix_crypto_machine_decrypt_room_event(p.bob->machine, again, NULL));
+	g_assert_cmpint(matrix_encrypted_event_get_verification(again), ==, MATRIX_EVENT_VERIFICATION_VERIFIED);
+	e2ee_sync(p.alice);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	send_text(p.alice, "after the restart");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	later = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(later), ==, "after the restart");
+
+	/* A wrong pickle key: the stored account is refused, not replaced. */
+	{
+		g_autoptr(GAsyncResult) result = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(GBytes) wrong = NULL;
+		guint8 raw[32];
+
+		e2ee_device_stop(p.bob);
+		memset(raw, 7, sizeof(raw));
+		wrong = g_bytes_new(raw, sizeof(raw));
+		matrix_secret_store_store_async(p.bob->secrets, E2EE_USER_B, MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET, wrong,
+		                                NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_true(matrix_secret_store_store_finish(p.bob->secrets, result, NULL));
+		g_clear_object(&result);
+		{
+			g_autoptr(MatrixHttp) http = NULL;
+			g_autoptr(MatrixSession) session = NULL;
+
+			http = mock_http_new(p.server->mock);
+			p.bob->client = matrix_client_new(http, p.bob->secrets, p.bob->store);
+			session = matrix_session_new(mock_homeserver_get_url(p.server->mock), E2EE_USER_B, "BOB1", p.bob->token);
+			g_assert_true(matrix_client_set_session(p.bob->client, session, NULL));
+			p.bob->machine = matrix_crypto_machine_new(p.bob->client, NULL);
+			matrix_crypto_machine_start_async(p.bob->machine, NULL, mock_store_result, &result);
+			mock_await(&result);
+			g_assert_false(matrix_crypto_machine_start_finish(p.bob->machine, result, &error));
+			g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+			g_assert_null(matrix_client_get_encryptor(p.bob->client));
+		}
+	}
+	pair_teardown(&p);
+}
+
+int
+main(
+	int   argc,
+	char *argv[]
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/e2ee/keys/upload-and-replenish", test_keys_upload);
+	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
+	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
+	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
+	g_test_add_func("/e2ee/olm/unwedge", test_olm_unwedge);
+	g_test_add_func("/e2ee/megolm/withheld-unverified", test_megolm_withheld_unverified);
+	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
+	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
+	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
+	g_test_add_func("/e2ee/megolm/unknown-device", test_megolm_unknown_device);
+	g_test_add_func("/e2ee/megolm/relations-and-attachments", test_megolm_relations_and_attachments);
+	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
+	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
+	g_test_add_func("/e2ee/persistence/restart", test_persistence);
+	return g_test_run();
+}

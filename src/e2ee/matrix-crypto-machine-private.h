@@ -1,0 +1,885 @@
+/* matrix-crypto-machine-private.h - internal state shared by the E2EE machine's sources
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * MatrixCryptoMachine is one final GObject whose implementation is split
+ * by concern:
+ *   matrix-crypto-machine.c        lifecycle, account, key upload, OTKs,
+ *                                  sync hooks, to-device dispatch,
+ *                                  persistence and HTTP helpers
+ *   matrix-crypto-devices.c        device tracking, /keys/query, device
+ *                                  and identity signature checks, trust
+ *   matrix-crypto-olm.c            Olm sessions, /keys/claim, to-device
+ *                                  encryption and decryption, unwedging
+ *   matrix-crypto-megolm.c         outbound/inbound Megolm, key sharing,
+ *                                  withheld, decryption, replay, UTD,
+ *                                  key requests and forwarding,
+ *                                  MatrixEncryptor implementation
+ *   matrix-crypto-cross-signing.c  cross-signing keys, signatures upload
+ *   matrix-crypto-ssss.c           secret storage and secret sharing
+ *   matrix-crypto-backup.c         server-side key backup
+ *   matrix-verification-request.c  SAS verification flows
+ * This header holds the struct and the internal entry points between
+ * them.  Nothing here is installed or introspected.
+ */
+
+#ifndef MATRIX_CRYPTO_MACHINE_PRIVATE_H
+#define MATRIX_CRYPTO_MACHINE_PRIVATE_H
+
+#include "matrix-glib.h"
+#include "events/matrix-event-private.h"
+#include "util/matrix-util-private.h"
+#include "e2ee/matrix-crypto-symmetric-private.h"
+
+G_BEGIN_DECLS
+
+/* ── Protocol constants ──────────────────────────────────────────────── */
+
+#define MATRIX_OLM_ALGORITHM        "m.olm.v1.curve25519-aes-sha2"
+#define MATRIX_MEGOLM_ALGORITHM     "m.megolm.v1.aes-sha2"
+#define MATRIX_BACKUP_ALGORITHM     "m.megolm_backup.v1.curve25519-aes-sha2"
+#define MATRIX_SIGNED_CURVE25519    "signed_curve25519"
+
+/* Store kinds (MatrixStore pickles API) and value keys. */
+#define MATRIX_E2EE_KIND_ACCOUNT    "e2ee.account"
+#define MATRIX_E2EE_KIND_OLM        "e2ee.olm"
+#define MATRIX_E2EE_KIND_INBOUND    "e2ee.inbound"
+#define MATRIX_E2EE_KIND_OUTBOUND   "e2ee.outbound"
+#define MATRIX_E2EE_KIND_INDEX      "e2ee.megolm_index"
+#define MATRIX_E2EE_KIND_USER       "e2ee.user"
+#define MATRIX_E2EE_KEY_BACKUP      "e2ee.backup"
+
+/* Secret store names (besides the pickle key). */
+#define MATRIX_E2EE_SECRET_MASTER        "e2ee-cross-signing-master"
+#define MATRIX_E2EE_SECRET_SELF_SIGNING  "e2ee-cross-signing-self-signing"
+#define MATRIX_E2EE_SECRET_USER_SIGNING  "e2ee-cross-signing-user-signing"
+#define MATRIX_E2EE_SECRET_BACKUP        "e2ee-megolm-backup"
+
+/* Bounds on state derived from the network. */
+#define MATRIX_E2EE_MAX_DEVICES_PER_USER   (1000)
+#define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
+#define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
+#define MATRIX_E2EE_MAX_UTD                (2000)
+#define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
+#define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
+#define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
+#define MATRIX_E2EE_MAX_PLAINTEXT          (64 * 1024)
+#define MATRIX_E2EE_UNWEDGE_INTERVAL_MS    (G_GINT64_CONSTANT(60) * 60 * 1000)
+#define MATRIX_E2EE_OTK_TARGET_DIVISOR     (2)
+#define MATRIX_E2EE_TO_DEVICE_BATCH        (100)
+
+/* ── Devices and identities ──────────────────────────────────────────── */
+
+struct _MatrixDevice
+{
+	GObject                 parent_instance;
+
+	gchar                  *user_id;
+	gchar                  *device_id;
+	gchar                  *display_name;
+	gchar                  *ed25519;
+	gchar                  *curve25519;
+	gchar                 **algorithms;
+	JsonObject             *keys;               /* the verified signed object */
+	MatrixDeviceLocalTrust  local_trust;
+	gboolean                cross_signing_trusted;  /* computed */
+	gboolean                signed_by_owner;        /* computed */
+	gboolean                deleted;
+};
+
+struct _MatrixUserIdentity
+{
+	GObject     parent_instance;
+
+	gchar      *user_id;
+	gchar      *master_key;
+	gchar      *self_signing_key;
+	gchar      *user_signing_key;
+	JsonObject *master;
+	JsonObject *self_signing;
+	JsonObject *user_signing;
+	gchar      *verified_master;       /* persisted: master key we verified (SAS/own) */
+	gboolean    verified;              /* computed */
+	gboolean    previously_verified;   /* persisted */
+	gboolean    changed;               /* persisted: reset not acknowledged */
+};
+
+/* All we know about one user's devices. */
+typedef struct
+{
+	gchar              *user_id;
+	GHashTable         *devices;    /* device_id -> MatrixDevice* */
+	MatrixUserIdentity *identity;   /* nullable */
+	gboolean            tracked;
+	gboolean            outdated;
+	guint               serial;     /* bumped on every "changed" notice */
+} MatrixUserDevices;
+
+G_GNUC_INTERNAL MatrixDevice *
+matrix_device_new_internal(
+	const gchar *user_id,
+	const gchar *device_id
+);
+
+G_GNUC_INTERNAL void
+matrix_device_set_trust_internal(
+	MatrixDevice *self,
+	gboolean      cross_signing_trusted,
+	gboolean      signed_by_owner
+);
+
+G_GNUC_INTERNAL void
+matrix_device_set_local_trust_internal(
+	MatrixDevice           *self,
+	MatrixDeviceLocalTrust  trust
+);
+
+G_GNUC_INTERNAL MatrixUserIdentity *
+matrix_user_identity_new_internal(
+	const gchar *user_id
+);
+
+G_GNUC_INTERNAL void
+matrix_user_identity_set_verified_internal(
+	MatrixUserIdentity *self,
+	gboolean            verified
+);
+
+/* ── Olm and Megolm session records ──────────────────────────────────── */
+
+typedef struct
+{
+	MatrixOlmSession *session;
+	gchar            *session_id;
+	gchar            *sender_key;     /* their Curve25519 key */
+	gint64            created_ms;
+	gint64            last_used_ms;
+} MatrixOlmEntry;
+
+typedef enum
+{
+	MATRIX_KEY_SOURCE_DIRECT,      /* m.room_key over Olm from the creator */
+	MATRIX_KEY_SOURCE_FORWARDED,   /* m.forwarded_room_key */
+	MATRIX_KEY_SOURCE_BACKUP,      /* restored from server-side backup */
+	MATRIX_KEY_SOURCE_OWN          /* we created it (outbound) */
+} MatrixKeySource;
+
+typedef struct
+{
+	MatrixMegolmInboundSession *session;
+	gchar                      *room_id;
+	gchar                      *session_id;
+	gchar                      *sender_key;      /* creator's Curve25519 */
+	gchar                      *sender_ed25519;  /* claimed by the creator */
+	gchar                     **forwarding_chain;
+	MatrixKeySource             source;
+	gboolean                    trusted;         /* direct from creator */
+	gboolean                    backed_up;
+} MatrixInboundEntry;
+
+typedef struct
+{
+	MatrixMegolmSession *session;
+	gchar               *room_id;
+	gchar               *session_id;
+	gint64               created_ms;
+	guint32              message_count;
+	gint64               rotation_ms;
+	guint32              rotation_msgs;
+	GHashTable          *shared;     /* "user|device" -> curve25519 at share time */
+	GHashTable          *withheld;   /* "user|device" -> withheld code sent */
+	gboolean             invalidated;
+} MatrixOutboundEntry;
+
+/* An outgoing m.room_key_request we are waiting on. */
+typedef struct
+{
+	gchar *request_id;
+	gchar *room_id;
+	gchar *session_id;
+	gchar *sender_key;
+	gint64 sent_ms;
+} MatrixKeyRequest;
+
+/* ── The machine ─────────────────────────────────────────────────────── */
+
+struct _MatrixCryptoMachine
+{
+	GObject               parent_instance;
+
+	MatrixClient         *client;        /* weak: the client owns us */
+	MatrixHttp           *http;          /* strong: outlives a detached client */
+	MatrixCryptoProvider *provider;
+	MatrixCryptoPolicy   *policy;
+	gchar                *user_id;
+	gchar                *device_id;
+	GCancellable         *cancellable;
+	gboolean              ready;
+	gulong                sync_handlers[4];
+	guint                 pending_ops;   /* in-flight requests (tests wait on 0) */
+
+	/* Account. */
+	GBytes               *pickle_key;    /* wipe-on-free */
+	MatrixOlmAccount     *account;
+	gchar                *ed25519;
+	gchar                *curve25519;
+	gboolean              device_keys_uploaded;
+	gboolean              uploading_keys;
+	gboolean              otk_upload_needed;
+	gint64                server_otk_count;
+	gboolean              fallback_needed;
+
+	/* Devices. */
+	GHashTable           *users;         /* user_id -> MatrixUserDevices* */
+	gboolean              querying;
+	GPtrArray            *query_waiters; /* GTask* waiting for up-to-date lists */
+	GQueue                pending_to_device; /* PendingToDevice*, waiting on a query */
+
+	/* Olm. */
+	GHashTable           *olm;           /* sender curve25519 -> GPtrArray<MatrixOlmEntry*> */
+	GHashTable           *unwedged;      /* sender curve25519 -> gint64* last attempt */
+	GHashTable           *claiming;      /* "user|device" -> GPtrArray<GTask*> waiting on that claim */
+
+	/* Megolm. */
+	GHashTable           *inbound;       /* "session_id|room_id" -> MatrixInboundEntry* */
+	GHashTable           *outbound;      /* room_id -> MatrixOutboundEntry* */
+	GHashTable           *replay;        /* "session_id|index" -> "event_id|ts" */
+	GHashTable           *utd;           /* session_id -> GPtrArray<GWeakRef*> */
+	guint                 utd_count;
+	GHashTable           *withheld_in;   /* "session_id|room_id" -> code received */
+	GHashTable           *room_jobs;     /* room_id -> GQueue<GTask*> of encrypt jobs */
+	GHashTable           *members_loaded;/* room_id -> GHashTable of user ids from /members */
+	GHashTable           *key_requests;  /* request_id -> MatrixKeyRequest* */
+	GHashTable           *requested;     /* "session_id|room_id" -> request_id */
+
+	/* Cross-signing private keys (32-byte seeds, wipe-on-free). */
+	GBytes               *master_seed;
+	GBytes               *self_signing_seed;
+	GBytes               *user_signing_seed;
+
+	/* Secret storage (the default key, once created or unlocked). */
+	GBytes               *ssss_key;      /* wipe-on-free */
+	gchar                *ssss_key_id;
+
+	/* Secret sharing. */
+	GHashTable           *secret_requests; /* request_id -> secret name */
+
+	/* Key backup. */
+	MatrixKeyBackupState  backup_state;
+	gchar                *backup_version;
+	gchar                *backup_public_key;
+	GBytes               *backup_key;    /* 32-byte decryption key or NULL */
+	gboolean              backup_uploading;
+	guint                 backup_timer;
+
+	/* Verification. */
+	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
+};
+
+/* ── Machine core (matrix-crypto-machine.c) ──────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_request_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *method,
+	const gchar         *path,
+	GHashTable          *query,
+	JsonNode            *body,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL JsonNode *
+matrix_crypto_machine_request_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_op_begin_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_op_end_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL MatrixStore *
+matrix_crypto_machine_get_store_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_save_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *kind,
+	const gchar         *id,
+	JsonObject          *record
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_crypto_machine_load_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *kind,
+	const gchar         *id
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_save_account_internal(
+	MatrixCryptoMachine *self,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_send_to_device_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *event_type,
+	JsonObject          *messages,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_send_to_device_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_sync_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *response
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_to_device_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *event
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_after_sync_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_upload_keys_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_sign_json_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *object,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_security_warning_internal(
+	MatrixCryptoMachine *self,
+	gint                 code,
+	const gchar         *message
+);
+
+G_GNUC_INTERNAL guint
+matrix_crypto_machine_get_pending_ops_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_emit_devices_changed_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_emit_identity_changed_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	gboolean             was_verified
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_emit_room_key_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_emit_verification_request_internal(
+	MatrixCryptoMachine       *self,
+	MatrixVerificationRequest *request
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_set_backup_state_internal(
+	MatrixCryptoMachine  *self,
+	MatrixKeyBackupState  state
+);
+
+/* ── JSON signing (matrix-crypto-devices.c) ──────────────────────────── */
+
+G_GNUC_INTERNAL gboolean
+matrix_e2ee_verify_json_signature(
+	MatrixCryptoProvider *provider,
+	JsonObject           *object,
+	const gchar          *signer_user_id,
+	const gchar          *key_id,
+	const gchar          *public_key,
+	GError              **error
+);
+
+G_GNUC_INTERNAL void
+matrix_e2ee_add_signature(
+	JsonObject  *object,
+	const gchar *user_id,
+	const gchar *key_id,
+	const gchar *signature
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_e2ee_sign_with_seed(
+	MatrixCryptoProvider *provider,
+	GBytes               *seed,
+	JsonObject           *object,
+	GError              **error
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_e2ee_json_deep_copy(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL void
+matrix_e2ee_json_wipe_object(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL void
+matrix_e2ee_weak_ref_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_e2ee_pair_key(
+	const gchar *a,
+	const gchar *b
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_e2ee_cross_signing_key(
+	JsonObject  *key,
+	const gchar *user_id,
+	const gchar *usage,
+	GError     **error
+);
+
+/* ── Devices (matrix-crypto-devices.c) ───────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_user_devices_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL MatrixUserDevices *
+matrix_crypto_machine_lookup_user_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+G_GNUC_INTERNAL MatrixUserDevices *
+matrix_crypto_machine_ensure_user_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+G_GNUC_INTERNAL MatrixDevice *
+matrix_crypto_machine_device_by_curve_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	const gchar         *curve25519
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_track_users_internal(
+	MatrixCryptoMachine *self,
+	const gchar * const *user_ids
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_mark_outdated_internal(
+	MatrixCryptoMachine *self,
+	const gchar * const *changed,
+	const gchar * const *left
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_ensure_devices_async_internal(
+	MatrixCryptoMachine *self,
+	const gchar * const *user_ids,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_ensure_devices_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_query_outdated_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_process_keys_query_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *response,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_recompute_trust_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_save_user_internal(
+	MatrixCryptoMachine *self,
+	MatrixUserDevices   *user
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_load_users_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_device_is_verified_internal(
+	MatrixCryptoMachine *self,
+	MatrixDevice        *device
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_own_identity_trusted_internal(
+	MatrixCryptoMachine *self
+);
+
+/* ── Olm (matrix-crypto-olm.c) ───────────────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_olm_entry_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_load_olm_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_has_olm_session_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *curve25519
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_ensure_olm_async_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *devices,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_ensure_olm_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_crypto_machine_olm_encrypt_internal(
+	MatrixCryptoMachine *self,
+	MatrixDevice        *device,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_send_olm_async_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *devices,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_send_olm_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_olm_event_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *event
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_process_pending_to_device_internal(
+	MatrixCryptoMachine *self
+);
+
+/* ── Megolm (matrix-crypto-megolm.c) ─────────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_inbound_entry_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_outbound_entry_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_key_request_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_load_megolm_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL MatrixInboundEntry *
+matrix_crypto_machine_lookup_inbound_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_add_inbound_internal(
+	MatrixCryptoMachine        *self,
+	MatrixMegolmInboundSession *session,
+	const gchar                *room_id,
+	const gchar                *sender_key,
+	const gchar                *sender_ed25519,
+	const gchar * const        *forwarding_chain,
+	MatrixKeySource             source,
+	gboolean                    backed_up,
+	GError                    **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_save_inbound_internal(
+	MatrixCryptoMachine *self,
+	MatrixInboundEntry  *entry
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_room_key_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	const gchar         *sender_key,
+	const gchar         *event_type,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_withheld_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_key_request_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_invalidate_outbound_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_retry_utd_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *session_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_encrypt_async_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_crypto_machine_encrypt_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_track_room_members_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_process_room_event_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	MatrixEvent         *event,
+	gboolean             live
+);
+
+/* ── Cross-signing (matrix-crypto-cross-signing.c) ───────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_load_cross_signing_async_internal(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_load_cross_signing_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_import_cross_signing_seed_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *secret_name,
+	GBytes              *seed,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_sign_own_device_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *device_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_store_secret_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *name,
+	GBytes              *value
+);
+
+/* ── Secret storage (matrix-crypto-ssss.c) ───────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_secret_request_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_secret_send_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_store_in_ssss_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *name
+);
+
+G_GNUC_INTERNAL GBytes *
+matrix_crypto_machine_get_local_secret_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *spec_name
+);
+
+/* ── Key backup (matrix-crypto-backup.c) ─────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_load_backup_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_schedule_backup_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_import_backup_key_internal(
+	MatrixCryptoMachine *self,
+	GBytes              *key,
+	GError             **error
+);
+
+/* ── Verification (matrix-verification-request.c) ────────────────────── */
+
+G_GNUC_INTERNAL MatrixVerificationRequest *
+matrix_verification_request_new_internal(
+	MatrixCryptoMachine *machine,
+	const gchar         *flow_id,
+	const gchar         *room_id,
+	const gchar         *other_user_id,
+	const gchar         *other_device_id,
+	gboolean             we_started,
+	gint64               started_ms
+);
+
+G_GNUC_INTERNAL void
+matrix_verification_set_timeout_for_testing(
+	guint ms
+);
+
+G_GNUC_INTERNAL void
+matrix_verification_request_detach_internal(
+	MatrixVerificationRequest *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_handle_verification_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	const gchar         *event_type,
+	JsonObject          *content,
+	const gchar         *room_id,
+	const gchar         *event_id,
+	gint64               origin_server_ts
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_CRYPTO_MACHINE_PRIVATE_H */

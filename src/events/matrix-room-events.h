@@ -49,6 +49,40 @@ matrix_redaction_event_get_reason(
 
 /* ── MatrixEncryptedEvent (m.room.encrypted) ─────────────────────────── */
 
+/**
+ * MatrixEventVerification:
+ * @MATRIX_EVENT_VERIFICATION_PENDING: not decrypted (yet); no verdict
+ * @MATRIX_EVENT_VERIFICATION_VERIFIED: decrypted with a key the sender's
+ *   own device sent us directly, and that device is verified
+ * @MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE: decrypted with a key sent
+ *   directly by a known device of the sender that is not verified
+ * @MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE: decrypted, but the key's
+ *   device is not (or no longer) among the sender's devices, or its keys
+ *   do not match: the sender is not authenticated
+ * @MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED: decrypted with a key
+ *   that was forwarded or restored from backup: the content is genuine
+ *   ciphertext but the sender cannot be authenticated
+ * @MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE: decryption failed; see
+ *   matrix_encrypted_event_get_decryption_error()
+ *
+ * How far the plaintext attached to a #MatrixEncryptedEvent can be
+ * trusted.  Frontends should mark everything but
+ * %MATRIX_EVENT_VERIFICATION_VERIFIED.
+ */
+typedef enum
+{
+	MATRIX_EVENT_VERIFICATION_PENDING,
+	MATRIX_EVENT_VERIFICATION_VERIFIED,
+	MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE,
+	MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE,
+	MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED,
+	MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE
+} MatrixEventVerification;
+
+GType
+matrix_event_verification_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_EVENT_VERIFICATION (matrix_event_verification_get_type ())
+
 #define MATRIX_TYPE_ENCRYPTED_EVENT (matrix_encrypted_event_get_type ())
 
 G_DECLARE_FINAL_TYPE(MatrixEncryptedEvent, matrix_encrypted_event, MATRIX, ENCRYPTED_EVENT, MatrixEvent)
@@ -87,6 +121,21 @@ void
 matrix_encrypted_event_set_decrypted(
 	MatrixEncryptedEvent *self,
 	MatrixEvent          *decrypted
+);
+
+MatrixEventVerification
+matrix_encrypted_event_get_verification(
+	MatrixEncryptedEvent *self
+);
+
+const GError *
+matrix_encrypted_event_get_decryption_error(
+	MatrixEncryptedEvent *self
+);
+
+const gchar *
+matrix_encrypted_event_get_sender_device_id(
+	MatrixEncryptedEvent *self
 );
 
 /* ── MatrixStateEvent (any state event) ──────────────────────────────── */

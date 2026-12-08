@@ -551,18 +551,21 @@ on_sync(
 		return;
 	}
 
-	/* 1. Rooms, presence, account data: all persisted, or nothing is
+	/* 1. Hand the E2EE sections to their consumer first: room keys that
+	 *    arrive in this batch must be in place before its timeline is
+	 *    decrypted.  (If the batch then fails, it is retried; to-device
+	 *    handling tolerates seeing an event twice.) */
+	emit_e2ee_signals(self, response);
+	if (!self->running || self->client == NULL)
+		return;
+
+	/* 2. Rooms, presence, account data: all persisted, or nothing is
 	 *    committed. */
 	if (!matrix_client_process_sync_internal(self->client, response, &error))
 	{
 		fail(self, error);
 		return;
 	}
-
-	/* 2. Hand the E2EE sections to their consumer. */
-	emit_e2ee_signals(self, response);
-	if (!self->running || self->client == NULL)
-		return;
 
 	/* 3. Only now commit the token. */
 	if (!matrix_store_set_sync_token(matrix_client_get_store(self->client), next_batch, &error))

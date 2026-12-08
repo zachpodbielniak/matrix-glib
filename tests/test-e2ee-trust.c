@@ -1,0 +1,563 @@
+/* test-e2ee-trust.c - cross-signing, identity resets, secret storage, secret sharing, key backup
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#include "mock-e2ee.c"
+
+static const gchar *const ROOM_MEMBERS[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+
+/* Re-fetches @user on @device. */
+static void
+requery(
+	E2eeDevice  *device,
+	const gchar *user
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	const gchar *users[2];
+
+	users[0] = user;
+	users[1] = NULL;
+	matrix_crypto_machine_query_keys_async(device->machine, users, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_query_keys_finish(device->machine, result, NULL));
+	e2ee_settle_one(device);
+}
+
+static gchar *
+create_ssss(
+	E2eeDevice  *device,
+	const gchar *passphrase
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *recovery;
+
+	matrix_crypto_machine_create_secret_storage_async(device->machine, passphrase, NULL, mock_store_result, &result);
+	mock_await(&result);
+	recovery = matrix_crypto_machine_create_secret_storage_finish(device->machine, result, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(recovery);
+	e2ee_settle_one(device);
+	return recovery;
+}
+
+static gboolean
+unlock_ssss(
+	E2eeDevice  *device,
+	const gchar *recovery_key,
+	const gchar *passphrase,
+	GError     **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	gboolean ok;
+
+	matrix_crypto_machine_unlock_secret_storage_async(device->machine, recovery_key, passphrase, NULL,
+	                                                  mock_store_result, &result);
+	mock_await(&result);
+	ok = matrix_crypto_machine_unlock_secret_storage_finish(device->machine, result, error);
+	e2ee_settle_one(device);
+	return ok;
+}
+
+/* ── Cross-signing ───────────────────────────────────────────────────── */
+
+static void
+test_cross_signing_trust(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *bob;
+	MatrixDevice *device;
+	MatrixUserIdentity *identity;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	guint uploads;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+
+	/* 1. Bootstrap with UIA (one 401 round, then the dummy stage). */
+	uploads = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/device_signing/upload");
+	e2ee_bootstrap(alice);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/device_signing/upload"), ==,
+	                 uploads + 2);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice->machine));
+	requery(alice, E2EE_USER_A);
+	identity = matrix_crypto_machine_get_user_identity(alice->machine, E2EE_USER_A);
+	g_assert_nonnull(identity);
+	g_assert_true(matrix_user_identity_is_verified(identity));
+	g_assert_nonnull(matrix_user_identity_get_self_signing_key(identity));
+	g_assert_nonnull(matrix_user_identity_get_user_signing_key(identity));
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A, "ALICE1");
+	g_assert_true(matrix_device_is_cross_signing_trusted(device));
+
+	/* 2. An own device the self-signing key never signed: untrusted;
+	 *    once signed: trusted. */
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A, "ALICE2");
+	g_assert_nonnull(device);
+	g_assert_false(matrix_device_is_signed_by_owner(device));
+	g_assert_false(matrix_device_is_verified(device));
+	matrix_crypto_machine_sign_own_device_internal(alice->machine, "ALICE2");
+	e2ee_settle_one(alice);
+	requery(alice, E2EE_USER_A);
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A, "ALICE2");
+	g_assert_true(matrix_device_is_signed_by_owner(device));
+	g_assert_true(matrix_device_is_cross_signing_trusted(device));
+	g_assert_true(matrix_device_is_verified(device));
+
+	/* 3. Bob's identity: his device is signed by him, but alice has not
+	 *    verified bob, so it is not trusted. */
+	e2ee_bootstrap(bob);
+	requery(alice, E2EE_USER_B);
+	identity = matrix_crypto_machine_get_user_identity(alice->machine, E2EE_USER_B);
+	g_assert_nonnull(identity);
+	g_assert_null(matrix_user_identity_get_user_signing_key(identity));   /* only ours is visible */
+	g_assert_false(matrix_user_identity_is_verified(identity));
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1");
+	g_assert_true(matrix_device_is_signed_by_owner(device));
+	g_assert_false(matrix_device_is_cross_signing_trusted(device));
+
+	/* 4. Alice verifies bob: her user-signing key signs his master key. */
+	matrix_crypto_machine_verify_user_async(alice->machine, E2EE_USER_B, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_verify_user_finish(alice->machine, result, &error));
+	g_assert_no_error(error);
+	e2ee_settle_one(alice);
+	requery(alice, E2EE_USER_B);
+	identity = matrix_crypto_machine_get_user_identity(alice->machine, E2EE_USER_B);
+	g_assert_true(matrix_user_identity_is_verified(identity));
+	device = matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B, "BOB1");
+	g_assert_true(matrix_device_is_cross_signing_trusted(device));
+	g_assert_true(matrix_device_is_verified(device));
+
+	/* 5. ALICE2 inherits that trust once it trusts alice's identity
+	 *    (here: by holding the cross-signing keys from SSSS). */
+	{
+		gchar *recovery;
+
+		recovery = create_ssss(alice, NULL);
+		g_assert_true(unlock_ssss(alice2, recovery, NULL, &error));
+		g_assert_no_error(error);
+		matrix_secure_free_string(recovery);
+		requery(alice2, E2EE_USER_B);
+		device = matrix_crypto_machine_get_device(alice2->machine, E2EE_USER_B, "BOB1");
+		g_assert_true(matrix_device_is_cross_signing_trusted(device));
+	}
+
+	/* 6. Bob, who verified nobody, trusts none of alice's devices. */
+	requery(bob, E2EE_USER_A);
+	device = matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, "ALICE2");
+	g_assert_true(matrix_device_is_signed_by_owner(device));
+	g_assert_false(matrix_device_is_cross_signing_trusted(device));
+	g_assert_false(matrix_device_is_verified(device));
+
+	e2ee_device_free(alice);
+	e2ee_device_free(alice2);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+static void
+on_identity_changed(
+	MatrixCryptoMachine *machine,
+	const gchar         *user_id,
+	gboolean             was_verified,
+	gpointer             user_data
+){
+	*(gint *)user_data = was_verified ? 2 : 1;
+}
+
+static void
+test_identity_reset(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	MatrixUserIdentity *identity;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autofree gchar *old_master = NULL;
+	gint changed;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(server, E2EE_ROOM, ROOM_MEMBERS);
+	e2ee_bootstrap(alice);
+	e2ee_bootstrap(bob);
+	requery(alice, E2EE_USER_B);
+	matrix_crypto_machine_verify_user_async(alice->machine, E2EE_USER_B, NULL, mock_store_result, &result);
+	mock_await(&result);
+	e2ee_settle_one(alice);
+	identity = matrix_crypto_machine_get_user_identity(alice->machine, E2EE_USER_B);
+	g_assert_true(matrix_user_identity_is_verified(identity));
+	old_master = g_strdup(matrix_user_identity_get_master_key(identity));
+
+	/* Bob resets his identity; alice learns through device_lists. */
+	changed = 0;
+	g_signal_connect(alice->machine, "identity-changed", G_CALLBACK(on_identity_changed), &changed);
+	e2ee_bootstrap(bob);
+	e2ee_sync(alice);
+	e2ee_settle(alice, bob, NULL);
+	identity = matrix_crypto_machine_get_user_identity(alice->machine, E2EE_USER_B);
+	g_assert_cmpstr(matrix_user_identity_get_master_key(identity), !=, old_master);
+	g_assert_cmpint(changed, ==, 2);
+	g_assert_true(matrix_user_identity_has_changed(identity));
+	g_assert_true(matrix_user_identity_was_previously_verified(identity));
+	g_assert_false(matrix_user_identity_is_verified(identity));
+	g_assert_false(matrix_device_is_cross_signing_trusted(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_B,
+	                                                                                       "BOB1")));
+	g_assert_cmpuint(alice->warnings, >, 0);
+
+	/* Acknowledged: the flag clears, verification does not come back. */
+	g_assert_true(matrix_crypto_machine_acknowledge_identity_change(alice->machine, E2EE_USER_B, NULL));
+	g_assert_false(matrix_user_identity_has_changed(identity));
+	g_assert_false(matrix_user_identity_is_verified(identity));
+
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+/* ── Secret storage ──────────────────────────────────────────────────── */
+
+static void
+test_ssss_machine(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *alice3;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) random = NULL;
+	gchar *recovery;
+	gchar *wrong;
+	gchar *typo;
+	guint8 raw[32];
+	JsonObject *data;
+	guint warnings;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice, NULL);
+	data = json_object_get_object_member(server->account_data, E2EE_USER_A);
+	g_assert_true(json_object_has_member(data, "m.secret_storage.default_key"));
+	g_assert_true(json_object_has_member(data, MATRIX_SECRET_CROSS_SIGNING_MASTER));
+	g_assert_true(json_object_has_member(data, MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING));
+	g_assert_true(json_object_has_member(data, MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING));
+
+	/* A new device: a wrong key and a typo are refused, nothing imported. */
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	g_assert_true(matrix_secure_random(raw, sizeof(raw), NULL));
+	random = g_bytes_new(raw, sizeof(raw));
+	wrong = matrix_recovery_key_encode(random, NULL);
+	g_assert_false(unlock_ssss(alice2, wrong, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+	g_clear_error(&error);
+	matrix_secure_free_string(wrong);
+	typo = g_strdup(recovery);
+	typo[2] = typo[2] == 'x' ? 'y' : 'x';
+	g_assert_false(unlock_ssss(alice2, typo, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+	g_clear_error(&error);
+	matrix_secure_free_string(typo);
+	g_assert_false(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+
+	/* The right key imports the cross-signing keys. */
+	g_assert_true(unlock_ssss(alice2, recovery, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(alice2->machine,
+	                                                                                       E2EE_USER_A)));
+	matrix_secure_free_string(recovery);
+
+	/* A tampered secret is refused (MAC first), the others still load. */
+	{
+		JsonObject *secret;
+		JsonObject *encrypted;
+		GList *ids;
+		JsonObject *per_key;
+		g_autofree gchar *ct = NULL;
+
+		recovery = create_ssss(alice, NULL);
+		secret = json_object_get_object_member(data, MATRIX_SECRET_CROSS_SIGNING_MASTER);
+		encrypted = json_object_get_object_member(secret, "encrypted");
+		ids = json_object_get_members(encrypted);
+		per_key = json_object_get_object_member(encrypted, ids->data);
+		g_list_free(ids);
+		ct = g_strdup(json_object_get_string_member(per_key, "ciphertext"));
+		ct[1] = ct[1] == 'A' ? 'B' : 'A';
+		json_object_set_string_member(per_key, "ciphertext", ct);
+		alice3 = e2ee_device_new(server, E2EE_USER_A, "ALICE3");
+		warnings = alice3->warnings;
+		g_assert_true(unlock_ssss(alice3, recovery, NULL, &error));
+		g_assert_no_error(error);
+		g_assert_cmpuint(alice3->warnings, >, warnings);
+		g_assert_null(alice3->machine->master_seed);
+		g_assert_nonnull(alice3->machine->self_signing_seed);
+		matrix_secure_free_string(recovery);
+		e2ee_device_free(alice3);
+	}
+
+	/* Passphrase keys. */
+	recovery = create_ssss(alice, "correct horse battery staple");
+	alice3 = e2ee_device_new(server, E2EE_USER_A, "ALICE4");
+	g_assert_false(unlock_ssss(alice3, NULL, "wrong horse", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+	g_clear_error(&error);
+	g_assert_true(unlock_ssss(alice3, NULL, "correct horse battery staple", &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice3->machine));
+	/* The new key's description records >= 500000 iterations. */
+	{
+		JsonObject *default_key;
+		g_autofree gchar *type = NULL;
+		JsonObject *description;
+
+		default_key = json_object_get_object_member(data, "m.secret_storage.default_key");
+		type = g_strconcat("m.secret_storage.key.", json_object_get_string_member(default_key, "key"), NULL);
+		description = json_object_get_object_member(data, type);
+		g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(description, "passphrase"),
+		                                           "iterations"), >=, 500000);
+	}
+	matrix_secure_free_string(recovery);
+
+	e2ee_device_free(alice3);
+	e2ee_device_free(alice);
+	e2ee_device_free(alice2);
+	mock_e2ee_free(server);
+}
+
+static void
+test_secret_sharing(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	g_autoptr(GError) error = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	e2ee_bootstrap(alice);
+
+	/* Without a verified device to ask, nothing is requested. */
+	g_assert_false(matrix_crypto_machine_request_secrets(alice2->machine, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+
+	/* ALICE1 does not trust ALICE2 yet: it refuses to answer. */
+	e2ee_trust(alice2, alice);
+	g_assert_true(matrix_crypto_machine_request_secrets(alice2->machine, &error));
+	g_assert_no_error(error);
+	e2ee_settle(alice, alice2, NULL);
+	requery(alice, E2EE_USER_A);
+	e2ee_sync(alice);
+	e2ee_settle(alice, alice2, NULL);
+	e2ee_sync(alice2);
+	e2ee_settle(alice, alice2, NULL);
+	g_assert_false(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+
+	/* Once trusted both ways, the secrets arrive over Olm. */
+	e2ee_trust(alice, alice2);
+	g_assert_true(matrix_crypto_machine_request_secrets(alice2->machine, &error));
+	e2ee_settle(alice, alice2, NULL);
+	e2ee_sync(alice);
+	e2ee_settle(alice, alice2, NULL);
+	e2ee_sync(alice2);
+	e2ee_settle(alice, alice2, NULL);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+
+	/* An unsolicited m.secret.send is refused. */
+	{
+		g_autoptr(GPtrArray) devices = NULL;
+		g_autoptr(JsonObject) content = NULL;
+		g_autoptr(GBytes) before = NULL;
+		g_autoptr(GAsyncResult) sent = NULL;
+		guint warnings;
+
+		devices = g_ptr_array_new();
+		g_ptr_array_add(devices, matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A, "ALICE2"));
+		content = json_object_new();
+		json_object_set_string_member(content, "request_id", "not-requested");
+		json_object_set_string_member(content, "secret", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+		matrix_crypto_machine_send_olm_async_internal(alice->machine, devices, "m.secret.send", content,
+		                                              mock_store_result, &sent);
+		mock_await(&sent);
+		g_assert_true(matrix_crypto_machine_send_olm_finish_internal(alice->machine, sent, NULL));
+		e2ee_settle(alice, alice2, NULL);
+		warnings = alice2->warnings;
+		before = g_bytes_ref(alice2->machine->master_seed);
+		e2ee_sync(alice2);
+		e2ee_settle(alice, alice2, NULL);
+		g_assert_cmpuint(alice2->warnings, >, warnings);
+		g_assert_true(g_bytes_equal(before, alice2->machine->master_seed));
+	}
+	e2ee_device_free(alice);
+	e2ee_device_free(alice2);
+	mock_e2ee_free(server);
+}
+
+/* ── Key backup ──────────────────────────────────────────────────────── */
+
+static void
+send_and_wait(
+	E2eeDevice  *device,
+	const gchar *text
+){
+	g_autoptr(MatrixEvent) echo = NULL;
+	gint64 deadline;
+
+	echo = matrix_room_send_text(matrix_client_get_room(device->client, E2EE_ROOM), text, NULL, NULL);
+	g_assert_nonnull(echo);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	e2ee_settle_one(device);
+}
+
+static void
+test_key_backup(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autofree gchar *version = NULL;
+	g_autofree gchar *backup_recovery = NULL;
+	MatrixEvent *decrypted;
+	guint n;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	mock_e2ee_create_room(server, E2EE_ROOM, ROOM_MEMBERS);
+	e2ee_sync(alice);
+	e2ee_settle_one(alice);
+	e2ee_bootstrap(alice);
+
+	/* 1. Create: signed by device and master key, enabled. */
+	matrix_crypto_machine_create_key_backup_async(alice->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	version = matrix_crypto_machine_create_key_backup_finish(alice->machine, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(version, ==, "1");
+	g_clear_object(&result);
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_ENABLED);
+	{
+		JsonObject *signatures;
+
+		signatures = json_object_get_object_member(json_object_get_object_member(
+			json_object_get_object_member(server->backup, "auth_data"), "signatures"), E2EE_USER_A);
+		g_assert_true(json_object_has_member(signatures, "ed25519:ALICE1"));
+		g_assert_cmpuint(json_object_get_size(signatures), ==, 2);
+	}
+
+	/* 2. A message: its session is backed up automatically. */
+	send_and_wait(alice, "back me up");
+	e2ee_settle_one(alice);
+	g_assert_nonnull(server->backup_keys);
+	g_assert_true(json_object_has_member(json_object_get_object_member(server->backup_keys, "rooms"), E2EE_ROOM));
+
+	/* 3. A new device restores with the backup recovery key. */
+	backup_recovery = matrix_recovery_key_encode(alice->machine->backup_key, NULL);
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	e2ee_sync(alice2);
+	e2ee_settle(alice, alice2, NULL);
+	{
+		MatrixTimeline *timeline;
+
+		timeline = matrix_room_get_timeline(matrix_client_get_room(alice2->client, E2EE_ROOM));
+		event = g_list_model_get_item(G_LIST_MODEL(timeline), g_list_model_get_n_items(G_LIST_MODEL(timeline)) - 1);
+	}
+	g_assert_null(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)));
+
+	/* A wrong key opens nothing. */
+	{
+		guint8 raw[32];
+		g_autoptr(GBytes) other = NULL;
+		gchar *wrong;
+
+		g_assert_true(matrix_secure_random(raw, sizeof(raw), NULL));
+		other = g_bytes_new(raw, sizeof(raw));
+		wrong = matrix_recovery_key_encode(other, NULL);
+		matrix_crypto_machine_restore_key_backup_async(alice2->machine, wrong, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_cmpuint(matrix_crypto_machine_restore_key_backup_finish(alice2->machine, result, &error), ==, 0);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+		g_clear_error(&error);
+		g_clear_object(&result);
+		matrix_secure_free_string(wrong);
+	}
+	matrix_crypto_machine_restore_key_backup_async(alice2->machine, backup_recovery, NULL, mock_store_result, &result);
+	mock_await(&result);
+	n = matrix_crypto_machine_restore_key_backup_finish(alice2->machine, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(n, >=, 1);
+	g_clear_object(&result);
+	e2ee_settle(alice, alice2, NULL);
+	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+	g_assert_nonnull(decrypted);
+	g_assert_cmpstr(json_object_get_string_member(matrix_event_get_content(decrypted), "body"), ==, "back me up");
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED);
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice2->machine), ==, MATRIX_KEY_BACKUP_STATE_ENABLED);
+
+	/* 4. The server swaps in a backup with its own key: untrusted, and
+	 *    nothing is uploaded to it. */
+	{
+		g_autoptr(MatrixPkDecryption) attacker = NULL;
+		g_autofree gchar *pub = NULL;
+		JsonObject *auth_data;
+		guint puts;
+
+		attacker = matrix_crypto_provider_create_pk_decryption(matrix_crypto_provider_get_default(), NULL, NULL);
+		pub = matrix_pk_decryption_get_public_key(attacker);
+		json_object_set_string_member(server->backup, "version", "666");
+		auth_data = json_object_new();
+		json_object_set_string_member(auth_data, "public_key", pub);
+		json_object_set_object_member(server->backup, "auth_data", auth_data);
+		matrix_crypto_machine_check_key_backup_async(alice->machine, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_cmpint(matrix_crypto_machine_check_key_backup_finish(alice->machine, result, &error), ==,
+		                MATRIX_KEY_BACKUP_STATE_UNTRUSTED);
+		g_assert_no_error(error);
+		g_clear_object(&result);
+		puts = mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys");
+		send_and_wait(alice, "not for the attacker");
+		matrix_crypto_machine_upload_room_keys_async(alice->machine, NULL, mock_store_result, &result);
+		mock_await(&result);
+		matrix_crypto_machine_upload_room_keys_finish(alice->machine, result, &error);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+		e2ee_settle_one(alice);
+		g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys"), ==, puts);
+	}
+	matrix_secure_wipe(backup_recovery, strlen(backup_recovery));
+	e2ee_device_free(alice);
+	e2ee_device_free(alice2);
+	mock_e2ee_free(server);
+}
+
+int
+main(
+	int   argc,
+	char *argv[]
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/e2ee/cross-signing/trust-matrix", test_cross_signing_trust);
+	g_test_add_func("/e2ee/cross-signing/identity-reset", test_identity_reset);
+	g_test_add_func("/e2ee/ssss/machine", test_ssss_machine);
+	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);
+	g_test_add_func("/e2ee/backup/create-upload-restore-untrusted", test_key_backup);
+	return g_test_run();
+}

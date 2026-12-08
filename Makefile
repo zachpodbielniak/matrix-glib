@@ -73,7 +73,21 @@ LIB_SOURCES = \
 	src/crypto/matrix-megolm-inbound-session.c \
 	src/crypto/matrix-sas.c \
 	src/crypto/matrix-pk-decryption.c \
-	src/crypto/vodozemac/matrix-crypto-vodozemac.c
+	src/crypto/vodozemac/matrix-crypto-vodozemac.c \
+	src/e2ee/matrix-crypto-symmetric.c \
+	src/e2ee/matrix-canonical-json.c \
+	src/e2ee/matrix-crypto-policy.c \
+	src/e2ee/matrix-device.c \
+	src/e2ee/matrix-secret-storage.c \
+	src/e2ee/matrix-qr-code.c \
+	src/e2ee/matrix-verification-request.c \
+	src/e2ee/matrix-crypto-machine.c \
+	src/e2ee/matrix-crypto-devices.c \
+	src/e2ee/matrix-crypto-olm.c \
+	src/e2ee/matrix-crypto-megolm.c \
+	src/e2ee/matrix-crypto-cross-signing.c \
+	src/e2ee/matrix-crypto-ssss.c \
+	src/e2ee/matrix-crypto-backup.c
 
 PUBLIC_HEADERS = \
 	src/matrix-glib.h \
@@ -122,7 +136,14 @@ PUBLIC_HEADERS = \
 	src/crypto/matrix-megolm-inbound-session.h \
 	src/crypto/matrix-sas.h \
 	src/crypto/matrix-pk-decryption.h \
-	src/crypto/vodozemac/matrix-crypto-vodozemac.h
+	src/crypto/vodozemac/matrix-crypto-vodozemac.h \
+	src/e2ee/matrix-canonical-json.h \
+	src/e2ee/matrix-crypto-policy.h \
+	src/e2ee/matrix-device.h \
+	src/e2ee/matrix-secret-storage.h \
+	src/e2ee/matrix-qr-code.h \
+	src/e2ee/matrix-verification-request.h \
+	src/e2ee/matrix-crypto-machine.h
 
 GENERATED_HEADERS = $(OUTDIR)/matrix-version-generated.h
 

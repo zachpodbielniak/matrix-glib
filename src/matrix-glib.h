@@ -59,6 +59,13 @@
 #include "crypto/matrix-sas.h"
 #include "crypto/matrix-pk-decryption.h"
 #include "crypto/vodozemac/matrix-crypto-vodozemac.h"
+#include "e2ee/matrix-canonical-json.h"
+#include "e2ee/matrix-crypto-policy.h"
+#include "e2ee/matrix-device.h"
+#include "e2ee/matrix-secret-storage.h"
+#include "e2ee/matrix-qr-code.h"
+#include "e2ee/matrix-verification-request.h"
+#include "e2ee/matrix-crypto-machine.h"
 
 #undef MATRIX_INSIDE
 

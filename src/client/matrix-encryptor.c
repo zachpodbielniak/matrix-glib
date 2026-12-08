@@ -87,3 +87,35 @@ matrix_encryptor_encrypt_finish(
 	}
 	return iface->encrypt_finish(self, result, error);
 }
+
+/**
+ * matrix_encryptor_process_event:
+ * @self: a #MatrixEncryptor
+ * @room: the room @event belongs to
+ * @event: a timeline event as it enters the timeline (live, restored or
+ *   paginated); untrusted
+ * @live: whether @event arrived through sync (as opposed to the store or
+ *   back-pagination)
+ *
+ * Lets the E2EE layer see every timeline event before frontends do: it
+ * decrypts each #MatrixEncryptedEvent (attaching the plaintext and its
+ * verification status) and picks up in-room verification messages.  An
+ * encryptor without this hook ignores the call.
+ */
+void
+matrix_encryptor_process_event(
+	MatrixEncryptor *self,
+	MatrixRoom      *room,
+	MatrixEvent     *event,
+	gboolean         live
+){
+	MatrixEncryptorInterface *iface;
+
+	g_return_if_fail(MATRIX_IS_ENCRYPTOR(self));
+	g_return_if_fail(MATRIX_IS_ROOM(room));
+	g_return_if_fail(MATRIX_IS_EVENT(event));
+
+	iface = MATRIX_ENCRYPTOR_GET_IFACE(self);
+	if (iface->process_event != NULL)
+		iface->process_event(self, room, event, live);
+}

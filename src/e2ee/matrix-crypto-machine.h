@@ -1,0 +1,378 @@
+/* matrix-crypto-machine.h - the end-to-end encryption state machine of one client
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef MATRIX_CRYPTO_MACHINE_H
+#define MATRIX_CRYPTO_MACHINE_H
+
+#if !defined(MATRIX_INSIDE) && !defined(MATRIX_COMPILATION)
+#error "Only <matrix-glib.h> can be included directly."
+#endif
+
+#include <gio/gio.h>
+#include <json-glib/json-glib.h>
+#include "core/matrix-types.h"
+#include "client/matrix-client.h"
+#include "auth/matrix-uia.h"
+#include "events/matrix-room-events.h"
+#include "e2ee/matrix-crypto-policy.h"
+#include "e2ee/matrix-device.h"
+#include "e2ee/matrix-verification-request.h"
+
+G_BEGIN_DECLS
+
+/**
+ * MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET:
+ *
+ * The secret store name under which the 32-byte pickle key of the
+ * account's crypto state is kept.
+ */
+#define MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET "e2ee-pickle-key"
+
+/**
+ * MATRIX_MEGOLM_MAX_ROTATION_MS:
+ *
+ * The longest Megolm session lifetime honoured, whatever the room's
+ * `rotation_period_ms` says (one week, the spec's default).
+ */
+#define MATRIX_MEGOLM_MAX_ROTATION_MS (G_GINT64_CONSTANT(7) * 24 * 60 * 60 * 1000)
+
+/**
+ * MATRIX_MEGOLM_MAX_ROTATION_MSGS:
+ *
+ * The most messages encrypted with one Megolm session, whatever the
+ * room's `rotation_period_msgs` says (100, the spec's default).
+ */
+#define MATRIX_MEGOLM_MAX_ROTATION_MSGS (100)
+
+/**
+ * MatrixKeyBackupState:
+ * @MATRIX_KEY_BACKUP_STATE_UNKNOWN: not checked yet
+ * @MATRIX_KEY_BACKUP_STATE_NONE: the server has no backup
+ * @MATRIX_KEY_BACKUP_STATE_UNTRUSTED: a backup exists but its `auth_data`
+ *   is not signed by a trusted device or our master key; nothing is ever
+ *   uploaded to it
+ * @MATRIX_KEY_BACKUP_STATE_TRUSTED_NO_KEY: a trusted backup exists but
+ *   this device does not hold its decryption key (restore needs the
+ *   recovery key); keys are still uploaded
+ * @MATRIX_KEY_BACKUP_STATE_ENABLED: a trusted backup exists and this
+ *   device holds the matching decryption key
+ *
+ * The state of server-side key backup as this device sees it.
+ */
+typedef enum
+{
+	MATRIX_KEY_BACKUP_STATE_UNKNOWN,
+	MATRIX_KEY_BACKUP_STATE_NONE,
+	MATRIX_KEY_BACKUP_STATE_UNTRUSTED,
+	MATRIX_KEY_BACKUP_STATE_TRUSTED_NO_KEY,
+	MATRIX_KEY_BACKUP_STATE_ENABLED
+} MatrixKeyBackupState;
+
+GType
+matrix_key_backup_state_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_KEY_BACKUP_STATE (matrix_key_backup_state_get_type ())
+
+#define MATRIX_TYPE_CRYPTO_MACHINE (matrix_crypto_machine_get_type ())
+
+G_DECLARE_FINAL_TYPE(MatrixCryptoMachine, matrix_crypto_machine, MATRIX, CRYPTO_MACHINE, GObject)
+
+MatrixCryptoMachine *
+matrix_crypto_machine_new(
+	MatrixClient         *client,
+	MatrixCryptoProvider *provider
+);
+
+/* ── Lifecycle ───────────────────────────────────────────────────────── */
+
+void
+matrix_crypto_machine_start_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_start_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+gboolean
+matrix_crypto_machine_is_ready(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_user_id(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_device_id(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_ed25519_key(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_curve25519_key(
+	MatrixCryptoMachine *self
+);
+
+MatrixCryptoPolicy *
+matrix_crypto_machine_get_policy(
+	MatrixCryptoMachine *self
+);
+
+void
+matrix_crypto_machine_set_policy(
+	MatrixCryptoMachine      *self,
+	const MatrixCryptoPolicy *policy
+);
+
+/* ── Devices and identities ──────────────────────────────────────────── */
+
+GListModel *
+matrix_crypto_machine_get_devices(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+MatrixDevice *
+matrix_crypto_machine_get_device(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	const gchar         *device_id
+);
+
+MatrixUserIdentity *
+matrix_crypto_machine_get_user_identity(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
+gboolean
+matrix_crypto_machine_set_device_local_trust(
+	MatrixCryptoMachine    *self,
+	const gchar            *user_id,
+	const gchar            *device_id,
+	MatrixDeviceLocalTrust  trust,
+	GError                **error
+);
+
+gboolean
+matrix_crypto_machine_acknowledge_identity_change(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_query_keys_async(
+	MatrixCryptoMachine *self,
+	const gchar * const *user_ids,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_query_keys_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+/* ── Decryption ──────────────────────────────────────────────────────── */
+
+gboolean
+matrix_crypto_machine_decrypt_room_event(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event,
+	GError              **error
+);
+
+/* ── Cross-signing ───────────────────────────────────────────────────── */
+
+void
+matrix_crypto_machine_bootstrap_cross_signing_async(
+	MatrixCryptoMachine *self,
+	MatrixUiaStageFunc   stage_func,
+	gpointer             stage_data,
+	GDestroyNotify       stage_destroy,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_bootstrap_cross_signing_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+gboolean
+matrix_crypto_machine_has_cross_signing_keys(
+	MatrixCryptoMachine *self
+);
+
+void
+matrix_crypto_machine_verify_user_async(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_verify_user_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+/* ── Secret storage and sharing ──────────────────────────────────────── */
+
+void
+matrix_crypto_machine_create_secret_storage_async(
+	MatrixCryptoMachine *self,
+	const gchar         *passphrase,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gchar *
+matrix_crypto_machine_create_secret_storage_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_unlock_secret_storage_async(
+	MatrixCryptoMachine *self,
+	const gchar         *recovery_key,
+	const gchar         *passphrase,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_unlock_secret_storage_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+gboolean
+matrix_crypto_machine_request_secrets(
+	MatrixCryptoMachine *self,
+	GError             **error
+);
+
+/* ── Key backup ──────────────────────────────────────────────────────── */
+
+MatrixKeyBackupState
+matrix_crypto_machine_get_key_backup_state(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_key_backup_version(
+	MatrixCryptoMachine *self
+);
+
+void
+matrix_crypto_machine_check_key_backup_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+MatrixKeyBackupState
+matrix_crypto_machine_check_key_backup_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_create_key_backup_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gchar *
+matrix_crypto_machine_create_key_backup_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_upload_room_keys_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+guint
+matrix_crypto_machine_upload_room_keys_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_restore_key_backup_async(
+	MatrixCryptoMachine *self,
+	const gchar         *recovery_key,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+guint
+matrix_crypto_machine_restore_key_backup_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+/* ── Verification ────────────────────────────────────────────────────── */
+
+MatrixVerificationRequest *
+matrix_crypto_machine_request_device_verification(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	const gchar         *device_id,
+	GError             **error
+);
+
+MatrixVerificationRequest *
+matrix_crypto_machine_request_user_verification(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *user_id,
+	GError             **error
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_CRYPTO_MACHINE_H */

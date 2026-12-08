@@ -1,0 +1,1904 @@
+/* matrix-crypto-megolm.c - Megolm room encryption, key sharing and decryption
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Sending (MatrixEncryptor): one encrypt job per room at a time.
+ *   1. the room's members (joined and invited; fetched once with /members
+ *      so lazy loading cannot hide anyone, then followed live) are
+ *      tracked and their device lists brought up to date;
+ *   2. each device is classified by the MatrixCryptoPolicy: verified
+ *      devices receive the room key; blocked ones get m.blacklisted,
+ *      unverified ones (by default) m.unverified, devices we cannot reach
+ *      over Olm m.no_olm, as m.room_key.withheld notices;
+ *   3. the outbound session rotates when it is too old or has encrypted
+ *      too many messages (the room's rotation_period_ms/msgs, clamped to
+ *      a week / 100 messages), when a device that held it leaves the
+ *      recipient set (member left, device deleted or blocked, identity
+ *      changed), or when the policy changed;
+ *   4. m.room_key goes Olm-encrypted only to devices that do not have
+ *      this session yet; then the event (type, content, room_id) is
+ *      Megolm-encrypted.  m.relates_to stays in the clear.
+ *
+ * Receiving:
+ *   - m.room_key over Olm from the session's creator is "trusted"; a
+ *     forwarded key (only from our own verified devices, only for a
+ *     session we requested) or a backup key is stored as untrusted and
+ *     never upgraded;
+ *   - decryption checks that the plaintext's room_id is this room, keeps
+ *     (session_id, message_index) -> (event_id, origin_server_ts)
+ *     persistently and refuses a different event at a used index
+ *     (MATRIX_ERROR_REPLAY), and attributes the event to a device only if
+ *     the session's Curve25519/Ed25519 keys belong to a device of the
+ *     event's sender;
+ *   - undecryptable events are remembered (weakly) and retried when a key
+ *     for their session arrives; key requests go only to our own
+ *     verified devices.
+ */
+
+#include "e2ee/matrix-crypto-machine-private.h"
+#include "rooms/matrix-room-private.h"
+
+#include <string.h>
+
+#define DEFAULT_ROTATION_MS   MATRIX_MEGOLM_MAX_ROTATION_MS
+#define DEFAULT_ROTATION_MSGS MATRIX_MEGOLM_MAX_ROTATION_MSGS
+
+void
+matrix_inbound_entry_free(
+	gpointer data
+){
+	MatrixInboundEntry *entry;
+
+	entry = data;
+	g_clear_object(&entry->session);
+	g_free(entry->room_id);
+	g_free(entry->session_id);
+	g_free(entry->sender_key);
+	g_free(entry->sender_ed25519);
+	g_strfreev(entry->forwarding_chain);
+	g_free(entry);
+}
+
+void
+matrix_outbound_entry_free(
+	gpointer data
+){
+	MatrixOutboundEntry *entry;
+
+	entry = data;
+	g_clear_object(&entry->session);
+	g_free(entry->room_id);
+	g_free(entry->session_id);
+	g_hash_table_unref(entry->shared);
+	g_hash_table_unref(entry->withheld);
+	g_free(entry);
+}
+
+void
+matrix_key_request_free(
+	gpointer data
+){
+	MatrixKeyRequest *request;
+
+	request = data;
+	g_free(request->request_id);
+	g_free(request->room_id);
+	g_free(request->session_id);
+	g_free(request->sender_key);
+	g_free(request);
+}
+
+/* ── Inbound sessions ────────────────────────────────────────────────── */
+
+static const gchar *
+source_name(
+	MatrixKeySource source
+){
+	switch (source)
+	{
+	case MATRIX_KEY_SOURCE_FORWARDED: return "forwarded";
+	case MATRIX_KEY_SOURCE_BACKUP:    return "backup";
+	case MATRIX_KEY_SOURCE_OWN:       return "own";
+	case MATRIX_KEY_SOURCE_DIRECT:
+	default:                          return "direct";
+	}
+}
+
+static MatrixKeySource
+source_from_name(
+	const gchar *name
+){
+	if (g_strcmp0(name, "forwarded") == 0)
+		return MATRIX_KEY_SOURCE_FORWARDED;
+	if (g_strcmp0(name, "backup") == 0)
+		return MATRIX_KEY_SOURCE_BACKUP;
+	if (g_strcmp0(name, "own") == 0)
+		return MATRIX_KEY_SOURCE_OWN;
+	return MATRIX_KEY_SOURCE_DIRECT;
+}
+
+/* Persists an inbound session record. */
+gboolean
+matrix_crypto_machine_save_inbound_internal(
+	MatrixCryptoMachine *self,
+	MatrixInboundEntry  *entry
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) record = NULL;
+	g_autofree gchar *id = NULL;
+	JsonArray *chain;
+	gchar *pickle;
+	guint i;
+
+	pickle = matrix_megolm_inbound_session_pickle(entry->session, self->pickle_key, &error);
+	if (pickle == NULL)
+	{
+		g_warning("E2EE: could not pickle an inbound session: %s", error->message);
+		return FALSE;
+	}
+	record = json_object_new();
+	json_object_set_string_member(record, "pickle", pickle);
+	matrix_secure_free_string(pickle);
+	json_object_set_string_member(record, "room_id", entry->room_id);
+	json_object_set_string_member(record, "sender_key", entry->sender_key);
+	if (entry->sender_ed25519 != NULL)
+		json_object_set_string_member(record, "sender_ed25519", entry->sender_ed25519);
+	chain = json_array_new();
+	for (i = 0; entry->forwarding_chain != NULL && entry->forwarding_chain[i] != NULL; i++)
+		json_array_add_string_element(chain, entry->forwarding_chain[i]);
+	json_object_set_array_member(record, "forwarding_chain", chain);
+	json_object_set_string_member(record, "source", source_name(entry->source));
+	json_object_set_boolean_member(record, "trusted", entry->trusted);
+	json_object_set_boolean_member(record, "backed_up", entry->backed_up);
+	id = matrix_e2ee_pair_key(entry->session_id, entry->room_id);
+	return matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_INBOUND, id, record);
+}
+
+MatrixInboundEntry *
+matrix_crypto_machine_lookup_inbound_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+){
+	g_autofree gchar *id = NULL;
+
+	if (room_id == NULL || session_id == NULL)
+		return NULL;
+	id = matrix_e2ee_pair_key(session_id, room_id);
+	return g_hash_table_lookup(self->inbound, id);
+}
+
+/* Stores a new inbound session (taking a ref to @session).  An existing
+ * session with the same id is replaced only by a strictly better one
+ * (lower first index without losing trust, or more trust without losing
+ * history); a different sender key for a known session id is refused. */
+gboolean
+matrix_crypto_machine_add_inbound_internal(
+	MatrixCryptoMachine        *self,
+	MatrixMegolmInboundSession *session,
+	const gchar                *room_id,
+	const gchar                *sender_key,
+	const gchar                *sender_ed25519,
+	const gchar * const        *forwarding_chain,
+	MatrixKeySource             source,
+	gboolean                    backed_up,
+	GError                    **error
+){
+	g_autofree gchar *session_id = NULL;
+	MatrixInboundEntry *existing;
+	MatrixInboundEntry *entry;
+	gboolean trusted;
+	guint32 first;
+
+	session_id = matrix_megolm_inbound_session_get_session_id(session);
+	if (session_id == NULL || !matrix_id_is_valid_room_id(room_id) || sender_key == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Malformed room key");
+		return FALSE;
+	}
+	trusted = source == MATRIX_KEY_SOURCE_DIRECT || source == MATRIX_KEY_SOURCE_OWN;
+	first = matrix_megolm_inbound_session_get_first_known_index(session);
+	existing = matrix_crypto_machine_lookup_inbound_internal(self, room_id, session_id);
+	if (existing != NULL)
+	{
+		guint32 old_first;
+		gboolean better;
+
+		if (g_strcmp0(existing->sender_key, sender_key) != 0)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+			                    "A room key reuses a known session id with another sender key");
+			return FALSE;
+		}
+		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
+		better = (trusted >= existing->trusted && first < old_first) ||
+		         (trusted > existing->trusted && first <= old_first);
+		if (!better)
+		{
+			if (backed_up && !existing->backed_up)
+			{
+				existing->backed_up = TRUE;
+				matrix_crypto_machine_save_inbound_internal(self, existing);
+			}
+			return TRUE;
+		}
+	}
+
+	entry = g_new0(MatrixInboundEntry, 1);
+	entry->session = g_object_ref(session);
+	entry->room_id = g_strdup(room_id);
+	entry->session_id = g_strdup(session_id);
+	entry->sender_key = g_strdup(sender_key);
+	entry->sender_ed25519 = g_strdup(sender_ed25519);
+	entry->forwarding_chain = g_strdupv((gchar **)forwarding_chain);
+	entry->source = source;
+	entry->trusted = trusted;
+	entry->backed_up = backed_up;
+	g_hash_table_replace(self->inbound, matrix_e2ee_pair_key(session_id, room_id), entry);
+	if (!matrix_crypto_machine_save_inbound_internal(self, entry))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Could not persist the room key");
+		return FALSE;
+	}
+	matrix_crypto_machine_emit_room_key_internal(self, room_id, session_id);
+	if (!backed_up)
+		matrix_crypto_machine_schedule_backup_internal(self);
+	matrix_crypto_machine_retry_utd_internal(self, session_id);
+	return TRUE;
+}
+
+/* ── Outbound persistence ────────────────────────────────────────────── */
+
+static void
+save_outbound(
+	MatrixCryptoMachine *self,
+	MatrixOutboundEntry *entry
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) record = NULL;
+	JsonObject *map;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gchar *pickle;
+
+	pickle = matrix_megolm_session_pickle(entry->session, self->pickle_key, &error);
+	if (pickle == NULL)
+	{
+		g_warning("E2EE: could not pickle an outbound session: %s", error->message);
+		return;
+	}
+	record = json_object_new();
+	json_object_set_string_member(record, "pickle", pickle);
+	matrix_secure_free_string(pickle);
+	json_object_set_int_member(record, "created", entry->created_ms);
+	json_object_set_int_member(record, "message_count", entry->message_count);
+	json_object_set_int_member(record, "rotation_ms", entry->rotation_ms);
+	json_object_set_int_member(record, "rotation_msgs", entry->rotation_msgs);
+	json_object_set_boolean_member(record, "invalidated", entry->invalidated);
+	map = json_object_new();
+	g_hash_table_iter_init(&iter, entry->shared);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		json_object_set_string_member(map, key, value);
+	json_object_set_object_member(record, "shared", map);
+	map = json_object_new();
+	g_hash_table_iter_init(&iter, entry->withheld);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		json_object_set_string_member(map, key, value);
+	json_object_set_object_member(record, "withheld", map);
+	matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_OUTBOUND, entry->room_id, record);
+}
+
+static GHashTable *
+string_map(
+	JsonObject *object
+){
+	GHashTable *map;
+	JsonObjectIter iter;
+	const gchar *key;
+	JsonNode *value;
+
+	map = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	if (object == NULL)
+		return map;
+	json_object_iter_init(&iter, object);
+	while (json_object_iter_next(&iter, &key, &value))
+		if (JSON_NODE_HOLDS_VALUE(value) && json_node_get_value_type(value) == G_TYPE_STRING)
+			g_hash_table_insert(map, g_strdup(key), g_strdup(json_node_get_string(value)));
+	return map;
+}
+
+/* Restores inbound and outbound sessions. */
+void
+matrix_crypto_machine_load_megolm_internal(
+	MatrixCryptoMachine *self
+){
+	g_auto(GStrv) ids = NULL;
+	MatrixStore *store;
+	guint i;
+
+	store = matrix_crypto_machine_get_store_internal(self);
+	if (store == NULL)
+		return;
+
+	/* Inbound. */
+	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_INBOUND, NULL);
+	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+	{
+		g_autoptr(JsonObject) record = NULL;
+		g_autoptr(GError) error = NULL;
+		MatrixMegolmInboundSession *session;
+		MatrixInboundEntry *entry;
+		g_auto(GStrv) parts = NULL;
+
+		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_INBOUND, ids[i]);
+		parts = g_strsplit(ids[i], "|", 2);
+		if (record == NULL || parts[0] == NULL || parts[1] == NULL)
+			continue;
+		session = matrix_crypto_provider_unpickle_megolm_inbound_session(
+			self->provider, matrix_json_object_get_string(record, "pickle"), self->pickle_key, &error);
+		if (session == NULL)
+		{
+			g_warning("E2EE: dropping an unreadable inbound session: %s", error->message);
+			continue;
+		}
+		entry = g_new0(MatrixInboundEntry, 1);
+		entry->session = session;
+		entry->session_id = g_strdup(parts[0]);
+		entry->room_id = g_strdup(parts[1]);
+		entry->sender_key = g_strdup(matrix_json_object_get_string(record, "sender_key"));
+		entry->sender_ed25519 = g_strdup(matrix_json_object_get_string(record, "sender_ed25519"));
+		entry->forwarding_chain = matrix_json_array_to_id_strv(matrix_json_get_array(record, "forwarding_chain"),
+		                                                       NULL, MATRIX_E2EE_MAX_FORWARDING_CHAIN);
+		entry->source = source_from_name(matrix_json_object_get_string(record, "source"));
+		/* Trust is derived from the source, never read back as such. */
+		entry->trusted = (entry->source == MATRIX_KEY_SOURCE_DIRECT || entry->source == MATRIX_KEY_SOURCE_OWN) &&
+		                 matrix_json_get_bool(record, "trusted", FALSE);
+		entry->backed_up = matrix_json_get_bool(record, "backed_up", FALSE);
+		g_hash_table_replace(self->inbound, g_strdup(ids[i]), entry);
+	}
+	g_strfreev(ids);
+
+	/* Outbound. */
+	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_OUTBOUND, NULL);
+	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+	{
+		g_autoptr(JsonObject) record = NULL;
+		g_autoptr(GError) error = NULL;
+		MatrixMegolmSession *session;
+		MatrixOutboundEntry *entry;
+		gint64 n;
+
+		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_OUTBOUND, ids[i]);
+		if (record == NULL)
+			continue;
+		session = matrix_crypto_provider_unpickle_megolm_session(self->provider,
+		                                                         matrix_json_object_get_string(record, "pickle"),
+		                                                         self->pickle_key, &error);
+		if (session == NULL)
+			continue;
+		entry = g_new0(MatrixOutboundEntry, 1);
+		entry->session = session;
+		entry->room_id = g_strdup(ids[i]);
+		entry->session_id = matrix_megolm_session_get_session_id(session);
+		entry->created_ms = matrix_json_object_get_int(record, "created", &n) ? n : 0;
+		entry->message_count = matrix_json_object_get_int(record, "message_count", &n) && n >= 0 ? (guint32)n : 0;
+		entry->rotation_ms = matrix_json_object_get_int(record, "rotation_ms", &n) ? n : DEFAULT_ROTATION_MS;
+		entry->rotation_msgs = matrix_json_object_get_int(record, "rotation_msgs", &n) && n > 0 ? (guint32)n :
+		                       DEFAULT_ROTATION_MSGS;
+		entry->invalidated = matrix_json_get_bool(record, "invalidated", FALSE);
+		entry->shared = string_map(matrix_json_get_object(record, "shared"));
+		entry->withheld = string_map(matrix_json_get_object(record, "withheld"));
+		g_hash_table_replace(self->outbound, g_strdup(ids[i]), entry);
+	}
+}
+
+/* Marks outbound sessions shared with @user_id (or all, for NULL) for
+ * rotation before their next use. */
+void
+matrix_crypto_machine_invalidate_outbound_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+){
+	GHashTableIter iter;
+	gpointer value;
+	g_autofree gchar *prefix = NULL;
+
+	prefix = user_id != NULL ? g_strconcat(user_id, "|", NULL) : NULL;
+	g_hash_table_iter_init(&iter, self->outbound);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		MatrixOutboundEntry *entry;
+		GHashTableIter siter;
+		gpointer key;
+		gboolean hit;
+
+		entry = value;
+		hit = prefix == NULL;
+		g_hash_table_iter_init(&siter, entry->shared);
+		while (!hit && g_hash_table_iter_next(&siter, &key, NULL))
+			hit = g_str_has_prefix(key, prefix);
+		if (hit && !entry->invalidated)
+		{
+			entry->invalidated = TRUE;
+			save_outbound(self, entry);
+		}
+	}
+}
+
+/* ── Room keys received ──────────────────────────────────────────────── */
+
+static void key_request_cancel(MatrixCryptoMachine *self, MatrixKeyRequest *request);
+
+/* Handles a decrypted, sender-verified m.room_key or m.forwarded_room_key.
+ * @device is the Olm sender's device (its keys matched the payload). */
+void
+matrix_crypto_machine_handle_room_key_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	const gchar         *sender_key,
+	const gchar         *event_type,
+	JsonObject          *content
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixMegolmInboundSession) session = NULL;
+	g_autofree gchar *session_id = NULL;
+	const gchar *room_id;
+	const gchar *claimed_session_id;
+	const gchar *session_key;
+
+	room_id = matrix_json_object_get_string(content, "room_id");
+	claimed_session_id = matrix_json_object_get_string(content, "session_id");
+	session_key = matrix_json_object_get_string(content, "session_key");
+	if (g_strcmp0(matrix_json_object_get_string(content, "algorithm"), MATRIX_MEGOLM_ALGORITHM) != 0 ||
+	    !matrix_id_is_valid_room_id(room_id) || claimed_session_id == NULL || session_key == NULL ||
+	    strlen(session_key) > 4096)
+	{
+		g_debug("E2EE: ignoring a malformed room key");
+		return;
+	}
+
+	if (strcmp(event_type, "m.room_key") == 0)
+	{
+		/* Direct from the session's creator: the Olm channel binds it to
+		 * the creator's device keys. */
+		session = matrix_crypto_provider_create_megolm_inbound_session(self->provider, session_key, &error);
+		if (session == NULL)
+			return;
+		session_id = matrix_megolm_inbound_session_get_session_id(session);
+		if (g_strcmp0(session_id, claimed_session_id) != 0)
+		{
+			matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+			                                                "Dropped a room key whose session id is wrong");
+			return;
+		}
+		if (!matrix_crypto_machine_add_inbound_internal(self, session, room_id, sender_key, device->ed25519, NULL,
+		                                                MATRIX_KEY_SOURCE_DIRECT, FALSE, &error))
+			matrix_crypto_machine_security_warning_internal(self, error->code, error->message);
+		return;
+	}
+
+	/* m.forwarded_room_key: only from our own verified devices, only for
+	 * a session we asked for, and never trusted. */
+	{
+		g_autofree gchar *pair = NULL;
+		g_autoptr(GPtrArray) chain = NULL;
+		const gchar *request_id;
+		const gchar *original_sender_key;
+		const gchar *claimed_ed25519;
+		JsonArray *given;
+		MatrixKeyRequest *request;
+		guint i;
+
+		pair = matrix_e2ee_pair_key(claimed_session_id, room_id);
+		request_id = g_hash_table_lookup(self->requested, pair);
+		if (matrix_crypto_policy_get_accept_forwarded(self->policy) == MATRIX_FORWARDED_KEYS_NONE ||
+		    g_strcmp0(sender, self->user_id) != 0 || !matrix_device_is_verified(device) || request_id == NULL)
+		{
+			matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+			                                                "Refused a forwarded room key that was not "
+			                                                "requested from one of our own verified devices");
+			return;
+		}
+		original_sender_key = matrix_json_object_get_string(content, "sender_key");
+		claimed_ed25519 = matrix_json_object_get_string(content, "sender_claimed_ed25519_key");
+		given = matrix_json_get_array(content, "forwarding_curve25519_key_chain");
+		if (original_sender_key == NULL || strlen(original_sender_key) != 43 || claimed_ed25519 == NULL ||
+		    (given != NULL && json_array_get_length(given) >= MATRIX_E2EE_MAX_FORWARDING_CHAIN))
+		{
+			g_debug("E2EE: ignoring a malformed forwarded room key");
+			return;
+		}
+		session = matrix_crypto_provider_import_megolm_inbound_session(self->provider, session_key, &error);
+		if (session == NULL)
+			return;
+		session_id = matrix_megolm_inbound_session_get_session_id(session);
+		if (g_strcmp0(session_id, claimed_session_id) != 0)
+		{
+			matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+			                                                "Dropped a forwarded key whose session id is wrong");
+			return;
+		}
+		chain = g_ptr_array_new_with_free_func(g_free);
+		for (i = 0; given != NULL && i < json_array_get_length(given); i++)
+		{
+			JsonNode *element;
+
+			element = json_array_get_element(given, i);
+			if (JSON_NODE_HOLDS_VALUE(element) && json_node_get_value_type(element) == G_TYPE_STRING)
+				g_ptr_array_add(chain, g_strdup(json_node_get_string(element)));
+		}
+		g_ptr_array_add(chain, g_strdup(sender_key));
+		g_ptr_array_add(chain, NULL);
+		if (!matrix_crypto_machine_add_inbound_internal(self, session, room_id, original_sender_key,
+		                                                claimed_ed25519, (const gchar * const *)chain->pdata,
+		                                                MATRIX_KEY_SOURCE_FORWARDED, FALSE, &error))
+		{
+			matrix_crypto_machine_security_warning_internal(self, error->code, error->message);
+			return;
+		}
+		request = g_hash_table_lookup(self->key_requests, request_id);
+		if (request != NULL)
+			key_request_cancel(self, request);
+	}
+}
+
+/* Records an m.room_key.withheld notice (informational, unauthenticated). */
+void
+matrix_crypto_machine_handle_withheld_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+){
+	const gchar *room_id;
+	const gchar *session_id;
+	const gchar *code;
+	g_autofree gchar *pair = NULL;
+
+	room_id = matrix_json_object_get_string(content, "room_id");
+	session_id = matrix_json_object_get_string(content, "session_id");
+	code = matrix_json_object_get_string(content, "code");
+	if (!matrix_id_is_valid_room_id(room_id) || session_id == NULL || strlen(session_id) > 128 || code == NULL ||
+	    strlen(code) > 64)
+		return;
+	pair = matrix_e2ee_pair_key(session_id, room_id);
+	g_hash_table_replace(self->withheld_in, g_steal_pointer(&pair), matrix_sanitize_server_text(code));
+	matrix_crypto_machine_retry_utd_internal(self, session_id);
+}
+
+/* ── Decryption ──────────────────────────────────────────────────────── */
+
+/* Replay check and record: (session, index) -> (event id, ts). */
+static gboolean
+check_replay(
+	MatrixCryptoMachine *self,
+	const gchar         *session_id,
+	guint32              index,
+	const gchar         *event_id,
+	gint64               ts,
+	GError             **error
+){
+	g_autofree gchar *key = NULL;
+	g_autofree gchar *expected = NULL;
+	const gchar *seen;
+	g_autofree gchar *stored = NULL;
+
+	key = g_strdup_printf("%s|%u", session_id, index);
+	expected = g_strdup_printf("%s|%" G_GINT64_FORMAT, event_id, ts);
+	seen = g_hash_table_lookup(self->replay, key);
+	if (seen == NULL)
+	{
+		g_autoptr(JsonObject) record = NULL;
+
+		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_INDEX, key);
+		if (record != NULL)
+		{
+			gint64 stored_ts;
+
+			stored_ts = 0;
+			matrix_json_object_get_int(record, "ts", &stored_ts);
+			stored = g_strdup_printf("%s|%" G_GINT64_FORMAT,
+			                         matrix_json_object_get_string(record, "event_id") != NULL ?
+			                         matrix_json_object_get_string(record, "event_id") : "", stored_ts);
+			g_hash_table_replace(self->replay, g_strdup(key), g_strdup(stored));
+			seen = stored;
+		}
+	}
+	if (seen != NULL)
+	{
+		if (strcmp(seen, expected) != 0)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_REPLAY,
+			                    "A different event reused this Megolm message index (replay)");
+			return FALSE;
+		}
+		return TRUE;
+	}
+
+	/* First sighting: remember it persistently. */
+	{
+		g_autoptr(JsonObject) record = NULL;
+
+		record = json_object_new();
+		json_object_set_string_member(record, "event_id", event_id);
+		json_object_set_int_member(record, "ts", ts);
+		matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_INDEX, key, record);
+		g_hash_table_replace(self->replay, g_strdup(key), g_steal_pointer(&expected));
+	}
+	return TRUE;
+}
+
+/* Remembers an undecryptable event for a retry when its key arrives. */
+static void
+remember_utd(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event,
+	const gchar          *session_id
+){
+	GPtrArray *list;
+	GWeakRef *ref;
+	guint i;
+
+	if (self->utd_count >= MATRIX_E2EE_MAX_UTD)
+		return;
+	list = g_hash_table_lookup(self->utd, session_id);
+	if (list == NULL)
+	{
+		list = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_e2ee_weak_ref_free);
+		g_hash_table_insert(self->utd, g_strdup(session_id), list);
+	}
+	for (i = 0; i < list->len; i++)
+	{
+		g_autoptr(GObject) alive = NULL;
+
+		alive = g_weak_ref_get(g_ptr_array_index(list, i));
+		if (alive == G_OBJECT(event))
+			return;
+	}
+	ref = g_new0(GWeakRef, 1);
+	g_weak_ref_init(ref, event);
+	g_ptr_array_add(list, ref);
+	self->utd_count++;
+}
+
+static void request_room_key(MatrixCryptoMachine *self, const gchar *room_id, const gchar *session_id,
+                             const gchar *sender_key);
+
+/* Records a failure on @event. */
+static gboolean
+fail_event(
+	MatrixEncryptedEvent *event,
+	GError               *error,
+	GError              **out
+){
+	matrix_encrypted_event_set_result_internal(event, NULL, MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE, NULL, error);
+	g_propagate_error(out, error);
+	return FALSE;
+}
+
+/**
+ * matrix_crypto_machine_decrypt_room_event:
+ * @self: a #MatrixCryptoMachine
+ * @event: an `m.room.encrypted` room event
+ * @error: return location for a #GError
+ *
+ * Decrypts @event and attaches the plaintext event and its
+ * #MatrixEventVerification (see matrix_encrypted_event_get_decrypted()).
+ * The timeline does this automatically; call it to retry by hand.
+ * Failures are also recorded on @event: %MATRIX_ERROR_KEY (no key yet; a
+ * key request may have been sent to our own verified devices and the
+ * event is retried when the key arrives), %MATRIX_ERROR_UNTRUSTED (key
+ * withheld), %MATRIX_ERROR_REPLAY, %MATRIX_ERROR_PROTOCOL (malformed, or
+ * the plaintext names another room), %MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX
+ * or %MATRIX_ERROR_NOT_SUPPORTED.
+ *
+ * Returns: %TRUE if @event was decrypted
+ */
+gboolean
+matrix_crypto_machine_decrypt_room_event(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event,
+	GError              **error
+){
+	GError *local_error;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(JsonObject) decrypted_json = NULL;
+	g_autoptr(JsonNode) decrypted_node = NULL;
+	g_autoptr(MatrixEvent) decrypted = NULL;
+	MatrixInboundEntry *entry;
+	MatrixEventVerification verification;
+	MatrixDevice *device;
+	JsonObject *payload;
+	JsonObject *inner_content;
+	JsonObject *outer_content;
+	JsonObject *relates;
+	JsonObject *unsigned_obj;
+	const gchar *room_id;
+	const gchar *session_id;
+	const gchar *ciphertext;
+	const gchar *inner_type;
+	const gchar *event_id;
+	const gchar *sender;
+	gconstpointer data;
+	gsize len;
+	guint32 index;
+	gint64 ts;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(event), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	local_error = NULL;
+	room_id = matrix_event_get_room_id(MATRIX_EVENT(event));
+	event_id = matrix_event_get_event_id(MATRIX_EVENT(event));
+	sender = matrix_event_get_sender(MATRIX_EVENT(event));
+	ts = matrix_event_get_origin_server_ts(MATRIX_EVENT(event));
+	session_id = matrix_encrypted_event_get_session_id(event);
+	ciphertext = matrix_encrypted_event_get_ciphertext(event);
+
+	/* 1. Shape. */
+	if (!self->ready)
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                                             "The crypto machine is not started"), error);
+	if (g_strcmp0(matrix_encrypted_event_get_algorithm(event), MATRIX_MEGOLM_ALGORITHM) != 0)
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		                                             "Unsupported room encryption algorithm"), error);
+	if (room_id == NULL || session_id == NULL || ciphertext == NULL || event_id == NULL || sender == NULL)
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+		                                             "Malformed encrypted event"), error);
+
+	/* 2. The session. */
+	entry = matrix_crypto_machine_lookup_inbound_internal(self, room_id, session_id);
+	if (entry == NULL)
+	{
+		g_autofree gchar *pair = NULL;
+		const gchar *withheld;
+
+		remember_utd(self, event, session_id);
+		pair = matrix_e2ee_pair_key(session_id, room_id);
+		withheld = g_hash_table_lookup(self->withheld_in, pair);
+		if (withheld != NULL)
+			return fail_event(event, g_error_new(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+			                                     "The sender withheld the key (%s)", withheld), error);
+		request_room_key(self, room_id, session_id, matrix_encrypted_event_get_sender_key(event));
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_KEY,
+		                                             "The room key for this message is not available"), error);
+	}
+
+	/* 3. Decrypt. */
+	plaintext = matrix_megolm_inbound_session_decrypt(entry->session, ciphertext, &index, &local_error);
+	if (plaintext == NULL)
+	{
+		if (g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX))
+		{
+			remember_utd(self, event, session_id);
+			request_room_key(self, room_id, session_id, entry->sender_key);
+		}
+		return fail_event(event, local_error, error);
+	}
+
+	/* 4. The plaintext: an object naming this room (checked before the
+	 *    replay record, so an event moved to another room cannot claim
+	 *    the message index). */
+	data = g_bytes_get_data(plaintext, &len);
+	node = len <= MATRIX_E2EE_MAX_PLAINTEXT ? matrix_json_parse_object(data, len, NULL) : NULL;
+	payload = node != NULL ? json_node_get_object(node) : NULL;
+	inner_type = payload != NULL ? matrix_json_object_get_string(payload, "type") : NULL;
+	inner_content = payload != NULL ? matrix_json_get_object(payload, "content") : NULL;
+	if (inner_type == NULL || inner_content == NULL || strcmp(inner_type, "m.room.encrypted") == 0)
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+		                                             "Malformed decrypted payload"), error);
+	if (g_strcmp0(matrix_json_object_get_string(payload, "room_id"), room_id) != 0)
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_PROTOCOL,
+		                                                "A decrypted event names another room");
+		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+		                                             "The decrypted event belongs to another room"), error);
+	}
+
+	/* 5. Replay protection: one event per (session, message index). */
+	if (!check_replay(self, session_id, index, event_id, ts, &local_error))
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_REPLAY, local_error->message);
+		return fail_event(event, local_error, error);
+	}
+
+	/* 6. Who sent it, as far as the key can tell. */
+	device = NULL;
+	if (entry->source == MATRIX_KEY_SOURCE_FORWARDED || entry->source == MATRIX_KEY_SOURCE_BACKUP || !entry->trusted)
+		verification = MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED;
+	else
+	{
+		device = matrix_crypto_machine_device_by_curve_internal(self, sender, entry->sender_key);
+		if (device == NULL || g_strcmp0(device->ed25519, entry->sender_ed25519) != 0)
+		{
+			device = NULL;
+			verification = MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE;
+		}
+		else if (matrix_device_is_verified(device))
+			verification = MATRIX_EVENT_VERIFICATION_VERIFIED;
+		else
+			verification = MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE;
+	}
+
+	/* 7. Build the plaintext event: outer metadata, inner type/content;
+	 *    m.relates_to is authoritative from the clear outer content. */
+	decrypted_json = json_object_new();
+	json_object_set_string_member(decrypted_json, "event_id", event_id);
+	json_object_set_string_member(decrypted_json, "sender", sender);
+	json_object_set_string_member(decrypted_json, "room_id", room_id);
+	json_object_set_int_member(decrypted_json, "origin_server_ts", ts);
+	json_object_set_string_member(decrypted_json, "type", inner_type);
+	inner_content = matrix_json_object_copy(inner_content);
+	outer_content = matrix_event_get_content(MATRIX_EVENT(event));
+	relates = matrix_json_get_object(outer_content, "m.relates_to");
+	if (relates != NULL && json_object_get_member(inner_content, "m.relates_to") == NULL)
+	{
+		JsonObject *mutable_content;
+
+		mutable_content = matrix_e2ee_json_deep_copy(inner_content);
+		json_object_unref(inner_content);
+		inner_content = mutable_content;
+		json_object_set_object_member(inner_content, "m.relates_to", matrix_e2ee_json_deep_copy(relates));
+	}
+	json_object_set_object_member(decrypted_json, "content", inner_content);
+	unsigned_obj = matrix_event_get_unsigned(MATRIX_EVENT(event));
+	if (unsigned_obj != NULL)
+		json_object_set_object_member(decrypted_json, "unsigned", json_object_ref(unsigned_obj));
+	decrypted_node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(decrypted_node, decrypted_json);
+	decrypted = matrix_event_new_from_json(decrypted_node, room_id, &local_error);
+	if (decrypted == NULL)
+		return fail_event(event, local_error, error);
+
+	matrix_encrypted_event_set_result_internal(event, decrypted, verification,
+	                                           device != NULL ? device->device_id : NULL, NULL);
+	return TRUE;
+}
+
+/* Re-attempts every remembered event of @session_id. */
+void
+matrix_crypto_machine_retry_utd_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *session_id
+){
+	g_autoptr(GPtrArray) list = NULL;
+	gpointer stolen_key;
+	gpointer stolen_value;
+	guint i;
+
+	if (!g_hash_table_steal_extended(self->utd, session_id, &stolen_key, &stolen_value))
+		return;
+	g_free(stolen_key);
+	list = stolen_value;
+	self->utd_count = self->utd_count >= list->len ? self->utd_count - list->len : 0;
+	for (i = 0; i < list->len; i++)
+	{
+		g_autoptr(GObject) event = NULL;
+
+		event = g_weak_ref_get(g_ptr_array_index(list, i));
+		if (event != NULL)
+			matrix_crypto_machine_decrypt_room_event(self, MATRIX_ENCRYPTED_EVENT(event), NULL);
+	}
+}
+
+/* ── Key requests ────────────────────────────────────────────────────── */
+
+/* Our own devices that may receive requests and answer them. */
+static GPtrArray *
+own_verified_devices(
+	MatrixCryptoMachine *self
+){
+	MatrixUserDevices *own;
+	GPtrArray *out;
+	GHashTableIter iter;
+	gpointer value;
+
+	out = g_ptr_array_new();
+	own = matrix_crypto_machine_lookup_user_internal(self, self->user_id);
+	if (own == NULL)
+		return out;
+	g_hash_table_iter_init(&iter, own->devices);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		MatrixDevice *device;
+
+		device = value;
+		if (g_strcmp0(device->device_id, self->device_id) != 0 && matrix_device_is_verified(device))
+			g_ptr_array_add(out, device);
+	}
+	return out;
+}
+
+static void
+on_plain_to_device_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_send_to_device_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: a to-device message failed: %s", error->message);
+}
+
+/* Sends the same plaintext @content to each of @devices. */
+static void
+send_plain(
+	MatrixCryptoMachine *self,
+	GPtrArray           *devices,
+	const gchar         *event_type,
+	JsonObject          *content
+){
+	g_autoptr(JsonObject) messages = NULL;
+	guint i;
+
+	messages = json_object_new();
+	for (i = 0; i < devices->len; i++)
+	{
+		MatrixDevice *device;
+		JsonObject *per_user;
+
+		device = g_ptr_array_index(devices, i);
+		per_user = matrix_json_get_object(messages, device->user_id);
+		if (per_user == NULL)
+		{
+			per_user = json_object_new();
+			json_object_set_object_member(messages, device->user_id, per_user);
+		}
+		json_object_set_object_member(per_user, device->device_id, json_object_ref(content));
+	}
+	matrix_crypto_machine_send_to_device_internal(self, event_type, messages, on_plain_to_device_sent, NULL);
+}
+
+/* Asks our own verified devices for a missing session (once). */
+static void
+request_room_key(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id,
+	const gchar         *sender_key
+){
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	g_autofree gchar *pair = NULL;
+	JsonObject *body;
+	MatrixKeyRequest *request;
+
+	if (matrix_crypto_policy_get_accept_forwarded(self->policy) == MATRIX_FORWARDED_KEYS_NONE)
+		return;
+	pair = matrix_e2ee_pair_key(session_id, room_id);
+	if (g_hash_table_contains(self->requested, pair) ||
+	    g_hash_table_size(self->key_requests) >= MATRIX_E2EE_MAX_KEY_REQUESTS)
+		return;
+	devices = own_verified_devices(self);
+	if (devices->len == 0)
+		return;
+
+	request = g_new0(MatrixKeyRequest, 1);
+	request->request_id = matrix_http_new_transaction_id();
+	request->room_id = g_strdup(room_id);
+	request->session_id = g_strdup(session_id);
+	request->sender_key = g_strdup(sender_key);
+	request->sent_ms = g_get_real_time() / 1000;
+	g_hash_table_insert(self->key_requests, request->request_id, request);
+	g_hash_table_insert(self->requested, g_steal_pointer(&pair), g_strdup(request->request_id));
+
+	content = json_object_new();
+	json_object_set_string_member(content, "action", "request");
+	json_object_set_string_member(content, "request_id", request->request_id);
+	json_object_set_string_member(content, "requesting_device_id", self->device_id);
+	body = json_object_new();
+	json_object_set_string_member(body, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+	json_object_set_string_member(body, "room_id", room_id);
+	json_object_set_string_member(body, "session_id", session_id);
+	if (sender_key != NULL)
+		json_object_set_string_member(body, "sender_key", sender_key);
+	json_object_set_object_member(content, "body", body);
+	send_plain(self, devices, "m.room_key_request", content);
+}
+
+/* Withdraws a fulfilled request and forgets it. */
+static void
+key_request_cancel(
+	MatrixCryptoMachine *self,
+	MatrixKeyRequest    *request
+){
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	g_autofree gchar *pair = NULL;
+
+	devices = own_verified_devices(self);
+	content = json_object_new();
+	json_object_set_string_member(content, "action", "request_cancellation");
+	json_object_set_string_member(content, "request_id", request->request_id);
+	json_object_set_string_member(content, "requesting_device_id", self->device_id);
+	if (devices->len > 0)
+		send_plain(self, devices, "m.room_key_request", content);
+	pair = matrix_e2ee_pair_key(request->session_id, request->room_id);
+	g_hash_table_remove(self->requested, pair);
+	g_hash_table_remove(self->key_requests, request->request_id);
+}
+
+static void
+on_forward_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: could not forward a room key: %s", error->message);
+}
+
+/* Answers an m.room_key_request, only for our own verified devices. */
+void
+matrix_crypto_machine_handle_key_request_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	JsonObject          *content
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) forward = NULL;
+	g_autoptr(GPtrArray) devices = NULL;
+	MatrixInboundEntry *entry;
+	MatrixDevice *device;
+	JsonObject *body;
+	JsonArray *chain;
+	const gchar *requesting;
+	gchar *exported;
+	guint i;
+
+	if (g_strcmp0(matrix_json_object_get_string(content, "action"), "request") != 0)
+		return;
+	requesting = matrix_json_object_get_string(content, "requesting_device_id");
+	if (g_strcmp0(sender, self->user_id) != 0 || requesting == NULL || g_strcmp0(requesting, self->device_id) == 0)
+		return;
+	device = matrix_crypto_machine_get_device(self, sender, requesting);
+	if (device == NULL || !matrix_device_is_verified(device))
+	{
+		g_debug("E2EE: ignoring a key request from an unverified device");
+		return;
+	}
+	body = matrix_json_get_object(content, "body");
+	entry = body != NULL ? matrix_crypto_machine_lookup_inbound_internal(
+		self, matrix_json_object_get_string(body, "room_id"), matrix_json_object_get_string(body, "session_id")) :
+		NULL;
+	if (entry == NULL)
+		return;
+
+	exported = matrix_megolm_inbound_session_export_at(
+		entry->session, matrix_megolm_inbound_session_get_first_known_index(entry->session), &error);
+	if (exported == NULL)
+		return;
+	forward = json_object_new();
+	json_object_set_string_member(forward, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+	json_object_set_string_member(forward, "room_id", entry->room_id);
+	json_object_set_string_member(forward, "sender_key", entry->sender_key);
+	json_object_set_string_member(forward, "session_id", entry->session_id);
+	json_object_set_string_member(forward, "session_key", exported);
+	matrix_secure_free_string(exported);
+	json_object_set_string_member(forward, "sender_claimed_ed25519_key",
+	                              entry->sender_ed25519 != NULL ? entry->sender_ed25519 : "");
+	chain = json_array_new();
+	for (i = 0; entry->forwarding_chain != NULL && entry->forwarding_chain[i] != NULL; i++)
+		json_array_add_string_element(chain, entry->forwarding_chain[i]);
+	json_object_set_array_member(forward, "forwarding_curve25519_key_chain", chain);
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, device);
+	matrix_crypto_machine_send_olm_async_internal(self, devices, "m.forwarded_room_key", forward,
+	                                              on_forward_sent, NULL);
+}
+
+/* ── Encryption jobs ─────────────────────────────────────────────────── */
+
+typedef struct
+{
+	MatrixRoom  *room;
+	gchar       *room_id;
+	gchar       *event_type;
+	JsonObject  *content;
+	GHashTable  *users;      /* recipients' user ids */
+	GPtrArray   *share;      /* MatrixDevice* refs that may receive the key */
+	GHashTable  *withhold;   /* MatrixDevice* -> code */
+} EncryptJob;
+
+static void
+encrypt_job_free(
+	gpointer data
+){
+	EncryptJob *job;
+
+	job = data;
+	g_clear_object(&job->room);
+	g_free(job->room_id);
+	g_free(job->event_type);
+	g_clear_pointer(&job->content, json_object_unref);
+	g_clear_pointer(&job->users, g_hash_table_unref);
+	g_clear_pointer(&job->share, g_ptr_array_unref);
+	g_clear_pointer(&job->withhold, g_hash_table_unref);
+	g_free(job);
+}
+
+static void run_next_job(MatrixCryptoMachine *self, const gchar *room_id);
+
+/* Completes @task (the head of its room's queue) and starts the next. */
+static void
+finish_job(
+	MatrixCryptoMachine *self,
+	GTask               *task,
+	JsonObject          *result,
+	GError              *error
+){
+	g_autofree gchar *room_id = NULL;
+	GQueue *queue;
+
+	room_id = g_strdup(((EncryptJob *)g_task_get_task_data(task))->room_id);
+	queue = g_hash_table_lookup(self->room_jobs, room_id);
+	if (queue != NULL && g_queue_peek_head(queue) == task)
+		g_queue_pop_head(queue);
+	if (error != NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, result, (GDestroyNotify)json_object_unref);
+	g_object_unref(task);
+	run_next_job(self, room_id);
+}
+
+/* The classification of one device under the policy. */
+static const gchar *
+withheld_code_for(
+	MatrixCryptoMachine *self,
+	MatrixDevice        *device
+){
+	MatrixKeyShareMode mode;
+
+	if (matrix_device_is_blocked(device))
+		return "m.blacklisted";
+	if (matrix_device_is_verified(device))
+		return NULL;
+	if (matrix_crypto_policy_get_blacklist_unverified(self->policy))
+		return "m.unverified";
+	mode = matrix_crypto_policy_get_share_keys_with(self->policy);
+	if (mode == MATRIX_KEY_SHARE_ALL)
+		return NULL;
+	if (mode == MATRIX_KEY_SHARE_CROSS_SIGNED && matrix_device_is_signed_by_owner(device))
+		return NULL;
+	return "m.unverified";
+}
+
+/* Rotation parameters from m.room.encryption, clamped. */
+static void
+rotation_params(
+	MatrixRoom *room,
+	gint64     *ms,
+	guint32    *msgs
+){
+	MatrixEvent *state;
+	JsonObject *content;
+	gint64 value;
+
+	*ms = DEFAULT_ROTATION_MS;
+	*msgs = DEFAULT_ROTATION_MSGS;
+	state = matrix_room_get_state_event(room, "m.room.encryption", "");
+	content = state != NULL ? matrix_event_get_content(state) : NULL;
+	if (content == NULL)
+		return;
+	if (matrix_json_object_get_int(content, "rotation_period_ms", &value) && value > 0)
+		*ms = MIN(value, MATRIX_MEGOLM_MAX_ROTATION_MS);
+	if (matrix_json_object_get_int(content, "rotation_period_msgs", &value) && value > 0)
+		*msgs = (guint32)MIN(value, MATRIX_MEGOLM_MAX_ROTATION_MSGS);
+}
+
+/* Creates a fresh outbound session for the room, keeping our own
+ * inbound copy so we can read our messages. */
+static MatrixOutboundEntry *
+new_outbound(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	GError             **error
+){
+	g_autoptr(MatrixMegolmSession) session = NULL;
+	g_autoptr(MatrixMegolmInboundSession) inbound = NULL;
+	MatrixOutboundEntry *entry;
+	gchar *key;
+
+	session = matrix_crypto_provider_create_megolm_session(self->provider, error);
+	if (session == NULL)
+		return NULL;
+	key = matrix_megolm_session_get_session_key(session, error);
+	if (key == NULL)
+		return NULL;
+	inbound = matrix_crypto_provider_create_megolm_inbound_session(self->provider, key, error);
+	matrix_secure_free_string(key);
+	if (inbound == NULL ||
+	    !matrix_crypto_machine_add_inbound_internal(self, inbound, matrix_room_get_room_id(room), self->curve25519,
+	                                                self->ed25519, NULL, MATRIX_KEY_SOURCE_OWN, FALSE, error))
+		return NULL;
+
+	entry = g_new0(MatrixOutboundEntry, 1);
+	entry->session = g_steal_pointer(&session);
+	entry->room_id = g_strdup(matrix_room_get_room_id(room));
+	entry->session_id = matrix_megolm_session_get_session_id(entry->session);
+	entry->created_ms = g_get_real_time() / 1000;
+	rotation_params(room, &entry->rotation_ms, &entry->rotation_msgs);
+	entry->shared = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	entry->withheld = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_hash_table_replace(self->outbound, g_strdup(entry->room_id), entry);
+	save_outbound(self, entry);
+	return entry;
+}
+
+/* Whether @entry must rotate before sharing with @job's recipients. */
+static gboolean
+needs_rotation(
+	MatrixCryptoMachine *self,
+	MatrixOutboundEntry *entry,
+	EncryptJob          *job
+){
+	g_autoptr(GHashTable) allowed = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gint64 now;
+	guint i;
+
+	now = g_get_real_time() / 1000;
+	if (entry->invalidated || entry->message_count >= entry->rotation_msgs ||
+	    now - entry->created_ms >= entry->rotation_ms || now < entry->created_ms)
+		return TRUE;
+
+	/* Everyone who holds the key must still be an allowed recipient,
+	 * with the same identity key. */
+	allowed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	for (i = 0; i < job->share->len; i++)
+	{
+		MatrixDevice *device;
+
+		device = g_ptr_array_index(job->share, i);
+		g_hash_table_insert(allowed, matrix_e2ee_pair_key(device->user_id, device->device_id), device);
+	}
+	g_hash_table_iter_init(&iter, entry->shared);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		MatrixDevice *device;
+
+		device = g_hash_table_lookup(allowed, key);
+		if (device == NULL || g_strcmp0(device->curve25519, value) != 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static void
+on_withheld_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_send_to_device_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: could not send withheld notices: %s", error->message);
+}
+
+/* Sends m.room_key.withheld to excluded devices not yet told. */
+static void
+send_withheld(
+	MatrixCryptoMachine *self,
+	MatrixOutboundEntry *entry,
+	EncryptJob          *job
+){
+	g_autoptr(JsonObject) messages = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gboolean any;
+
+	messages = json_object_new();
+	any = FALSE;
+	g_hash_table_iter_init(&iter, job->withhold);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		MatrixDevice *device;
+		JsonObject *content;
+		JsonObject *per_user;
+		g_autofree gchar *pair = NULL;
+		const gchar *code;
+
+		device = key;
+		code = value;
+		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
+		if (g_strcmp0(g_hash_table_lookup(entry->withheld, pair), code) == 0)
+			continue;
+		content = json_object_new();
+		json_object_set_string_member(content, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+		json_object_set_string_member(content, "code", code);
+		json_object_set_string_member(content, "reason",
+		                              strcmp(code, "m.blacklisted") == 0 ? "The sender has blocked you." :
+		                              strcmp(code, "m.no_olm") == 0 ? "Unable to establish a secure channel." :
+		                              "The sender only shares keys with verified devices.");
+		json_object_set_string_member(content, "room_id", entry->room_id);
+		json_object_set_string_member(content, "session_id", entry->session_id);
+		json_object_set_string_member(content, "sender_key", self->curve25519);
+		json_object_set_string_member(content, "from_device", self->device_id);
+		per_user = matrix_json_get_object(messages, device->user_id);
+		if (per_user == NULL)
+		{
+			per_user = json_object_new();
+			json_object_set_object_member(messages, device->user_id, per_user);
+		}
+		json_object_set_object_member(per_user, device->device_id, content);
+		g_hash_table_replace(entry->withheld, g_steal_pointer(&pair), g_strdup(code));
+		any = TRUE;
+	}
+	if (!any)
+		return;
+	save_outbound(self, entry);
+	matrix_crypto_machine_send_to_device_internal(self, "m.room_key.withheld", messages, on_withheld_sent, NULL);
+}
+
+/* Megolm-encrypts the job's event and finishes the job. */
+static void
+encrypt_and_finish(
+	MatrixCryptoMachine *self,
+	GTask               *task,
+	MatrixOutboundEntry *entry
+){
+	EncryptJob *job;
+	g_autoptr(JsonObject) payload = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autofree gchar *json = NULL;
+	JsonObject *result;
+	JsonObject *relates;
+	GError *error;
+	gchar *ciphertext;
+
+	job = g_task_get_task_data(task);
+	error = NULL;
+	payload = json_object_new();
+	json_object_set_string_member(payload, "type", job->event_type);
+	json_object_set_object_member(payload, "content", json_object_ref(job->content));
+	json_object_set_string_member(payload, "room_id", job->room_id);
+	json = matrix_json_object_to_string(payload);
+	plaintext = matrix_secure_bytes_new(json, strlen(json));
+	matrix_secure_wipe(json, strlen(json));
+	ciphertext = matrix_megolm_session_encrypt(entry->session, plaintext, &error);
+	if (ciphertext == NULL)
+	{
+		finish_job(self, task, NULL, error);
+		return;
+	}
+	entry->message_count++;
+	save_outbound(self, entry);
+
+	result = json_object_new();
+	json_object_set_string_member(result, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+	json_object_set_string_member(result, "ciphertext", ciphertext);
+	g_free(ciphertext);
+	json_object_set_string_member(result, "session_id", entry->session_id);
+	json_object_set_string_member(result, "sender_key", self->curve25519);
+	json_object_set_string_member(result, "device_id", self->device_id);
+	relates = matrix_json_get_object(job->content, "m.relates_to");
+	if (relates != NULL)
+		json_object_set_object_member(result, "m.relates_to", matrix_e2ee_json_deep_copy(relates));
+	finish_job(self, task, result, NULL);
+}
+
+static void
+on_room_keys_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	GError *error;
+	MatrixOutboundEntry *entry;
+	JsonObject *sent;
+	EncryptJob *job;
+	guint i;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	job = g_task_get_task_data(task);
+	sent = g_object_get_data(G_OBJECT(task), "sent");
+	error = NULL;
+	entry = g_hash_table_lookup(self->outbound, job->room_id);
+	if (!matrix_crypto_machine_send_to_device_finish_internal(self, result, &error))
+	{
+		finish_job(self, task, NULL, error);
+		return;
+	}
+	if (entry == NULL)
+	{
+		finish_job(self, task, NULL, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED,
+		                                                 "The outbound session disappeared"));
+		return;
+	}
+
+	/* Only now do these devices hold the key. */
+	for (i = 0; i < job->share->len; i++)
+	{
+		MatrixDevice *device;
+		g_autofree gchar *pair = NULL;
+
+		device = g_ptr_array_index(job->share, i);
+		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
+		if (sent != NULL && json_object_has_member(sent, pair))
+			g_hash_table_replace(entry->shared, g_steal_pointer(&pair), g_strdup(device->curve25519));
+	}
+	save_outbound(self, entry);
+	send_withheld(self, entry, job);
+	encrypt_and_finish(self, task, entry);
+}
+
+static void
+on_job_olm_ready(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	EncryptJob *job;
+	MatrixOutboundEntry *entry;
+	g_autoptr(GError) olm_error = NULL;
+	g_autoptr(JsonObject) messages = NULL;
+	g_autoptr(JsonObject) room_key = NULL;
+	JsonObject *sent;
+	GError *error;
+	gchar *session_key;
+	guint i;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	job = g_task_get_task_data(task);
+	error = NULL;
+	if (!matrix_crypto_machine_ensure_olm_finish_internal(self, result, &olm_error))
+		g_debug("E2EE: claiming one-time keys failed: %s", olm_error->message);
+	entry = g_hash_table_lookup(self->outbound, job->room_id);
+	if (entry == NULL)
+	{
+		finish_job(self, task, NULL, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED,
+		                                                 "The outbound session disappeared"));
+		return;
+	}
+
+	/* The current ratchet state is what new recipients get. */
+	session_key = matrix_megolm_session_get_session_key(entry->session, &error);
+	if (session_key == NULL)
+	{
+		finish_job(self, task, NULL, error);
+		return;
+	}
+	room_key = json_object_new();
+	json_object_set_string_member(room_key, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+	json_object_set_string_member(room_key, "room_id", job->room_id);
+	json_object_set_string_member(room_key, "session_id", entry->session_id);
+	json_object_set_string_member(room_key, "session_key", session_key);
+	matrix_secure_free_string(session_key);
+
+	messages = json_object_new();
+	sent = json_object_new();
+	g_object_set_data_full(G_OBJECT(task), "sent", sent, (GDestroyNotify)json_object_unref);
+	for (i = 0; i < job->share->len; i++)
+	{
+		g_autoptr(GError) local_error = NULL;
+		g_autofree gchar *pair = NULL;
+		MatrixDevice *device;
+		JsonObject *encrypted;
+		JsonObject *per_user;
+
+		device = g_ptr_array_index(job->share, i);
+		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
+		if (g_hash_table_contains(entry->shared, pair))
+			continue;
+		encrypted = matrix_crypto_machine_olm_encrypt_internal(self, device, "m.room_key", room_key, &local_error);
+		if (encrypted == NULL)
+		{
+			/* No Olm channel: tell the device instead of silently
+			 * leaving it out. */
+			g_hash_table_replace(job->withhold, g_object_ref(device), g_strdup("m.no_olm"));
+			continue;
+		}
+		per_user = matrix_json_get_object(messages, device->user_id);
+		if (per_user == NULL)
+		{
+			per_user = json_object_new();
+			json_object_set_object_member(messages, device->user_id, per_user);
+		}
+		json_object_set_object_member(per_user, device->device_id, encrypted);
+		json_object_set_boolean_member(sent, pair, TRUE);
+	}
+	matrix_e2ee_json_wipe_object(room_key);
+	matrix_crypto_machine_send_to_device_internal(self, "m.room.encrypted", messages, on_room_keys_sent, task);
+}
+
+/* Classifies devices, rotates if needed and shares the key. */
+static void
+share_and_encrypt(
+	MatrixCryptoMachine *self,
+	GTask               *task
+){
+	EncryptJob *job;
+	MatrixOutboundEntry *entry;
+	GHashTableIter iter;
+	gpointer key;
+	GError *error;
+
+	job = g_task_get_task_data(task);
+	error = NULL;
+
+	/* 1. Classify every device of every recipient. */
+	g_hash_table_iter_init(&iter, job->users);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+	{
+		MatrixUserDevices *user;
+		GHashTableIter diter;
+		gpointer dvalue;
+
+		user = matrix_crypto_machine_lookup_user_internal(self, key);
+		if (user == NULL)
+			continue;
+		g_hash_table_iter_init(&diter, user->devices);
+		while (g_hash_table_iter_next(&diter, NULL, &dvalue))
+		{
+			MatrixDevice *device;
+			const gchar *code;
+
+			device = dvalue;
+			if (device->deleted ||
+			    (g_strcmp0(device->user_id, self->user_id) == 0 && g_strcmp0(device->device_id, self->device_id) == 0))
+				continue;
+			code = withheld_code_for(self, device);
+			if (code == NULL)
+				g_ptr_array_add(job->share, g_object_ref(device));
+			else
+				g_hash_table_replace(job->withhold, g_object_ref(device), g_strdup(code));
+		}
+	}
+
+	/* 2. Rotate if needed. */
+	entry = g_hash_table_lookup(self->outbound, job->room_id);
+	if (entry == NULL || needs_rotation(self, entry, job))
+	{
+		entry = new_outbound(self, job->room, &error);
+		if (entry == NULL)
+		{
+			finish_job(self, task, NULL, error);
+			return;
+		}
+	}
+
+	/* 3. Olm channels for devices that do not have the key yet. */
+	matrix_crypto_machine_ensure_olm_async_internal(self, job->share, NULL, on_job_olm_ready, task);
+}
+
+static void
+on_job_devices(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	g_autoptr(GError) error = NULL;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	if (!matrix_crypto_machine_ensure_devices_finish_internal(self, result, &error))
+		/* Stale lists only mean fewer recipients; never more. */
+		g_debug("E2EE: device query before sending failed: %s", error->message);
+	share_and_encrypt(self, task);
+}
+
+/* Collects the recipients (joined and invited) and refreshes devices. */
+static void
+collect_members(
+	MatrixCryptoMachine *self,
+	GTask               *task
+){
+	EncryptJob *job;
+	GHashTable *fetched;
+	GListModel *members;
+	g_autoptr(GPtrArray) ids = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	guint i;
+	guint n;
+
+	job = g_task_get_task_data(task);
+	job->users = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	fetched = g_hash_table_lookup(self->members_loaded, job->room_id);
+	if (fetched != NULL)
+	{
+		g_hash_table_iter_init(&iter, fetched);
+		while (g_hash_table_iter_next(&iter, &key, NULL))
+			g_hash_table_add(job->users, g_strdup(key));
+	}
+
+	/* Live membership wins over the snapshot. */
+	members = matrix_room_get_members(job->room);
+	n = members != NULL ? g_list_model_get_n_items(members) : 0;
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRoomMember) member = NULL;
+		MatrixMembership membership;
+		const gchar *user_id;
+
+		member = g_list_model_get_item(members, i);
+		user_id = matrix_room_member_get_user_id(member);
+		membership = matrix_room_member_get_membership(member);
+		if (membership == MATRIX_MEMBERSHIP_JOIN || membership == MATRIX_MEMBERSHIP_INVITE)
+			g_hash_table_add(job->users, g_strdup(user_id));
+		else
+			g_hash_table_remove(job->users, user_id);
+	}
+	g_hash_table_add(job->users, g_strdup(self->user_id));
+
+	ids = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, job->users);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		g_ptr_array_add(ids, key);
+	g_ptr_array_add(ids, NULL);
+	matrix_crypto_machine_ensure_devices_async_internal(self, (const gchar * const *)ids->pdata, NULL,
+	                                                    on_job_devices, task);
+}
+
+static void
+on_members_fetched(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	g_autoptr(JsonNode) root = NULL;
+	GError *error;
+	EncryptJob *job;
+	GHashTable *set;
+	JsonArray *chunk;
+	guint i;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	job = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	if (root == NULL)
+	{
+		/* Without the full member list members could silently miss the
+		 * key; fail the send so the user can retry instead. */
+		finish_job(self, task, NULL, error);
+		return;
+	}
+	set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	chunk = matrix_json_get_array(json_node_get_object(root), "chunk");
+	for (i = 0; chunk != NULL && i < json_array_get_length(chunk) && i < 100000; i++)
+	{
+		JsonNode *element;
+		JsonObject *event;
+		const gchar *state_key;
+		const gchar *membership;
+
+		element = json_array_get_element(chunk, i);
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			continue;
+		event = json_node_get_object(element);
+		state_key = matrix_json_object_get_string(event, "state_key");
+		membership = matrix_json_object_get_string(matrix_json_get_object(event, "content"), "membership");
+		if (g_strcmp0(matrix_json_object_get_string(event, "type"), "m.room.member") != 0 ||
+		    !matrix_id_is_valid_user_id(state_key))
+			continue;
+		if (g_strcmp0(membership, "join") == 0 || g_strcmp0(membership, "invite") == 0)
+			g_hash_table_add(set, g_strdup(state_key));
+	}
+	g_hash_table_replace(self->members_loaded, g_strdup(job->room_id), set);
+	collect_members(self, task);
+}
+
+/* Starts the job at the head of @room_id's queue, if any. */
+static void
+run_next_job(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id
+){
+	GQueue *queue;
+	GTask *task;
+	EncryptJob *job;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *escaped = NULL;
+	g_autoptr(GHashTable) query = NULL;
+
+	queue = g_hash_table_lookup(self->room_jobs, room_id);
+	if (queue == NULL || g_queue_is_empty(queue))
+	{
+		g_hash_table_remove(self->room_jobs, room_id);
+		return;
+	}
+	task = g_queue_peek_head(queue);
+	job = g_task_get_task_data(task);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_queue_pop_head(queue);
+		g_object_unref(task);
+		run_next_job(self, room_id);
+		return;
+	}
+	if (g_hash_table_contains(self->members_loaded, room_id))
+	{
+		collect_members(self, task);
+		return;
+	}
+	escaped = matrix_http_escape_path_segment(room_id);
+	path = g_strconcat("/_matrix/client/v3/rooms/", escaped, "/members", NULL);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(query, (gpointer)"not_membership", (gpointer)"leave");
+	(void)job;
+	matrix_crypto_machine_request_internal(self, "GET", path, query, NULL, on_members_fetched, task);
+}
+
+/* MatrixEncryptor::encrypt_async */
+void
+matrix_crypto_machine_encrypt_async_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	EncryptJob *job;
+	GQueue *queue;
+	gboolean idle;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_encrypt_async_internal);
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The crypto machine is not started; refusing to send");
+		g_object_unref(task);
+		return;
+	}
+	if (g_strcmp0(matrix_room_get_encryption_algorithm(room), MATRIX_MEGOLM_ALGORITHM) != 0)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		                        "The room uses an unsupported encryption algorithm");
+		g_object_unref(task);
+		return;
+	}
+	job = g_new0(EncryptJob, 1);
+	job->room = g_object_ref(room);
+	job->room_id = g_strdup(matrix_room_get_room_id(room));
+	job->event_type = g_strdup(event_type);
+	job->content = matrix_e2ee_json_deep_copy(content);
+	job->share = g_ptr_array_new_with_free_func(g_object_unref);
+	job->withhold = g_hash_table_new_full(g_direct_hash, g_direct_equal, g_object_unref, g_free);
+	g_task_set_task_data(task, job, encrypt_job_free);
+
+	/* One job per room at a time: sessions and sharing are stateful. */
+	queue = g_hash_table_lookup(self->room_jobs, job->room_id);
+	if (queue == NULL)
+	{
+		queue = g_queue_new();
+		g_hash_table_insert(self->room_jobs, g_strdup(job->room_id), queue);
+	}
+	idle = g_queue_is_empty(queue);
+	g_queue_push_tail(queue, task);
+	if (idle)
+		run_next_job(self, job->room_id);
+}
+
+/* MatrixEncryptor::encrypt_finish */
+JsonObject *
+matrix_crypto_machine_encrypt_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* Tracks the joined and invited members of an encrypted room, so their
+ * device lists are known before they are needed (incoming attribution,
+ * outgoing sharing). */
+void
+matrix_crypto_machine_track_room_members_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room
+){
+	g_autoptr(GPtrArray) ids = NULL;
+	GListModel *members;
+	guint n;
+	guint i;
+
+	if (!matrix_room_is_encrypted(room))
+		return;
+	members = matrix_room_get_members(room);
+	n = members != NULL ? g_list_model_get_n_items(members) : 0;
+	ids = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRoomMember) member = NULL;
+		MatrixMembership membership;
+
+		member = g_list_model_get_item(members, i);
+		membership = matrix_room_member_get_membership(member);
+		if (membership == MATRIX_MEMBERSHIP_JOIN || membership == MATRIX_MEMBERSHIP_INVITE)
+			g_ptr_array_add(ids, g_strdup(matrix_room_member_get_user_id(member)));
+	}
+	g_ptr_array_add(ids, NULL);
+	matrix_crypto_machine_track_users_internal(self, (const gchar * const *)ids->pdata);
+}
+
+/* MatrixEncryptor::process_event: decrypt, track members, route
+ * verification. */
+void
+matrix_crypto_machine_process_room_event_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	MatrixEvent         *event,
+	gboolean             live
+){
+	MatrixEvent *effective;
+	const gchar *type;
+	JsonObject *content;
+
+	if (!self->ready)
+		return;
+
+	/* New members of an encrypted room (and the encryption event
+	 * itself) bring device lists to track. */
+	type = matrix_event_get_event_type(event);
+	if (g_strcmp0(type, "m.room.member") == 0 && matrix_room_is_encrypted(room))
+	{
+		const gchar *membership;
+		const gchar *users[2];
+
+		membership = matrix_json_object_get_string(matrix_event_get_content(event), "membership");
+		users[0] = matrix_event_get_state_key(event);
+		users[1] = NULL;
+		if (g_strcmp0(membership, "join") == 0 || g_strcmp0(membership, "invite") == 0)
+			matrix_crypto_machine_track_users_internal(self, users);
+	}
+	else if (g_strcmp0(type, "m.room.encryption") == 0)
+		matrix_crypto_machine_track_room_members_internal(self, room);
+
+	effective = event;
+	if (MATRIX_IS_ENCRYPTED_EVENT(event))
+	{
+		MatrixEventVerification verification;
+
+		if (matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)) == NULL)
+			matrix_crypto_machine_decrypt_room_event(self, MATRIX_ENCRYPTED_EVENT(event), NULL);
+		effective = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+		verification = matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event));
+		/* Verification messages must come from the sender's own device. */
+		if (effective == NULL || (verification != MATRIX_EVENT_VERIFICATION_VERIFIED &&
+		                          verification != MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE))
+			return;
+	}
+	if (!live)
+		return;
+
+	/* In-room verification. */
+	type = matrix_event_get_event_type(effective);
+	content = matrix_event_get_content(effective);
+	if (type == NULL || content == NULL)
+		return;
+	if (g_str_has_prefix(type, "m.key.verification.") ||
+	    (strcmp(type, "m.room.message") == 0 &&
+	     g_strcmp0(matrix_json_object_get_string(content, "msgtype"), "m.key.verification.request") == 0))
+		matrix_crypto_machine_handle_verification_internal(self, matrix_event_get_sender(effective), type, content,
+		                                                   matrix_room_get_room_id(room),
+		                                                   matrix_event_get_event_id(effective),
+		                                                   matrix_event_get_origin_server_ts(effective));
+}
