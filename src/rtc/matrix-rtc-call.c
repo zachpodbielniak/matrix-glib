@@ -1115,12 +1115,43 @@ on_session_joined(
 	matrix_rtc_get_sfu_credentials_async(self->session, transport, self->cancellable, on_credentials, self);
 }
 
+/*
+ * trust_of_policy:
+ *
+ * The media-key trust matching a room-key policy: the devices that get
+ * our room keys are the devices that get (and may send) media keys.
+ */
+static MatrixRtcDeviceTrust
+trust_of_policy(
+	MatrixCryptoMachine *machine
+){
+	g_autoptr(MatrixCryptoPolicy) policy = NULL;
+
+	policy = matrix_crypto_machine_get_policy(machine);
+	switch (matrix_crypto_policy_get_share_keys_with(policy))
+	{
+	case MATRIX_KEY_SHARE_ALL:
+		return MATRIX_RTC_DEVICE_TRUST_ANY;
+	case MATRIX_KEY_SHARE_CROSS_SIGNED:
+		return MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED;
+	case MATRIX_KEY_SHARE_VERIFIED:
+	default:
+		return MATRIX_RTC_DEVICE_TRUST_VERIFIED;
+	}
+}
+
 /**
  * matrix_rtc_call_new:
  * @client: a logged-in #MatrixClient
  * @room: the room whose call to join
  * @machine: (nullable): the client's #MatrixCryptoMachine; required for
  *   end-to-end encrypted media (and so for calls in encrypted rooms)
+ *
+ * With @machine, the call's media keys follow the machine's room-key
+ * policy (#MatrixCryptoPolicy:share-keys-with): a call is never looser,
+ * nor stricter, than the messages in its room.
+ * matrix_rtc_key_exchange_set_device_trust() on
+ * matrix_rtc_call_get_key_exchange() still overrides it before joining.
  *
  * Returns: (transfer full): a new, idle call
  */
@@ -1140,6 +1171,8 @@ matrix_rtc_call_new(
 	self->session = matrix_rtc_session_new(client, room, machine);
 	self->keyring = matrix_rtc_keyring_new();
 	self->keys = matrix_rtc_key_exchange_new(self->session, self->keyring);
+	if (machine != NULL)
+		matrix_rtc_key_exchange_set_device_trust(self->keys, trust_of_policy(machine));
 	self->key_set_handler = g_signal_connect(self->keyring, "key-set", G_CALLBACK(on_key_set), self);
 	return self;
 }

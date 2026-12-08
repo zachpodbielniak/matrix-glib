@@ -495,6 +495,63 @@ test_reject_cleartext(void)
 	call_teardown(&c);
 }
 
+/* A call's media keys follow the crypto machine's room-key policy:
+ * verified, cross-signed or every device; without a machine the key
+ * exchange keeps its own default.  An explicit setting still wins. */
+static void
+test_call_follows_policy(void)
+{
+	static const struct
+	{
+		MatrixKeyShareMode   share;
+		MatrixRtcDeviceTrust trust;
+	} cases[] = {
+		{ MATRIX_KEY_SHARE_VERIFIED, MATRIX_RTC_DEVICE_TRUST_VERIFIED },
+		{ MATRIX_KEY_SHARE_CROSS_SIGNED, MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED },
+		{ MATRIX_KEY_SHARE_ALL, MATRIX_RTC_DEVICE_TRUST_ANY },
+	};
+	Call c;
+	MatrixClient *client;
+	MatrixCryptoMachine *machine;
+	MatrixRoom *room;
+	guint i;
+
+	call_setup(&c, FALSE, FALSE);
+	client = c.alice.device->client;
+	machine = c.alice.device->machine;
+	room = matrix_client_get_room(client, E2EE_ROOM);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(MatrixCryptoPolicy) policy = matrix_crypto_policy_new();
+		g_autoptr(MatrixRtcCall) call = NULL;
+
+		matrix_crypto_policy_set_share_keys_with(policy, cases[i].share);
+		matrix_crypto_machine_set_policy(machine, policy);
+		call = matrix_rtc_call_new(client, room, machine);
+		g_assert_cmpint(matrix_rtc_key_exchange_get_device_trust(matrix_rtc_call_get_key_exchange(call)), ==,
+		                cases[i].trust);
+	}
+
+	/* no machine: the key exchange's own default (cross-signed) */
+	{
+		g_autoptr(MatrixRtcCall) call = matrix_rtc_call_new(client, room, NULL);
+
+		g_assert_cmpint(matrix_rtc_key_exchange_get_device_trust(matrix_rtc_call_get_key_exchange(call)), ==,
+		                MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED);
+	}
+
+	/* an explicit setting after creation overrides the policy */
+	{
+		g_autoptr(MatrixRtcCall) call = matrix_rtc_call_new(client, room, machine);
+
+		matrix_rtc_key_exchange_set_device_trust(matrix_rtc_call_get_key_exchange(call),
+		                                         MATRIX_RTC_DEVICE_TRUST_VERIFIED);
+		g_assert_cmpint(matrix_rtc_key_exchange_get_device_trust(matrix_rtc_call_get_key_exchange(call)), ==,
+		                MATRIX_RTC_DEVICE_TRUST_VERIFIED);
+	}
+	call_teardown(&c);
+}
+
 /* Unverified devices: the default policy (cross-signed or verified)
  * neither sends to nor accepts from them; ANY does. */
 static void
@@ -714,6 +771,7 @@ main(
 	g_test_add_func("/rtc/keys/only-members", test_reject_non_members);
 	g_test_add_func("/rtc/keys/cleartext-rejected", test_reject_cleartext);
 	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
+	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
 	g_test_add_func("/rtc/keys/rotate-on-join", test_rotate_on_join);
 	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);

@@ -253,7 +253,7 @@ Keys go only to devices with an active call membership (never our own device), a
 
 ** 59. MatrixRTC media keys only with trusted devices by default — enforced
 
-The default device policy for media keys is "cross-signed by the owner, or verified" (MSC4153); blocked devices never take part; =MATRIX_RTC_DEVICE_TRUST_ANY= is an explicit downgrade. Test: =/rtc/keys/trust-policy=.
+The default device policy for media keys is "cross-signed by the owner, or verified" (MSC4153); a call made with a crypto machine follows the machine's room-key policy instead (=share-keys-with=), so media keys never reach a device that would not get the room's message keys; blocked devices never take part; =MATRIX_RTC_DEVICE_TRUST_ANY= is an explicit downgrade. Tests: =/rtc/keys/trust-policy=, =/rtc/keys/call-follows-policy=.
 
 ** 60. Leavers lose the media key, joiners never get the past — enforced
 
