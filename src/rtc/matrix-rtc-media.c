@@ -531,6 +531,8 @@ matrix_rtc_media_new(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "webrtcbin could not be created");
 		return NULL;
 	}
+	matrix_rtc_media_harden_webrtcbin(self->publisher);
+	matrix_rtc_media_harden_webrtcbin(self->subscriber);
 	g_object_set(self->publisher, "bundle-policy", GST_WEBRTC_BUNDLE_POLICY_MAX_BUNDLE, NULL);
 	g_object_set(self->subscriber, "bundle-policy", GST_WEBRTC_BUNDLE_POLICY_MAX_BUNDLE, NULL);
 	gst_bin_add_many(GST_BIN(self->pipeline), self->publisher, self->subscriber, NULL);
@@ -868,4 +870,35 @@ matrix_rtc_media_set_subscriber_offer(
 	gst_webrtc_session_description_free(answer);
 	g_signal_emit(self, signals[SIGNAL_SUBSCRIBER_ANSWER], 0, text);
 	return TRUE;
+}
+
+/*
+ * matrix_rtc_media_harden_webrtcbin:
+ *
+ * webrtcbin's ICE implementation (GstWebRTCNice) exposes its NiceAgent as
+ * the "agent" property; NiceAgent's "upnp" defaults to TRUE, which makes
+ * libnice try to map ports on the local router (UPnP IGD) while gathering.
+ * That is a needless exposure for a client that reaches an SFU, so it is
+ * switched off before any candidate is gathered.  Both properties are
+ * looked up rather than assumed, so another ICE implementation is left
+ * untouched.
+ */
+void
+matrix_rtc_media_harden_webrtcbin(
+	GstElement *webrtcbin
+){
+	GObject *ice;
+	GObject *agent;
+
+	ice = NULL;
+	agent = NULL;
+	if (webrtcbin == NULL || g_object_class_find_property(G_OBJECT_GET_CLASS(webrtcbin), "ice-agent") == NULL)
+		return;
+	g_object_get(webrtcbin, "ice-agent", &ice, NULL);
+	if (ice != NULL && g_object_class_find_property(G_OBJECT_GET_CLASS(ice), "agent") != NULL)
+		g_object_get(ice, "agent", &agent, NULL);
+	if (agent != NULL && g_object_class_find_property(G_OBJECT_GET_CLASS(agent), "upnp") != NULL)
+		g_object_set(agent, "upnp", FALSE, NULL);
+	g_clear_object(&agent);
+	g_clear_object(&ice);
 }

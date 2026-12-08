@@ -20,6 +20,7 @@
 #include <gst/app/gstappsink.h>
 #define GST_USE_UNSTABLE_API
 #include <gst/webrtc/webrtc.h>
+#include "rtc/matrix-rtc-media-private.h"
 #include <string.h>
 
 #define ME "@alice:example.org:ALICE"
@@ -536,6 +537,8 @@ test_webrtcbin_loopback(void)
 	g_object_set(enc, "keyring", send_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_AUDIO, NULL);
 	l.offerer = gst_bin_get_by_name(GST_BIN(l.pipeline), "offerer");
 	l.answerer = gst_bin_get_by_name(GST_BIN(l.pipeline), "answerer");
+	matrix_rtc_media_harden_webrtcbin(l.offerer);
+	matrix_rtc_media_harden_webrtcbin(l.answerer);
 	l.sink = gst_bin_get_by_name(GST_BIN(l.pipeline), "out");
 	g_signal_connect(l.offerer, "on-ice-candidate", G_CALLBACK(loop_candidate), l.answerer);
 	g_signal_connect(l.answerer, "on-ice-candidate", G_CALLBACK(loop_candidate), l.offerer);

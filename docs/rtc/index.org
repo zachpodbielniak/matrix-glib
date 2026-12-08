@@ -282,3 +282,7 @@ All hermetic (no network beyond 127.0.0.1, no devices, no display):
 * Packages
 
 Build (Fedora): =gstreamer1-devel=, =gstreamer1-plugins-base-devel=, =gstreamer1-plugins-bad-free-devel= (webrtcbin, =gstreamer-webrtc-1.0=, =gstreamer-sdp-1.0=), plus the core packages. Runtime: =gstreamer1-plugins-base= (Opus, =audiotestsrc=), =gstreamer1-plugins-good= (VPX, RTP payloaders), =gstreamer1-plugins-bad-free= (webrtcbin, DTLS/SRTP), =libnice-gstreamer1= (=nicesrc=/=nicesink= for webrtcbin's ICE). =make list-deps= prints them per distribution.
+
+* UPnP is off
+
+webrtcbin's ICE agent is libnice. Its =upnp= property defaults to on, which makes it ask the local router (UPnP IGD) to open ports while it gathers candidates. A client that connects out to an SFU never needs that, and it exposes the machine for no reason. =matrix_rtc_media_harden_webrtcbin()= switches it off on every webrtcbin the library creates, before any candidate is gathered. The loopback test applies it as well. With libnice's GStreamer plugin installed (=libnice-gstreamer1=), =/rtc/pipeline/webrtcbin-loopback= runs. Two webrtcbin peers on loopback then carry Opus that is frame-encrypted with =matrixrtcencrypt= and decrypted on the far side. This was verified on 2026-12-07.

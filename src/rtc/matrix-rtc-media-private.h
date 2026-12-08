@@ -120,6 +120,17 @@ matrix_rtc_media_get_pipeline(
 	MatrixRtcMedia *self
 );
 
+/*
+ * matrix_rtc_media_harden_webrtcbin:
+ * Turns off UPnP on @webrtcbin's libnice agent: a call must never ask the
+ * router to open ports on its own, and on hosts with interfaces GUPnP
+ * cannot use (VPNs) it only produces warnings.
+ */
+G_GNUC_INTERNAL void
+matrix_rtc_media_harden_webrtcbin(
+	GstElement *webrtcbin
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_RTC_MEDIA_PRIVATE_H */
