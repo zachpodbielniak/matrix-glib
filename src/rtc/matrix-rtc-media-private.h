@@ -169,6 +169,28 @@ matrix_rtc_media_harden_webrtcbin(
 	GstElement *webrtcbin
 );
 
+/*
+ * matrix_rtc_media_hold_pad:
+ * Drops the buffers on a new webrtcbin source @pad until
+ * matrix_rtc_media_release_pad(): data pushed on an unlinked pad returns
+ * NOT_LINKED, which stops the transport's receive thread for every track.
+ * Returns: the hold, for matrix_rtc_media_release_pad()
+ */
+G_GNUC_INTERNAL gulong
+matrix_rtc_media_hold_pad(
+	GstPad *pad
+);
+
+/*
+ * matrix_rtc_media_release_pad:
+ * Lets @pad's buffers through again, once it is linked.
+ */
+G_GNUC_INTERNAL void
+matrix_rtc_media_release_pad(
+	GstPad *pad,
+	gulong  hold
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_RTC_MEDIA_PRIVATE_H */

@@ -765,7 +765,17 @@ typedef struct
 	GstElement *answerer;
 	GstElement *sink;
 	MatrixRtcKeyring *recv_ring;
+	gboolean late;      /* link from another thread, 500 ms after pad-added */
+	gboolean hold;      /* with matrix_rtc_media_hold_pad() meanwhile */
+	GThread *linker;
 } Loopback;
+
+typedef struct
+{
+	Loopback *l;
+	GstPad   *pad;
+	gulong    hold;
+} LateLink;
 
 static void
 loop_candidate(
@@ -780,21 +790,17 @@ loop_candidate(
 	g_signal_emit_by_name(other, "add-ice-candidate", mline, candidate);
 }
 
+/* The receiving branch: depay ! decrypt ! decode ! the test's appsink. */
 static void
-loop_pad_added(
-	GstElement *webrtc,
-	GstPad     *pad,
-	gpointer    user_data
+loop_link(
+	Loopback *l,
+	GstPad   *pad
 ){
-	Loopback *l;
 	GstElement *depay;
 	GstElement *dec;
 	GstElement *decode;
 	GstPad *sinkpad;
 
-	l = user_data;
-	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
-		return;
 	depay = gst_element_factory_make("rtpopusdepay", NULL);
 	dec = gst_element_factory_make("matrixrtcdecrypt", "dec");
 	decode = gst_element_factory_make("opusdec", NULL);
@@ -809,9 +815,58 @@ loop_pad_added(
 	gst_object_unref(sinkpad);
 }
 
+/* The late link, the way MatrixRtcMedia links: later, off the streaming thread. */
+static gpointer
+loop_link_later(
+	gpointer data
+){
+	LateLink *late;
+
+	late = data;
+	g_usleep(500 * 1000);
+	loop_link(late->l, late->pad);
+	matrix_rtc_media_release_pad(late->pad, late->hold);
+	gst_object_unref(late->pad);
+	g_free(late);
+	return NULL;
+}
+
 static void
-test_webrtcbin_loopback(void)
-{
+loop_pad_added(
+	GstElement *webrtc,
+	GstPad     *pad,
+	gpointer    user_data
+){
+	Loopback *l;
+	LateLink *late;
+
+	l = user_data;
+	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
+		return;
+	if (!l->late)
+	{
+		loop_link(l, pad);
+		return;
+	}
+	late = g_new0(LateLink, 1);
+	late->l = l;
+	late->pad = gst_object_ref(pad);
+	late->hold = l->hold ? matrix_rtc_media_hold_pad(pad) : 0;
+	l->linker = g_thread_new("late-link", loop_link_later, late);
+}
+
+/*
+ * Two webrtcbin peers on loopback, media encrypted end to end.  With
+ * @data, the answerer links its new pad only 500 ms after "pad-added",
+ * from another thread, holding it meanwhile (matrix_rtc_media_hold_pad()),
+ * as MatrixRtcMedia does: packets that arrive before the link must not
+ * stop the transport (without the hold: NOT_LINKED, nothing ever plays;
+ * found against a real LiveKit SFU).
+ */
+static void
+test_webrtcbin_loopback(
+	gconstpointer data
+){
 	static const gchar * const needed[] = {
 		"webrtcbin", "nicesrc", "nicesink", "audiotestsrc", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec",
 		"appsink", NULL };
@@ -831,6 +886,9 @@ test_webrtcbin_loopback(void)
 		g_test_skip("webrtcbin loopback needs libnice's GStreamer plugin (nicesrc/nicesink)");
 		return;
 	}
+	memset(&l, 0, sizeof l);
+	l.late = GPOINTER_TO_UINT(data) != 0;
+	l.hold = l.late;
 	send_ring = keyring_with(ME, 0, 0x55);
 	l.recv_ring = keyring_with(ME, 0, 0x55);
 	l.pipeline = gst_parse_launch("audiotestsrc is-live=true num-buffers=150 ! audioconvert ! audioresample ! "
@@ -887,6 +945,8 @@ test_webrtcbin_loopback(void)
 		gst_sample_unref(sample);
 	}
 	g_assert_cmpuint(frames, >=, 20);
+	if (l.linker != NULL)
+		g_thread_join(l.linker);
 	gst_element_set_state(l.pipeline, GST_STATE_NULL);
 	gst_object_unref(enc);
 	gst_object_unref(l.offerer);
@@ -912,6 +972,7 @@ main(
 	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
 	g_test_add_func("/rtc/pipeline/screen-share-encrypted", test_screen_share_pipeline);
 	g_test_add_func("/rtc/pipeline/swap-source", test_swap_source);
-	g_test_add_func("/rtc/pipeline/webrtcbin-loopback", test_webrtcbin_loopback);
+	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
+	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
 	return g_test_run();
 }

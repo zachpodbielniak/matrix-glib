@@ -387,7 +387,57 @@ typedef struct
 	gchar              *identity;
 	MatrixRtcMediaKind  kind;
 	guint               source;   /* LiveKit TrackSource */
+	gulong              hold;     /* matrix_rtc_media_hold_pad() until linked */
 } RemoteData;
+
+/* The hold's probe: a buffer before the branch is linked goes nowhere. */
+static GstPadProbeReturn
+drop_until_linked(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	(void)pad;
+	(void)info;
+	(void)user_data;
+	return GST_PAD_PROBE_DROP;
+}
+
+/*
+ * matrix_rtc_media_hold_pad:
+ *
+ * webrtcbin announces a remote track ("pad-added") on its streaming
+ * thread and goes straight on pushing that track's packets.  The decoding
+ * branch is built on the main context, later; until then a push on the
+ * unlinked pad returns NOT_LINKED, and a NOT_LINKED stops the transport's
+ * receive thread (nicesrc): every remote track of the call, not just this
+ * one, would never play.  A probe drops the buffers instead; the branch
+ * asks for a keyframe once linked.  A track that is refused (codec,
+ * unknown member) keeps its hold and is dropped for good.
+ */
+gulong
+matrix_rtc_media_hold_pad(
+	GstPad *pad
+){
+	g_return_val_if_fail(GST_IS_PAD(pad), 0);
+	return gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST, drop_until_linked,
+	                         NULL, NULL);
+}
+
+/*
+ * matrix_rtc_media_release_pad:
+ *
+ * Ends matrix_rtc_media_hold_pad()'s hold on @pad (now linked).
+ */
+void
+matrix_rtc_media_release_pad(
+	GstPad *pad,
+	gulong  hold
+){
+	g_return_if_fail(GST_IS_PAD(pad));
+	if (hold != 0)
+		gst_pad_remove_probe(pad, hold);
+}
 
 /* Builds depay ! decrypt ! decode ! convert ! sink for a new pad (main
  * context, so the identity/sink callbacks run there). */
@@ -437,6 +487,16 @@ attach_remote_idle(
 	sinkpad = gst_element_get_static_pad(depay, "sink");
 	if (gst_pad_link(r->pad, sinkpad) != GST_PAD_LINK_OK)
 		emit_error(self, "Could not link a remote track");
+	else
+	{
+		/* linked: the packets go through, and video asks the sender for a
+		 * keyframe (the ones dropped while unlinked may have held it) */
+		matrix_rtc_media_release_pad(r->pad, r->hold);
+		r->hold = 0;
+		if (!audio)
+			gst_pad_send_event(sinkpad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+			                   gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, NULL)));
+	}
 	gst_object_unref(sinkpad);
 	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, r->identity, r->kind, r->source, sink);
 	gst_object_unref(sink);
@@ -483,10 +543,13 @@ on_subscriber_pad(
 	RemoteData *r;
 	gchar *identity;
 	guint source;
+	gulong hold;
 
 	self = user_data;
 	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
 		return;
+	/* first, on this streaming thread: nothing may reach the unlinked pad */
+	hold = matrix_rtc_media_hold_pad(pad);
 	caps = gst_pad_get_current_caps(pad);
 	if (caps == NULL)
 		caps = gst_pad_query_caps(pad, NULL);
@@ -520,6 +583,7 @@ on_subscriber_pad(
 	r = g_new0(RemoteData, 1);
 	r->self = g_object_ref(self);
 	r->pad = gst_object_ref(pad);
+	r->hold = hold;
 	r->identity = identity;
 	r->kind = strcmp(media, "audio") == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
 	/* a source that does not fit the media (a screen share "audio" m-line

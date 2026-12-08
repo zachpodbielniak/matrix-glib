@@ -133,6 +133,10 @@ A screen share is published the way Element Call (livekit-client's =setScreenSha
 
 A remote track's source comes from the sender's =TrackInfo= (found by the track sid in the subscriber offer's =a=msid=). A =SCREEN_SHARE= video track is rendered into the screen share sink factory's element (=matrix_rtc_call_set_screen_share_sink_factory()=), else an RGBA =appsink=, and handed out with =MatrixRtcCall::remote-screen-share-added= (participant, sink); the camera's sink factory and =::remote-track-added= are never used for it, so a frontend that knows nothing about screen sharing never mistakes a shared screen for a camera. Its audio (=SCREEN_SHARE_AUDIO=) plays like a microphone (=::remote-track-added=, audio). =has-screen-share= going =FALSE= says the share ended. A source that does not fit its media (a =SCREEN_SHARE= audio m-line) counts as unknown.
 
+** Remote tracks arrive before their branch
+
+webrtcbin announces a remote track (=pad-added=) on its streaming thread and keeps pushing that track's packets. The decoding branch (depayloader, decryptor, decoder, sink) is built on the main context, which takes some time. A packet pushed on a pad that is not linked yet returns =NOT_LINKED=, and =NOT_LINKED= stops the transport's receive thread (=nicesrc=), so no remote track of the call would ever play. Against a real LiveKit SFU that happened on every join. =matrix_rtc_media_hold_pad()= therefore puts a probe on the new pad at once, on the streaming thread, that drops its buffers. Once the branch is linked, the probe goes (=matrix_rtc_media_release_pad()=) and a video branch asks the sender for a keyframe (an upstream =GstForceKeyUnit=, sent as RTCP PLI), since the dropped packets may have carried it. A track that is refused (codec, unknown member) keeps its probe and is dropped for good. Test: =/rtc/pipeline/webrtcbin-late-link= (linking 500 ms late: frames arrive with the hold, none without it).
+
 ** MatrixRTC metadata
 
 None. The old full-mesh MSC3401 calls described streams with =feeds= (=purpose=: =m.usermedia= / =m.screenshare=) in the membership; Element Call's LiveKit-based memberships (legacy state and MSC4143 sticky) carry no feed or screen share field, and Element Call learns about a screen share only from LiveKit's =TrackSource=. This library does the same and changes nothing in the membership.
@@ -287,16 +291,19 @@ Verified locally:
 - MSC4195 identity and alias hashes against the MSC's vectors.
 - Membership, delayed event, transport, OpenID/=sfu/get= and =get_token= wire shapes against matrix-rust-rtc (which Element Call now embeds as =@element-hq/matrixrtc-sdk=), FluffyChat and Synapse's =matrixrtc.py=, =delayed_events.py= and MSC4354 code (field names, paths, query parameters).
 - The frame layout and key derivation against an independent implementation of the documented scheme (Python =cryptography= AES-GCM and an HMAC-based HKDF): =/rtc/frame/independent-vector=.
-- Real media through the encryptor, payloaders, depayloaders and decryptor (Opus and VP8): =/rtc/pipeline/*=.
+- Real media through the encryptor, payloaders, depayloaders and decryptor (Opus and VP8): =/rtc/pipeline/*=, and between two webrtcbin peers on loopback, linking at once (=/rtc/pipeline/webrtcbin-loopback=) and 500 ms late from another thread (=/rtc/pipeline/webrtcbin-late-link=, see "Remote tracks arrive before their branch").
+- Against real servers on 2026-12-08 (lattice v0.20.x, all on 127.0.0.1): Synapse 1.166, LiveKit server v1.13.11, Element's =lk-jwt-service=, Element Call v0.30.1 in Chromium, an end-to-end encrypted room.
+  - Signalling: the protobuf codec (protocol version 15) joined, published and subscribed; LiveKit accepted the publisher msid rewrite (=cid=) from this non-browser client.
+  - This library → Element Call: Opus and VP8 (640x480) published, frame-encrypted; Element Call decrypted, decoded and showed them.
+  - Element Call → this library: its Opus and VP8 (with RTX, RED offered) subscribed, decrypted and decoded (about 50 audio and 55 video buffers a second at the sinks; no frame dropped by the decryptor).
+  - Media keys: exchanged both ways over Olm (=io.element.call.encryption_keys=), so the =FrameCryptor= details (salt, info, AES-128, trailer, unencrypted header sizes) interoperate with livekit-client.
 
-Not verified locally (no copy of livekit-client, the LiveKit protocol =.proto= files, a LiveKit server or Element Call was available):
+Not verified against a real SFU or livekit-client:
 
-- The LiveKit protobuf field numbers were written from the published protocol definitions (livekit/protocol v1.x), not generated from a local =.proto=; the codec is self-consistent (round trips, pinned bytes) but has not been exchanged with a real SFU. Protocol version 15 is announced.
-- The frame cryptor details that come from livekit-client source (salt, 128-byte zero info, AES-128, trailer, unencrypted header sizes) match its documented behaviour and matrix-rust-rtc's configuration but were not run against livekit-client or libwebrtc's =FrameCryptor=. LiveKit's server-injected-frame (SIF) trailer is not recognised: such frames are dropped by the decryptor.
-- The publisher msid rewrite (=cid=) is how LiveKit matches tracks for browser clients; whether the server accepts it from a non-browser client was not tested. No data channels are opened.
+- LiveKit's server-injected-frame (SIF) trailer is not recognised: such frames are dropped by the decryptor. No data channels are opened.
 - Screen sharing: the =AddTrackRequest= and =TrackInfo= fields it uses (=source= 8/9, =layers= 9/10, =stream= 15/17, =VideoLayer=) were written from the published protocol definitions; withdrawing a track by turning its transceiver =inactive= (rather than livekit-client's =removeTrack=, which webrtcbin does not offer) was not run against a real SFU. Remote screen shares were tested at the signalling level (=TrackInfo= sources), not with media from a real sender.
 - Multi-SFU (=multi_sfu= focus selection, MSC4143 sticky memberships each on their own transport): this library connects to one SFU (the =oldest_membership= focus for legacy calls, our own transport for sticky ones) and does not subscribe across SFUs.
-- The webrtcbin loopback test (=/rtc/pipeline/webrtcbin-loopback=) runs only where libnice's GStreamer plugin is installed; it was skipped on the development host.
+- The webrtcbin loopback tests (=/rtc/pipeline/webrtcbin-loopback=, =-late-link=) run only where libnice's GStreamer plugin is installed and skip otherwise.
 - Encrypted sticky memberships require the sender's Megolm key; until it arrives the membership is not visible.
 
 * Tests
