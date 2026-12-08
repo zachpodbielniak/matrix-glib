@@ -919,6 +919,71 @@ test_megolm_relations_and_attachments(void)
 	pair_teardown(&p);
 }
 
+/*
+ * Encrypted edits and reactions are relations, not messages: classified
+ * by their decrypted content, hidden from the list and applied to their
+ * target.  Regression for the outer m.room.encrypted wrapper being
+ * classified instead (found by the Synapse integration test).
+ */
+static void
+test_megolm_encrypted_relations_applied(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) target = NULL;
+	g_autoptr(MatrixEvent) edit = NULL;
+	g_autoptr(MatrixEvent) reaction = NULL;
+	g_autoptr(MatrixEvent) shown = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixTimeline *bob_timeline;
+	MatrixTimeline *alice_timeline;
+	MatrixEvent *inner;
+	MatrixEvent *alice_target;
+	MatrixReactionSummary *summary;
+	guint bob_items;
+	guint alice_items;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "original text");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	target = last_event(p.bob);
+	bob_timeline = matrix_room_get_timeline(matrix_client_get_room(p.bob->client, E2EE_ROOM));
+	bob_items = g_list_model_get_n_items(G_LIST_MODEL(bob_timeline));
+
+	/* Alice edits: bob's list does not grow and the target reads edited. */
+	edit = matrix_room_send_edit(matrix_client_get_room(p.alice->client, E2EE_ROOM),
+	                             matrix_event_get_event_id(target), "edited text", NULL, &error);
+	g_assert_no_error(error);
+	wait_sent(edit);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(bob_timeline)), ==, bob_items);
+	shown = last_event(p.bob);
+	g_assert_true(shown == target);
+	inner = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(shown));
+	g_assert_nonnull(inner);
+	g_assert_true(matrix_event_is_edited(inner));
+	g_assert_cmpstr(json_object_get_string_member(matrix_event_get_effective_content(inner), "body"), ==,
+	                "edited text");
+
+	/* Bob reacts: alice's list does not grow and the target counts it. */
+	alice_timeline = matrix_room_get_timeline(matrix_client_get_room(p.alice->client, E2EE_ROOM));
+	alice_items = g_list_model_get_n_items(G_LIST_MODEL(alice_timeline));
+	reaction = matrix_room_send_reaction(matrix_client_get_room(p.bob->client, E2EE_ROOM),
+	                                     matrix_event_get_event_id(target), "👍", &error);
+	g_assert_no_error(error);
+	wait_sent(reaction);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(alice_timeline)), ==, alice_items);
+	alice_target = matrix_timeline_lookup_event(alice_timeline, matrix_event_get_event_id(target));
+	g_assert_nonnull(alice_target);
+	summary = matrix_event_get_reactions(alice_target);
+	g_assert_nonnull(summary);
+	g_assert_cmpuint(matrix_reaction_summary_get_count(summary, "👍"), ==, 1);
+	pair_teardown(&p);
+}
+
 /* ── Key requests and forwarding ─────────────────────────────────────── */
 
 static void
@@ -1186,6 +1251,7 @@ main(
 	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
 	g_test_add_func("/e2ee/megolm/unknown-device", test_megolm_unknown_device);
 	g_test_add_func("/e2ee/megolm/relations-and-attachments", test_megolm_relations_and_attachments);
+	g_test_add_func("/e2ee/megolm/encrypted-relations-applied", test_megolm_encrypted_relations_applied);
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);

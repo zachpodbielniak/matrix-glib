@@ -249,20 +249,50 @@ notify_can_paginate(
 
 /* ── Classification ──────────────────────────────────────────────────── */
 
+/*
+ * effective:
+ *
+ * The event to classify and read: for an m.room.encrypted event, the
+ * decrypted event once the E2EE layer attached it; otherwise the event
+ * itself.  Classifying the outer wrapper instead made every encrypted
+ * edit and reaction a listed message that was never applied to its
+ * target (found by the Synapse integration test).
+ */
+static MatrixEvent *
+effective(
+	MatrixEvent *event
+){
+	MatrixEvent *decrypted;
+
+	if (MATRIX_IS_ENCRYPTED_EVENT(event))
+	{
+		decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+		if (decrypted != NULL)
+			return decrypted;
+	}
+	return event;
+}
+
 /* An m.replace on a message: an edit, aggregated, not listed. */
 static gboolean
 is_edit(
 	MatrixEvent *event
 ){
-	return MATRIX_IS_MESSAGE_EVENT(event) &&
-	       matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(event)) != NULL;
+	MatrixEvent *eff;
+
+	eff = effective(event);
+	return MATRIX_IS_MESSAGE_EVENT(eff) &&
+	       matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(eff)) != NULL;
 }
 
 static gboolean
 is_hidden(
 	MatrixEvent *event
 ){
-	return MATRIX_IS_REACTION_EVENT(event) || MATRIX_IS_REDACTION_EVENT(event) || is_edit(event);
+	MatrixEvent *eff;
+
+	eff = effective(event);
+	return MATRIX_IS_REACTION_EVENT(eff) || MATRIX_IS_REDACTION_EVENT(eff) || is_edit(event);
 }
 
 /* The event a relation event modifies, or NULL. */
@@ -270,12 +300,15 @@ static const gchar *
 relation_target(
 	MatrixEvent *event
 ){
-	if (MATRIX_IS_REDACTION_EVENT(event))
-		return matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(event));
-	if (MATRIX_IS_REACTION_EVENT(event))
-		return matrix_reaction_event_get_target(MATRIX_REACTION_EVENT(event));
+	MatrixEvent *eff;
+
+	eff = effective(event);
+	if (MATRIX_IS_REDACTION_EVENT(eff))
+		return matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(eff));
+	if (MATRIX_IS_REACTION_EVENT(eff))
+		return matrix_reaction_event_get_target(MATRIX_REACTION_EVENT(eff));
 	if (is_edit(event))
-		return matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(event));
+		return matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(eff));
 	return NULL;
 }
 
@@ -378,9 +411,16 @@ recompute_replacement(
 		     g_strcmp0(matrix_event_get_event_id(edit), matrix_event_get_event_id(best)) > 0))
 			best = edit;
 	}
-	if (best != matrix_event_get_replacement(target))
+
+	/*
+	 * The replacement lives on the event readers display (the decrypted
+	 * target) and is the decrypted edit, whose m.new_content is readable.
+	 */
+	if (best != NULL)
+		best = effective(best);
+	if (best != matrix_event_get_replacement(effective(target)))
 	{
-		matrix_event_set_replacement_internal(target, best);
+		matrix_event_set_replacement_internal(effective(target), best);
 		item_changed(self, target);
 	}
 }
@@ -398,6 +438,13 @@ edit_is_valid(
 ){
 	JsonObject *new_content;
 
+	/* Validity is judged on what was actually sent: the decrypted events. */
+	if (is_edit(target))
+		return FALSE;
+	edit = effective(edit);
+	target = effective(target);
+	if (!MATRIX_IS_MESSAGE_EVENT(edit))
+		return FALSE;
 	if (g_strcmp0(matrix_event_get_sender(edit), matrix_event_get_sender(target)) != 0 ||
 	    g_strcmp0(matrix_event_get_event_type(edit), matrix_event_get_event_type(target)) != 0 ||
 	    matrix_event_is_state(edit) || matrix_event_is_state(target) || is_edit(target) ||
@@ -456,7 +503,7 @@ apply_redaction(
 	}
 
 	/* Undo what the target contributed to other events first. */
-	if (MATRIX_IS_REACTION_EVENT(target))
+	if (MATRIX_IS_REACTION_EVENT(effective(target)))
 		unapply_reaction(self, target);
 	target_was_edit = is_edit(target);
 
@@ -525,13 +572,13 @@ apply_relation(
 		return;
 	}
 
-	if (MATRIX_IS_REDACTION_EVENT(event))
-		apply_redaction(self, event, target);
-	else if (MATRIX_IS_REACTION_EVENT(event))
+	if (MATRIX_IS_REDACTION_EVENT(effective(event)))
+		apply_redaction(self, effective(event), target);
+	else if (MATRIX_IS_REACTION_EVENT(effective(event)))
 	{
 		const gchar *key;
 
-		key = matrix_reaction_event_get_key(MATRIX_REACTION_EVENT(event));
+		key = matrix_reaction_event_get_key(MATRIX_REACTION_EVENT(effective(event)));
 		if (key == NULL || matrix_event_is_redacted(target))
 			return;
 		if (matrix_reaction_summary_add(matrix_event_ensure_reactions_internal(target),
@@ -574,15 +621,40 @@ on_item_decrypted(
 	MatrixTimeline *self;
 	guint i;
 
+	MatrixEvent *event;
+
 	self = MATRIX_TIMELINE(user_data);
+	event = MATRIX_EVENT(object);
 	for (i = 0; i < self->items->len; i++)
 	{
-		if (g_ptr_array_index(self->items, i) == (gpointer)object)
+		if (g_ptr_array_index(self->items, i) != (gpointer)object)
+			continue;
+
+		/*
+		 * It decrypted to a relation (edit, reaction): it was listed
+		 * because it could not be classified before; drop the row and
+		 * apply it to its target instead.
+		 */
+		if (is_hidden(event))
 		{
-			g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
+			/* The array owns its reference; keep ours across the removal. */
+			g_object_ref(event);
+			g_ptr_array_remove_index(self->items, i);
+			g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 0);
+			apply_relation(self, event);
+			g_object_unref(event);
 			return;
 		}
+
+		/* A target decrypting late: move any edit onto the readable event. */
+		recompute_replacement(self, event);
+		g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
+		return;
 	}
+
+	/* Not listed (already hidden): it may now be applicable. */
+	if (is_hidden(event))
+		apply_relation(self, event);
 }
 
 /* Lets the E2EE layer see @event (decryption, in-room verification)
