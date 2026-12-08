@@ -234,6 +234,7 @@ matrix_crypto_machine_init(
 ){
 	self->cancellable = g_cancellable_new();
 	self->policy = matrix_crypto_policy_new();
+	self->server_otk_count = -1;
 	self->dehydrated_state = MATRIX_DEHYDRATED_DEVICE_STATE_UNKNOWN;
 	self->dehydration_rotation_s = MATRIX_DEHYDRATED_DEVICE_ROTATION_S;
 	self->users = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_user_devices_free);
@@ -742,6 +743,20 @@ on_keys_uploaded(
 	counts = matrix_json_get_object(json_node_get_object(root), "one_time_key_counts");
 	if (counts != NULL && matrix_json_object_get_int(counts, MATRIX_SIGNED_CURVE25519, &count) && count >= 0)
 		self->server_otk_count = count;
+	else
+		self->server_otk_count = 0;   /* servers omit zero counts */
+	/* the count probe of a fresh session: now top up from it (once; a
+	 * top-up that leaves the count short waits for sync to ask again) */
+	if (self->otk_probe)
+	{
+		gsize max = matrix_olm_account_get_max_one_time_keys(self->account);
+
+		self->otk_probe = FALSE;
+		if (max == 0)
+			max = OTK_DEFAULT_MAX;
+		if (self->server_otk_count < (gint64)(max / MATRIX_E2EE_OTK_TARGET_DIVISOR))
+			self->otk_upload_needed = TRUE;
+	}
 	if (task != NULL)
 		g_task_return_boolean(task, TRUE);
 
@@ -784,17 +799,36 @@ upload_keys(
 		json_object_set_object_member(body, "device_keys", keys);
 	}
 
-	/* 2. One-time keys: top up to half of what the account can hold. */
+	/*
+	 * 2. One-time keys: top up to half of what the account can hold, by
+	 * the server's count only.  Until the server reported it (a session
+	 * that just started: sync has not run), nothing is added: this
+	 * upload, even empty, answers with one_time_key_counts and a second
+	 * round tops up.  Topping up from an assumed zero added a batch per
+	 * start that nobody claimed, until the server refused any more (a
+	 * device holding the server's maximum: no encryption at all).  Keys
+	 * generated but never published (an upload that failed) count too.
+	 */
+	if (self->server_otk_count < 0 && !self->device_keys_uploaded)
+		self->server_otk_count = 0;   /* a device the server does not know yet holds none */
 	max = matrix_olm_account_get_max_one_time_keys(self->account);
 	if (max == 0)
 		max = OTK_DEFAULT_MAX;
 	target = (gint64)(max / MATRIX_E2EE_OTK_TARGET_DIVISOR);
-	if (self->server_otk_count < target)
+	if (self->server_otk_count >= 0 && self->server_otk_count < target)
 	{
 		g_autoptr(GHashTable) otks = NULL;
 		JsonObject *signed_otks;
+		gint64 unpublished;
 
-		if (!matrix_olm_account_generate_one_time_keys(self->account, (guint)(target - self->server_otk_count),
+		otks = matrix_olm_account_get_one_time_keys(self->account, &error);
+		if (otks == NULL)
+			goto fail;
+		unpublished = (gint64)g_hash_table_size(otks);
+		g_clear_pointer(&otks, g_hash_table_unref);
+		if (self->server_otk_count + unpublished < target &&
+		    !matrix_olm_account_generate_one_time_keys(self->account,
+		                                                (guint)(target - self->server_otk_count - unpublished),
 		                                                &error))
 			goto fail;
 		otks = matrix_olm_account_get_one_time_keys(self->account, &error);
@@ -825,7 +859,8 @@ upload_keys(
 		self->fallback_needed = FALSE;
 	}
 
-	if (json_object_get_size(body) == 0)
+	/* an empty upload still asks the server how many keys it holds */
+	if (json_object_get_size(body) == 0 && self->server_otk_count >= 0)
 	{
 		if (task != NULL)
 			g_task_return_boolean(task, TRUE);
@@ -837,6 +872,7 @@ upload_keys(
 	if (!matrix_crypto_machine_save_account_internal(self, &error))
 		goto fail;
 	self->uploading_keys = TRUE;
+	self->otk_probe = self->server_otk_count < 0;
 	node = json_node_new(JSON_NODE_OBJECT);
 	json_node_set_object(node, body);
 	matrix_crypto_machine_request_internal(self, "POST", "/_matrix/client/v3/keys/upload", NULL, node,

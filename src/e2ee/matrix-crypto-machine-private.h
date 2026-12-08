@@ -232,7 +232,8 @@ struct _MatrixCryptoMachine
 	gboolean              device_keys_uploaded;
 	gboolean              uploading_keys;
 	gboolean              otk_upload_needed;
-	gint64                server_otk_count;
+	gint64                server_otk_count;   /* -1: not reported by the server yet */
+	gboolean              otk_probe;          /* the running upload only asks for the count */
 	gboolean              fallback_needed;
 
 	/* Devices. */

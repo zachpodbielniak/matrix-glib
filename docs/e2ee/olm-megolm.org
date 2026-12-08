@@ -70,4 +70,4 @@ Incoming requests are answered only when they come from our own user, from anoth
 
 * Tests
 
-=tests/test-e2ee.c=: =/e2ee/megolm/end-to-end=, =/e2ee/megolm/withheld-unverified=, =/e2ee/megolm/rotation=, =/e2ee/megolm/replay=, =/e2ee/megolm/room-mismatch=, =/e2ee/megolm/unknown-device=, =/e2ee/megolm/relations-and-attachments=, =/e2ee/olm/plaintext-checks=, =/e2ee/olm/unwedge=, =/e2ee/keys/request-and-forward=, =/e2ee/keys/request-from-unverified-ignored=, =/e2ee/keys/upload-and-replenish=, =/e2ee/persistence/restart=.
+=tests/test-e2ee.c=: =/e2ee/megolm/end-to-end=, =/e2ee/megolm/withheld-unverified=, =/e2ee/megolm/rotation=, =/e2ee/megolm/replay=, =/e2ee/megolm/room-mismatch=, =/e2ee/megolm/unknown-device=, =/e2ee/megolm/relations-and-attachments=, =/e2ee/olm/plaintext-checks=, =/e2ee/olm/unwedge=, =/e2ee/keys/request-and-forward=, =/e2ee/keys/request-from-unverified-ignored=, =/e2ee/keys/upload-and-replenish=, =/e2ee/keys/restart-no-pileup=, =/e2ee/persistence/restart=.

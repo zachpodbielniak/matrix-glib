@@ -50,6 +50,41 @@ pair_teardown(
 
 /* ── Keys ────────────────────────────────────────────────────────────── */
 
+/*
+ * Restarts never pile up one-time keys: a session that starts tops up
+ * from the count the server reports, not from an assumed zero.  (Each
+ * start used to add a batch nobody claimed, until the server refused
+ * the upload, past its per-device maximum, and encryption could not
+ * start at all.)
+ */
+static void
+test_keys_restart_no_pileup(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	JsonObject *otks;
+	guint first;
+	guint i;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_sync(alice);
+	otks = json_object_get_object_member(server->otks, E2EE_USER_A "|ALICE1");
+	first = json_object_get_size(otks);
+	g_assert_cmpuint(first, >=, 25);
+	for (i = 0; i < 6; i++)
+	{
+		e2ee_device_stop(alice);
+		e2ee_device_start(alice);
+		e2ee_sync(alice);
+		e2ee_settle(alice, NULL);
+		otks = json_object_get_object_member(server->otks, E2EE_USER_A "|ALICE1");
+		g_assert_cmpuint(json_object_get_size(otks), ==, first);
+	}
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 static void
 test_keys_upload(void)
 {
@@ -1444,6 +1479,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/e2ee/keys/upload-and-replenish", test_keys_upload);
+	g_test_add_func("/e2ee/keys/restart-no-pileup", test_keys_restart_no_pileup);
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
