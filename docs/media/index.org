@@ -84,6 +84,24 @@ Previews reveal the URL (and the fact that it was posted) to the homeserver. =ma
 - with =MATRIX_ERROR_NOT_SUPPORTED= unless =allow-url-previews= is =TRUE= (default =FALSE=);
 - with =MATRIX_ERROR_INVALID_ARGUMENT= for anything but a bounded =http://= or =https://= URL.
 
+The request goes to the authenticated v1 endpoint (=GET /_matrix/client/v1/media/preview_url=, with the access token), never the deprecated unauthenticated =/media/v3/preview_url=. The raw answer is the page's OpenGraph object relayed by the homeserver: untrusted JSON.
+
+*** Parsed previews (=matrix-url-preview.h=)
+
+=MatrixUrlPreview= (boxed, ref-counted) is the sanitised form: =matrix_url_preview_new_from_json(og, error)=, or =matrix_media_manager_get_url_preview_async()= / =_finish()=, which is =preview_url_async()= (with every refusal above, made before any request) followed by the parse.
+
+| Getter | Source | Kept only if |
+|--------+--------+--------------|
+| =get_title= | =og:title= | a string; repaired to valid UTF-8, control and format characters (bidi overrides) dropped, line breaks turned into spaces, trimmed, cut to =MATRIX_URL_PREVIEW_MAX_TITLE= (256) characters, non-empty |
+| =get_description= | =og:description= | the same, cut to =MATRIX_URL_PREVIEW_MAX_DESCRIPTION= (1024) |
+| =get_site_name= | =og:site_name= | the same as the title |
+| =get_image_url= | =og:image= | a valid =mxc://= URI; an =http(s)= image is dropped, so no client fetches a page-chosen URL and leaks the user's address to it |
+| =get_image_mimetype= | =og:image:type= | an image is kept and the type is =image/...=, at most 255 bytes, no whitespace, quotes or =;= |
+| =get_image_width= / =get_image_height= | =og:image:width= / =og:image:height= | integers in 1..=MATRIX_URL_PREVIEW_MAX_IMAGE_DIMENSION= (65535); else -1 |
+| =get_image_size= | =matrix:image:size= | a non-negative integer; else -1 |
+
+A preview with no usable title, description or image fails with =MATRIX_ERROR_PROTOCOL=, as does a non-object answer. Tests: =/media/url-preview/parse= (hostile text, http image, out-of-range numbers, truncation, nothing usable), =/media/url-preview/async= (off by default, refused for encrypted rooms without a request, authenticated v1 path, parsed result).
+
 ** Async upload (create + upload)
 
 Spec v1.7 lets a client reserve an =mxc://= URI before the bytes exist, so an event can reference media that is still uploading:

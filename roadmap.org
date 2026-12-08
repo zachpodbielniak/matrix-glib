@@ -95,7 +95,7 @@ AES-256-CTR + SHA-256 per the spec (=EncryptedFile=), hash verified before plain
 ** DONE Voice messages
 MSC3245 / MSC1767 audio with waveform: =matrix_room_send_voice_message()=, =matrix_message_event_is_voice()=, =get_audio_duration()=, =get_audio_waveform()= (bounded, validated).
 ** DONE URL previews
-=/preview_url=, opt-in, never for encrypted rooms by default.
+=/preview_url= (authenticated v1), opt-in, never for encrypted rooms; parsed and sanitised as =MatrixUrlPreview= (mxc-only images, bounded text and numbers).
 
 * Phase 5 — Rooms and community
 ** DONE Create rooms and DMs

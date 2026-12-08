@@ -34,6 +34,7 @@ LIB_SOURCES = \
 	src/media/matrix-encrypted-file.c \
 	src/media/matrix-media-cache.c \
 	src/media/matrix-media-manager.c \
+	src/media/matrix-url-preview.c \
 	src/events/matrix-event-types.c \
 	src/events/matrix-event.c \
 	src/events/matrix-event-registry.c \
@@ -116,6 +117,7 @@ PUBLIC_HEADERS = \
 	src/core/matrix-ids.h \
 	src/media/matrix-encrypted-file.h \
 	src/media/matrix-media-manager.h \
+	src/media/matrix-url-preview.h \
 	src/events/matrix-event-types.h \
 	src/events/matrix-event.h \
 	src/events/matrix-event-registry.h \

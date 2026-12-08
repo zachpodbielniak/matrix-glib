@@ -90,7 +90,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Blurhash | MSC2448 (=xyz.amorgan.blurhash= parsed and sent; decoding is the UI's) | 4 | DONE | DONE | DONE |
 | Encrypted attachments | =EncryptedFile= (AES-256-CTR, SHA-256) | 4 | DONE | DONE | DONE |
 | Voice messages (send helper, =is_voice=, duration, bounded waveform; encrypted attachments) | MSC3245, MSC1767 | 4 | DONE | DONE | DONE |
-| URL previews | =/preview_url= | 4 | DONE | DONE | DONE |
+| URL previews (authenticated v1, opt-in, never for encrypted rooms; sanitised =MatrixUrlPreview=) | =/preview_url= | 4 | DONE | DONE | DONE |
 | Encrypted media cache | n/a (stricter than spec) | 4 | DONE | DONE | DONE |
 
 * Rooms and community

@@ -22,6 +22,7 @@
 #include "core/matrix-discovery.h"
 #include "media/matrix-encrypted-file.h"
 #include "media/matrix-media-manager.h"
+#include "media/matrix-url-preview.h"
 #include "events/matrix-event-types.h"
 #include "events/matrix-event.h"
 #include "events/matrix-media-info.h"

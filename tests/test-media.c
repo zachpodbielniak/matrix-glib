@@ -1100,6 +1100,133 @@ test_preview_url(void)
 	mock_homeserver_free(mock);
 }
 
+static MatrixUrlPreview *
+parse_preview(
+	const gchar *json,
+	GError     **error
+){
+	g_autoptr(JsonNode) node = NULL;
+
+	node = json_from_string(json, NULL);
+	g_assert_nonnull(node);
+	return matrix_url_preview_new_from_json(json_node_get_object(node), error);
+}
+
+/* MatrixUrlPreview: sanitised text, mxc-only images, bounded numbers. */
+static void
+test_url_preview_parse(void)
+{
+	g_autoptr(MatrixUrlPreview) preview = NULL;
+	g_autoptr(MatrixUrlPreview) hostile = NULL;
+	g_autoptr(MatrixUrlPreview) none = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *long_json = NULL;
+	g_autofree gchar *long_title = NULL;
+
+	preview = parse_preview("{\"og:title\":\"  Steak \\n& Eggs  \",\"og:description\":\"Tallow-fried\","
+	                        "\"og:site_name\":\"Grill\",\"og:image\":\"mxc://example.org/img\","
+	                        "\"og:image:type\":\"image/png\",\"og:image:width\":640,\"og:image:height\":480,"
+	                        "\"matrix:image:size\":12345}", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_url_preview_get_title(preview), ==, "Steak  & Eggs");
+	g_assert_cmpstr(matrix_url_preview_get_description(preview), ==, "Tallow-fried");
+	g_assert_cmpstr(matrix_url_preview_get_site_name(preview), ==, "Grill");
+	g_assert_cmpstr(matrix_url_preview_get_image_url(preview), ==, "mxc://example.org/img");
+	g_assert_cmpstr(matrix_url_preview_get_image_mimetype(preview), ==, "image/png");
+	g_assert_cmpint(matrix_url_preview_get_image_width(preview), ==, 640);
+	g_assert_cmpint(matrix_url_preview_get_image_height(preview), ==, 480);
+	g_assert_cmpint(matrix_url_preview_get_image_size(preview), ==, 12345);
+
+	/* Hostile: bidi override and controls stripped, invalid UTF-8
+	 * repaired, an http image never handed on (no fetch leaks the user
+	 * to the page), wrong types and out-of-range numbers dropped. */
+	hostile = parse_preview("{\"og:title\":\"evil\\u202egnp.exe\\u0007\",\"og:description\":42,"
+	                        "\"og:image\":\"https://tracker.example/pixel.png\",\"og:image:type\":\"text/html\","
+	                        "\"og:image:width\":-1,\"og:image:height\":1000000,\"matrix:image:size\":\"9\"}",
+	                        &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_url_preview_get_title(hostile), ==, "evilgnp.exe");
+	g_assert_null(matrix_url_preview_get_description(hostile));
+	g_assert_null(matrix_url_preview_get_image_url(hostile));
+	g_assert_null(matrix_url_preview_get_image_mimetype(hostile));
+	g_assert_cmpint(matrix_url_preview_get_image_width(hostile), ==, -1);
+	g_assert_cmpint(matrix_url_preview_get_image_height(hostile), ==, -1);
+	g_assert_cmpint(matrix_url_preview_get_image_size(hostile), ==, -1);
+
+	/* Over-long text is cut to the bound, in characters. */
+	long_title = g_strnfill(MATRIX_URL_PREVIEW_MAX_TITLE * 4, 'x');
+	long_json = g_strdup_printf("{\"og:title\":\"%s\"}", long_title);
+	g_clear_pointer(&preview, matrix_url_preview_unref);
+	preview = parse_preview(long_json, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_utf8_strlen(matrix_url_preview_get_title(preview), -1), ==, MATRIX_URL_PREVIEW_MAX_TITLE);
+
+	/* Nothing usable: no preview. */
+	none = parse_preview("{\"og:title\":\"\\u200e \\u0001\",\"og:image\":\"mxc://bad/../x\",\"og:site_name\":\"s\"}",
+	                     &error);
+	g_assert_null(none);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+}
+
+/* The parsed convenience keeps every refusal of preview_url_async(). */
+static void
+test_url_preview_async(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixUrlPreview) preview = NULL;
+	g_autoptr(GError) error = NULL;
+	GAsyncResult *result;
+
+	mock = mock_homeserver_new();
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/v1/media/preview_url", 200,
+	                             "{\"og:title\":\"Example\",\"og:image\":\"mxc://example.org/i\"}", NULL, NULL);
+	manager = manager_new(mock, NULL);
+
+	/* Off by default, never for encrypted rooms: no request. */
+	result = NULL;
+	matrix_media_manager_get_url_preview_async(manager, "https://example.com/", -1, FALSE, NULL, mock_store_result,
+	                                           &result);
+	mock_await(&result);
+	g_assert_null(matrix_media_manager_get_url_preview_finish(manager, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	matrix_media_manager_set_allow_url_previews(manager, TRUE);
+	matrix_media_manager_get_url_preview_async(manager, "https://example.com/", -1, TRUE, NULL, mock_store_result,
+	                                           &result);
+	mock_await(&result);
+	g_assert_null(matrix_media_manager_get_url_preview_finish(manager, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 0);
+
+	/* Enabled, unencrypted: the authenticated v1 endpoint, parsed. */
+	matrix_media_manager_get_url_preview_async(manager, "https://example.com/", -1, FALSE, NULL, mock_store_result,
+	                                           &result);
+	mock_await(&result);
+	preview = matrix_media_manager_get_url_preview_finish(manager, result, &error);
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_assert_cmpstr(matrix_url_preview_get_title(preview), ==, "Example");
+	g_assert_cmpstr(matrix_url_preview_get_image_url(preview), ==, "mxc://example.org/i");
+	g_assert_cmpstr(mock_homeserver_last(mock, NULL)->authorization, ==, "Bearer tok");
+	g_assert_cmpstr(mock_homeserver_last(mock, NULL)->path, ==, "/_matrix/client/v1/media/preview_url");
+
+	/* A non-object answer is a protocol error. */
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/v1/media/preview_url", 200, "[1]", NULL, NULL);
+	matrix_media_manager_get_url_preview_async(manager, "https://example.com/", -1, FALSE, NULL, mock_store_result,
+	                                           &result);
+	mock_await(&result);
+	g_assert_null(matrix_media_manager_get_url_preview_finish(manager, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_object(&result);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int    argc,
@@ -1122,6 +1249,9 @@ main(
 	g_test_add_func("/media/cache/tampered", test_cache_tampered);
 	g_test_add_func("/media/cache/eviction", test_cache_eviction);
 	g_test_add_func("/media/preview-url", test_preview_url);
+
+	g_test_add_func("/media/url-preview/parse", test_url_preview_parse);
+	g_test_add_func("/media/url-preview/async", test_url_preview_async);
 
 	return g_test_run();
 }
