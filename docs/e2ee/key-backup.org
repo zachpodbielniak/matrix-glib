@@ -33,6 +33,26 @@ New inbound sessions are uploaded automatically (coalesced into one upload per m
 
 =matrix_crypto_machine_restore_key_backup_async(machine, recovery_key, ...)= (or =NULL= to use the key this device holds): the key must be the private half of the current backup's public key (=MATRIX_ERROR_KEY= otherwise). Every session is decrypted, must be a Megolm export whose session id equals the id it is listed under, in a valid room id, and is imported with source "backup": never trusted for sender authentication (events show =MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED=), still subject to replay protection, and already marked backed up. Remembered undecryptable events of those sessions are retried. A recovery key that opened the backup becomes this device's backup key. The finish function returns the number of sessions imported.
 
+** Progress and cancellation
+
+=matrix_crypto_machine_restore_key_backup_with_progress_async(machine, recovery_key, progress_func, progress_data, progress_destroy, cancellable, ...)= does the same restore and reports a =MatrixBackupRestoreProgress= (a boxed, copyable snapshot: =get_stage()=, =get_total()=, =get_imported()=, =get_failed()=, =get_fraction()=) to =progress_func= on the caller's main context. =matrix_crypto_machine_restore_key_backup_with_progress_finish()= returns the final snapshot; the older =matrix_crypto_machine_restore_key_backup_async()= / =_finish()= pair is unchanged (it now runs the same code without a progress function) and both finish functions accept either task.
+
+| Stage | When | Counts |
+|-------+------+--------|
+| =CHECKING= | reading =/room_keys/version= and checking that the key opens it; the starting stage, never reported itself | all 0 |
+| =DOWNLOADING= | reported once the key matched, before =GET /room_keys/keys= | all 0 |
+| =IMPORTING= | reported once with the total and zero counts, then after every batch | total fixed; imported and failed only grow |
+| =DONE= | reported once, on success only | final |
+
+- No report is made from inside the =_async= call; every report runs from the main loop. A snapshot passed to the function is a copy: a callback cannot change the restore's counts.
+- Entries are imported 64 per main-loop iteration from an idle source (=G_PRIORITY_DEFAULT_IDLE=), so a backup of tens of thousands of keys never holds the loop (and a UI on it) for long.
+- The total counts every listed session plus one for each room whose value is not an object with a =sessions= object, so a malformed reply shows up as failures rather than vanishing. An entry fails when it is not an object, has no =session_data=, does not decrypt with the backup key, is not a Megolm export, does not match the session id it is listed under (also a =security-warning=), or sits in an invalid room id. Failures never stop the restore.
+- Cancelling the =GCancellable= (also from inside the progress function) ends the restore at the next step (after an HTTP reply, or before the next batch) with =G_IO_ERROR_CANCELLED=. Keys imported until then stay imported (each is complete on its own) and the progress function sees no further report; a recovery key becomes the device's backup key only when the restore completes.
+- Bounds: a reply whose =rooms= is present but not an object fails with =MATRIX_ERROR_PROTOCOL=; one listing more than =MATRIX_BACKUP_RESTORE_MAX_SESSIONS= (500000) entries fails with =MATRIX_ERROR_TOO_LARGE=, both before anything is imported. The download itself is capped by the HTTP response limit (=MatrixHttp:max-response-size=, 16 MiB by default), also =MATRIX_ERROR_TOO_LARGE=. An absent =rooms= is an empty backup (=DONE=, total 0, fraction 1.0).
+- =progress_destroy= runs exactly once, when the restore's task is freed, whatever the outcome.
+
 * Tests
 
 =tests/test-e2ee-trust.c=: =/e2ee/backup/create-upload-restore-untrusted= (signed creation, automatic upload, wrong key refused, restore on a new device with UNTRUSTED_FORWARDED results, a server-substituted backup is untrusted and never uploaded to).
+
+=tests/test-e2ee-backup-restore.c=: =/e2ee/backup/restore-progress= (report order and counts over three batches, no report inside the call, destroy notify once), =/e2ee/backup/restore-cancel= (cancelled from the first batch report: exactly that batch imported, no =DONE=; an already-cancelled cancellable reports nothing; the legacy API restores the rest), =/e2ee/backup/restore-malformed= (nine kinds of broken entry counted as failed beside three good ones, a session id mismatch warned about, =rooms= not an object refused, no =rooms= an empty backup), =/e2ee/backup/restore-oversized= (over the entry cap and over the HTTP response cap: refused, nothing imported), =/e2ee/backup/restore-progress-boxed=.

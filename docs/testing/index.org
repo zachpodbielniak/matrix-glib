@@ -191,6 +191,10 @@ The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to e
 
 =/e2ee/cross-signing/trust-matrix=, =/e2ee/cross-signing/identity-reset=, =/e2ee/ssss/machine=, =/e2ee/ssss/secret-sharing=, =/e2ee/backup/create-upload-restore-untrusted=.
 
+** test-e2ee-backup-restore.c
+
+=/e2ee/backup/restore-progress=, =restore-cancel=, =restore-malformed=, =restore-oversized=, =restore-progress-boxed=: progress reports, cancellation midway and hostile backup pages for =matrix_crypto_machine_restore_key_backup_with_progress_async()=. See [[file:../e2ee/key-backup.org][key-backup.org]].
+
 ** test-e2ee-verification.c
 
 =/e2ee/verification/sas-full=, =mac-mismatch=, =commitment-mismatch=, =mismatched-sas=, =unexpected-message=, =timeout=, =in-room=, =qr-other-user=, =qr-self-trusted=, =qr-wrong-secret=, =qr-wrong-key-and-stale=. The test-only hook =matrix_verification_set_timeout_for_testing()= shortens the ten-minute timeout.
