@@ -388,8 +388,10 @@ test_sas_in_room(void)
 	g_autoptr(MatrixCryptoPolicy) policy = NULL;
 	MatrixRoom *room;
 
-	/* In an encrypted room the request itself is a Megolm message:
-	 * both sides must be willing to share with unverified devices. */
+	/* In an encrypted room the request itself is a Megolm message.  This
+	 * variant runs with both sides sharing room keys with every device;
+	 * in-room-default-policy runs the strict default, where only the
+	 * verification messages' own sessions reach the unverified peer. */
 	flow_setup(&f, TRUE);
 	policy = matrix_crypto_policy_new();
 	matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
@@ -411,6 +413,89 @@ test_sas_in_room(void)
 	g_assert_true(matrix_verification_request_start_sas(f.outgoing, &error));
 	exchange(&f);
 	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, NULL));
+	g_assert_true(matrix_verification_request_confirm_sas(f.incoming, NULL));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.alice->machine,
+	                                                                                       E2EE_USER_B)));
+	flow_teardown(&f);
+}
+
+/*
+ * The same flow under the default policy (room keys only to verified
+ * devices) on both sides, as a real client meets it.  The verification
+ * messages used to be encrypted with the room's session, withheld from
+ * the other party's still-unverified device, so neither side could read
+ * the other's ready/start/key/mac and the flow never left READY (found
+ * verifying lattice from Element).  Each one now gets a session of its
+ * own that the other party's devices receive.
+ */
+static void
+test_sas_in_room_default_policy(void)
+{
+	Flow f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixCryptoPolicy) policy = NULL;
+	MatrixRoom *room;
+
+	flow_setup(&f, TRUE);
+	policy = matrix_crypto_policy_new();
+	g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(policy), ==, MATRIX_KEY_SHARE_VERIFIED);
+	matrix_crypto_machine_set_policy(f.alice->machine, policy);
+	matrix_crypto_machine_set_policy(f.bob->machine, policy);
+
+	room = matrix_client_get_room(f.alice->client, E2EE_ROOM);
+	f.outgoing = matrix_crypto_machine_request_user_verification(f.alice->machine, room, E2EE_USER_B, &error);
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_nonnull(f.incoming);
+
+	/* The request went out in a session of its own: the room still has no
+	 * outbound session, in memory or in the store. */
+	g_assert_null(g_hash_table_lookup(f.alice->machine->outbound, E2EE_ROOM));
+
+	/* A normal message sent now, while bob is still unverified, uses the
+	 * room's session and stays withheld from him: the verification
+	 * exception does not leak into the room. */
+	{
+		g_autoptr(MatrixEvent) event = NULL;
+		const GError *withheld;
+		MatrixOutboundEntry *entry;
+
+		send_text(f.alice, "not for unverified devices");
+		e2ee_sync(f.bob);
+		e2ee_settle(f.alice, f.bob, NULL);
+		event = last_event(f.bob);
+		g_assert_null(body_of_decrypted(event));
+		withheld = matrix_encrypted_event_get_decryption_error(MATRIX_ENCRYPTED_EVENT(event));
+		g_assert_nonnull(withheld);
+		g_assert_true(g_error_matches(withheld, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED));
+		g_assert_nonnull(strstr(withheld->message, "m.unverified"));
+		entry = g_hash_table_lookup(f.alice->machine->outbound, E2EE_ROOM);
+		g_assert_nonnull(entry);
+		g_assert_false(entry->dedicated);
+		{
+			g_autofree gchar *pair = g_strdup_printf("%s|%s", E2EE_USER_B, f.bob->device_id);
+
+			g_assert_false(g_hash_table_contains(entry->shared, pair));
+		}
+	}
+
+	g_assert_true(matrix_verification_request_accept(f.incoming, &error));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_READY);
+	g_assert_true(matrix_verification_request_start_sas(f.outgoing, &error));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+
+	/* bob's side sent ready/key/mac in dedicated sessions too: no room
+	 * session of his appeared, and none of these became the room's */
+	g_assert_null(g_hash_table_lookup(f.bob->machine->outbound, E2EE_ROOM));
 	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, NULL));
 	g_assert_true(matrix_verification_request_confirm_sas(f.incoming, NULL));
 	exchange(&f);
@@ -662,6 +747,7 @@ main(
 	g_test_add_func("/e2ee/verification/unexpected-message", test_sas_unexpected_message);
 	g_test_add_func("/e2ee/verification/timeout", test_sas_timeout);
 	g_test_add_func("/e2ee/verification/in-room", test_sas_in_room);
+	g_test_add_func("/e2ee/verification/in-room-default-policy", test_sas_in_room_default_policy);
 	g_test_add_func("/e2ee/verification/qr-other-user", test_qr_other_user);
 	g_test_add_func("/e2ee/verification/qr-self-trusted", test_qr_self_trusted);
 	g_test_add_func("/e2ee/verification/qr-wrong-secret", test_qr_wrong_secret);

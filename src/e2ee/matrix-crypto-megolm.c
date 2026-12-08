@@ -263,6 +263,10 @@ save_outbound(
 	gpointer value;
 	gchar *pickle;
 
+	/* a verification message's session lives for that one message */
+	if (entry->dedicated)
+		return;
+
 	pickle = matrix_megolm_session_pickle(entry->session, self->pickle_key, &error);
 	if (pickle == NULL)
 	{
@@ -1105,6 +1109,8 @@ typedef struct
 	GHashTable  *users;      /* recipients' user ids */
 	GPtrArray   *share;      /* MatrixDevice* refs that may receive the key */
 	GHashTable  *withhold;   /* MatrixDevice* -> code */
+	gchar       *verification_peer;   /* in-room verification: the other user */
+	MatrixOutboundEntry *dedicated;  /* its one-message session (owned) */
 } EncryptJob;
 
 static void
@@ -1121,10 +1127,24 @@ encrypt_job_free(
 	g_clear_pointer(&job->users, g_hash_table_unref);
 	g_clear_pointer(&job->share, g_ptr_array_unref);
 	g_clear_pointer(&job->withhold, g_hash_table_unref);
+	g_free(job->verification_peer);
+	g_clear_pointer(&job->dedicated, matrix_outbound_entry_free);
 	g_free(job);
 }
 
 static void run_next_job(MatrixCryptoMachine *self, const gchar *room_id);
+
+/* The session @job encrypts with: its own for a verification message,
+ * else the room's. */
+static MatrixOutboundEntry *
+job_entry(
+	MatrixCryptoMachine *self,
+	EncryptJob          *job
+){
+	if (job->dedicated != NULL)
+		return job->dedicated;
+	return g_hash_table_lookup(self->outbound, job->room_id);
+}
 
 /* Completes @task (the head of its room's queue) and starts the next. */
 static void
@@ -1175,6 +1195,31 @@ withheld_code_for(
 	return "m.unverified";
 }
 
+/*
+ * verification_peer_code:
+ *
+ * The classification of the other party's devices for an in-room
+ * verification message.  Verifying is how an unverified device becomes
+ * trusted, so the share policy cannot apply here: under the default
+ * "verified" policy the other party could never read our ready/start/key
+ * messages and the flow deadlocked (found against Element).  This is safe
+ * because the message gets a one-message session of its own
+ * (new_outbound(dedicated)), never the room's, so nothing else in the
+ * room becomes readable; the flow's security rests on the SAS comparison,
+ * not on the secrecy of these messages.  Blocked devices and dehydrated
+ * devices their owner did not sign stay excluded.
+ */
+static const gchar *
+verification_peer_code(
+	MatrixDevice *device
+){
+	if (matrix_device_is_blocked(device))
+		return "m.blacklisted";
+	if (device->dehydrated && !matrix_device_is_signed_by_owner(device))
+		return "m.unverified";
+	return NULL;
+}
+
 /* Rotation parameters from m.room.encryption, clamped. */
 static void
 rotation_params(
@@ -1204,6 +1249,7 @@ static MatrixOutboundEntry *
 new_outbound(
 	MatrixCryptoMachine *self,
 	MatrixRoom          *room,
+	gboolean             dedicated,
 	GError             **error
 ){
 	g_autoptr(MatrixMegolmSession) session = NULL;
@@ -1232,6 +1278,10 @@ new_outbound(
 	rotation_params(room, &entry->rotation_ms, &entry->rotation_msgs);
 	entry->shared = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	entry->withheld = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	entry->dedicated = dedicated;
+	/* a dedicated session belongs to its job, not to the room */
+	if (dedicated)
+		return entry;
 	g_hash_table_replace(self->outbound, g_strdup(entry->room_id), entry);
 	save_outbound(self, entry);
 	return entry;
@@ -1412,7 +1462,7 @@ on_room_keys_sent(
 	job = g_task_get_task_data(task);
 	sent = g_object_get_data(G_OBJECT(task), "sent");
 	error = NULL;
-	entry = g_hash_table_lookup(self->outbound, job->room_id);
+	entry = job_entry(self, job);
 	if (!matrix_crypto_machine_send_to_device_finish_internal(self, result, &error))
 	{
 		finish_job(self, task, NULL, error);
@@ -1465,7 +1515,7 @@ on_job_olm_ready(
 	error = NULL;
 	if (!matrix_crypto_machine_ensure_olm_finish_internal(self, result, &olm_error))
 		g_debug("E2EE: claiming one-time keys failed: %s", olm_error->message);
-	entry = g_hash_table_lookup(self->outbound, job->room_id);
+	entry = job_entry(self, job);
 	if (entry == NULL)
 	{
 		finish_job(self, task, NULL, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED,
@@ -1538,14 +1588,23 @@ share_and_encrypt(
 	job = g_task_get_task_data(task);
 	error = NULL;
 
-	/* 1. Classify every device of every recipient. */
+	/* 1. Classify every device of every recipient.  A verification message
+	 *    goes to our own devices (by policy) and the other party's only. */
 	g_hash_table_iter_init(&iter, job->users);
 	while (g_hash_table_iter_next(&iter, &key, NULL))
 	{
 		MatrixUserDevices *user;
 		GHashTableIter diter;
 		gpointer dvalue;
+		gboolean peer;
 
+		/* our own devices never count as "the peer": a verification with
+		 * another of our sessions (or a request injected under our own user
+		 * id) must not widen sharing to our unverified devices */
+		peer = job->verification_peer != NULL && g_strcmp0(job->verification_peer, self->user_id) != 0 &&
+		       g_strcmp0(key, job->verification_peer) == 0;
+		if (job->verification_peer != NULL && !peer && g_strcmp0(key, self->user_id) != 0)
+			continue;
 		user = matrix_crypto_machine_lookup_user_internal(self, key);
 		if (user == NULL)
 			continue;
@@ -1559,7 +1618,7 @@ share_and_encrypt(
 			if (device->deleted ||
 			    (g_strcmp0(device->user_id, self->user_id) == 0 && g_strcmp0(device->device_id, self->device_id) == 0))
 				continue;
-			code = withheld_code_for(self, device);
+			code = peer ? verification_peer_code(device) : withheld_code_for(self, device);
 			if (code == NULL)
 				g_ptr_array_add(job->share, g_object_ref(device));
 			else
@@ -1567,11 +1626,22 @@ share_and_encrypt(
 		}
 	}
 
-	/* 2. Rotate if needed. */
+	/* 2. Rotate if needed; a verification message gets a session of its own. */
+	if (job->verification_peer != NULL)
+	{
+		job->dedicated = new_outbound(self, job->room, TRUE, &error);
+		if (job->dedicated == NULL)
+		{
+			finish_job(self, task, NULL, error);
+			return;
+		}
+		matrix_crypto_machine_ensure_olm_async_internal(self, job->share, NULL, on_job_olm_ready, task);
+		return;
+	}
 	entry = g_hash_table_lookup(self->outbound, job->room_id);
 	if (entry == NULL || needs_rotation(self, entry, job))
 	{
-		entry = new_outbound(self, job->room, &error);
+		entry = new_outbound(self, job->room, FALSE, &error);
 		if (entry == NULL)
 		{
 			finish_job(self, task, NULL, error);
@@ -1747,6 +1817,10 @@ run_next_job(
 	matrix_crypto_machine_request_internal(self, "GET", path, query, NULL, on_members_fetched, task);
 }
 
+static void encrypt_start(MatrixCryptoMachine *self, MatrixRoom *room, const gchar *event_type, JsonObject *content,
+                          const gchar *peer, GCancellable *cancellable, GAsyncReadyCallback callback,
+                          gpointer user_data);
+
 /* MatrixEncryptor::encrypt_async */
 void
 matrix_crypto_machine_encrypt_async_internal(
@@ -1754,6 +1828,45 @@ matrix_crypto_machine_encrypt_async_internal(
 	MatrixRoom          *room,
 	const gchar         *event_type,
 	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	encrypt_start(self, room, event_type, content, NULL, cancellable, callback, user_data);
+}
+
+/*
+ * matrix_crypto_machine_encrypt_verification_async_internal:
+ *
+ * Encrypts one in-room verification message (m.key.verification.*) for
+ * @peer_user_id: a fresh session of its own, shared with our devices by
+ * policy and with every non-blocked device of @peer_user_id, never the
+ * room's session (see verification_peer_code()).  Finished with
+ * matrix_crypto_machine_encrypt_finish_internal().
+ */
+void
+matrix_crypto_machine_encrypt_verification_async_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *event_type,
+	JsonObject          *content,
+	const gchar         *peer_user_id,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_return_if_fail(peer_user_id != NULL);
+	encrypt_start(self, room, event_type, content, peer_user_id, cancellable, callback, user_data);
+}
+
+/* Queues one encryption job for @room (@peer non-NULL: a verification message). */
+static void
+encrypt_start(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *event_type,
+	JsonObject          *content,
+	const gchar         *peer,
 	GCancellable        *cancellable,
 	GAsyncReadyCallback  callback,
 	gpointer             user_data
@@ -1786,6 +1899,7 @@ matrix_crypto_machine_encrypt_async_internal(
 	job->content = matrix_e2ee_json_deep_copy(content);
 	job->share = g_ptr_array_new_with_free_func(g_object_unref);
 	job->withhold = g_hash_table_new_full(g_direct_hash, g_direct_equal, g_object_unref, g_free);
+	job->verification_peer = g_strdup(peer);
 	g_task_set_task_data(task, job, encrypt_job_free);
 
 	/* One job per room at a time: sessions and sharing are stateful. */

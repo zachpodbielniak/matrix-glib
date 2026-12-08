@@ -48,60 +48,6 @@ pair_teardown(
 	mock_e2ee_free(p->server);
 }
 
-/* Sends @text from @device to the room and waits until it left. */
-static void
-send_text(
-	E2eeDevice  *device,
-	const gchar *text
-){
-	g_autoptr(MatrixEvent) echo = NULL;
-	g_autoptr(GError) error = NULL;
-	MatrixRoom *room;
-	gint64 deadline;
-
-	room = matrix_client_get_room(device->client, E2EE_ROOM);
-	g_assert_nonnull(room);
-	g_assert_true(matrix_room_is_encrypted(room));
-	echo = matrix_room_send_text(room, text, NULL, &error);
-	g_assert_no_error(error);
-	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
-	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
-	{
-		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
-		g_main_context_iteration(NULL, TRUE);
-		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
-	}
-	e2ee_settle_one(device);
-}
-
-/* The newest event of @device's room timeline. */
-static MatrixEvent *
-last_event(
-	E2eeDevice *device
-){
-	MatrixTimeline *timeline;
-	guint n;
-
-	timeline = matrix_room_get_timeline(matrix_client_get_room(device->client, E2EE_ROOM));
-	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
-	g_assert_cmpuint(n, >, 0);
-	return g_list_model_get_item(G_LIST_MODEL(timeline), n - 1);
-}
-
-/* The body of a decrypted text event. */
-static const gchar *
-body_of_decrypted(
-	MatrixEvent *event
-){
-	MatrixEvent *decrypted;
-
-	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(event));
-	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
-	if (decrypted == NULL)
-		return NULL;
-	return json_object_get_string_member(matrix_event_get_content(decrypted), "body");
-}
-
 /* ── Keys ────────────────────────────────────────────────────────────── */
 
 static void

@@ -192,6 +192,7 @@ typedef struct
 	GHashTable          *shared;     /* "user|device" -> curve25519 at share time */
 	GHashTable          *withheld;   /* "user|device" -> withheld code sent */
 	gboolean             invalidated;
+	gboolean             dedicated;  /* one in-room verification message: never stored or saved */
 } MatrixOutboundEntry;
 
 /* An outgoing m.room_key_request we are waiting on. */
@@ -757,6 +758,19 @@ matrix_crypto_machine_encrypt_async_internal(
 	MatrixRoom          *room,
 	const gchar         *event_type,
 	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+/* one in-room verification message for @peer_user_id, in a session of its own */
+G_GNUC_INTERNAL void
+matrix_crypto_machine_encrypt_verification_async_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room,
+	const gchar         *event_type,
+	JsonObject          *content,
+	const gchar         *peer_user_id,
 	GCancellable        *cancellable,
 	GAsyncReadyCallback  callback,
 	gpointer             user_data

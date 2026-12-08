@@ -350,6 +350,14 @@ on_room_event_encrypted(
 	if (encrypted == NULL)
 	{
 		g_debug("E2EE: could not encrypt a verification message: %s", error->message);
+		/* the opening request never went out: end it now rather than
+		 * leaving it REQUESTED until the timeout (as a failed send does) */
+		if (rd->request != NULL && !is_final(rd->request))
+		{
+			g_free(rd->request->cancel_code);
+			rd->request->cancel_code = g_strdup("m.user");
+			set_state(rd->request, MATRIX_VERIFICATION_STATE_CANCELLED);
+		}
 		room_send_data_free(rd);
 		return;
 	}
@@ -361,14 +369,23 @@ on_room_event_encrypted(
 	matrix_crypto_machine_request_internal(rd->machine, "PUT", path, NULL, node, on_room_event_sent, rd);
 }
 
-/* Sends a room event (encrypted if the room is) for an in-room flow. */
+/*
+ * send_room_event:
+ *
+ * Sends a room event for an in-room flow, encrypted if the room is.
+ * @flow_owner is set for the opening request only (its event id becomes
+ * the flow id).  @peer_user_id is the other party: in an encrypted room
+ * the message then gets a session of its own that the peer's devices can
+ * read while still unverified (they are being verified), never the room's.
+ */
 static void
 send_room_event(
 	MatrixCryptoMachine       *machine,
 	const gchar               *room_id,
 	const gchar               *event_type,
 	JsonObject                *content,
-	MatrixVerificationRequest *flow_owner
+	MatrixVerificationRequest *flow_owner,
+	const gchar               *peer_user_id
 ){
 	RoomSendData *rd;
 	MatrixRoom *room;
@@ -381,8 +398,15 @@ send_room_event(
 	room = machine->client != NULL ? matrix_client_get_room(machine->client, room_id) : NULL;
 	if (room != NULL && matrix_room_is_encrypted(room))
 	{
-		matrix_crypto_machine_encrypt_async_internal(machine, room, event_type, content, NULL,
-		                                             on_room_event_encrypted, rd);
+		/* a session of its own, readable by the other party's devices even
+		 * while they are unverified: verifying them is the point */
+		if (peer_user_id != NULL)
+			matrix_crypto_machine_encrypt_verification_async_internal(machine, room, event_type, content,
+			                                                          peer_user_id, NULL, on_room_event_encrypted,
+			                                                          rd);
+		else
+			matrix_crypto_machine_encrypt_async_internal(machine, room, event_type, content, NULL,
+			                                             on_room_event_encrypted, rd);
 		return;
 	}
 	if (room == NULL)
@@ -424,7 +448,7 @@ send_message(
 		json_object_set_string_member(relates, "rel_type", "m.reference");
 		json_object_set_string_member(relates, "event_id", self->flow_id);
 		json_object_set_object_member(content, "m.relates_to", relates);
-		send_room_event(self->machine, self->room_id, event_type, content, NULL);
+		send_room_event(self->machine, self->room_id, event_type, content, NULL, self->other_user_id);
 		return;
 	}
 	{
@@ -1816,7 +1840,8 @@ matrix_crypto_machine_request_user_verification(
 	json_object_set_string_member(content, "to", user_id);
 	methods = our_methods();
 	json_object_set_array_member(content, "methods", methods);
-	send_room_event(self, matrix_room_get_room_id(room), "m.room.message", content, request);
+	send_room_event(self, matrix_room_get_room_id(room), "m.room.message", content, request,
+	                request->other_user_id);
 	users[0] = user_id;
 	users[1] = NULL;
 	matrix_crypto_machine_track_users_internal(self, users);

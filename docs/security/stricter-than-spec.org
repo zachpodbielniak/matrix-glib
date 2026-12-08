@@ -29,7 +29,7 @@ For every decrypted to-device message the payload's =sender= must equal the enve
 
 ** 5. Key sharing only to verified devices by default — enforced
 
-Outbound Megolm keys go only to devices that are verified locally or through cross-signing (=MATRIX_KEY_SHARE_VERIFIED=). Unverified devices get an =m.room_key.withheld= notice with =m.unverified=, blocked ones =m.blacklisted=, unreachable ones =m.no_olm=. Sharing more widely (=MATRIX_KEY_SHARE_CROSS_SIGNED=, =MATRIX_KEY_SHARE_ALL=) is an explicit policy opt-in; =blacklist_unverified= overrides any opt-in; changing the policy rotates every outbound session. Key requests are sent to, and answered for, our own verified devices only. Tests: =/e2ee/megolm/withheld-unverified=, =/e2ee/keys/request-from-unverified-ignored=.
+Outbound Megolm keys go only to devices that are verified locally or through cross-signing (=MATRIX_KEY_SHARE_VERIFIED=). Unverified devices get an =m.room_key.withheld= notice with =m.unverified=, blocked ones =m.blacklisted=, unreachable ones =m.no_olm=. Sharing more widely (=MATRIX_KEY_SHARE_CROSS_SIGNED=, =MATRIX_KEY_SHARE_ALL=) is an explicit policy opt-in; =blacklist_unverified= overrides any opt-in; changing the policy rotates every outbound session. Key requests are sent to, and answered for, our own verified devices only. One narrow exception, invariant 36: an in-room verification message is encrypted in a one-message session of its own that the other party's non-blocked devices receive; the room's session is never shared that way. Tests: =/e2ee/megolm/withheld-unverified=, =/e2ee/keys/request-from-unverified-ignored=, =/e2ee/verification/in-room-default-policy=.
 
 ** 6. Signed one-time keys and device keys — enforced
 
@@ -151,9 +151,17 @@ Only =curve25519-hkdf-sha256=, =sha256= and =hkdf-hmac-sha256.v2= are accepted. 
 
 =m.room_key.withheld= is unauthenticated; it only changes the error shown for an undecryptable event (=MATRIX_ERROR_UNTRUSTED= naming the code, sanitised) and never affects keys or trust. Test: =/e2ee/megolm/withheld-unverified=.
 
-** 36. In-room verification needs an explicit share policy — by design
+** 36. In-room verification messages get a session of their own — enforced
 
-In encrypted rooms, verification messages are Megolm messages, and under the default policy an unverified device never gets the key. matrix-glib does not weaken the policy for verification traffic: in-room verification of an unverified user requires both sides to opt in to a wider share policy; to-device verification is the recommended path. Test: =/e2ee/verification/in-room=.
+In an encrypted room every =m.key.verification.*= message (and the opening request) is a Megolm message. Under the default policy (=MATRIX_KEY_SHARE_VERIFIED=) the other party's devices are unverified until the flow finishes, so they could never read our ready/start/key/mac messages and the flow deadlocked (found against Element). matrix-glib therefore encrypts each verification message in a fresh, dedicated outbound session (=matrix_crypto_machine_encrypt_verification_async_internal()=):
+
+- The session encrypts exactly one message; it is never stored as the room's session, never saved, and never reused.
+- It goes to our own devices by the normal policy and to every device of the other party except blocked devices (=m.blacklisted=) and dehydrated devices their owner did not sign (=m.unverified=).
+- Our own user id never counts as the other party, so a flow with another of our sessions (or a request forged under our id) cannot widen sharing to our unverified devices.
+- The room's real session is untouched: a normal message sent during the flow is still withheld from the unverified devices with =m.unverified=.
+- If encryption fails, the opening request is cancelled (=m.user=) instead of waiting for the timeout.
+
+This is safe because nothing else in the room becomes readable, and a verification flow's security rests on the SAS comparison (or the QR secret), not on the secrecy of these messages. Test: =/e2ee/verification/in-room-default-policy= (default policy end to end, no room session created by verification traffic, a normal message still withheld, both identities verified at the end); =/e2ee/verification/in-room=.
 
 ** 37. In-room verification messages must come from the sender's device — enforced
 

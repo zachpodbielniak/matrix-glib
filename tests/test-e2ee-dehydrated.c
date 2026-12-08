@@ -94,28 +94,6 @@ rehydrate(
 	return n;
 }
 
-/* Sends @text from @device and waits until it left. */
-static void
-send_text(
-	E2eeDevice  *device,
-	const gchar *text
-){
-	g_autoptr(MatrixEvent) echo = NULL;
-	g_autoptr(GError) error = NULL;
-	gint64 deadline;
-
-	echo = matrix_room_send_text(matrix_client_get_room(device->client, E2EE_ROOM), text, NULL, &error);
-	g_assert_no_error(error);
-	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
-	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
-	{
-		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
-		g_main_context_iteration(NULL, TRUE);
-		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
-	}
-	e2ee_settle_one(device);
-}
-
 /* The decrypted body of the newest room event on @device, or NULL. */
 static const gchar *
 last_body(
