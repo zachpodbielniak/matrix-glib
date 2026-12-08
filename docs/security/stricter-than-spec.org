@@ -275,6 +275,10 @@ The frame encryptor drops frames while no key is selected and the decryptor drop
 
 =matrix_crypto_machine_restore_key_backup_with_progress_async()= (and the older =_restore_key_backup_async()=) refuses, before anything is imported, a =GET /room_keys/keys= reply whose =rooms= is present but not an object (=MATRIX_ERROR_PROTOCOL=) or that lists more than =MATRIX_BACKUP_RESTORE_MAX_SESSIONS= entries (=MATRIX_ERROR_TOO_LARGE=); the download is capped by the HTTP response limit. Each entry that is not an object, lacks =session_data=, does not decrypt, is not a Megolm export, names another session id or an invalid room is counted as failed and skipped; it never aborts the restore or the main loop. Tests: =/e2ee/backup/restore-malformed=, =/e2ee/backup/restore-oversized=.
 
+** 67. A screen share is the caller's choice and is encrypted like the camera — enforced
+
+The library never opens a screen, window or capture portal: =matrix_rtc_call_start_screen_share()= publishes only the element the application hands it (and refuses before connecting, while already sharing, or without media). The share goes through the same send bin as the camera, so invariant 61 covers it unchanged: =matrixrtcencrypt= with our media key in an encrypted call, frames dropped while no key is selected. Stopping sets the source to =NULL= and releases it at once, and a share never outlives the call (leaving or failing drops it). Received screen shares never reach the camera's sink factory or =::remote-track-added=, so an application that does not know about screen sharing cannot mistake a stranger's shared screen for their camera. Tests: =/rtc/pipeline/screen-share-encrypted= (a wrong key yields nothing), =/rtc/call/screen-share-refused=, =/rtc/call/screen-share-publish=, =/rtc/call/screen-share-remote=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].

@@ -43,6 +43,14 @@ static const GEnumValue media_values[] = {
 	{ MATRIX_RTC_MEDIA_KIND_VIDEO, "MATRIX_RTC_MEDIA_KIND_VIDEO", "video" },
 	{ 0, NULL, NULL }
 };
+static const GEnumValue source_values[] = {
+	{ MATRIX_RTC_TRACK_SOURCE_UNKNOWN, "MATRIX_RTC_TRACK_SOURCE_UNKNOWN", "unknown" },
+	{ MATRIX_RTC_TRACK_SOURCE_CAMERA, "MATRIX_RTC_TRACK_SOURCE_CAMERA", "camera" },
+	{ MATRIX_RTC_TRACK_SOURCE_MICROPHONE, "MATRIX_RTC_TRACK_SOURCE_MICROPHONE", "microphone" },
+	{ MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE, "MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE", "screen-share" },
+	{ MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO, "MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO", "screen-share-audio" },
+	{ 0, NULL, NULL }
+};
 static const GEnumValue state_values[] = {
 	{ MATRIX_RTC_CALL_STATE_IDLE, "MATRIX_RTC_CALL_STATE_IDLE", "idle" },
 	{ MATRIX_RTC_CALL_STATE_CONNECTING, "MATRIX_RTC_CALL_STATE_CONNECTING", "connecting" },
@@ -62,6 +70,7 @@ DEFINE_ENUM_TYPE(matrix_rtc_call_intent_get_type, "MatrixRtcCallIntent", intent_
 DEFINE_ENUM_TYPE(matrix_rtc_membership_kind_get_type, "MatrixRtcMembershipKind", kind_values)
 DEFINE_ENUM_TYPE(matrix_rtc_device_trust_get_type, "MatrixRtcDeviceTrust", trust_values)
 DEFINE_ENUM_TYPE(matrix_rtc_media_kind_get_type, "MatrixRtcMediaKind", media_values)
+DEFINE_ENUM_TYPE(matrix_rtc_track_source_get_type, "MatrixRtcTrackSource", source_values)
 DEFINE_ENUM_TYPE(matrix_rtc_call_state_get_type, "MatrixRtcCallState", state_values)
 DEFINE_ENUM_TYPE(matrix_rtc_notification_kind_get_type, "MatrixRtcNotificationKind", notification_values)
 

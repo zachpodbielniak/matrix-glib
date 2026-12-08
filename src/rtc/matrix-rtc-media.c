@@ -10,6 +10,9 @@
  *
  *   publisher   src ! convert ! valve ! opusenc|vp8enc ! matrixrtcencrypt
  *               ! rtpopuspay|rtpvp8pay ! webrtcbin(publisher)
+ *   screen      src ! videoconvert ! videoscale ! capsfilter(<= 1920x1080)
+ *               ! videorate(<= 15 fps) ! valve ! vp8enc ! matrixrtcencrypt
+ *               ! matrixrtcvp8pay ! webrtcbin(publisher)
  *   subscriber  webrtcbin(subscriber) ! rtp*depay ! matrixrtcdecrypt
  *               ! opusdec|vp8dec ! convert ! <sink>
  *
@@ -21,6 +24,15 @@
  * selects the decryption keys.  Sinks come from the call's sink function
  * or default to autoaudiosink and an RGBA appsink the frontend can pull
  * from (no GTK dependency).
+ *
+ * Each published track is one send bin (matrix_rtc_media_make_send_bin(),
+ * so the camera, the microphone and a screen share are encoded and
+ * encrypted by the same code).  A screen share is added and removed while
+ * the call runs: its bin is linked to a new publisher transceiver, and
+ * removing it stops the bin and turns the transceiver inactive; the call
+ * renegotiates (a new publisher offer) either way.  Remote tracks carry
+ * their LiveKit source (camera, microphone, screen share) to the call, so
+ * a screen share is told apart from the camera.
  *
  * webrtcbin needs libnice's GStreamer elements (nicesrc/nicesink) for ICE;
  * without them the engine reports MATRIX_ERROR_NOT_SUPPORTED.
@@ -34,12 +46,19 @@
 #include <gst/sdp/sdp.h>
 #include <string.h>
 
+/* At most this many publisher transceivers: a screen share that is
+ * stopped leaves an inactive one behind until the next reconnection. */
+#define MAX_LOCAL_TRACKS (32)
+
 typedef struct
 {
 	MatrixRtcMediaKind  kind;
+	guint               source;      /* LiveKit TrackSource */
 	gchar              *cid;
-	GstElement         *valve;
+	GstElement         *bin;         /* the send bin while active, else NULL */
+	GstElement         *valve;       /* inside @bin (no reference) */
 	GstPad             *webrtc_pad;
+	gboolean            active;
 } LocalTrack;
 
 struct _MatrixRtcMedia
@@ -84,6 +103,7 @@ local_track_free(
 	t = data;
 	g_free(t->cid);
 	g_clear_object(&t->webrtc_pad);
+	g_clear_object(&t->bin);
 	g_free(t);
 }
 
@@ -132,9 +152,10 @@ matrix_rtc_media_class_init(
 	/* ice-candidate(target, candidate_init JSON): send as a trickle */
 	signals[SIGNAL_ICE_CANDIDATE] = g_signal_new("ice-candidate", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_STRING);
-	/* remote-sink(identity, kind, sink): a remote track is playing */
+	/* remote-sink(identity, kind, source, sink): a remote track is playing;
+	 * source is its LiveKit TrackSource */
 	signals[SIGNAL_REMOTE_SINK] = g_signal_new("remote-sink", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
-		NULL, NULL, NULL, G_TYPE_NONE, 3, G_TYPE_STRING, MATRIX_RTC_TYPE_MEDIA_KIND, GST_TYPE_ELEMENT);
+		NULL, NULL, NULL, G_TYPE_NONE, 4, G_TYPE_STRING, MATRIX_RTC_TYPE_MEDIA_KIND, G_TYPE_UINT, GST_TYPE_ELEMENT);
 	/* error(GError) */
 	signals[SIGNAL_ERROR] = g_signal_new("error", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_ERROR);
@@ -156,7 +177,7 @@ matrix_rtc_media_is_available(
 	static const gchar * const needed[] = {
 		"webrtcbin", "nicesrc", "nicesink", "opusenc", "opusdec", "rtpopuspay", "rtpopusdepay",
 		"vp8enc", "vp8dec", "rtpvp8pay", "rtpvp8depay", "valve", "audioconvert", "audioresample",
-		"videoconvert", "appsink", NULL
+		"videoconvert", "videoscale", "videorate", "capsfilter", "appsink", NULL
 	};
 	guint i;
 
@@ -365,6 +386,7 @@ typedef struct
 	GstPad             *pad;
 	gchar              *identity;
 	MatrixRtcMediaKind  kind;
+	guint               source;   /* LiveKit TrackSource */
 } RemoteData;
 
 /* Builds depay ! decrypt ! decode ! convert ! sink for a new pad (main
@@ -392,7 +414,7 @@ attach_remote_idle(
 	convert = make(audio ? "audioconvert" : "videoconvert");
 	resample = audio ? make("audioresample") : make("identity");
 	decrypt = self->encrypted ? make("matrixrtcdecrypt") : make("identity");
-	sink = self->sink_func != NULL ? self->sink_func(r->identity, r->kind, self->sink_data) : NULL;
+	sink = self->sink_func != NULL ? self->sink_func(r->identity, r->kind, r->source, self->sink_data) : NULL;
 	if (sink == NULL)
 		sink = default_sink(r->kind);
 	if (depay == NULL || decode == NULL || convert == NULL || resample == NULL || decrypt == NULL || sink == NULL)
@@ -416,7 +438,7 @@ attach_remote_idle(
 	if (gst_pad_link(r->pad, sinkpad) != GST_PAD_LINK_OK)
 		emit_error(self, "Could not link a remote track");
 	gst_object_unref(sinkpad);
-	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, r->identity, r->kind, sink);
+	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, r->identity, r->kind, r->source, sink);
 	gst_object_unref(sink);
 	depay = decrypt = decode = convert = resample = sink = NULL;
 out:
@@ -460,6 +482,7 @@ on_subscriber_pad(
 	const gchar *track;
 	RemoteData *r;
 	gchar *identity;
+	guint source;
 
 	self = user_data;
 	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
@@ -487,7 +510,8 @@ on_subscriber_pad(
 		msid = g_strsplit(g_hash_table_lookup(self->remote_msid, mid), " ", 2);
 	stream = msid != NULL && msid[0] != NULL ? msid[0] : "";
 	track = msid != NULL && msid[0] != NULL && msid[1] != NULL ? msid[1] : "";
-	identity = self->identity_func != NULL ? self->identity_func(track, stream, self->identity_data) : NULL;
+	source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
+	identity = self->identity_func != NULL ? self->identity_func(track, stream, &source, self->identity_data) : NULL;
 	if (identity == NULL)
 	{
 		emit_error(self, "A remote track does not belong to a known call member");
@@ -498,6 +522,13 @@ on_subscriber_pad(
 	r->pad = gst_object_ref(pad);
 	r->identity = identity;
 	r->kind = strcmp(media, "audio") == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
+	/* a source that does not fit the media (a screen share "audio" m-line
+	 * claiming to be video, ...) is the camera's or the microphone's */
+	if ((source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && r->kind != MATRIX_RTC_MEDIA_KIND_VIDEO) ||
+	    (source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO && r->kind != MATRIX_RTC_MEDIA_KIND_AUDIO) ||
+	    source > MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
+		source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
+	r->source = source;
 	g_main_context_invoke(NULL, attach_remote_idle, r);
 }
 
@@ -569,63 +600,210 @@ matrix_rtc_media_get_pipeline(
 	return self->pipeline;
 }
 
+/* Drops elements made for a bin that could not be assembled. */
+static void
+drop_elements(
+	GstElement **elements,
+	guint        n
+){
+	guint i;
+
+	for (i = 0; i < n; i++)
+		if (elements[i] != NULL && GST_OBJECT_PARENT(elements[i]) == NULL)
+			gst_object_unref(gst_object_ref_sink(elements[i]));
+}
+
+/*
+ * matrix_rtc_media_make_send_bin:
+ * @keyring: (nullable): the call's keyring (required when @encrypted)
+ * @identity: (nullable): our LiveKit identity (picks the send key)
+ * @encrypted: whether frames are encrypted (matrixrtcencrypt)
+ * @kind: audio or video
+ * @source_kind: the LiveKit TrackSource (CAMERA, MICROPHONE, SCREEN_SHARE)
+ * @source: (nullable) (transfer floating): the element producing raw media;
+ *   %NULL for autoaudiosrc/autovideosrc (not allowed for a screen share)
+ * @error: return location for a #GError
+ *
+ * One published track as a bin whose ghost "src" pad yields RTP:
+ *
+ *   audio   source ! audioconvert ! audioresample ! valve ! opusenc
+ *           ! matrixrtcencrypt ! rtpopuspay ! queue
+ *   camera  source ! videoconvert ! videoscale ! valve ! vp8enc
+ *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue
+ *   screen  source ! videoconvert ! videoscale ! capsfilter(<= 1920x1080,
+ *           square pixels) ! videorate(<= 15 fps) ! valve ! vp8enc
+ *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue
+ *
+ * In an unencrypted call the encryptor is an identity and VP8 goes through
+ * rtpvp8pay.  The valve (named "valve") mutes without renegotiating.
+ *
+ * Returns: (transfer floating) (nullable): the bin
+ */
+GstElement *
+matrix_rtc_media_make_send_bin(
+	MatrixRtcKeyring   *keyring,
+	const gchar        *identity,
+	gboolean            encrypted,
+	MatrixRtcMediaKind  kind,
+	guint               source_kind,
+	GstElement         *source,
+	GError            **error
+){
+	GstElement *e[11];
+	GstElement *bin;
+	GstPad *pad;
+	gboolean audio;
+	gboolean screen;
+	guint n;
+	guint i;
+
+	audio = kind == MATRIX_RTC_MEDIA_KIND_AUDIO;
+	screen = source_kind == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+	if (encrypted && keyring == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Encrypted media needs a keyring");
+		if (source != NULL)
+			gst_object_unref(gst_object_ref_sink(source));
+		return NULL;
+	}
+	if (screen && (audio || source == NULL))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "A screen share needs a video source element");
+		if (source != NULL)
+			gst_object_unref(gst_object_ref_sink(source));
+		return NULL;
+	}
+
+	/* 1. The elements, in link order. */
+	n = 0;
+	e[n++] = source != NULL ? source : make(audio ? "autoaudiosrc" : "autovideosrc");
+	e[n++] = make(audio ? "audioconvert" : "videoconvert");
+	e[n++] = make(audio ? "audioresample" : "videoscale");
+	if (screen)
+	{
+		e[n++] = make("capsfilter");
+		e[n++] = make("videorate");
+	}
+	e[n++] = gst_element_factory_make("valve", "valve");
+	e[n++] = make(audio ? "opusenc" : "vp8enc");
+	e[n++] = encrypted ? make("matrixrtcencrypt") : make("identity");
+	/* Encrypted VP8 cannot go through rtpvp8pay (it parses the frame). */
+	e[n++] = make(audio ? "rtpopuspay" : encrypted ? "matrixrtcvp8pay" : "rtpvp8pay");
+	e[n++] = make("queue");
+	for (i = 0; i < n; i++)
+		if (e[i] == NULL)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "Could not build the media source");
+			drop_elements(e, n);
+			return NULL;
+		}
+
+	/* 2. Settings: screen geometry and rate, the encoder, the payload
+	 * type, the encryptor's key selection. */
+	if (screen)
+	{
+		g_autoptr(GstCaps) caps = NULL;
+
+		caps = gst_caps_new_simple("video/x-raw",
+		                           "width", GST_TYPE_INT_RANGE, 16, MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH,
+		                           "height", GST_TYPE_INT_RANGE, 16, MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT,
+		                           "pixel-aspect-ratio", GST_TYPE_FRACTION, 1, 1, NULL);
+		g_object_set(e[3], "caps", caps, NULL);
+		g_object_set(e[4], "max-rate", MATRIX_RTC_SCREEN_SHARE_MAX_FRAMERATE, "drop-only", TRUE, NULL);
+		/* text and edges: a steady rate, livekit-client's 1080p preset */
+		g_object_set(e[n - 4], "deadline", (gint64)1, "error-resilient", 1, "keyframe-max-dist", 60,
+		             "target-bitrate", 2500000, NULL);
+	}
+	else if (!audio)
+		g_object_set(e[n - 4], "deadline", (gint64)1, "error-resilient", 1, "keyframe-max-dist", 60, NULL);
+	g_object_set(e[n - 2], "pt", audio ? 111 : 96, NULL);
+	if (encrypted)
+		g_object_set(e[n - 3], "keyring", keyring, "identity", identity, "media-kind", kind, NULL);
+
+	/* 3. The bin and its ghost pad. */
+	bin = gst_bin_new(NULL);
+	for (i = 0; i < n; i++)
+		gst_bin_add(GST_BIN(bin), e[i]);
+	for (i = 0; i + 1 < n; i++)
+		if (!gst_element_link(e[i], e[i + 1]))
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the media source");
+			gst_object_unref(gst_object_ref_sink(bin));
+			return NULL;
+		}
+	pad = gst_element_get_static_pad(e[n - 1], "src");
+	gst_element_add_pad(bin, gst_ghost_pad_new("src", pad));
+	gst_object_unref(pad);
+	return bin;
+}
+
+static LocalTrack *
+find_local(
+	MatrixRtcMedia *self,
+	const gchar    *cid
+){
+	guint i;
+
+	for (i = 0; cid != NULL && i < self->local->len; i++)
+	{
+		LocalTrack *t;
+
+		t = g_ptr_array_index(self->local, i);
+		if (g_strcmp0(t->cid, cid) == 0)
+			return t;
+	}
+	return NULL;
+}
+
 /* Adds a local track: @source (or the default device source) through the
- * encoder, the encryptor and the payloader into the publisher. */
+ * send bin into a new publisher transceiver.  Works before the pipeline
+ * starts (camera, microphone) and while it plays (a screen share). */
 gboolean
 matrix_rtc_media_add_local_track(
 	MatrixRtcMedia     *self,
 	MatrixRtcMediaKind  kind,
+	guint               source_kind,
 	const gchar        *cid,
 	GstElement         *source,
 	GError            **error
 ){
-	GstElement *convert;
-	GstElement *resample;
+	GstElement *bin;
 	GstElement *valve;
-	GstElement *encode;
-	GstElement *encrypt;
-	GstElement *pay;
-	GstElement *queue;
 	GstPad *srcpad;
 	GstPad *webrtc_pad;
 	g_autoptr(GstWebRTCRTPTransceiver) trans = NULL;
-	gboolean audio;
 	LocalTrack *t;
 
-	audio = kind == MATRIX_RTC_MEDIA_KIND_AUDIO;
-	if (source == NULL)
-		source = make(audio ? "autoaudiosrc" : "autovideosrc");
-	convert = make(audio ? "audioconvert" : "videoconvert");
-	resample = make(audio ? "audioresample" : "videoscale");
-	valve = make("valve");
-	encode = make(audio ? "opusenc" : "vp8enc");
-	encrypt = self->encrypted ? make("matrixrtcencrypt") : make("identity");
-	/* Encrypted VP8 cannot go through rtpvp8pay (it parses the frame). */
-	pay = make(audio ? "rtpopuspay" : self->encrypted ? "matrixrtcvp8pay" : "rtpvp8pay");
-	queue = make("queue");
-	if (source == NULL || convert == NULL || resample == NULL || valve == NULL || encode == NULL || encrypt == NULL ||
-	    pay == NULL || queue == NULL)
+	if (self->local->len >= MAX_LOCAL_TRACKS)
 	{
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "Could not build the media source");
+		if (source != NULL)
+			gst_object_unref(gst_object_ref_sink(source));
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+		                    "Too many published tracks on this connection");
 		return FALSE;
 	}
-	if (!audio)
-		g_object_set(encode, "deadline", (gint64)1, "error-resilient", 1, "keyframe-max-dist", 60, NULL);
-	g_object_set(pay, "pt", audio ? 111 : 96, NULL);
-	g_object_set(valve, "drop", self->muted[kind], NULL);
-	if (self->encrypted)
-		g_object_set(encrypt, "keyring", self->keyring, "identity", self->identity, "media-kind", kind, NULL);
-	gst_bin_add_many(GST_BIN(self->pipeline), source, convert, resample, valve, encode, encrypt, pay, queue, NULL);
-	if (!gst_element_link_many(source, convert, resample, valve, encode, encrypt, pay, queue, NULL))
-	{
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the media source");
+	bin = matrix_rtc_media_make_send_bin(self->keyring, self->identity, self->encrypted, kind, source_kind, source,
+	                                     error);
+	if (bin == NULL)
 		return FALSE;
-	}
+	valve = gst_bin_get_by_name(GST_BIN(bin), "valve");
+	g_object_set(valve, "drop", source_kind == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE ? FALSE : self->muted[kind], NULL);
+	gst_object_unref(valve);   /* the bin keeps it */
+	gst_object_ref_sink(bin);
+	gst_bin_add(GST_BIN(self->pipeline), bin);
 	webrtc_pad = gst_element_request_pad_simple(self->publisher, "sink_%u");
-	srcpad = gst_element_get_static_pad(queue, "src");
+	srcpad = gst_element_get_static_pad(bin, "src");
 	if (webrtc_pad == NULL || gst_pad_link(srcpad, webrtc_pad) != GST_PAD_LINK_OK)
 	{
 		g_clear_object(&srcpad);
+		if (webrtc_pad != NULL)
+		{
+			gst_element_release_request_pad(self->publisher, webrtc_pad);
+			gst_object_unref(webrtc_pad);
+		}
+		gst_bin_remove(GST_BIN(self->pipeline), bin);
+		gst_object_unref(bin);
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the media source to webrtcbin");
 		return FALSE;
 	}
@@ -633,13 +811,70 @@ matrix_rtc_media_add_local_track(
 	g_object_set(webrtc_pad, "msid", cid, NULL);
 	g_object_get(webrtc_pad, "transceiver", &trans, NULL);
 	if (trans != NULL)
+	{
+		g_autoptr(GstCaps) prefs = NULL;
+
 		g_object_set(trans, "direction", GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY, NULL);
+		/* The codec is known before the first buffer: an offer made before
+		 * the encoder's caps arrive (the SFU acknowledging the track
+		 * quickly) would otherwise leave the m-line out. */
+		prefs = gst_caps_from_string(kind == MATRIX_RTC_MEDIA_KIND_AUDIO
+		                             ? "application/x-rtp,media=audio,encoding-name=OPUS,payload=111,"
+		                               "clock-rate=48000,encoding-params=(string)2"
+		                             : "application/x-rtp,media=video,encoding-name=VP8,payload=96,"
+		                               "clock-rate=90000");
+		g_object_set(trans, "codec-preferences", prefs, NULL);
+	}
 	t = g_new0(LocalTrack, 1);
 	t->kind = kind;
+	t->source = source_kind;
 	t->cid = g_strdup(cid);
-	t->valve = valve;
+	t->bin = bin;
+	t->valve = gst_bin_get_by_name(GST_BIN(bin), "valve");
+	gst_object_unref(t->valve);   /* borrowed: the bin keeps it */
 	t->webrtc_pad = webrtc_pad;
+	t->active = TRUE;
 	g_ptr_array_add(self->local, t);
+	gst_element_sync_state_with_parent(bin);
+	return TRUE;
+}
+
+/*
+ * matrix_rtc_media_remove_local_track:
+ *
+ * Stops the track published as @cid: its bin goes to NULL (the capture
+ * source with it) and leaves the pipeline, and its transceiver turns
+ * inactive, so the next publisher offer withdraws it.  The request pad
+ * stays (its m-line keeps its place in the SDP).  Returns whether the
+ * track was active.
+ */
+gboolean
+matrix_rtc_media_remove_local_track(
+	MatrixRtcMedia *self,
+	const gchar    *cid
+){
+	LocalTrack *t;
+	g_autoptr(GstWebRTCRTPTransceiver) trans = NULL;
+	GstPad *srcpad;
+
+	t = find_local(self, cid);
+	if (t == NULL || !t->active)
+		return FALSE;
+	t->active = FALSE;
+	gst_element_set_locked_state(t->bin, TRUE);
+	gst_element_set_state(t->bin, GST_STATE_NULL);
+	srcpad = gst_element_get_static_pad(t->bin, "src");
+	if (srcpad != NULL)
+	{
+		gst_pad_unlink(srcpad, t->webrtc_pad);
+		gst_object_unref(srcpad);
+	}
+	gst_bin_remove(GST_BIN(self->pipeline), t->bin);
+	g_clear_object(&t->bin);
+	t->valve = NULL;
+	g_object_get(t->webrtc_pad, "transceiver", &trans, NULL);
+	if (trans != NULL)
+		g_object_set(trans, "direction", GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_INACTIVE, NULL);
 	return TRUE;
 }
 
@@ -678,14 +913,66 @@ matrix_rtc_media_set_muted(
 		LocalTrack *t;
 
 		t = g_ptr_array_index(self->local, i);
-		if (t->kind == kind)
+		/* the camera's or microphone's valve, never a screen share's */
+		if (t->kind == kind && t->active && t->source != MATRIX_RTC_LK_SOURCE_SCREEN_SHARE &&
+		    t->source != MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
 			g_object_set(t->valve, "drop", muted, NULL);
 	}
 }
 
 /* ── Negotiation ─────────────────────────────────────────────────────── */
 
-/* Rewrites each published m-line's msid to "<cid> <cid>". */
+/*
+ * cid_of_media:
+ *
+ * Which local track m-line @m of our offer carries.  webrtcbin writes the
+ * pad's "msid" property (our cid) into the m-line's
+ * "a=ssrc:<n> msid:<cid> <track>" attributes once the encoder's caps
+ * arrived.  Before that (an early offer) the m-line has no ssrc yet; the
+ * publisher holds only our transceivers, made in the order of
+ * self->local, and webrtcbin gives new transceivers the next m-lines in
+ * that order, so the index decides.  (Transceivers get their mlineindex
+ * only once the offer is set, so it cannot be used here.)
+ */
+static const gchar *
+cid_of_media(
+	MatrixRtcMedia    *self,
+	const GstSDPMedia *media,
+	guint              m
+){
+	guint a;
+	guint i;
+
+	for (a = 0; a < gst_sdp_media_attributes_len(media); a++)
+	{
+		const GstSDPAttribute *attr;
+		const gchar *msid;
+
+		attr = gst_sdp_media_get_attribute(media, a);
+		if (g_strcmp0(attr->key, "ssrc") != 0 || attr->value == NULL)
+			continue;
+		msid = strstr(attr->value, " msid:");
+		if (msid == NULL)
+			continue;
+		msid += strlen(" msid:");
+		for (i = 0; i < self->local->len; i++)
+		{
+			LocalTrack *t;
+			gsize len;
+
+			t = g_ptr_array_index(self->local, i);
+			len = strlen(t->cid);
+			if (strncmp(msid, t->cid, len) == 0 && (msid[len] == ' ' || msid[len] == '\0'))
+				return t->cid;
+		}
+	}
+	if (m < self->local->len)
+		return ((LocalTrack *)g_ptr_array_index(self->local, m))->cid;
+	return NULL;
+}
+
+/* Rewrites each published m-line's msid to "<cid> <cid>" (stream and
+ * track id: LiveKit matches the track to our AddTrackRequest by it). */
 static void
 rewrite_msids(
 	MatrixRtcMedia   *self,
@@ -696,28 +983,12 @@ rewrite_msids(
 	for (m = 0; m < gst_sdp_message_medias_len(sdp); m++)
 	{
 		GstSDPMedia *media;
-		g_autoptr(GstWebRTCRTPTransceiver) trans = NULL;
 		g_autofree gchar *msid = NULL;
 		const gchar *cid;
 		guint a;
-		guint i;
 
 		media = (GstSDPMedia *)gst_sdp_message_get_media(sdp, m);
-		cid = NULL;
-		for (i = 0; i < self->local->len && cid == NULL; i++)
-		{
-			LocalTrack *t;
-			g_autoptr(GstWebRTCRTPTransceiver) tt = NULL;
-			guint mline;
-
-			t = g_ptr_array_index(self->local, i);
-			g_object_get(t->webrtc_pad, "transceiver", &tt, NULL);
-			if (tt == NULL)
-				continue;
-			g_object_get(tt, "mlineindex", &mline, NULL);
-			if (mline == m)
-				cid = t->cid;
-		}
+		cid = cid_of_media(self, media, m);
 		if (cid == NULL)
 			continue;
 		for (a = gst_sdp_media_attributes_len(media); a > 0; a--)

@@ -168,6 +168,31 @@ matrix_rtc_call_get_camera_enabled(
 	MatrixRtcCall *self
 );
 
+gboolean
+matrix_rtc_call_start_screen_share(
+	MatrixRtcCall *self,
+	GstElement    *source,
+	GError       **error
+);
+
+void
+matrix_rtc_call_stop_screen_share(
+	MatrixRtcCall *self
+);
+
+gboolean
+matrix_rtc_call_get_screen_sharing(
+	MatrixRtcCall *self
+);
+
+void
+matrix_rtc_call_set_screen_share_sink_factory(
+	MatrixRtcCall        *self,
+	MatrixRtcSinkFactory  factory,
+	gpointer              user_data,
+	GDestroyNotify        destroy
+);
+
 void
 matrix_rtc_call_join_async(
 	MatrixRtcCall       *self,

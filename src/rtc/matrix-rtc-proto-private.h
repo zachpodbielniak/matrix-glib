@@ -26,6 +26,7 @@ G_BEGIN_DECLS
 #define MATRIX_RTC_LK_MAX_TRACKS       (64)
 #define MATRIX_RTC_LK_MAX_ICE_SERVERS  (32)
 #define MATRIX_RTC_LK_MAX_URLS         (16)
+#define MATRIX_RTC_LK_MAX_LAYERS       (8)
 
 /* SignalRequest oneof fields. */
 typedef enum
@@ -62,8 +63,15 @@ typedef enum
 /* TrackType, TrackSource, SignalTarget, ParticipantInfo.State, Encryption.Type */
 #define MATRIX_RTC_LK_TRACK_AUDIO       (0)
 #define MATRIX_RTC_LK_TRACK_VIDEO       (1)
+#define MATRIX_RTC_LK_SOURCE_UNKNOWN    (0)
 #define MATRIX_RTC_LK_SOURCE_CAMERA     (1)
 #define MATRIX_RTC_LK_SOURCE_MICROPHONE (2)
+#define MATRIX_RTC_LK_SOURCE_SCREEN_SHARE       (3)
+#define MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO (4)
+/* VideoQuality */
+#define MATRIX_RTC_LK_QUALITY_LOW       (0)
+#define MATRIX_RTC_LK_QUALITY_MEDIUM    (1)
+#define MATRIX_RTC_LK_QUALITY_HIGH      (2)
 #define MATRIX_RTC_LK_TARGET_PUBLISHER  (0)
 #define MATRIX_RTC_LK_TARGET_SUBSCRIBER (1)
 #define MATRIX_RTC_LK_STATE_DISCONNECTED (3)
@@ -74,18 +82,31 @@ typedef enum
 #define MATRIX_RTC_LK_LEAVE_RESUME      (1)
 #define MATRIX_RTC_LK_LEAVE_RECONNECT   (2)
 
+/* VideoLayer: one simulcast layer of a video track. */
 typedef struct
 {
-	gchar   *sid;
-	guint    type;
-	gchar   *name;
-	gboolean muted;
-	guint    width;
-	guint    height;
-	guint    source;
-	gchar   *mime_type;
-	gchar   *mid;
-	guint    encryption;
+	guint quality;
+	guint width;
+	guint height;
+	guint bitrate;
+	guint ssrc;
+} MatrixRtcLkLayer;
+
+typedef struct
+{
+	gchar     *sid;
+	guint      type;
+	gchar     *name;
+	gboolean   muted;
+	guint      width;
+	guint      height;
+	gboolean   simulcast;
+	guint      source;
+	GPtrArray *layers;     /* MatrixRtcLkLayer, or NULL */
+	gchar     *mime_type;
+	gchar     *mid;
+	guint      encryption;
+	gchar     *stream;
 } MatrixRtcLkTrack;
 
 typedef struct
@@ -135,15 +156,17 @@ typedef struct
 
 typedef struct
 {
-	gchar   *cid;
-	gchar   *name;
-	guint    type;
-	guint    width;
-	guint    height;
-	gboolean muted;
-	gboolean disable_dtx;
-	guint    source;
-	guint    encryption;
+	gchar     *cid;
+	gchar     *name;
+	guint      type;
+	guint      width;
+	guint      height;
+	gboolean   muted;
+	gboolean   disable_dtx;
+	guint      source;
+	GPtrArray *layers;     /* MatrixRtcLkLayer, or NULL */
+	guint      encryption;
+	gchar     *stream;
 } MatrixRtcLkAddTrack;
 
 typedef struct
@@ -199,6 +222,8 @@ typedef struct
 } MatrixRtcLkResponse;
 
 G_GNUC_INTERNAL void matrix_rtc_lk_track_free(gpointer track);
+G_GNUC_INTERNAL MatrixRtcLkLayer *matrix_rtc_lk_layer_new(guint quality, guint width, guint height, guint bitrate);
+G_GNUC_INTERNAL void matrix_rtc_lk_layer_free(gpointer layer);
 G_GNUC_INTERNAL void matrix_rtc_lk_participant_free(gpointer participant);
 G_GNUC_INTERNAL void matrix_rtc_lk_ice_server_free(gpointer server);
 G_GNUC_INTERNAL void matrix_rtc_lk_join_free(MatrixRtcLkJoin *join);

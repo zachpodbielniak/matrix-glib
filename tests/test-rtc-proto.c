@@ -8,6 +8,9 @@
  * numbers), unknown fields skipped, and the negative space: truncation,
  * overlong varints, lengths past the end, group wire types, bad UTF-8,
  * oversized strings, frames and repeated fields, and random garbage.
+ * The screen share fields (TrackSource SCREEN_SHARE, VideoLayer lists,
+ * TrackInfo.simulcast, the stream name) have their own round trips,
+ * pinned bytes and malformed inputs.
  */
 
 #include "matrix-glib-rtc.h"
@@ -492,6 +495,239 @@ test_malformed(void)
 	}
 }
 
+/* A request frame: SignalRequest.add_track (4) around @inner. */
+static GByteArray *
+add_track_frame(
+	const guint8 *inner,
+	gsize         len
+){
+	GByteArray *out;
+	guint8 head[2];
+
+	g_assert_cmpuint(len, <, 0x80);
+	out = g_byte_array_new();
+	head[0] = 0x22;
+	head[1] = (guint8)len;
+	g_byte_array_append(out, head, 2);
+	g_byte_array_append(out, inner, (guint)len);
+	return out;
+}
+
+static void
+expect_bad_request(
+	const guint8 *data,
+	gsize         len
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_null(matrix_rtc_lk_request_decode(data, len, &error));
+	g_assert_nonnull(error);
+	g_assert_true(error->domain == MATRIX_ERROR);
+}
+
+static void
+test_screen_share(void)
+{
+	/* SignalRequest.add_track (4) { cid (1) = "c", source (8) =
+	 * SCREEN_SHARE (3), layers (9) = { quality (1) = HIGH (2), width (2)
+	 * = 1920, height (3) = 1080 }, stream (15) = "s" } */
+	static const guint8 wire[] = {
+		0x22, 0x12, 0x0a, 0x01, 'c', 0x40, 0x03, 0x4a, 0x08, 0x08, 0x02, 0x10, 0x80, 0x0f, 0x18, 0xb8, 0x08,
+		0x7a, 0x01, 's'
+	};
+	g_autoptr(MatrixRtcLkRequest) request = NULL;
+	g_autoptr(MatrixRtcLkRequest) back = NULL;
+	g_autoptr(MatrixRtcLkResponse) published = NULL;
+	g_autoptr(MatrixRtcLkResponse) rback = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	MatrixRtcLkLayer *layer;
+	MatrixRtcLkTrack *t;
+	GByteArray *frame;
+	guint i;
+
+	/* 1. AddTrackRequest for a screen share: round trip. */
+	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_ADD_TRACK);
+	request->add_track.cid = g_strdup("cid-screen");
+	request->add_track.name = g_strdup("screen_share");
+	request->add_track.type = MATRIX_RTC_LK_TRACK_VIDEO;
+	request->add_track.source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+	request->add_track.width = 1920;
+	request->add_track.height = 1080;
+	request->add_track.encryption = MATRIX_RTC_LK_ENCRYPTION_GCM;
+	request->add_track.stream = g_strdup("screen");
+	request->add_track.layers = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	g_ptr_array_add(request->add_track.layers, matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_HIGH, 1920, 1080, 2500000));
+	layer = matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_LOW, 640, 360, 300000);
+	layer->ssrc = 0xdeadbeef;
+	g_ptr_array_add(request->add_track.layers, layer);
+	back = request_round_trip(request);
+	g_assert_cmpstr(back->add_track.cid, ==, "cid-screen");
+	g_assert_cmpstr(back->add_track.name, ==, "screen_share");
+	g_assert_cmpuint(back->add_track.type, ==, MATRIX_RTC_LK_TRACK_VIDEO);
+	g_assert_cmpuint(back->add_track.source, ==, MATRIX_RTC_LK_SOURCE_SCREEN_SHARE);
+	g_assert_cmpuint(back->add_track.encryption, ==, MATRIX_RTC_LK_ENCRYPTION_GCM);
+	g_assert_cmpstr(back->add_track.stream, ==, "screen");
+	g_assert_nonnull(back->add_track.layers);
+	g_assert_cmpuint(back->add_track.layers->len, ==, 2);
+	layer = g_ptr_array_index(back->add_track.layers, 0);
+	g_assert_cmpuint(layer->quality, ==, MATRIX_RTC_LK_QUALITY_HIGH);
+	g_assert_cmpuint(layer->width, ==, 1920);
+	g_assert_cmpuint(layer->height, ==, 1080);
+	g_assert_cmpuint(layer->bitrate, ==, 2500000);
+	g_assert_cmpuint(layer->ssrc, ==, 0);
+	layer = g_ptr_array_index(back->add_track.layers, 1);
+	g_assert_cmpuint(layer->quality, ==, MATRIX_RTC_LK_QUALITY_LOW);
+	g_assert_cmpuint(layer->ssrc, ==, 0xdeadbeef);
+
+	/* 2. Pinned bytes (LiveKit's field numbers for source, layers,
+	 * stream and VideoLayer). */
+	g_clear_pointer(&request, matrix_rtc_lk_request_free);
+	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_ADD_TRACK);
+	request->add_track.cid = g_strdup("c");
+	request->add_track.source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+	request->add_track.stream = g_strdup("s");
+	request->add_track.layers = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	g_ptr_array_add(request->add_track.layers, matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_HIGH, 1920, 1080, 0));
+	bytes = matrix_rtc_lk_request_encode(request);
+	g_assert_cmpmem(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), wire, sizeof wire);
+
+	/* 3. TrackInfo (TrackPublishedResponse): source, simulcast, layers,
+	 * stream; and a deep copy of a participant holding it. */
+	published = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_TRACK_PUBLISHED);
+	published->cid = g_strdup("cid-screen");
+	published->track = make_track("TR_screen", MATRIX_RTC_LK_TRACK_VIDEO);
+	published->track->source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+	published->track->simulcast = TRUE;
+	published->track->stream = g_strdup("screen");
+	published->track->layers = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	g_ptr_array_add(published->track->layers, matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_HIGH, 1920, 1080, 1));
+	g_ptr_array_add(published->track->layers, matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_MEDIUM, 960, 540, 2));
+	rback = response_round_trip(published);
+	t = rback->track;
+	g_assert_nonnull(t);
+	g_assert_cmpstr(rback->cid, ==, "cid-screen");
+	g_assert_cmpuint(t->source, ==, MATRIX_RTC_LK_SOURCE_SCREEN_SHARE);
+	g_assert_true(t->simulcast);
+	g_assert_cmpstr(t->stream, ==, "screen");
+	g_assert_cmpuint(t->layers->len, ==, 2);
+	g_assert_cmpuint(((MatrixRtcLkLayer *)g_ptr_array_index(t->layers, 1))->width, ==, 960);
+	{
+		MatrixRtcLkTrack *copy;
+
+		copy = matrix_rtc_lk_track_copy(t);
+		g_assert_true(copy->layers != t->layers);
+		g_assert_cmpuint(copy->layers->len, ==, 2);
+		g_assert_cmpstr(copy->stream, ==, "screen");
+		g_assert_cmpuint(((MatrixRtcLkLayer *)g_ptr_array_index(copy->layers, 0))->bitrate, ==, 1);
+		matrix_rtc_lk_track_free(copy);
+	}
+
+	/* 4. Malformed: too many layers, a layer with a wrong wire type, a
+	 * layer running past the end, a layer field with a string, a stream
+	 * over its bound. */
+	{
+		guint8 inner[0x7f];
+		gsize n;
+
+		n = 0;
+		inner[n++] = 0x0a;
+		inner[n++] = 0x01;
+		inner[n++] = 'c';
+		for (i = 0; i < MATRIX_RTC_LK_MAX_LAYERS + 1; i++)
+		{
+			inner[n++] = 0x4a;   /* layers (9) */
+			inner[n++] = 0x02;
+			inner[n++] = 0x08;   /* quality (1) = 1 */
+			inner[n++] = 0x01;
+		}
+		frame = add_track_frame(inner, n);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		/* exactly the limit is fine */
+		frame = add_track_frame(inner, n - 4);
+		{
+			g_autoptr(MatrixRtcLkRequest) ok = NULL;
+
+			ok = matrix_rtc_lk_request_decode(frame->data, frame->len, NULL);
+			g_assert_nonnull(ok);
+			g_assert_cmpuint(ok->add_track.layers->len, ==, MATRIX_RTC_LK_MAX_LAYERS);
+		}
+		g_byte_array_unref(frame);
+	}
+	{
+		static const guint8 layer_varint[] = { 0x0a, 0x01, 'c', 0x48, 0x01 };
+		static const guint8 layer_past_end[] = { 0x0a, 0x01, 'c', 0x4a, 0x09, 0x08, 0x01 };
+		static const guint8 layer_string[] = { 0x0a, 0x01, 'c', 0x4a, 0x03, 0x12, 0x01, 'x' };
+		static const guint8 layer_group[] = { 0x0a, 0x01, 'c', 0x4a, 0x01, 0x0b };
+		guint8 long_stream[3 + 3 + 300];
+
+		frame = add_track_frame(layer_varint, sizeof layer_varint);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		frame = add_track_frame(layer_past_end, sizeof layer_past_end);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		frame = add_track_frame(layer_string, sizeof layer_string);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		frame = add_track_frame(layer_group, sizeof layer_group);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		/* a 300-byte stream name (bound 256), as a two-byte length frame */
+		long_stream[0] = 0x0a;
+		long_stream[1] = 0x01;
+		long_stream[2] = 'c';
+		long_stream[3] = 0x7a;   /* stream (15) */
+		long_stream[4] = 0xac;   /* 300 */
+		long_stream[5] = 0x02;
+		memset(long_stream + 6, 's', 300);
+		frame = g_byte_array_new();
+		{
+			static const guint8 head[] = { 0x22, 0xb2, 0x02 };   /* add_track, len 306 */
+
+			g_byte_array_append(frame, head, sizeof head);
+		}
+		g_byte_array_append(frame, long_stream, sizeof long_stream);
+		expect_bad_request(frame->data, frame->len);
+		g_byte_array_unref(frame);
+	}
+	/* a TrackInfo with too many layers in a TrackPublishedResponse */
+	{
+		GByteArray *track;
+		GByteArray *pub;
+		guint8 b;
+
+		track = g_byte_array_new();
+		for (i = 0; i < MATRIX_RTC_LK_MAX_LAYERS + 1; i++)
+		{
+			static const guint8 entry[] = { 0x52, 0x02, 0x08, 0x02 };   /* layers (10) */
+
+			g_byte_array_append(track, entry, sizeof entry);
+		}
+		pub = g_byte_array_new();
+		{
+			static const guint8 cid[] = { 0x0a, 0x01, 'c' };   /* cid (1) */
+
+			g_byte_array_append(pub, cid, sizeof cid);
+		}
+		b = 0x12;                    /* track (2) */
+		g_byte_array_append(pub, &b, 1);
+		b = (guint8)track->len;
+		g_byte_array_append(pub, &b, 1);
+		g_byte_array_append(pub, track->data, track->len);
+		frame = g_byte_array_new();
+		b = 0x32;                    /* track_published (6) */
+		g_byte_array_append(frame, &b, 1);
+		b = (guint8)pub->len;
+		g_byte_array_append(frame, &b, 1);
+		g_byte_array_append(frame, pub->data, pub->len);
+		expect_bad_response(frame->data, frame->len);
+		g_byte_array_unref(frame);
+		g_byte_array_unref(pub);
+		g_byte_array_unref(track);
+	}
+}
+
 /* Random bytes, and random mutations of valid frames, never crash
  * (sanitizer builds check memory safety). */
 static void
@@ -556,5 +792,6 @@ main(
 	g_test_add_func("/rtc/proto/unknown-fields", test_unknown_fields);
 	g_test_add_func("/rtc/proto/malformed", test_malformed);
 	g_test_add_func("/rtc/proto/fuzz", test_fuzz);
+	g_test_add_func("/rtc/proto/screen-share", test_screen_share);
 	return g_test_run();
 }

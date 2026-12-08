@@ -47,6 +47,18 @@ matrix_rtc_participant_set_local_media_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_rtc_participant_set_local_screen_share_internal(
+	MatrixRtcParticipant *self,
+	gboolean              sharing
+);
+
+G_GNUC_INTERNAL guint
+matrix_rtc_participant_get_track_source_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *track_sid
+);
+
+G_GNUC_INTERNAL void
 matrix_rtc_participant_set_speaking_internal(
 	MatrixRtcParticipant *self,
 	gboolean              speaking,

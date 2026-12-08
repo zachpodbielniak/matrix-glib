@@ -167,6 +167,8 @@ Delayed leave scheduled before joining, restarted, cancelled, re-published when 
 Ring/notification and MSC4310 decline, sent and received.
 ** DONE LiveKit SFU integration
 WebSocket + hand-written protobuf signalling, webrtcbin publisher/subscriber, Olm media key exchange with rotation, LiveKit AES-GCM frame encryption as GStreamer elements, =MatrixRtcCall=.
+** DONE Screen sharing
+Publish a caller-supplied =GstElement= as LiveKit's =SCREEN_SHARE= track (its own encrypted VP8 track, at most 1080p/15 fps), renegotiated in and out of a running call; remote screen shares told apart from cameras (=has-screen-share=, =::remote-screen-share-added=); protobuf =VideoLayer=, =layers=, =stream=, =simulcast=.
 ** TODO Multi-SFU calls
 Subscribe to each member's own transport (=multi_sfu=).
 ** TODO Interop run against a real LiveKit SFU and Element Call

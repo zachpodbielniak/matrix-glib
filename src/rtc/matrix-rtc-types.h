@@ -164,6 +164,54 @@ matrix_rtc_media_kind_get_type(void) G_GNUC_CONST;
 #define MATRIX_RTC_TYPE_MEDIA_KIND (matrix_rtc_media_kind_get_type ())
 
 /**
+ * MatrixRtcTrackSource:
+ * @MATRIX_RTC_TRACK_SOURCE_UNKNOWN: not said
+ * @MATRIX_RTC_TRACK_SOURCE_CAMERA: a camera
+ * @MATRIX_RTC_TRACK_SOURCE_MICROPHONE: a microphone
+ * @MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE: a shared screen or window (video)
+ * @MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO: the audio of a shared screen
+ *
+ * What a track carries: LiveKit's `TrackSource`, with the same values.  A
+ * screen share is a video track of its own (%MATRIX_RTC_MEDIA_KIND_VIDEO,
+ * encrypted like the camera), told apart from the camera only by this.
+ */
+typedef enum
+{
+	MATRIX_RTC_TRACK_SOURCE_UNKNOWN,
+	MATRIX_RTC_TRACK_SOURCE_CAMERA,
+	MATRIX_RTC_TRACK_SOURCE_MICROPHONE,
+	MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE,
+	MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO
+} MatrixRtcTrackSource;
+
+GType
+matrix_rtc_track_source_get_type(void) G_GNUC_CONST;
+#define MATRIX_RTC_TYPE_TRACK_SOURCE (matrix_rtc_track_source_get_type ())
+
+/**
+ * MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH:
+ *
+ * The widest screen share frame sent, in pixels; larger captures are
+ * scaled down (keeping their aspect ratio).
+ */
+#define MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH (1920)
+
+/**
+ * MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT:
+ *
+ * The tallest screen share frame sent, in pixels.
+ */
+#define MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT (1080)
+
+/**
+ * MATRIX_RTC_SCREEN_SHARE_MAX_FRAMERATE:
+ *
+ * The most screen share frames sent per second (livekit-client's 1080p
+ * screen share preset).
+ */
+#define MATRIX_RTC_SCREEN_SHARE_MAX_FRAMERATE (15)
+
+/**
  * MatrixRtcCallState:
  * @MATRIX_RTC_CALL_STATE_IDLE: not joined
  * @MATRIX_RTC_CALL_STATE_CONNECTING: publishing the membership, fetching
