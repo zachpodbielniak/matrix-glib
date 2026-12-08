@@ -86,6 +86,23 @@ matrix_rtc_media_add_local_track(
 );
 
 G_GNUC_INTERNAL gboolean
+matrix_rtc_media_swap_source(
+	GstElement         *bin,
+	MatrixRtcMediaKind  kind,
+	GstElement         *source,
+	GError            **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_replace_source(
+	MatrixRtcMedia     *self,
+	MatrixRtcMediaKind  kind,
+	guint               lk_source,
+	GstElement         *source,
+	GError            **error
+);
+
+G_GNUC_INTERNAL gboolean
 matrix_rtc_media_remove_local_track(
 	MatrixRtcMedia *self,
 	const gchar    *cid

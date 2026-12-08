@@ -992,7 +992,8 @@ count_notify(
 
 /* With media (libnice's plugin installed): a share from videotestsrc is
  * announced as LiveKit's screen share track and renegotiated in and out
- * of the publisher; only test sources are used. */
+ * of the publisher; then the microphone is switched in the running call
+ * without asking the SFU anything; only test sources are used. */
 static void
 test_call_screen_share_publish(void)
 {
@@ -1102,6 +1103,32 @@ test_call_screen_share_publish(void)
 	section = media_for_cid(last_offer(f.sfu), add->add_track.cid);
 	g_assert_nonnull(section);
 	g_assert_nonnull(strstr(section, "a=inactive"));
+	g_clear_pointer(&section, g_free);
+
+	/* Switching the microphone in the running call: the new source plays
+	 * in the track's send bin at once, the old one is gone from it, and
+	 * nothing is asked of the SFU (same track, transceiver and key). */
+	{
+		GstElement *mic2 = gst_element_factory_make("audiotestsrc", NULL);
+		guint before = f.sfu->requests->len;
+		GstObject *parent;
+		GstState state = GST_STATE_NULL;
+
+		g_object_set(mic2, "is-live", TRUE, "volume", 0.0, NULL);
+		gst_object_ref(mic2);
+		/* ours, so it can be looked at after the call lets it go */
+		gst_object_ref(mic);
+		matrix_rtc_call_set_audio_source(call, mic2);
+		parent = gst_object_get_parent(GST_OBJECT(mic2));
+		g_assert_nonnull(parent);
+		gst_object_unref(parent);
+		g_assert_null(GST_OBJECT_PARENT(mic));
+		g_assert_cmpint(gst_element_get_state(mic2, &state, NULL, 5 * GST_SECOND), !=, GST_STATE_CHANGE_FAILURE);
+		g_assert_cmpint(state, ==, GST_STATE_PLAYING);
+		g_assert_cmpuint(f.sfu->requests->len, ==, before);
+		gst_object_unref(mic2);
+		gst_object_unref(mic);
+	}
 
 	g_clear_object(&result);
 	matrix_rtc_call_leave_async(call, NULL, mock_store_result, &result);

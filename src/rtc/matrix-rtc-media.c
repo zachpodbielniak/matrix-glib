@@ -678,7 +678,8 @@ matrix_rtc_media_make_send_bin(
 	/* 1. The elements, in link order. */
 	n = 0;
 	e[n++] = source != NULL ? source : make(audio ? "autoaudiosrc" : "autovideosrc");
-	e[n++] = make(audio ? "audioconvert" : "videoconvert");
+	/* named: the source is whatever feeds it (matrix_rtc_media_swap_source()) */
+	e[n++] = gst_element_factory_make(audio ? "audioconvert" : "videoconvert", "convert");
 	e[n++] = make(audio ? "audioresample" : "videoscale");
 	if (screen)
 	{
@@ -837,6 +838,112 @@ matrix_rtc_media_add_local_track(
 	g_ptr_array_add(self->local, t);
 	gst_element_sync_state_with_parent(bin);
 	return TRUE;
+}
+
+/*
+ * matrix_rtc_media_swap_source:
+ *
+ * Replaces the capture source of a send bin (one made by
+ * matrix_rtc_media_make_send_bin()) while it may be playing: the old
+ * source is unlinked from the bin's converter, stopped and removed; the
+ * new one (@source, or the default device source when %NULL) is added,
+ * linked and brought to the bin's state.  The encoder, the encryptor and
+ * the payloader keep running, so the track, its transceiver and its key
+ * stay; the new source's caps go through the converter and the scaler as
+ * the old ones did.  Call it on the main thread.  @source is taken
+ * (transfer full; a floating reference is sunk first).
+ */
+gboolean
+matrix_rtc_media_swap_source(
+	GstElement         *bin,
+	MatrixRtcMediaKind  kind,
+	GstElement         *source,
+	GError            **error
+){
+	g_autoptr(GstElement) convert = NULL;
+	g_autoptr(GstPad) sink = NULL;
+	g_autoptr(GstPad) peer = NULL;
+	g_autoptr(GstElement) old = NULL;
+	GstElement *fresh;
+
+	g_return_val_if_fail(GST_IS_BIN(bin), FALSE);
+	fresh = source != NULL ? source : make(kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? "autoaudiosrc" : "autovideosrc");
+	if (fresh == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "Could not build the media source");
+		return FALSE;
+	}
+	/* @source is ours: only a floating reference becomes a real one */
+	if (g_object_is_floating(fresh))
+		gst_object_ref_sink(fresh);
+	convert = gst_bin_get_by_name(GST_BIN(bin), "convert");
+	sink = (convert != NULL) ? gst_element_get_static_pad(convert, "sink") : NULL;
+	peer = (sink != NULL) ? gst_pad_get_peer(sink) : NULL;
+	old = (peer != NULL) ? gst_pad_get_parent_element(peer) : NULL;
+	if (old == NULL || GST_OBJECT_PARENT(old) != GST_OBJECT(bin))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not a send bin with a source");
+		gst_object_unref(fresh);
+		return FALSE;
+	}
+
+	/* 1. The old source stops and leaves (its streaming thread ends). */
+	gst_pad_unlink(peer, sink);
+	gst_element_set_locked_state(old, TRUE);
+	gst_element_set_state(old, GST_STATE_NULL);
+	gst_bin_remove(GST_BIN(bin), old);
+
+	/* 2. The new one comes in and runs at the bin's state. */
+	if (!gst_bin_add(GST_BIN(bin), fresh))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "The new source is already in a bin");
+		gst_object_unref(fresh);
+		return FALSE;
+	}
+	if (!gst_element_link(fresh, convert))
+	{
+		gst_bin_remove(GST_BIN(bin), fresh);
+		gst_object_unref(fresh);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the new media source");
+		return FALSE;
+	}
+	gst_element_sync_state_with_parent(fresh);
+	gst_object_unref(fresh);   /* the bin keeps it */
+	return TRUE;
+}
+
+/*
+ * matrix_rtc_media_replace_source:
+ *
+ * Swaps the capture source of the active local track of @kind and
+ * LiveKit @lk_source (microphone or camera) for @source (or the default
+ * device source).  FALSE with no error when no such track is active (the
+ * source then applies from the next connection).
+ */
+gboolean
+matrix_rtc_media_replace_source(
+	MatrixRtcMedia     *self,
+	MatrixRtcMediaKind  kind,
+	guint               lk_source,
+	GstElement         *source,
+	GError            **error
+){
+	guint i;
+
+	for (i = 0; i < self->local->len; i++)
+	{
+		LocalTrack *t = g_ptr_array_index(self->local, i);
+
+		if (t->active && t->bin != NULL && t->kind == kind && t->source == lk_source)
+			return matrix_rtc_media_swap_source(t->bin, kind, source, error);
+	}
+	if (source != NULL)
+	{
+		if (g_object_is_floating(source))
+			gst_object_ref_sink(source);
+		gst_object_unref(source);
+	}
+	return FALSE;
 }
 
 /*

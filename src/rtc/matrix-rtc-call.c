@@ -1493,24 +1493,59 @@ matrix_rtc_call_get_media_enabled(
 	return self->media_enabled;
 }
 
+/*
+ * use_source:
+ *
+ * Keeps @source (sunk; %NULL: the default device) for the microphone or
+ * the camera, and, while connected, swaps it into the running track at
+ * once (matrix_rtc_media_replace_source()): the track, its transceiver
+ * and its media key stay, so nobody has to renegotiate.  A camera that
+ * is off still swaps (its track sends nothing while muted).
+ */
+static gboolean
+use_source(
+	MatrixRtcCall *self,
+	gboolean       video,
+	GstElement    *source,
+	GError       **error
+){
+	GstElement **slot = video ? &self->video_source : &self->audio_source;
+
+	if (source != NULL)
+		gst_object_ref_sink(source);
+	gst_clear_object(slot);
+	*slot = source;
+	if (self->media == NULL)
+		return TRUE;
+	/* the media layer takes a reference of its own; we keep ours for the
+	 * next connection */
+	if (!matrix_rtc_media_replace_source(self->media, video ? MATRIX_RTC_MEDIA_KIND_VIDEO : MATRIX_RTC_MEDIA_KIND_AUDIO,
+	                                     video ? MATRIX_RTC_LK_SOURCE_CAMERA : MATRIX_RTC_LK_SOURCE_MICROPHONE,
+	                                     source != NULL ? gst_object_ref(source) : NULL, error))
+		return error == NULL || *error == NULL;
+	return TRUE;
+}
+
 /**
  * matrix_rtc_call_set_audio_source:
  * @self: a #MatrixRtcCall
  * @source: (nullable) (transfer none): the element producing raw audio
  *   (e.g. `audiotestsrc`), or %NULL for `autoaudiosrc`
  *
- * Overrides the microphone; takes effect on the next (re)connection.
+ * Overrides the microphone: at once in a connected call (the running
+ * track's source is swapped), else from the next connection.  A swap
+ * that fails is logged and the old source stays.
  */
 void
 matrix_rtc_call_set_audio_source(
 	MatrixRtcCall *self,
 	GstElement    *source
 ){
+	g_autoptr(GError) error = NULL;
+
 	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
-	if (source != NULL)
-		gst_object_ref_sink(source);
-	gst_clear_object(&self->audio_source);
-	self->audio_source = source;
+	if (!use_source(self, FALSE, source, &error))
+		g_warning("MatrixRTC: could not switch the microphone: %s", error->message);
 }
 
 /**
@@ -1519,18 +1554,20 @@ matrix_rtc_call_set_audio_source(
  * @source: (nullable) (transfer none): the element producing raw video,
  *   or %NULL for `autovideosrc`
  *
- * Overrides the camera; takes effect on the next (re)connection.
+ * Overrides the camera: at once in a connected call (the running track's
+ * source is swapped), else from the next connection.  A swap that fails
+ * is logged and the old source stays.
  */
 void
 matrix_rtc_call_set_video_source(
 	MatrixRtcCall *self,
 	GstElement    *source
 ){
+	g_autoptr(GError) error = NULL;
+
 	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
-	if (source != NULL)
-		gst_object_ref_sink(source);
-	gst_clear_object(&self->video_source);
-	self->video_source = source;
+	if (!use_source(self, TRUE, source, &error))
+		g_warning("MatrixRTC: could not switch the camera: %s", error->message);
 }
 
 static gboolean
@@ -1544,13 +1581,7 @@ set_device(
 	GstElement *source;
 
 	if (device == NULL)
-	{
-		if (video)
-			matrix_rtc_call_set_video_source(self, NULL);
-		else
-			matrix_rtc_call_set_audio_source(self, NULL);
-		return TRUE;
-	}
+		return use_source(self, video, NULL, error);
 	if (!gst_device_has_classes(device, klass))
 	{
 		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The device is not a %s", klass);
@@ -1562,11 +1593,7 @@ set_device(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The device has no source element");
 		return FALSE;
 	}
-	if (video)
-		matrix_rtc_call_set_video_source(self, source);
-	else
-		matrix_rtc_call_set_audio_source(self, source);
-	return TRUE;
+	return use_source(self, video, source, error);
 }
 
 /**
@@ -1576,7 +1603,8 @@ set_device(
  *   #GstDeviceMonitor), or %NULL for the default
  * @error: return location for a #GError
  *
- * Selects the microphone.
+ * Selects the microphone: at once in a connected call, else from the
+ * next connection.
  *
  * Returns: %TRUE on success
  */
@@ -1596,7 +1624,8 @@ matrix_rtc_call_set_audio_device(
  * @device: (nullable): a `Video/Source` #GstDevice, or %NULL for the default
  * @error: return location for a #GError
  *
- * Selects the camera.
+ * Selects the camera: at once in a connected call, else from the next
+ * connection.
  *
  * Returns: %TRUE on success
  */

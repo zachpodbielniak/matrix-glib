@@ -564,6 +564,136 @@ run_screen_share(
 	return frames;
 }
 
+/* A live 160x120 test pattern (@pattern: "red", "blue", ...) for a camera. */
+static GstElement *
+camera_pattern(
+	const gchar *pattern
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *description = NULL;
+	GstElement *source;
+
+	description = g_strdup_printf("videotestsrc is-live=true pattern=%s ! capsfilter "
+	                              "caps=video/x-raw,width=160,height=120,framerate=30/1", pattern);
+	source = gst_parse_bin_from_description(description, TRUE, &error);
+	g_assert_no_error(error);
+	return source;
+}
+
+/*
+ * Pulls decoded RGBA frames until the centre pixel is mostly @channel
+ * (0 red, 2 blue), for at most 5 s.  Returns whether it was.
+ */
+static gboolean
+wait_for_colour(
+	GstElement *sink,
+	guint       channel
+){
+	gint64 deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+
+	while (g_get_monotonic_time() < deadline)
+	{
+		GstSample *sample;
+		GstBuffer *buffer;
+		GstMapInfo map;
+		GstStructure *st;
+		gint w = 0;
+		gint h = 0;
+		gboolean hit = FALSE;
+
+		sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
+		if (sample == NULL)
+			continue;
+		st = gst_caps_get_structure(gst_sample_get_caps(sample), 0);
+		gst_structure_get_int(st, "width", &w);
+		gst_structure_get_int(st, "height", &h);
+		buffer = gst_sample_get_buffer(sample);
+		if (w > 0 && h > 0 && gst_buffer_map(buffer, &map, GST_MAP_READ))
+		{
+			gsize at = ((gsize)(h / 2) * (gsize)w + (gsize)(w / 2)) * 4;
+
+			if (at + 3 < map.size)
+				hit = map.data[at + channel] > 180 && map.data[at + (2 - channel)] < 80;
+			gst_buffer_unmap(buffer, &map);
+		}
+		gst_sample_unref(sample);
+		if (hit)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * Switching a running camera: a playing, encrypted send bin decodes red;
+ * its source is swapped for a blue one; frames keep coming, now blue,
+ * through the same encoder, encryptor and key.  A bin that is not a send
+ * bin is refused.
+ */
+static void
+test_swap_source(void)
+{
+	static const gchar * const elements[] = {
+		"videotestsrc", "vp8enc", "rtpvp8depay", "vp8dec", "appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(GError) error = NULL;
+	GstElement *send;
+	GstElement *receive;
+	GstElement *pipeline;
+	GstElement *dec;
+	GstElement *sink;
+	GstPad *src;
+	GstPad *sinkpad;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(elements))
+	{
+		g_test_skip("the vpx/videotestsrc GStreamer plugins are not installed");
+		return;
+	}
+	send_ring = keyring_with(ME, 3, 0x50);
+	recv_ring = keyring_with(ME, 3, 0x50);
+	send = matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_VIDEO,
+	                                      MATRIX_RTC_TRACK_SOURCE_CAMERA, camera_pattern("red"), &error);
+	g_assert_no_error(error);
+	receive = gst_parse_bin_from_description("rtpvp8depay ! matrixrtcdecrypt name=dec ! vp8dec ! videoconvert ! "
+	                                         "video/x-raw,format=RGBA ! appsink name=out sync=false max-buffers=2 "
+	                                         "drop=true", TRUE, &error);
+	g_assert_no_error(error);
+	pipeline = gst_pipeline_new(NULL);
+	gst_bin_add_many(GST_BIN(pipeline), send, receive, NULL);
+	src = gst_element_get_static_pad(send, "src");
+	sinkpad = gst_element_get_static_pad(receive, "sink");
+	g_assert_cmpint(gst_pad_link(src, sinkpad), ==, GST_PAD_LINK_OK);
+	gst_object_unref(src);
+	gst_object_unref(sinkpad);
+	dec = gst_bin_get_by_name(GST_BIN(receive), "dec");
+	sink = gst_bin_get_by_name(GST_BIN(receive), "out");
+	g_object_set(dec, "keyring", recv_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_VIDEO, NULL);
+	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+
+	g_assert_true(wait_for_colour(sink, 0));
+	g_assert_true(matrix_rtc_media_swap_source(send, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("blue"), &error));
+	g_assert_no_error(error);
+	g_assert_true(wait_for_colour(sink, 2));
+
+	/* not a send bin: refused, nothing changes */
+	{
+		GstElement *bin = gst_bin_new(NULL);
+
+		gst_object_ref_sink(bin);
+		g_assert_false(matrix_rtc_media_swap_source(bin, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("red"),
+		                                            &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		gst_object_unref(bin);
+	}
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(dec);
+	gst_object_unref(sink);
+	gst_object_unref(pipeline);
+}
+
 /* A screen share: scaled into 1920x1080 (aspect kept, never enlarged),
  * at most 15 frames per second, encrypted like the camera. */
 static void
@@ -781,6 +911,7 @@ main(
 	g_test_add_data_func("/rtc/pipeline/opus-encrypted", GUINT_TO_POINTER(FALSE), test_pipeline);
 	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
 	g_test_add_func("/rtc/pipeline/screen-share-encrypted", test_screen_share_pipeline);
+	g_test_add_func("/rtc/pipeline/swap-source", test_swap_source);
 	g_test_add_func("/rtc/pipeline/webrtcbin-loopback", test_webrtcbin_loopback);
 	return g_test_run();
 }
