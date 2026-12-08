@@ -367,11 +367,13 @@ eval_item(
 	MatrixRoom  *room,
 	const gchar *event_id
 ){
+	g_autofree gchar *json = NULL;
 	MatrixEvent *event;
 
 	event = matrix_timeline_lookup_event(matrix_room_get_timeline(room), event_id);
 	g_assert_nonnull(event);
-	g_assert_false(json_object_has_member(matrix_event_get_object_internal(event), "room_id"));
+	json = matrix_event_to_json_string(event);
+	g_assert_null(strstr(json, "\"room_id\""));
 	return matrix_push_rules_evaluate(matrix_client_get_push_rules(f->client), event, room, NULL);
 }
 
