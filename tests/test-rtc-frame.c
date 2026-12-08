@@ -20,6 +20,7 @@
 
 #include <gst/gst.h>
 #include <gst/app/gstappsink.h>
+#include <gst/app/gstappsrc.h>
 #define GST_USE_UNSTABLE_API
 #include <gst/webrtc/webrtc.h>
 #include "rtc/matrix-rtc-media-private.h"
@@ -757,6 +758,130 @@ test_screen_share_pipeline(void)
 	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
 }
 
+/* Counts upstream GstForceKeyUnit events reaching the source pad. */
+static GstPadProbeReturn
+count_keyframe_requests(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	GstEvent *event;
+
+	(void)pad;
+	event = GST_PAD_PROBE_INFO_EVENT(info);
+	if (GST_EVENT_TYPE(event) == GST_EVENT_CUSTOM_UPSTREAM &&
+	    gst_event_has_name(event, "GstForceKeyUnit"))
+		g_atomic_int_inc((gint *)user_data);
+	return GST_PAD_PROBE_OK;
+}
+
+/* Pushes one buffer holding @frame (transfer full) into @src. */
+static void
+push_frame(
+	GstElement *src,
+	GBytes     *frame
+){
+	GstBuffer *buffer;
+
+	buffer = gst_buffer_new_wrapped_bytes(frame);   /* takes its own reference */
+	g_bytes_unref(frame);
+	g_assert_cmpint(gst_app_src_push_buffer(GST_APP_SRC(src), buffer), ==, GST_FLOW_OK);
+}
+
+/*
+ * A video decryptor that drops frames (no media key yet) asks the sender
+ * for a keyframe once it decrypts again, and only once: the dropped
+ * frames may have held the keyframe, and a browser sends the next one
+ * only when asked (the picture stayed frozen against Element Call).
+ */
+static void
+test_decrypt_requests_keyframe(void)
+{
+	static const gchar * const needed[] = { "appsrc", "fakesink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	GstElement *pipeline;
+	GstElement *src;
+	GstElement *dec;
+	GstPad *srcpad;
+	guint8 delta[200];
+	gint requests;
+	guint i;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(needed))
+	{
+		g_test_skip("needs appsrc and fakesink");
+		return;
+	}
+	for (i = 0; i < sizeof delta; i++)
+		delta[i] = (guint8)(i * 5 + 3);
+	delta[0] = 0x11;   /* P bit set: a delta frame */
+	send_ring = keyring_with(ME, 0, 0x42);
+	recv_ring = matrix_rtc_keyring_new();   /* the sender's key has not arrived */
+	pipeline = gst_parse_launch("appsrc name=src format=time ! matrixrtcdecrypt name=dec ! fakesink sync=false",
+	                            &error);
+	g_assert_no_error(error);
+	src = gst_bin_get_by_name(GST_BIN(pipeline), "src");
+	dec = gst_bin_get_by_name(GST_BIN(pipeline), "dec");
+	g_object_set(dec, "keyring", recv_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_VIDEO, NULL);
+	requests = 0;
+	srcpad = gst_element_get_static_pad(src, "src");
+	gst_pad_add_probe(srcpad, GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, count_keyframe_requests, &requests, NULL);
+	gst_object_unref(srcpad);
+	gst_element_set_state(pipeline, GST_STATE_PLAYING);
+
+	/* two frames before the key: dropped, nothing asked yet */
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) plain = g_bytes_new(delta, sizeof delta);
+
+		push_frame(src, matrix_rtc_frame_encrypt(send_ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, 1, i, plain, &error));
+		g_assert_no_error(error);
+	}
+	/* (appsrc pushes from its own thread: wait until both were dropped) */
+	for (i = 0; i < 500; i++)
+	{
+		gint dropped;
+
+		g_object_get(dec, "dropped", &dropped, NULL);
+		if (dropped == 2)
+			break;
+		g_usleep(10 * 1000);
+	}
+	g_assert_cmpint(g_atomic_int_get(&requests), ==, 0);
+	/* the key arrives; the next frames decrypt: one keyframe request */
+	key = key_bytes(0x42, 32);
+	g_assert_true(matrix_rtc_keyring_set_key(recv_ring, ME, 0, key, &error));
+	g_assert_no_error(error);
+	for (i = 2; i < 5; i++)
+	{
+		g_autoptr(GBytes) plain = g_bytes_new(delta, sizeof delta);
+
+		push_frame(src, matrix_rtc_frame_encrypt(send_ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, 1, i, plain, &error));
+		g_assert_no_error(error);
+	}
+	for (i = 0; i < 200 && g_atomic_int_get(&requests) == 0; i++)
+		g_usleep(10 * 1000);
+	g_usleep(100 * 1000);
+	{
+		gint processed;
+		gint dropped;
+
+		g_object_get(dec, "processed", &processed, "dropped", &dropped, NULL);
+		g_assert_cmpint(dropped, ==, 2);
+		g_assert_cmpint(processed, ==, 3);
+	}
+	g_assert_cmpint(g_atomic_int_get(&requests), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&requests), ==, 1);
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(src);
+	gst_object_unref(dec);
+	gst_object_unref(pipeline);
+}
+
 /* Two webrtcbin peers on loopback, media encrypted end to end. */
 typedef struct
 {
@@ -972,6 +1097,7 @@ main(
 	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
 	g_test_add_func("/rtc/pipeline/screen-share-encrypted", test_screen_share_pipeline);
 	g_test_add_func("/rtc/pipeline/swap-source", test_swap_source);
+	g_test_add_func("/rtc/pipeline/decrypt-requests-keyframe", test_decrypt_requests_keyframe);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
 	return g_test_run();

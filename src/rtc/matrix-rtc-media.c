@@ -494,7 +494,7 @@ attach_remote_idle(
 		matrix_rtc_media_release_pad(r->pad, r->hold);
 		r->hold = 0;
 		if (!audio)
-			gst_pad_send_event(sinkpad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+			gst_pad_push_event(sinkpad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
 			                   gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, NULL)));
 	}
 	gst_object_unref(sinkpad);
@@ -693,10 +693,10 @@ drop_elements(
  *   audio   source ! audioconvert ! audioresample ! valve ! opusenc
  *           ! matrixrtcencrypt ! rtpopuspay ! queue
  *   camera  source ! videoconvert ! videoscale ! valve ! vp8enc
- *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue
+ *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue ! capsfilter(NACK)
  *   screen  source ! videoconvert ! videoscale ! capsfilter(<= 1920x1080,
  *           square pixels) ! videorate(<= 15 fps) ! valve ! vp8enc
- *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue
+ *           ! matrixrtcencrypt ! matrixrtcvp8pay ! queue ! capsfilter(NACK)
  *
  * In an unencrypted call the encryptor is an identity and VP8 goes through
  * rtpvp8pay.  The valve (named "valve") mutes without renegotiating.
@@ -797,7 +797,37 @@ matrix_rtc_media_make_send_bin(
 			gst_object_unref(gst_object_ref_sink(bin));
 			return NULL;
 		}
-	pad = gst_element_get_static_pad(e[n - 1], "src");
+	/* Video asks for generic NACK: webrtcbin offers "nack" (and resends
+	 * what the SFU reports lost) only when the track's RTP caps say so,
+	 * and without it a lost packet of a large keyframe is never resent,
+	 * so the picture never starts (a 1280x720 screen share over a real
+	 * LiveKit SFU decoded nothing in 16 s; with NACK at once). */
+	if (!audio)
+	{
+		GstElement *rtpcaps;
+		g_autoptr(GstCaps) caps = NULL;
+
+		rtpcaps = make("capsfilter");
+		if (rtpcaps == NULL)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "Could not build the media source");
+			gst_object_unref(gst_object_ref_sink(bin));
+			return NULL;
+		}
+		caps = gst_caps_new_simple("application/x-rtp", "rtcp-fb-nack", G_TYPE_BOOLEAN, TRUE,
+		                           "rtcp-fb-nack-pli", G_TYPE_BOOLEAN, TRUE, NULL);
+		g_object_set(rtpcaps, "caps", caps, NULL);
+		gst_bin_add(GST_BIN(bin), rtpcaps);
+		if (!gst_element_link(e[n - 1], rtpcaps))
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the media source");
+			gst_object_unref(gst_object_ref_sink(bin));
+			return NULL;
+		}
+		pad = gst_element_get_static_pad(rtpcaps, "src");
+	}
+	else
+		pad = gst_element_get_static_pad(e[n - 1], "src");
 	gst_element_add_pad(bin, gst_ghost_pad_new("src", pad));
 	gst_object_unref(pad);
 	return bin;
@@ -1018,6 +1048,12 @@ matrix_rtc_media_replace_source(
  * inactive, so the next publisher offer withdraws it.  The request pad
  * stays (its m-line keeps its place in the SDP).  Returns whether the
  * track was active.
+ *
+ * webrtcbin may hold the track's streaming thread in a blocking probe on
+ * its sink pad (a stream not negotiated yet); taking the bin to NULL
+ * then waits for that thread forever.  A flush-start through the bin's
+ * source pad first releases it; a flush-stop after the unlink leaves
+ * webrtcbin's pad ready for the m-line's next track.
  */
 gboolean
 matrix_rtc_media_remove_local_track(
@@ -1032,14 +1068,17 @@ matrix_rtc_media_remove_local_track(
 	if (t == NULL || !t->active)
 		return FALSE;
 	t->active = FALSE;
+	srcpad = gst_element_get_static_pad(t->bin, "src");
+	if (srcpad != NULL)
+		gst_pad_push_event(srcpad, gst_event_new_flush_start());
 	gst_element_set_locked_state(t->bin, TRUE);
 	gst_element_set_state(t->bin, GST_STATE_NULL);
-	srcpad = gst_element_get_static_pad(t->bin, "src");
 	if (srcpad != NULL)
 	{
 		gst_pad_unlink(srcpad, t->webrtc_pad);
 		gst_object_unref(srcpad);
 	}
+	gst_pad_send_event(t->webrtc_pad, gst_event_new_flush_stop(FALSE));
 	gst_bin_remove(GST_BIN(self->pipeline), t->bin);
 	g_clear_object(&t->bin);
 	t->valve = NULL;
@@ -1200,29 +1239,93 @@ on_offer_created(
 	g_object_unref(self);
 }
 
+/* How often, and how long at most, an offer waits for the tracks' SSRCs. */
+#define OFFER_SSRC_POLL_MS   (20)
+#define OFFER_SSRC_WAIT_US   (3 * G_USEC_PER_SEC)
+
+typedef struct
+{
+	MatrixRtcMedia *self;      /* ref */
+	gint64          deadline;  /* monotonic */
+} OfferWait;
+
+/*
+ * tracks_have_ssrc:
+ *
+ * Whether every active local track's caps at webrtcbin carry the SSRC
+ * it is sent with.  webrtcbin writes "a=ssrc" into an m-line only from
+ * those caps; an offer made before them (a track added a moment ago:
+ * the encoder has not produced anything yet) gets an m-line whose
+ * declared SSRC is not the one on the wire, and an SFU drops RTP its
+ * media section does not list (LiveKit: "Incoming unhandled RTP ssrc").
+ */
 static gboolean
-create_offer_idle(
+tracks_have_ssrc(
+	MatrixRtcMedia *self
+){
+	guint i;
+
+	for (i = 0; i < self->local->len; i++)
+	{
+		LocalTrack *t;
+		g_autoptr(GstCaps) caps = NULL;
+		const GstStructure *s;
+
+		t = g_ptr_array_index(self->local, i);
+		if (!t->active || t->webrtc_pad == NULL)
+			continue;
+		caps = gst_pad_get_current_caps(t->webrtc_pad);
+		s = (caps != NULL && gst_caps_get_size(caps) > 0) ? gst_caps_get_structure(caps, 0) : NULL;
+		if (s == NULL || !gst_structure_has_field(s, "ssrc"))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/* The offer, once every active track's SSRC is known (or after the wait). */
+static gboolean
+create_offer_when_ready(
 	gpointer data
 ){
+	OfferWait *wait;
 	MatrixRtcMedia *self;
 	GstPromise *promise;
 
-	self = data;
+	wait = data;
+	self = wait->self;
+	if (!tracks_have_ssrc(self))
+	{
+		if (g_get_monotonic_time() < wait->deadline)
+			return G_SOURCE_CONTINUE;
+		g_debug("MatrixRTC: a local track has no SSRC yet; offering without it");
+	}
 	/* webrtcbin answers the promise from its own thread; waiting here
 	 * keeps the result on the main context. */
 	promise = gst_promise_new();
 	g_signal_emit_by_name(self->publisher, "create-offer", NULL, promise);
 	gst_promise_wait(promise);
-	on_offer_created(promise, self);
+	on_offer_created(promise, self);   /* takes the reference */
+	g_free(wait);
 	return G_SOURCE_REMOVE;
 }
 
-/* Creates the publisher offer; "publisher-offer" is emitted with it. */
+/*
+ * matrix_rtc_media_create_offer:
+ *
+ * Creates the publisher offer; "publisher-offer" is emitted with it.
+ * The offer is made once every active local track's SSRC is known
+ * (tracks_have_ssrc()), at most OFFER_SSRC_WAIT_US later.
+ */
 void
 matrix_rtc_media_create_offer(
 	MatrixRtcMedia *self
 ){
-	g_idle_add(create_offer_idle, g_object_ref(self));
+	OfferWait *wait;
+
+	wait = g_new0(OfferWait, 1);
+	wait->self = g_object_ref(self);
+	wait->deadline = g_get_monotonic_time() + OFFER_SSRC_WAIT_US;
+	g_timeout_add(OFFER_SSRC_POLL_MS, create_offer_when_ready, wait);
 }
 
 static GstWebRTCSessionDescription *

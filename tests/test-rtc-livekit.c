@@ -1086,6 +1086,12 @@ test_call_screen_share_publish(void)
 	g_assert_true(g_str_has_prefix(section, "video "));
 	g_assert_nonnull(strstr(section, "VP8/90000"));
 	g_assert_nonnull(strstr(section, "a=sendonly"));
+	/* the offer waited for the encoder's caps: the m-line declares the
+	 * SSRC the share is sent with (an SFU drops RTP whose SSRC its media
+	 * section does not list: LiveKit "unhandled RTP ssrc") */
+	g_assert_nonnull(strstr(section, "a=ssrc:"));
+	/* generic NACK, so lost packets of a large frame are resent */
+	g_assert_nonnull(strstr(section, "a=rtcp-fb:96 nack\r\n"));
 	g_clear_pointer(&section, g_free);
 
 	/* Sharing twice is refused. */

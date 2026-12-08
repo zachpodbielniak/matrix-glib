@@ -57,7 +57,26 @@ struct _MatrixRtcFrameCryptor
 	gint                processed;
 	gint                dropped;
 	gboolean            decrypt;
+	gboolean            lost_frames;   /* decrypting: frames were dropped since the last keyframe request */
 };
+
+/*
+ * request_keyframe:
+ *
+ * Asks the sender for a keyframe: an upstream GstForceKeyUnit, which
+ * rtpsession turns into an RTCP PLI.  A video decryptor sends it once
+ * it decrypts again after dropping frames (no media key yet, a key that
+ * rotated): the dropped frames may have held the keyframe, and a
+ * browser sends the next one only when asked, so the picture would
+ * stay frozen.
+ */
+static void
+request_keyframe(
+	MatrixRtcFrameCryptor *self
+){
+	gst_pad_push_event(self->sinkpad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
+	                   gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, NULL)));
+}
 
 enum
 {
@@ -136,9 +155,18 @@ cryptor_chain(
 	if (out == NULL)
 	{
 		g_atomic_int_inc(&self->dropped);
+		if (self->decrypt)
+			self->lost_frames = TRUE;
 		GST_LOG_OBJECT(self, "dropped a frame: %s", error->message);
 		gst_buffer_unref(buffer);
 		return GST_FLOW_OK;
+	}
+	if (self->decrypt && self->lost_frames)
+	{
+		/* decrypting again after drops: video restarts at a keyframe */
+		self->lost_frames = FALSE;
+		if (self->kind == MATRIX_RTC_MEDIA_KIND_VIDEO)
+			request_keyframe(self);
 	}
 	result = gst_buffer_new_wrapped_bytes(out);
 	gst_buffer_copy_into(result, buffer, GST_BUFFER_COPY_FLAGS | GST_BUFFER_COPY_TIMESTAMPS | GST_BUFFER_COPY_META,
