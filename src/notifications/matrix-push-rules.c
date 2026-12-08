@@ -885,7 +885,32 @@ typedef struct
 	const gchar *user_id;
 	gchar       *localpart;
 	const gchar *sender;
+	const gchar *room_id;      /* the event's room: JSON, else the room's */
+	JsonNode    *room_id_node; /* owned: @room_id when the JSON lacks it */
 } Context;
+
+/*
+ * ctx_lookup:
+ *
+ * lookup_path() over the event, except that a top-level `room_id` the
+ * event JSON does not carry (every /sync timeline event: the room is the
+ * key of the batch, not a field) resolves to the room's id.  Without
+ * this, room-scoped override/underride rules (`event_match room_id`,
+ * what a room mute is) never matched a synced event.
+ */
+static JsonNode *
+ctx_lookup(
+	Context *ctx,
+	gchar  **path
+){
+	JsonNode *node;
+
+	node = lookup_path(ctx->event, path);
+	if (node == NULL && ctx->room_id_node != NULL && path != NULL && path[0] != NULL &&
+	    strcmp(path[0], "room_id") == 0 && path[1] == NULL)
+		return ctx->room_id_node;
+	return node;
+}
 
 /* Substitutes the default rules' user placeholders. */
 static const gchar *
@@ -928,7 +953,7 @@ condition_holds(
 		g_autofree gchar *src = NULL;
 		const gchar *pattern;
 
-		node = lookup_path(ctx->event, c->path);
+		node = ctx_lookup(ctx, c->path);
 		pattern = fill_placeholder(ctx, c->pattern);
 		if (pattern == NULL || node == NULL || !JSON_NODE_HOLDS_VALUE(node) ||
 		    json_node_get_value_type(node) != G_TYPE_STRING)
@@ -941,7 +966,7 @@ condition_holds(
 		g_autoptr(JsonNode) filled = NULL;
 		JsonNode *expected;
 
-		node = lookup_path(ctx->event, c->path);
+		node = ctx_lookup(ctx, c->path);
 		expected = c->value;
 		if (JSON_NODE_HOLDS_VALUE(expected) && json_node_get_value_type(expected) == G_TYPE_STRING &&
 		    fill_placeholder(ctx, json_node_get_string(expected)) != json_node_get_string(expected))
@@ -964,7 +989,7 @@ condition_holds(
 		JsonArray *array;
 		guint i;
 
-		node = lookup_path(ctx->event, c->path);
+		node = ctx_lookup(ctx, c->path);
 		if (node == NULL || !JSON_NODE_HOLDS_ARRAY(node))
 			return FALSE;
 		expected = c->value;
@@ -1062,7 +1087,7 @@ rule_matches(
 		return regex_matches(cached_regex(&rule->regex_src, &rule->regex, src), event_body(ctx));
 	}
 	case MATRIX_PUSH_RULE_KIND_ROOM:
-		return g_strcmp0(matrix_json_object_get_string(ctx->event, "room_id"), rule->rule_id) == 0;
+		return g_strcmp0(ctx->room_id, rule->rule_id) == 0;
 	case MATRIX_PUSH_RULE_KIND_SENDER:
 		return g_strcmp0(ctx->sender, rule->rule_id) == 0;
 	case MATRIX_PUSH_RULE_KIND_OVERRIDE:
@@ -1494,6 +1519,12 @@ matrix_push_rules_is_user_muted(
  * Runs the rules over @event: the first enabled rule whose conditions
  * hold decides.  Without a match the result does not notify.
  *
+ * Room-scoped rules (`room` kind rules, and `event_match` / property
+ * conditions on the top-level `room_id`, which is how a room mute is
+ * written) use the event's `room_id` when its JSON carries one, and
+ * otherwise @room's id (or the room the event was parsed for): /sync
+ * timeline events carry no `room_id`.
+ *
  * Returns: (transfer full): the result
  */
 MatrixPushResult *
@@ -1524,6 +1555,24 @@ matrix_push_rules_evaluate(
 	ctx.user_id = own_user_id != NULL ? own_user_id
 	            : room != NULL ? matrix_room_get_own_user_id_internal(room) : NULL;
 	ctx.sender = matrix_event_get_sender(subject);
+
+	/* The room id: the event JSON's (the parser checked it agrees with
+	 * the room it arrived in), else the room's, else the one the event
+	 * was parsed for.  /sync timeline events carry no room_id. */
+	ctx.room_id = ctx.event != NULL ? matrix_json_object_get_string(ctx.event, "room_id") : NULL;
+	if (ctx.room_id == NULL)
+	{
+		ctx.room_id = room != NULL ? matrix_room_get_room_id(room) : NULL;
+		if (ctx.room_id == NULL)
+			ctx.room_id = matrix_event_get_room_id(subject);
+		if (ctx.room_id == NULL)
+			ctx.room_id = matrix_event_get_room_id(event);
+		if (ctx.room_id != NULL)
+		{
+			ctx.room_id_node = json_node_new(JSON_NODE_VALUE);
+			json_node_set_string(ctx.room_id_node, ctx.room_id);
+		}
+	}
 	if (ctx.user_id != NULL && ctx.user_id[0] == '@' && strchr(ctx.user_id, ':') != NULL)
 		ctx.localpart = g_strndup(ctx.user_id + 1, (gsize)(strchr(ctx.user_id, ':') - ctx.user_id - 1));
 
@@ -1543,6 +1592,7 @@ matrix_push_rules_evaluate(
 		break;
 	}
 	g_free(ctx.localpart);
+	g_clear_pointer(&ctx.room_id_node, json_node_unref);
 	return result;
 }
 

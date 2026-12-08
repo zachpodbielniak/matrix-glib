@@ -355,6 +355,101 @@ test_encrypted_after_decryption(void)
 	teardown(&f);
 }
 
+/* A /sync-shaped message: no room_id (the room is the key of the batch). */
+#define SYNC_MSG(id, sender, content) \
+	"{\"type\":\"m.room.message\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":5," \
+	"\"content\":" content "}"
+
+/* Evaluates the room's timeline item @event_id with the client's rules. */
+static MatrixPushResult *
+eval_item(
+	Fixture     *f,
+	MatrixRoom  *room,
+	const gchar *event_id
+){
+	MatrixEvent *event;
+
+	event = matrix_timeline_lookup_event(matrix_room_get_timeline(room), event_id);
+	g_assert_nonnull(event);
+	g_assert_false(json_object_has_member(matrix_event_get_object_internal(event), "room_id"));
+	return matrix_push_rules_evaluate(matrix_client_get_push_rules(f->client), event, room, NULL);
+}
+
+/*
+ * Room-scoped rules apply to /sync events, which carry no room_id.
+ * Regression: room rules and override rules with an event_match room_id
+ * condition (room mutes) were matched against the missing JSON field and
+ * never applied.
+ */
+static void
+test_room_scoped_without_room_id(void)
+{
+	Fixture f;
+	g_autoptr(MatrixEvent) detached = NULL;
+	g_autoptr(MatrixPushResult) r1 = NULL;
+	g_autoptr(MatrixPushResult) r2 = NULL;
+	g_autoptr(MatrixPushResult) r3 = NULL;
+	g_autoptr(MatrixPushResult) r4 = NULL;
+	g_autoptr(MatrixPushResult) r5 = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *room;
+	guint n;
+	guint h;
+
+	setup(&f);
+	room = make_room(&f, TRUE);
+
+	/* 1. A room rule (notify + sound) for this room. */
+	feed(&f, "{\"account_data\":{\"events\":[{\"type\":\"m.push_rules\",\"content\":{\"global\":{"
+	         "\"room\":[{\"rule_id\":\"" ROOM "\",\"enabled\":true,\"actions\":[\"notify\","
+	         "{\"set_tweak\":\"sound\",\"value\":\"ding\"}]}],"
+	         "\"underride\":[{\"rule_id\":\".m.rule.message\",\"default\":true,\"enabled\":true,\"conditions\":["
+	         "{\"kind\":\"event_match\",\"key\":\"type\",\"pattern\":\"m.room.message\"}],\"actions\":[\"notify\"]}]"
+	         "}}}]}}");
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         SYNC_MSG("$r1", "@bob:example.org", "{\"msgtype\":\"m.text\",\"body\":\"hi\"}") "]}}}}}");
+	r1 = eval_item(&f, room, "$r1");
+	g_assert_cmpstr(matrix_push_result_get_rule_id(r1), ==, ROOM);
+	g_assert_cmpstr(matrix_push_result_get_sound(r1), ==, "ding");
+
+	/* An event parsed without any room: the room passed in decides. */
+	detached = matrix_event_new_from_string(SYNC_MSG("$r2", "@bob:example.org",
+	                                                 "{\"msgtype\":\"m.text\",\"body\":\"hi\"}"), NULL, &error);
+	g_assert_no_error(error);
+	r2 = matrix_push_rules_evaluate(matrix_client_get_push_rules(f.client), detached, room, NULL);
+	g_assert_cmpstr(matrix_push_result_get_rule_id(r2), ==, ROOM);
+	/* ... and without a room nothing room-scoped matches. */
+	r3 = matrix_push_rules_evaluate(matrix_client_get_push_rules(f.client), detached, NULL, ME);
+	g_assert_cmpstr(matrix_push_result_get_rule_id(r3), ==, ".m.rule.message");
+
+	/* 2. A room mute (override, event_match room_id) silences synced events. */
+	feed(&f, "{\"account_data\":{\"events\":[{\"type\":\"m.push_rules\",\"content\":{\"global\":{\"override\":["
+	         "{\"rule_id\":\"" ROOM "\",\"enabled\":true,\"conditions\":[{\"kind\":\"event_match\",\"key\":\"room_id\","
+	         "\"pattern\":\"" ROOM "\"}],\"actions\":[]},"
+	         "{\"rule_id\":\"other\",\"enabled\":true,\"conditions\":[{\"kind\":\"event_property_is\","
+	         "\"key\":\"room_id\",\"value\":\"!other:example.org\"}],\"actions\":[\"notify\"]}],"
+	         "\"underride\":[{\"rule_id\":\".m.rule.message\",\"default\":true,\"enabled\":true,\"conditions\":["
+	         "{\"kind\":\"event_match\",\"key\":\"type\",\"pattern\":\"m.room.message\"}],\"actions\":[\"notify\"]}]"
+	         "}}}]}}");
+	g_assert_true(matrix_push_rules_is_room_muted(matrix_client_get_push_rules(f.client), ROOM));
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         SYNC_MSG("$r3", "@bob:example.org", "{\"msgtype\":\"m.text\",\"body\":\"hey Alice Liddell\"}") "]}}}}}");
+	r4 = eval_item(&f, room, "$r3");
+	g_assert_cmpstr(matrix_push_result_get_rule_id(r4), ==, ROOM);
+	g_assert_false(matrix_push_result_get_notify(r4));
+	g_assert_false(matrix_push_result_get_highlight(r4));
+	/* No receipt yet: the counts cover the whole loaded window. */
+	g_assert_false(matrix_room_compute_unread_counts(room, NULL, &n, &h));
+	g_assert_cmpuint(n, ==, 0);
+	g_assert_cmpuint(h, ==, 0);
+
+	/* The fallback never invents a different room: a rule for another
+	 * room does not match. */
+	r5 = matrix_push_rules_evaluate(matrix_client_get_push_rules(f.client), detached, NULL, ME);
+	g_assert_cmpstr(matrix_push_result_get_rule_id(r5), ==, ".m.rule.message");
+	teardown(&f);
+}
+
 /* ── Local unread counts ─────────────────────────────────────────────── */
 
 static void
@@ -715,6 +810,7 @@ main(
 	g_test_add_func("/push-rules/from-json-negative", test_rules_from_json_negative);
 	g_test_add_func("/push-rules/encrypted-after-decryption", test_encrypted_after_decryption);
 	g_test_add_func("/push-rules/unread-counts", test_unread_counts);
+	g_test_add_func("/push-rules/room-scoped-without-room-id", test_room_scoped_without_room_id);
 	g_test_add_func("/push-rules/ignored-users", test_ignored_users_filtered);
 	g_test_add_func("/push-rules/editing", test_editing);
 	g_test_add_func("/push-rules/pushers", test_pushers);
