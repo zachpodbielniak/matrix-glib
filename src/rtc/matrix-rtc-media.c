@@ -39,6 +39,7 @@
  */
 
 #include "rtc/matrix-rtc-media-private.h"
+#include "rtc/matrix-rtc-bwe-private.h"
 #include "rtc/matrix-rtc-private.h"
 
 #define GST_USE_UNSTABLE_API
@@ -78,6 +79,7 @@ struct _MatrixRtcMedia
 	MatrixRtcMediaSinkFunc      sink_func;
 	gpointer                    sink_data;
 	gboolean                    muted[2];
+	MatrixRtcBwe               *bwe;         /* our REMB, on the subscriber */
 };
 
 enum
@@ -115,6 +117,7 @@ matrix_rtc_media_dispose(
 
 	self = MATRIX_RTC_MEDIA(object);
 	matrix_rtc_media_stop(self);
+	g_clear_pointer(&self->bwe, matrix_rtc_bwe_free);
 	g_clear_object(&self->pipeline);
 	g_clear_object(&self->keyring);
 	G_OBJECT_CLASS(matrix_rtc_media_parent_class)->dispose(object);
@@ -474,6 +477,9 @@ attach_remote_idle(
 	}
 	if (self->encrypted)
 		g_object_set(decrypt, "keyring", self->keyring, "identity", r->identity, "media-kind", r->kind, NULL);
+	/* VP8 after a loss waits for the next keyframe and asks for one */
+	if (!audio && g_object_class_find_property(G_OBJECT_GET_CLASS(depay), "request-keyframe") != NULL)
+		g_object_set(depay, "request-keyframe", TRUE, "wait-for-keyframe", TRUE, NULL);
 	gst_object_ref_sink(sink);
 	gst_bin_add_many(GST_BIN(self->pipeline), depay, decrypt, decode, convert, resample, sink, NULL);
 	if (!gst_element_link_many(depay, decrypt, decode, convert, resample, sink, NULL))
@@ -634,6 +640,7 @@ matrix_rtc_media_new(
 	g_signal_connect(self->publisher, "on-ice-candidate", G_CALLBACK(on_ice_candidate), self);
 	g_signal_connect(self->subscriber, "on-ice-candidate", G_CALLBACK(on_ice_candidate), self);
 	g_signal_connect(self->subscriber, "pad-added", G_CALLBACK(on_subscriber_pad), self);
+	self->bwe = matrix_rtc_bwe_new();
 	return g_steal_pointer(&self);
 }
 
@@ -1362,6 +1369,61 @@ matrix_rtc_media_set_publisher_answer(
 }
 
 /* Applies the SFU's subscriber offer and answers it ("subscriber-answer"). */
+/*
+ * matrix_rtc_media_accept_remb:
+ *
+ * Adds "a=rtcp-fb:<pt> goog-remb" to every video payload type of our
+ * subscriber answer that the offer marked with it: the SFU then takes
+ * the REMB this side sends (matrix-rtc-bwe.c) as the subscriber's
+ * bandwidth.  webrtcbin itself never answers goog-remb.
+ */
+void
+matrix_rtc_media_accept_remb(
+	const GstSDPMessage *offer,
+	GstSDPMessage       *answer
+){
+	guint m;
+
+	for (m = 0; m < gst_sdp_message_medias_len(answer) && m < gst_sdp_message_medias_len(offer); m++)
+	{
+		const GstSDPMedia *theirs;
+		GstSDPMedia *ours;
+		guint f;
+
+		theirs = gst_sdp_message_get_media(offer, m);
+		ours = (GstSDPMedia *)gst_sdp_message_get_media(answer, m);
+		if (g_strcmp0(gst_sdp_media_get_media(ours), "video") != 0 || gst_sdp_media_get_port(ours) == 0)
+			continue;
+		for (f = 0; f < gst_sdp_media_formats_len(ours); f++)
+		{
+			g_autofree gchar *wanted = NULL;
+			gboolean offered;
+			gboolean present;
+			guint a;
+
+			wanted = g_strdup_printf("%s goog-remb", gst_sdp_media_get_format(ours, f));
+			offered = FALSE;
+			present = FALSE;
+			for (a = 0; a < gst_sdp_media_attributes_len(theirs); a++)
+			{
+				const GstSDPAttribute *attr = gst_sdp_media_get_attribute(theirs, a);
+
+				if (g_strcmp0(attr->key, "rtcp-fb") == 0 && g_strcmp0(attr->value, wanted) == 0)
+					offered = TRUE;
+			}
+			for (a = 0; a < gst_sdp_media_attributes_len(ours); a++)
+			{
+				const GstSDPAttribute *attr = gst_sdp_media_get_attribute(ours, a);
+
+				if (g_strcmp0(attr->key, "rtcp-fb") == 0 && g_strcmp0(attr->value, wanted) == 0)
+					present = TRUE;
+			}
+			if (offered && !present)
+				gst_sdp_media_add_attribute(ours, "rtcp-fb", wanted);
+		}
+	}
+}
+
 gboolean
 matrix_rtc_media_set_subscriber_offer(
 	MatrixRtcMedia *self,
@@ -1395,7 +1457,9 @@ matrix_rtc_media_set_subscriber_offer(
 	g_signal_emit_by_name(self->subscriber, "set-remote-description", offer, promise);
 	gst_promise_wait(promise);
 	gst_promise_unref(promise);
-	gst_webrtc_session_description_free(offer);
+	/* the RTP session exists now: our REMB goes with its RTCP */
+	if (self->bwe != NULL && !matrix_rtc_bwe_attach(self->bwe, self->subscriber))
+		g_debug("MatrixRTC: no RTP session to send the bandwidth estimate with yet");
 
 	promise = gst_promise_new();
 	g_signal_emit_by_name(self->subscriber, "create-answer", NULL, promise);
@@ -1407,9 +1471,12 @@ matrix_rtc_media_set_subscriber_offer(
 	gst_promise_unref(promise);
 	if (answer == NULL)
 	{
+		gst_webrtc_session_description_free(offer);
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "webrtcbin could not answer the SFU offer");
 		return FALSE;
 	}
+	matrix_rtc_media_accept_remb(offer->sdp, answer->sdp);
+	gst_webrtc_session_description_free(offer);
 	g_signal_emit_by_name(self->subscriber, "set-local-description", answer, NULL);
 	text = gst_sdp_message_as_text(answer->sdp);
 	gst_webrtc_session_description_free(answer);

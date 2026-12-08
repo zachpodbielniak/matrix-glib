@@ -195,6 +195,7 @@ RTC_SOURCES = \
 	src/rtc/matrix-rtc-frame-element.c \
 	src/rtc/matrix-rtc-proto.c \
 	src/rtc/matrix-rtc-livekit.c \
+	src/rtc/matrix-rtc-bwe.c \
 	src/rtc/matrix-rtc-media.c \
 	src/rtc/matrix-rtc-participant.c \
 	src/rtc/matrix-rtc-call.c

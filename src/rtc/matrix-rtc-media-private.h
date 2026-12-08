@@ -8,6 +8,7 @@
 #define MATRIX_RTC_MEDIA_PRIVATE_H
 
 #include <gst/gst.h>
+#include <gst/sdp/sdp.h>
 #include "rtc/matrix-rtc-types.h"
 #include "rtc/matrix-rtc-keyring.h"
 #include "rtc/matrix-rtc-proto-private.h"
@@ -185,6 +186,17 @@ matrix_rtc_media_hold_pad(
  * matrix_rtc_media_release_pad:
  * Lets @pad's buffers through again, once it is linked.
  */
+/*
+ * matrix_rtc_media_accept_remb:
+ * Adds "a=rtcp-fb:<pt> goog-remb" to each video payload type of @answer
+ * that @offer marked with it (webrtcbin never answers goog-remb).
+ */
+G_GNUC_INTERNAL void
+matrix_rtc_media_accept_remb(
+	const GstSDPMessage *offer,
+	GstSDPMessage       *answer
+);
+
 G_GNUC_INTERNAL void
 matrix_rtc_media_release_pad(
 	GstPad *pad,
