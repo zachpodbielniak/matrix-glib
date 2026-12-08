@@ -829,11 +829,188 @@ matrix_crypto_machine_schedule_backup_internal(
 
 /* ── Restoring ───────────────────────────────────────────────────────── */
 
+/* Entries imported per main-loop iteration: small enough that a large
+ * backup never holds the loop for long (each entry is a PK decryption, a
+ * Megolm import and a store write), large enough that the per-iteration
+ * overhead stays small. */
+#define RESTORE_CHUNK (64)
+
+struct _MatrixBackupRestoreProgress
+{
+	MatrixBackupRestoreStage stage;
+	guint                    total;
+	guint                    imported;
+	guint                    failed;
+};
+
+G_DEFINE_BOXED_TYPE(MatrixBackupRestoreProgress, matrix_backup_restore_progress,
+                    matrix_backup_restore_progress_copy, matrix_backup_restore_progress_free)
+
+/**
+ * matrix_backup_restore_stage_get_type:
+ *
+ * Registers #MatrixBackupRestoreStage.
+ *
+ * Returns: the #GType of #MatrixBackupRestoreStage
+ */
+GType
+matrix_backup_restore_stage_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_BACKUP_RESTORE_STAGE_CHECKING, "MATRIX_BACKUP_RESTORE_STAGE_CHECKING", "checking" },
+		{ MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING, "MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING", "downloading" },
+		{ MATRIX_BACKUP_RESTORE_STAGE_IMPORTING, "MATRIX_BACKUP_RESTORE_STAGE_IMPORTING", "importing" },
+		{ MATRIX_BACKUP_RESTORE_STAGE_DONE, "MATRIX_BACKUP_RESTORE_STAGE_DONE", "done" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+	{
+		GType id;
+
+		id = g_enum_register_static(g_intern_static_string("MatrixBackupRestoreStage"), values);
+		g_once_init_leave(&type_id, id);
+	}
+	return (GType)type_id;
+}
+
+/**
+ * matrix_backup_restore_progress_copy:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * Copies a progress snapshot.
+ *
+ * Returns: (transfer full): a copy of @self
+ */
+MatrixBackupRestoreProgress *
+matrix_backup_restore_progress_copy(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, NULL);
+	return (MatrixBackupRestoreProgress *)g_memdup2(self, sizeof(*self));
+}
+
+/**
+ * matrix_backup_restore_progress_free:
+ * @self: (nullable): a #MatrixBackupRestoreProgress
+ *
+ * Frees a progress snapshot.
+ */
+void
+matrix_backup_restore_progress_free(
+	MatrixBackupRestoreProgress *self
+){
+	g_free(self);
+}
+
+/**
+ * matrix_backup_restore_progress_get_stage:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * Returns: where the restore is
+ */
+MatrixBackupRestoreStage
+matrix_backup_restore_progress_get_stage(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, MATRIX_BACKUP_RESTORE_STAGE_CHECKING);
+	return self->stage;
+}
+
+/**
+ * matrix_backup_restore_progress_get_total:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * The number of entries the backup listed: every backed-up session, plus
+ * one for each room whose entry could not be read.  0 until the stage is
+ * %MATRIX_BACKUP_RESTORE_STAGE_IMPORTING.
+ *
+ * Returns: the total
+ */
+guint
+matrix_backup_restore_progress_get_total(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+	return self->total;
+}
+
+/**
+ * matrix_backup_restore_progress_get_imported:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * Returns: how many sessions were imported so far
+ */
+guint
+matrix_backup_restore_progress_get_imported(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+	return self->imported;
+}
+
+/**
+ * matrix_backup_restore_progress_get_failed:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * How many entries could not be imported so far: malformed, not
+ * decryptable with the backup key, not a Megolm export, not matching the
+ * session id they are listed under, or in an invalid room.
+ *
+ * Returns: the failures so far
+ */
+guint
+matrix_backup_restore_progress_get_failed(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, 0);
+	return self->failed;
+}
+
+/**
+ * matrix_backup_restore_progress_get_fraction:
+ * @self: a #MatrixBackupRestoreProgress
+ *
+ * The share of entries handled (imported or failed), for a progress bar:
+ * 0.0 before the total is known, 1.0 once done (also for an empty
+ * backup).
+ *
+ * Returns: a value from 0.0 to 1.0
+ */
+gdouble
+matrix_backup_restore_progress_get_fraction(
+	const MatrixBackupRestoreProgress *self
+){
+	g_return_val_if_fail(self != NULL, 0.0);
+	if (self->stage == MATRIX_BACKUP_RESTORE_STAGE_DONE)
+		return 1.0;
+	if (self->total == 0)
+		return 0.0;
+	return MIN(1.0, (gdouble)(self->imported + self->failed) / (gdouble)self->total);
+}
+
+/* One listed entry; every pointer is borrowed from RestoreData.root. */
 typedef struct
 {
-	GBytes *key;
-	gchar  *version;
-	gboolean from_recovery_key;
+	const gchar *room_id;
+	const gchar *session_id;  /* NULL for a room whose entry is unreadable */
+	JsonObject  *item;        /* NULL when the entry is not an object */
+} RestoreEntry;
+
+typedef struct
+{
+	GBytes                          *key;
+	gchar                           *version;
+	gboolean                         from_recovery_key;
+	MatrixBackupRestoreProgress      progress;
+	MatrixBackupRestoreProgressFunc  progress_func;
+	gpointer                         progress_data;
+	GDestroyNotify                   progress_destroy;
+	JsonNode                        *root;        /* the download while importing (ciphertexts only) */
+	MatrixPkDecryption              *decryption;
+	GArray                          *entries;     /* RestoreEntry */
+	guint                            next;        /* the next entry to import */
 } RestoreData;
 
 static void
@@ -845,7 +1022,40 @@ restore_data_free(
 	rd = data;
 	g_clear_pointer(&rd->key, g_bytes_unref);
 	g_free(rd->version);
+	if (rd->progress_destroy != NULL)
+		rd->progress_destroy(rd->progress_data);
+	g_clear_pointer(&rd->entries, g_array_unref);
+	g_clear_object(&rd->decryption);
+	g_clear_pointer(&rd->root, json_node_unref);
 	g_free(rd);
+}
+
+/* Hands a snapshot of the progress to the caller's function, if any.  A
+ * copy, so a callback can never change our counts. */
+static void
+restore_report(
+	RestoreData *rd
+){
+	MatrixBackupRestoreProgress snapshot;
+
+	if (rd->progress_func == NULL)
+		return;
+	snapshot = rd->progress;
+	rd->progress_func(&snapshot, rd->progress_data);
+}
+
+/* Returns the task with G_IO_ERROR_CANCELLED (and drops our reference)
+ * when its cancellable fired; the HTTP requests below cannot be cancelled
+ * themselves, so this runs after each of them and between import
+ * batches.  Keys imported before the cancel stay imported. */
+static gboolean
+restore_cancelled(
+	GTask *task
+){
+	if (!g_task_return_error_if_cancelled(task))
+		return FALSE;
+	g_object_unref(task);
+	return TRUE;
 }
 
 /* Decrypts and imports one backed-up session; returns TRUE if stored. */
@@ -916,6 +1126,117 @@ restore_session(
 	return ok;
 }
 
+
+/* Flattens the downloaded `rooms` object into rd->entries.  A room whose
+ * value is not an object with a `sessions` object counts as one entry
+ * (it fails on import), so a malformed reply shows up in the failed
+ * count rather than vanishing.  More than @max entries is refused before
+ * anything is imported. */
+static gboolean
+restore_collect(
+	RestoreData *rd,
+	JsonObject  *rooms,
+	guint        max,
+	GError     **error
+){
+	JsonObjectIter riter;
+	const gchar *room_id;
+	JsonNode *room_node;
+
+	rd->entries = g_array_new(FALSE, FALSE, sizeof(RestoreEntry));
+	json_object_iter_init(&riter, rooms);
+	while (json_object_iter_next(&riter, &room_id, &room_node))
+	{
+		JsonObject *sessions;
+		JsonObjectIter siter;
+		const gchar *session_id;
+		JsonNode *item;
+		RestoreEntry entry;
+
+		sessions = JSON_NODE_HOLDS_OBJECT(room_node) ?
+		           matrix_json_get_object(json_node_get_object(room_node), "sessions") : NULL;
+		if (sessions == NULL)
+		{
+			/* an unreadable room: one failed entry */
+			entry.room_id = room_id;
+			entry.session_id = NULL;
+			entry.item = NULL;
+			g_array_append_val(rd->entries, entry);
+		}
+		else
+		{
+			json_object_iter_init(&siter, sessions);
+			while (json_object_iter_next(&siter, &session_id, &item))
+			{
+				entry.room_id = room_id;
+				entry.session_id = session_id;
+				entry.item = JSON_NODE_HOLDS_OBJECT(item) ? json_node_get_object(item) : NULL;
+				g_array_append_val(rd->entries, entry);
+				if (rd->entries->len > max)
+					break;
+			}
+		}
+		if (rd->entries->len > max)
+		{
+			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+			            "The key backup lists more than %u keys", max);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/* Imports the next batch of entries, reports, and either continues on
+ * the next main-loop iteration or completes the task. */
+static gboolean
+restore_import_batch(
+	gpointer user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	RestoreData *rd;
+	guint end;
+
+	task = user_data;
+	rd = g_task_get_task_data(task);
+	self = g_task_get_source_object(task);
+	if (restore_cancelled(task))
+		return G_SOURCE_REMOVE;
+
+	/* 1. One batch: every entry is either imported or failed. */
+	end = MIN(rd->next + RESTORE_CHUNK, rd->entries->len);
+	for (; rd->next < end; rd->next++)
+	{
+		RestoreEntry *entry;
+
+		entry = &g_array_index(rd->entries, RestoreEntry, rd->next);
+		if (entry->session_id != NULL && entry->item != NULL &&
+		    restore_session(self, rd->decryption, entry->room_id, entry->session_id, entry->item))
+			rd->progress.imported++;
+		else
+			rd->progress.failed++;
+	}
+
+	/* 2. Report the batch; the callback may cancel, which the next
+	 *    iteration (or the check below) honours. */
+	restore_report(rd);
+	if (rd->next < rd->entries->len)
+		return G_SOURCE_CONTINUE;
+	if (restore_cancelled(task))
+		return G_SOURCE_REMOVE;
+
+	/* 3. Done.  A recovery key that opened the backup is now our backup
+	 *    key. */
+	if (rd->from_recovery_key)
+		matrix_crypto_machine_import_backup_key_internal(self, rd->key, NULL);
+	rd->progress.stage = MATRIX_BACKUP_RESTORE_STAGE_DONE;
+	restore_report(rd);
+	g_task_return_pointer(task, matrix_backup_restore_progress_copy(&rd->progress),
+	                      (GDestroyNotify)matrix_backup_restore_progress_free);
+	g_object_unref(task);
+	return G_SOURCE_REMOVE;
+}
+
 static void
 on_backup_keys(
 	GObject      *source,
@@ -926,13 +1247,10 @@ on_backup_keys(
 	GTask *task;
 	RestoreData *rd;
 	g_autoptr(JsonNode) root = NULL;
-	g_autoptr(MatrixPkDecryption) decryption = NULL;
+	g_autoptr(GSource) idle = NULL;
 	JsonObject *rooms;
-	JsonObjectIter riter;
-	const gchar *room_id;
-	JsonNode *room_node;
+	JsonNode *rooms_node;
 	GError *error;
-	guint imported;
 
 	self = MATRIX_CRYPTO_MACHINE(source);
 	task = user_data;
@@ -941,39 +1259,40 @@ on_backup_keys(
 	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
 	if (root == NULL)
 		goto fail;
-	decryption = matrix_crypto_provider_create_pk_decryption(self->provider, rd->key, &error);
-	if (decryption == NULL)
-		goto fail;
+	if (restore_cancelled(task))
+		return;
 
-	imported = 0;
-	rooms = matrix_json_get_object(json_node_get_object(root), "rooms");
-	if (rooms != NULL)
+	/* 1. The reply's shape: `rooms` absent means an empty backup; present
+	 *    but not an object is a broken server. */
+	rooms_node = json_object_get_member(json_node_get_object(root), "rooms");
+	if (rooms_node != NULL && !JSON_NODE_HOLDS_OBJECT(rooms_node))
 	{
-		json_object_iter_init(&riter, rooms);
-		while (json_object_iter_next(&riter, &room_id, &room_node))
-		{
-			JsonObject *sessions;
-			JsonObjectIter siter;
-			const gchar *session_id;
-			JsonNode *item;
-
-			sessions = JSON_NODE_HOLDS_OBJECT(room_node) ?
-			           matrix_json_get_object(json_node_get_object(room_node), "sessions") : NULL;
-			if (sessions == NULL)
-				continue;
-			json_object_iter_init(&siter, sessions);
-			while (json_object_iter_next(&siter, &session_id, &item))
-				if (JSON_NODE_HOLDS_OBJECT(item) &&
-				    restore_session(self, decryption, room_id, session_id, json_node_get_object(item)))
-					imported++;
-		}
+		error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Malformed key backup");
+		goto fail;
 	}
+	rooms = rooms_node != NULL ? json_node_get_object(rooms_node) : NULL;
 
-	/* A recovery key that opened the backup is now our backup key. */
-	if (rd->from_recovery_key)
-		matrix_crypto_machine_import_backup_key_internal(self, rd->key, NULL);
-	g_task_return_int(task, imported);
-	g_object_unref(task);
+	/* 2. The decryption key and the list of entries, bounded. */
+	rd->decryption = matrix_crypto_provider_create_pk_decryption(self->provider, rd->key, &error);
+	if (rd->decryption == NULL)
+		goto fail;
+	if (rooms == NULL)
+		rd->entries = g_array_new(FALSE, FALSE, sizeof(RestoreEntry));
+	else if (!restore_collect(rd, rooms,
+	                          self->restore_max_sessions > 0 ? self->restore_max_sessions
+	                                                         : MATRIX_BACKUP_RESTORE_MAX_SESSIONS,
+	                          &error))
+		goto fail;
+	rd->root = g_steal_pointer(&root);
+
+	/* 3. The total is known: report, then import in batches from idle so
+	 *    the main loop (and a UI on it) keeps running. */
+	rd->progress.stage = MATRIX_BACKUP_RESTORE_STAGE_IMPORTING;
+	rd->progress.total = rd->entries->len;
+	restore_report(rd);
+	idle = g_idle_source_new();
+	g_task_attach_source(task, idle, restore_import_batch);
+	g_source_set_priority(idle, G_PRIORITY_DEFAULT_IDLE);
 	return;
 
 fail:
@@ -1005,6 +1324,8 @@ on_restore_version(
 	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
 	if (root == NULL)
 		goto fail;
+	if (restore_cancelled(task))
+		return;
 	info = json_node_get_object(root);
 	version = matrix_json_object_get_string(info, "version");
 	public_key = matrix_json_object_get_string(matrix_json_get_object(info, "auth_data"), "public_key");
@@ -1027,6 +1348,8 @@ on_restore_version(
 	if (g_strcmp0(self->backup_version, version) != 0)
 		apply_backup_version(self, info);
 	rd->version = g_strdup(version);
+	rd->progress.stage = MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING;
+	restore_report(rd);
 	query = g_hash_table_new(g_str_hash, g_str_equal);
 	g_hash_table_insert(query, (gpointer)"version", rd->version);
 	matrix_crypto_machine_request_internal(self, "GET", "/_matrix/client/v3/room_keys/keys", query, NULL,
@@ -1039,27 +1362,50 @@ fail:
 }
 
 /**
- * matrix_crypto_machine_restore_key_backup_async:
+ * matrix_crypto_machine_restore_key_backup_with_progress_async:
  * @self: a #MatrixCryptoMachine
  * @recovery_key: (nullable): the backup recovery key, or %NULL to use the
  *   backup key this device holds
+ * @progress_func: (nullable) (scope notified) (closure progress_data) (destroy progress_destroy):
+ *   called as the restore moves, or %NULL
+ * @progress_data: (nullable): data for @progress_func
+ * @progress_destroy: (nullable): frees @progress_data once the restore
+ *   is over
  * @cancellable: (nullable): a #GCancellable
  * @callback: called when done
  * @user_data: data for @callback
  *
- * Downloads and imports every room key in the current backup.  The key
- * must be the private half of the backup's public key
- * (%MATRIX_ERROR_KEY otherwise).  Restored keys are marked "from backup":
- * events they decrypt are %MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED,
- * and replay protection still applies.
+ * Downloads and imports every room key in the current backup, as
+ * matrix_crypto_machine_restore_key_backup_async() does, reporting
+ * progress to @progress_func and honouring @cancellable between steps.
+ *
+ * The restore starts in %MATRIX_BACKUP_RESTORE_STAGE_CHECKING (reading
+ * the backup version, checking the key; not reported itself).  Reports
+ * follow, in this order, never from inside this call: one
+ * %MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING once the key is known to open
+ * the backup; one %MATRIX_BACKUP_RESTORE_STAGE_IMPORTING with the total
+ * and zero counts; one per batch of imported entries (imported + failed
+ * only ever grow); and one %MATRIX_BACKUP_RESTORE_STAGE_DONE on success.
+ * Entries are imported in batches on idle, so a large backup never holds
+ * the main loop.
+ *
+ * Cancelling @cancellable stops the restore at the next step with
+ * %G_IO_ERROR_CANCELLED; keys imported until then stay imported (each is
+ * complete on its own).  A reply listing more than
+ * %MATRIX_BACKUP_RESTORE_MAX_SESSIONS entries fails with
+ * %MATRIX_ERROR_TOO_LARGE, one whose `rooms` is not an object with
+ * %MATRIX_ERROR_PROTOCOL, both before anything is imported.
  */
 void
-matrix_crypto_machine_restore_key_backup_async(
-	MatrixCryptoMachine *self,
-	const gchar         *recovery_key,
-	GCancellable        *cancellable,
-	GAsyncReadyCallback  callback,
-	gpointer             user_data
+matrix_crypto_machine_restore_key_backup_with_progress_async(
+	MatrixCryptoMachine             *self,
+	const gchar                     *recovery_key,
+	MatrixBackupRestoreProgressFunc  progress_func,
+	gpointer                         progress_data,
+	GDestroyNotify                   progress_destroy,
+	GCancellable                    *cancellable,
+	GAsyncReadyCallback              callback,
+	gpointer                         user_data
 ){
 	GTask *task;
 	RestoreData *rd;
@@ -1067,9 +1413,13 @@ matrix_crypto_machine_restore_key_backup_async(
 
 	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
 	task = g_task_new(self, cancellable, callback, user_data);
-	g_task_set_source_tag(task, matrix_crypto_machine_restore_key_backup_async);
+	g_task_set_source_tag(task, matrix_crypto_machine_restore_key_backup_with_progress_async);
 	error = NULL;
 	rd = g_new0(RestoreData, 1);
+	rd->progress.stage = MATRIX_BACKUP_RESTORE_STAGE_CHECKING;
+	rd->progress_func = progress_func;
+	rd->progress_data = progress_data;
+	rd->progress_destroy = progress_destroy;
 	g_task_set_task_data(task, rd, restore_data_free);
 	if (!self->ready)
 	{
@@ -1101,12 +1451,66 @@ matrix_crypto_machine_restore_key_backup_async(
 }
 
 /**
+ * matrix_crypto_machine_restore_key_backup_with_progress_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_crypto_machine_restore_key_backup_with_progress_async()
+ * (or matrix_crypto_machine_restore_key_backup_async()).
+ *
+ * Returns: (transfer full) (nullable): the final progress (stage
+ *   %MATRIX_BACKUP_RESTORE_STAGE_DONE, with the imported and failed
+ *   counts), or %NULL with @error set
+ */
+MatrixBackupRestoreProgress *
+matrix_crypto_machine_restore_key_backup_with_progress_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_crypto_machine_restore_key_backup_async:
+ * @self: a #MatrixCryptoMachine
+ * @recovery_key: (nullable): the backup recovery key, or %NULL to use the
+ *   backup key this device holds
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Downloads and imports every room key in the current backup.  The key
+ * must be the private half of the backup's public key
+ * (%MATRIX_ERROR_KEY otherwise).  Restored keys are marked "from backup":
+ * events they decrypt are %MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED,
+ * and replay protection still applies.  For progress reports use
+ * matrix_crypto_machine_restore_key_backup_with_progress_async().
+ */
+void
+matrix_crypto_machine_restore_key_backup_async(
+	MatrixCryptoMachine *self,
+	const gchar         *recovery_key,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	matrix_crypto_machine_restore_key_backup_with_progress_async(self, recovery_key, NULL, NULL, NULL,
+	                                                             cancellable, callback, user_data);
+}
+
+/**
  * matrix_crypto_machine_restore_key_backup_finish:
  * @self: a #MatrixCryptoMachine
  * @result: the #GAsyncResult
  * @error: return location for a #GError
  *
- * Finishes matrix_crypto_machine_restore_key_backup_async().
+ * Finishes matrix_crypto_machine_restore_key_backup_async() (or
+ * matrix_crypto_machine_restore_key_backup_with_progress_async()).
  *
  * Returns: the number of sessions imported
  */
@@ -1116,10 +1520,10 @@ matrix_crypto_machine_restore_key_backup_finish(
 	GAsyncResult        *result,
 	GError             **error
 ){
-	gssize n;
+	g_autoptr(MatrixBackupRestoreProgress) progress = NULL;
 
 	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), 0);
 	g_return_val_if_fail(g_task_is_valid(result, self), 0);
-	n = g_task_propagate_int(G_TASK(result), error);
-	return n > 0 ? (guint)n : 0;
+	progress = g_task_propagate_pointer(G_TASK(result), error);
+	return progress != NULL ? progress->imported : 0;
 }

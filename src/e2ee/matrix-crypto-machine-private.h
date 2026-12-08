@@ -276,6 +276,7 @@ struct _MatrixCryptoMachine
 	GBytes               *backup_key;    /* 32-byte decryption key or NULL */
 	gboolean              backup_uploading;
 	guint                 backup_timer;
+	guint                 restore_max_sessions; /* tests: overrides MATRIX_BACKUP_RESTORE_MAX_SESSIONS when non-zero */
 
 	/* Verification. */
 	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */

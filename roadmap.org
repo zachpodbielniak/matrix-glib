@@ -144,7 +144,7 @@ Master, self-signing and user-signing keys; signing devices and users; trust pro
 ** DONE Secret storage (SSSS)
 =m.secret_storage= keys, passphrase (PBKDF2) and recovery key, AES-HMAC-SHA2 secrets.
 ** DONE Server-side key backup
-=m.megolm_backup.v1.curve25519-aes-sha2= on =MatrixPkDecryption= / =matrix_crypto_provider_pk_encrypt()=; backup trusted only via signed =auth_data=.
+=m.megolm_backup.v1.curve25519-aes-sha2= on =MatrixPkDecryption= / =matrix_crypto_provider_pk_encrypt()=; backup trusted only via signed =auth_data=. Restore reports progress (=MatrixBackupRestoreProgress=: stage, total, imported, failed), imports in idle batches and is cancellable midway ([[file:docs/e2ee/key-backup.org][key-backup.org]]).
 ** DONE Secret sharing
 =m.secret.request= / =m.secret.send= to verified own devices only.
 ** DONE SAS verification

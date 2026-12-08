@@ -271,6 +271,10 @@ The frame encryptor drops frames while no key is selected and the decryptor drop
 
 =matrix_crypto_machine_delete_dehydrated_device_async()= with =clear_secret= drops the key from memory, overwrites the =org.matrix.msc3814= secret-storage account data with ={}= and clears the local secret store, after stopping the rotation timer and deleting the device; a later login unlocking secret storage cannot rehydrate with it. Test: =/e2ee/dehydrated/delete=.
 
+** 66. A key backup restore is bounded, and a broken entry never stops it or imports — enforced
+
+=matrix_crypto_machine_restore_key_backup_with_progress_async()= (and the older =_restore_key_backup_async()=) refuses, before anything is imported, a =GET /room_keys/keys= reply whose =rooms= is present but not an object (=MATRIX_ERROR_PROTOCOL=) or that lists more than =MATRIX_BACKUP_RESTORE_MAX_SESSIONS= entries (=MATRIX_ERROR_TOO_LARGE=); the download is capped by the HTTP response limit. Each entry that is not an object, lacks =session_data=, does not decrypt, is not a Megolm export, names another session id or an invalid room is counted as failed and skipped; it never aborts the restore or the main loop. Tests: =/e2ee/backup/restore-malformed=, =/e2ee/backup/restore-oversized=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].
