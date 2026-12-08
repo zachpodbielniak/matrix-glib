@@ -61,6 +61,14 @@ G_BEGIN_DECLS
 #define MATRIX_SLIDING_SYNC_MAX_LISTS (100)
 
 /**
+ * MATRIX_SLIDING_SYNC_DEFAULT_LIST:
+ *
+ * The name of the list matrix_sliding_sync_new() creates: every room by
+ * recency, rooms 0-499.
+ */
+#define MATRIX_SLIDING_SYNC_DEFAULT_LIST "all"
+
+/**
  * MATRIX_STORE_KEY_SLIDING_SYNC_POS:
  *
  * Store key of the committed `pos`.
@@ -223,6 +231,23 @@ matrix_sliding_sync_list_get_count(
 
 GListModel *
 matrix_sliding_sync_list_get_rooms(
+	MatrixSlidingSyncList *self
+);
+
+void
+matrix_sliding_sync_list_set_growing(
+	MatrixSlidingSyncList *self,
+	guint                  first,
+	guint                  batch
+);
+
+gboolean
+matrix_sliding_sync_list_get_growing(
+	MatrixSlidingSyncList *self
+);
+
+gboolean
+matrix_sliding_sync_list_get_fully_loaded(
 	MatrixSlidingSyncList *self
 );
 

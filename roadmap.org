@@ -54,6 +54,8 @@ Milestone M1b (v0.2.0) landed sync v2, rooms and timelines, events, sending and 
 =/sync= with filters, lazy-loaded members, incremental tokens, gap detection, to-device and device-list sections.
 ** DONE Simplified sliding sync (MSC4186)
 =MatrixSlidingSync= behind =MatrixSyncProvider= ([[file:docs/sync/index.org][docs/sync]]): lists, filters, room subscriptions, required state, extensions (to-device, e2ee, account data, receipts, typing, thread subscriptions), =M_UNKNOWN_POS= recovery, positions committed after processing; =MatrixSyncMode= picks it automatically when the server advertises it.
+** DONE Responsive first sync
+Large first syncs no longer block the main loop ([[file:docs/sync/index.org][docs/sync]]): bodies of 256 KiB and more are parsed on a worker thread, rooms are applied in chunks that yield to the main loop, each chunk one store batch (=matrix_store_begin_batch()=: one SQLite commit instead of one per row), with the sync position committed in the last chunk's batch; =MatrixSyncProgress= (=matrix_client_get_sync_progress()=) reports the stage and rooms loaded of rooms expected; sliding sync lists can grow their window (=matrix_sliding_sync_list_set_growing()=, as Element X does) for a fast first paint.
 ** DONE Timeline and back-pagination
 =/messages=, =/context=, gap filling, event relations index, the =/relations= endpoint.
 ** DONE Account data

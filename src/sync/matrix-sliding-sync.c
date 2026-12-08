@@ -17,7 +17,8 @@
  *   (state.events, timeline.events/limited/prev_batch, summary,
  *   unread_notifications, ephemeral and account_data from the receipts,
  *   typing and account_data extensions) and the whole batch goes through
- *   matrix_client_process_sync_internal(), exactly like /sync.  The
+ *   matrix_client_process_sync_async_internal() (in chunks that yield to
+ *   the main loop), exactly like /sync.  The
  *   to_device and e2ee extensions go to matrix_sync_emit_e2ee_internal()
  *   first, before any room, so room keys are in place before timelines
  *   are decrypted.  End-to-end encryption therefore works unchanged.
@@ -30,8 +31,9 @@
  *   leave/ban (-> leave), knock or invite; anything else is a join.
  *
  * Positions
- *   pos and the to-device since token are committed to the store only
- *   after the whole batch was processed and persisted.  A failed batch is
+ *   pos and the to-device since token are written with the last chunk of
+ *   the batch's rooms, in that chunk's store batch, so they become durable
+ *   exactly when everything they cover is.  A failed batch is
  *   retried from the previous pos after a back-off; to-device handling
  *   tolerates seeing an event twice.  M_UNKNOWN_POS (the server expired
  *   our connection) drops pos and starts over (the to-device token is
@@ -55,7 +57,6 @@
 #define MAX_LIST_ROOMS      (10000)
 #define MAX_FILTER_ITEMS    (100)
 #define THREAD_SUBS_KEY     "io.element.msc4308.thread_subscriptions"
-#define DEFAULT_LIST_NAME   "all"
 #define DEFAULT_RANGE_END   (499)
 #define DEFAULT_TIMELINE    (20)
 
@@ -158,8 +159,13 @@ struct _MatrixSlidingSyncList
 	gchar         **not_room_types;
 	gboolean        not_tombstoned;
 	guint           count;
+	gboolean        count_known;     /* a response carried the count */
 	GPtrArray      *room_ids;        /* gchar*, server order */
 	GListStore     *rooms;           /* MatrixRoom */
+	guint           grow_first;      /* growing: rooms in the first request (0: static) */
+	guint           grow_batch;      /* growing: rooms added per request */
+	guint           grow_end;        /* growing: the window's current last index */
+	gboolean        grown;           /* growing: the window covers everything wanted */
 };
 
 enum
@@ -173,6 +179,8 @@ enum
 static GParamSpec *list_properties[LIST_N_PROPS];
 
 G_DEFINE_FINAL_TYPE(MatrixSlidingSyncList, matrix_sliding_sync_list, G_TYPE_OBJECT)
+
+static void list_reset_growth(MatrixSlidingSyncList *self);
 
 static void
 matrix_sliding_sync_list_finalize(
@@ -253,6 +261,7 @@ matrix_sliding_sync_list_init(
 	self->room_ids = g_ptr_array_new_with_free_func(g_free);
 	self->rooms = g_list_store_new(MATRIX_TYPE_ROOM);
 	self->timeline_limit = DEFAULT_TIMELINE;
+	self->grown = TRUE;
 	for (i = 0; i < G_N_ELEMENTS(default_required_state); i++)
 	{
 		g_ptr_array_add(self->required_state, g_strdup(default_required_state[i][0]));
@@ -573,6 +582,67 @@ matrix_sliding_sync_list_get_rooms(
 	return G_LIST_MODEL(self->rooms);
 }
 
+/**
+ * matrix_sliding_sync_list_set_growing:
+ * @self: a #MatrixSlidingSyncList
+ * @first: rooms in the first request of a load (at least 1), or 0 with
+ *   @batch 0 to turn growing off
+ * @batch: rooms added to the window by every following request (at
+ *   least 1), or 0
+ *
+ * Makes the list load in steps, as Element X does: the first request of
+ * a session asks for the first @first rooms only (a small, fast answer:
+ * the room list paints at once), and every answer widens the window by
+ * @batch rooms, without long-polling, until it covers min(count, the
+ * ranges) rooms.  From then on the list's own ranges are requested and
+ * the loop long-polls as usual.  The window starts at the first range's
+ * start and ends at the last index any range asks for.  A sync that
+ * resumes from a stored position starts fully loaded.  Static (the
+ * default): every request carries the ranges as added.
+ */
+void
+matrix_sliding_sync_list_set_growing(
+	MatrixSlidingSyncList *self,
+	guint                  first,
+	guint                  batch
+){
+	g_return_if_fail(MATRIX_IS_SLIDING_SYNC_LIST(self));
+	g_return_if_fail((first == 0) == (batch == 0));
+	self->grow_first = first;
+	self->grow_batch = batch;
+	list_reset_growth(self);
+}
+
+/**
+ * matrix_sliding_sync_list_get_growing:
+ * @self: a #MatrixSlidingSyncList
+ *
+ * Returns: whether the list loads in steps
+ *   (matrix_sliding_sync_list_set_growing())
+ */
+gboolean
+matrix_sliding_sync_list_get_growing(
+	MatrixSlidingSyncList *self
+){
+	g_return_val_if_fail(MATRIX_IS_SLIDING_SYNC_LIST(self), FALSE);
+	return self->grow_batch > 0;
+}
+
+/**
+ * matrix_sliding_sync_list_get_fully_loaded:
+ * @self: a #MatrixSlidingSyncList
+ *
+ * Returns: whether the list's window covers every room it wants (always
+ *   %TRUE for a static list)
+ */
+gboolean
+matrix_sliding_sync_list_get_fully_loaded(
+	MatrixSlidingSyncList *self
+){
+	g_return_val_if_fail(MATRIX_IS_SLIDING_SYNC_LIST(self), TRUE);
+	return self->grow_batch == 0 || self->grown;
+}
+
 /* A JSON array of strings; "" becomes null (room types). */
 static JsonArray *
 strv_to_array(
@@ -613,6 +683,61 @@ required_state_to_array(
 	return array;
 }
 
+/* The last index any range of @self asks for (0 without ranges). */
+static guint
+list_max_end(
+	MatrixSlidingSyncList *self
+){
+	guint end;
+	guint i;
+
+	end = 0;
+	for (i = 0; i + 1 < self->ranges->len; i += 2)
+		end = MAX(end, g_array_index(self->ranges, guint, i + 1));
+	return end;
+}
+
+/* A load starts over: the window is the first batch again. */
+static void
+list_reset_growth(
+	MatrixSlidingSyncList *self
+){
+	self->count_known = FALSE;
+	self->grown = self->grow_batch == 0;
+	if (self->grow_batch > 0)
+		self->grow_end = (self->ranges->len >= 2 ? g_array_index(self->ranges, guint, 0) : 0) + self->grow_first - 1;
+}
+
+/*
+ * list_grow:
+ * After a response to the current window: if the window already covered
+ * every room wanted (the count, capped by the ranges), the list is fully
+ * loaded; otherwise it widens by one batch for the next request.
+ */
+static void
+list_grow(
+	MatrixSlidingSyncList *self
+){
+	guint start;
+	guint wanted_end;
+
+	if (self->grow_batch == 0 || self->grown || self->ranges->len < 2)
+	{
+		self->grown = TRUE;
+		return;
+	}
+	start = g_array_index(self->ranges, guint, 0);
+	wanted_end = list_max_end(self);
+	if (self->count_known)
+		wanted_end = self->count == 0 ? start : MIN(wanted_end, start + self->count - 1);
+	if (self->grow_end >= wanted_end)
+	{
+		self->grown = TRUE;
+		return;
+	}
+	self->grow_end = MIN(self->grow_end + self->grow_batch, list_max_end(self));
+}
+
 static void
 set_tristate(
 	JsonObject    *object,
@@ -637,12 +762,27 @@ matrix_sliding_sync_list_to_json(
 	JsonObject *object;
 	JsonObject *filters;
 	JsonArray *ranges;
+	gboolean windowed;
 	guint i;
 
 	g_return_val_if_fail(MATRIX_IS_SLIDING_SYNC_LIST(self), NULL);
 	object = json_object_new();
 	ranges = json_array_new();
-	for (i = 0; i + 1 < self->ranges->len; i += 2)
+	windowed = self->grow_batch > 0 && !self->grown && self->ranges->len >= 2;
+	if (windowed)
+	{
+		JsonArray *range;
+		guint start;
+
+		/* Growing: one window from the first range's start, widened
+		 * after every response until it covers the ranges' end. */
+		start = g_array_index(self->ranges, guint, 0);
+		range = json_array_new();
+		json_array_add_int_element(range, start);
+		json_array_add_int_element(range, MAX(start, MIN(self->grow_end, list_max_end(self))));
+		json_array_add_array_element(ranges, range);
+	}
+	for (i = 0; !windowed && i + 1 < self->ranges->len; i += 2)
 	{
 		JsonArray *range;
 
@@ -686,11 +826,14 @@ list_apply_response(
 	gint64 count;
 	guint i;
 
-	if (matrix_json_object_get_int(object, "count", &count) && count >= 0 &&
-	    (guint)MIN(count, (gint64)G_MAXUINT) != self->count)
+	if (matrix_json_object_get_int(object, "count", &count) && count >= 0)
 	{
-		self->count = (guint)MIN(count, (gint64)G_MAXUINT);
-		g_object_notify_by_pspec(G_OBJECT(self), list_properties[LIST_PROP_COUNT]);
+		self->count_known = TRUE;
+		if ((guint)MIN(count, (gint64)G_MAXUINT) != self->count)
+		{
+			self->count = (guint)MIN(count, (gint64)G_MAXUINT);
+			g_object_notify_by_pspec(G_OBJECT(self), list_properties[LIST_PROP_COUNT]);
+		}
 	}
 	ops = matrix_json_get_array(object, "ops");
 	for (i = 0; ops != NULL && i < json_array_get_length(ops) && i < 100; i++)
@@ -795,6 +938,7 @@ struct _MatrixSlidingSync
 	guint                       backoff_ms;
 	guint                       failures;
 	GError                     *last_error;
+	gint64                      request_sent_us; /* monotonic, for the stage timings */
 };
 
 enum
@@ -854,6 +998,7 @@ matrix_sliding_sync_start(
 	MatrixSlidingSync *self;
 	g_autoptr(GError) error = NULL;
 	MatrixStore *store;
+	guint i;
 
 	self = MATRIX_SLIDING_SYNC(provider);
 	if (self->running || self->client == NULL)
@@ -875,6 +1020,20 @@ matrix_sliding_sync_start(
 	self->to_device_since = matrix_store_get_value(store, MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE, &error);
 	if (self->to_device_since != NULL && !matrix_sync_token_is_valid_internal(self->to_device_since))
 		g_clear_pointer(&self->to_device_since, g_free);
+	/* Without a position this is a session's first sync: a load, with
+	 * growing lists back at their first batch.  Resuming from a position,
+	 * every list asks for its full ranges at once. */
+	for (i = 0; i < self->lists->len; i++)
+	{
+		MatrixSlidingSyncList *list;
+
+		list = g_ptr_array_index(self->lists, i);
+		list_reset_growth(list);
+		if (self->pos != NULL)
+			list->grown = TRUE;
+	}
+	if (self->pos == NULL)
+		matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, self->pos != NULL ? MATRIX_SYNC_STATE_SYNCING : MATRIX_SYNC_STATE_INITIAL);
 	request_sync(self);
 }
@@ -890,6 +1049,8 @@ matrix_sliding_sync_stop(
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
 	clear_backoff(self);
+	if (self->client != NULL)
+		matrix_sync_progress_stop_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, MATRIX_SYNC_STATE_STOPPED);
 }
 
@@ -1096,7 +1257,7 @@ matrix_sliding_sync_new(
 	self = g_object_new(MATRIX_TYPE_SLIDING_SYNC, NULL);
 	self->client = client;
 	g_object_add_weak_pointer(G_OBJECT(client), (gpointer *)&self->client);
-	all = matrix_sliding_sync_list_new(DEFAULT_LIST_NAME);
+	all = matrix_sliding_sync_list_new(MATRIX_SLIDING_SYNC_DEFAULT_LIST);
 	matrix_sliding_sync_list_add_range(all, 0, DEFAULT_RANGE_END);
 	matrix_sliding_sync_add_list(self, all);
 	return self;
@@ -1414,6 +1575,14 @@ fail(
 		                            &local_error))
 			g_debug("Could not clear the sliding sync position: %s", local_error->message);
 		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_POS]);
+		if (self->client != NULL)
+		{
+			guint i;
+
+			for (i = 0; i < self->lists->len; i++)
+				list_reset_growth(g_ptr_array_index(self->lists, i));
+			matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
+		}
 		set_state(self, MATRIX_SYNC_STATE_INITIAL);
 		if (self->failures++ < 3)
 		{
@@ -1426,12 +1595,23 @@ fail(
 	delay = MIN(delay, (guint64)MATRIX_SLIDING_SYNC_MAX_BACKOFF_MS);
 	self->failures++;
 	g_debug("Sliding sync failed (%s); retrying in %u ms", error->message, (guint)delay);
+	if (self->client != NULL)
+		matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client), MATRIX_SYNC_STAGE_IDLE);
 	set_state(self, MATRIX_SYNC_STATE_BACKOFF);
 	clear_backoff(self);
 	self->backoff_source = g_timeout_source_new((guint)delay);
 	g_source_set_callback(self->backoff_source, on_backoff_done, self, NULL);
 	g_source_attach(self->backoff_source, NULL);
 }
+
+/*
+ * Growing lists
+ *   A list with matrix_sliding_sync_list_set_growing() asks for a small
+ *   window first and widens it after every answer until it covers what it
+ *   wants; until every list does, requests do not long-poll.  The client's
+ *   MatrixSyncProgress follows the load: its total comes from the lists'
+ *   counts in each answer, before the rooms are applied.
+ */
 
 /* ── Response conversion ─────────────────────────────────────────────── */
 
@@ -1784,6 +1964,173 @@ convert_response(
 
 /* ── The request ─────────────────────────────────────────────────────── */
 
+/*
+ * SyncBatch:
+ * One answered request while its rooms are applied (asynchronously, in
+ * chunks): the response it came from, and the positions it commits.
+ */
+typedef struct
+{
+	MatrixSlidingSync *self;
+	JsonNode          *root;
+	gchar             *pos;
+	gchar             *to_device_next;
+	gint64             t_start;
+	gint64             t_e2ee;
+	gint64             t_convert;
+} SyncBatch;
+
+static void
+sync_batch_free(
+	SyncBatch *batch
+){
+	g_object_unref(batch->self);
+	json_node_unref(batch->root);
+	g_free(batch->pos);
+	g_free(batch->to_device_next);
+	g_free(batch);
+}
+
+/* Every list covers what it wants: the load (if any) is complete. */
+static gboolean
+lists_fully_loaded(
+	MatrixSlidingSync *self
+){
+	guint i;
+
+	for (i = 0; i < self->lists->len; i++)
+	{
+		if (!matrix_sliding_sync_list_get_fully_loaded(g_ptr_array_index(self->lists, i)))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * expected_rooms:
+ * How many rooms the load fetches as far as @lists_json (a response's
+ * lists) says: the largest list's count, capped by its ranges.  Read
+ * before the rooms are applied, so the progress has a total from the
+ * first answer on.
+ */
+static guint
+expected_rooms(
+	MatrixSlidingSync *self,
+	JsonObject        *lists_json
+){
+	guint total;
+	guint i;
+
+	total = 0;
+	for (i = 0; i < self->lists->len; i++)
+	{
+		MatrixSlidingSyncList *list;
+		gint64 count;
+		guint start;
+
+		list = g_ptr_array_index(self->lists, i);
+		if (!matrix_json_object_get_int(matrix_json_get_object(lists_json, list->name), "count", &count) ||
+		    count < 0 || list->ranges->len < 2)
+			continue;
+		start = g_array_index(list->ranges, guint, 0);
+		total = MAX(total, (guint)MIN(count, (gint64)(list_max_end(list) - start + 1)));
+	}
+	return total;
+}
+
+static void
+on_processed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	SyncBatch *batch;
+	MatrixSlidingSync *self;
+	MatrixSyncProgress *progress;
+	JsonObject *response;
+	JsonObject *extensions;
+	JsonObject *lists;
+	GError *error;
+	gboolean initial;
+	gint64 t_process;
+	guint i;
+
+	batch = user_data;
+	self = batch->self;
+	error = NULL;
+	if (!matrix_client_process_sync_finish_internal(MATRIX_CLIENT(source), result, &error))
+	{
+		/* Cancelled: stopped (or restarted) meanwhile; nothing to do. */
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) && self->running && self->client != NULL)
+			fail(self, error);
+		else
+			g_clear_error(&error);
+		sync_batch_free(batch);
+		return;
+	}
+	if (!self->running || self->client == NULL)
+	{
+		sync_batch_free(batch);
+		return;
+	}
+	t_process = g_get_monotonic_time();
+	response = json_node_get_object(batch->root);
+	extensions = matrix_json_get_object(response, "extensions");
+
+	/* 3. Lists (after the rooms, so their models can resolve ids); a
+	 *    growing list widens its window for the next request. */
+	lists = matrix_json_get_object(response, "lists");
+	for (i = 0; i < self->lists->len; i++)
+	{
+		MatrixSlidingSyncList *list;
+		JsonObject *list_json;
+
+		list = g_ptr_array_index(self->lists, i);
+		list_json = matrix_json_get_object(lists, list->name);
+		if (list_json != NULL)
+			list_apply_response(list, list_json);
+		list_grow(list);
+		list_rebuild_rooms(list, self->client);
+	}
+	g_signal_emit(self, signals[SIGNAL_LISTS_UPDATED], 0);
+	if (matrix_json_get_object(extensions, THREAD_SUBS_KEY) != NULL)
+		g_signal_emit(self, signals[SIGNAL_THREAD_SUBSCRIPTIONS], 0, matrix_json_get_object(extensions, THREAD_SUBS_KEY));
+	if (!self->running || self->client == NULL)
+	{
+		sync_batch_free(batch);
+		return;
+	}
+
+	/* 4. The positions were committed with the batch's last rooms. */
+	if (batch->to_device_next != NULL)
+	{
+		g_free(self->to_device_since);
+		self->to_device_since = g_steal_pointer(&batch->to_device_next);
+	}
+	initial = self->pos == NULL;
+	g_free(self->pos);
+	self->pos = g_steal_pointer(&batch->pos);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_POS]);
+	self->failures = 0;
+	g_clear_error(&self->last_error);
+	progress = matrix_client_get_sync_progress(self->client);
+	if (lists_fully_loaded(self))
+		matrix_sync_progress_finish_load_internal(progress);
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_IDLE);
+	set_state(self, MATRIX_SYNC_STATE_SYNCING);
+	g_debug("sliding sync batch: %u rooms; server %.1f ms, e2ee %.1f ms, convert %.1f ms, apply+save %.1f ms "
+	        "(chunked), lists %.1f ms",
+	        matrix_json_get_object(response, "rooms") != NULL
+	        ? json_object_get_size(matrix_json_get_object(response, "rooms")) : 0,
+	        (batch->t_start - self->request_sent_us) / 1000.0, (batch->t_e2ee - batch->t_start) / 1000.0,
+	        (batch->t_convert - batch->t_e2ee) / 1000.0, (t_process - batch->t_convert) / 1000.0,
+	        (g_get_monotonic_time() - t_process) / 1000.0);
+	g_signal_emit_by_name(self, "synced", initial);
+	if (self->running)
+		request_sync(self);
+	sync_batch_free(batch);
+}
+
 static void
 on_sync(
 	GObject      *source,
@@ -1793,17 +2140,17 @@ on_sync(
 	g_autoptr(MatrixSlidingSync) self = NULL;
 	g_autoptr(JsonNode) root = NULL;
 	g_autoptr(JsonObject) v2 = NULL;
-	g_autofree gchar *to_device_next = NULL;
+	MatrixSyncProgress *progress;
 	JsonObject *response;
 	JsonObject *extensions;
 	JsonObject *to_device;
 	JsonObject *e2ee;
-	JsonObject *lists;
 	const gchar *pos;
 	const gchar *next_batch;
-	gboolean initial;
+	const gchar *commit_kv[5];
+	SyncBatch *batch;
 	GError *error;
-	guint i;
+	guint n;
 
 	self = MATRIX_SLIDING_SYNC(user_data);
 	error = NULL;
@@ -1818,10 +2165,13 @@ on_sync(
 		fail(self, error);
 		return;
 	}
+	batch = g_new0(SyncBatch, 1);
+	batch->t_start = g_get_monotonic_time();
 	response = json_node_get_object(root);
 	pos = matrix_json_object_get_string(response, "pos");
 	if (!matrix_sync_token_is_valid_internal(pos))
 	{
+		g_free(batch);
 		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Sliding sync response has no valid pos"));
 		return;
 	}
@@ -1830,14 +2180,16 @@ on_sync(
 	next_batch = matrix_json_object_get_string(to_device, "next_batch");
 	if (next_batch != NULL && !matrix_sync_token_is_valid_internal(next_batch))
 	{
+		g_free(batch);
 		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
 		                               "Sliding sync to-device token is malformed"));
 		return;
 	}
-	to_device_next = g_strdup(next_batch);
+	progress = matrix_client_get_sync_progress(self->client);
 
 	/* 1. E2EE first: room keys must be in place before the batch's
 	 *    timelines are decrypted. */
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_ENCRYPTION);
 	e2ee = matrix_json_get_object(extensions, "e2ee");
 	matrix_sync_emit_e2ee_internal(MATRIX_SYNC_PROVIDER(self), matrix_json_get_array(to_device, "events"),
 	                               matrix_json_get_object(e2ee, "device_lists"),
@@ -1845,65 +2197,37 @@ on_sync(
 	                               e2ee != NULL ? json_object_get_member(e2ee, "device_unused_fallback_key_types")
 	                                            : NULL);
 	if (!self->running || self->client == NULL)
+	{
+		g_free(batch);
 		return;
+	}
+	batch->t_e2ee = g_get_monotonic_time();
 
-	/* 2. Rooms and account data through the v2 machinery: all persisted,
-	 *    or nothing is committed. */
+	/* 2. Rooms and account data through the v2 machinery, in chunks that
+	 *    yield to the main loop.  The positions are written with the last
+	 *    chunk, in its store batch: all of the batch is durable, or the
+	 *    positions are not.  (to_device_next first: the pairs stop at the
+	 *    first NULL.) */
+	n = expected_rooms(self, matrix_json_get_object(response, "lists"));
+	if (n > 0)   /* an answer without counts keeps the total it had */
+		matrix_sync_progress_set_total_internal(progress, n);
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_ROOMS);
 	v2 = convert_response(self, response);
-	if (!matrix_client_process_sync_internal(self->client, v2, &error))
+	batch->t_convert = g_get_monotonic_time();
+	n = 0;
+	commit_kv[n++] = MATRIX_STORE_KEY_SLIDING_SYNC_POS;
+	commit_kv[n++] = pos;
+	if (next_batch != NULL)
 	{
-		fail(self, error);
-		return;
+		commit_kv[n++] = MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE;
+		commit_kv[n++] = next_batch;
 	}
-
-	/* 3. Lists (after the rooms, so their models can resolve ids). */
-	lists = matrix_json_get_object(response, "lists");
-	for (i = 0; i < self->lists->len; i++)
-	{
-		MatrixSlidingSyncList *list;
-		JsonObject *list_json;
-
-		list = g_ptr_array_index(self->lists, i);
-		list_json = matrix_json_get_object(lists, list->name);
-		if (list_json != NULL)
-			list_apply_response(list, list_json);
-		list_rebuild_rooms(list, self->client);
-	}
-	g_signal_emit(self, signals[SIGNAL_LISTS_UPDATED], 0);
-	if (matrix_json_get_object(extensions, THREAD_SUBS_KEY) != NULL)
-		g_signal_emit(self, signals[SIGNAL_THREAD_SUBSCRIPTIONS], 0, matrix_json_get_object(extensions, THREAD_SUBS_KEY));
-	if (!self->running || self->client == NULL)
-		return;
-
-	/* 4. Only now commit the positions. */
-	if (to_device_next != NULL &&
-	    !matrix_store_set_value(matrix_client_get_store(self->client), MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE,
-	                            to_device_next, &error))
-	{
-		fail(self, error);
-		return;
-	}
-	if (!matrix_store_set_value(matrix_client_get_store(self->client), MATRIX_STORE_KEY_SLIDING_SYNC_POS, pos,
-	                            &error))
-	{
-		fail(self, error);
-		return;
-	}
-	if (to_device_next != NULL)
-	{
-		g_free(self->to_device_since);
-		self->to_device_since = g_steal_pointer(&to_device_next);
-	}
-	initial = self->pos == NULL;
-	g_free(self->pos);
-	self->pos = g_strdup(pos);
-	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_POS]);
-	self->failures = 0;
-	g_clear_error(&self->last_error);
-	set_state(self, MATRIX_SYNC_STATE_SYNCING);
-	g_signal_emit_by_name(self, "synced", initial);
-	if (self->running)
-		request_sync(self);
+	commit_kv[n] = NULL;
+	batch->self = g_object_ref(self);
+	batch->root = json_node_ref(root);
+	batch->pos = g_strdup(pos);
+	batch->to_device_next = g_strdup(next_batch);
+	matrix_client_process_sync_async_internal(self->client, v2, commit_kv, self->cancellable, on_processed, batch);
 }
 
 static void
@@ -1916,6 +2240,7 @@ request_sync(
 	MatrixHttp *http;
 	guint margin_ms;
 	guint limit_ms;
+	gboolean poll;
 
 	if (!self->running || self->client == NULL)
 		return;
@@ -1927,8 +2252,10 @@ request_sync(
 	query = g_hash_table_new(g_str_hash, g_str_equal);
 	if (self->pos != NULL)
 		g_hash_table_insert(query, (gpointer)"pos", self->pos);
-	/* The first request returns at once; later ones long-poll. */
-	timeout = g_strdup_printf("%u", self->pos != NULL ? self->timeout_ms : 0);
+	/* The first request returns at once, and so does every request of a
+	 * load that is still growing its windows; later ones long-poll. */
+	poll = self->pos != NULL && lists_fully_loaded(self);
+	timeout = g_strdup_printf("%u", poll ? self->timeout_ms : 0);
 	g_hash_table_insert(query, (gpointer)"timeout", timeout);
 	body = json_node_new(JSON_NODE_OBJECT);
 	json_node_take_object(body, matrix_sliding_sync_build_request(self));
@@ -1937,7 +2264,9 @@ request_sync(
 	 * request may legitimately take minutes. */
 	http = matrix_client_get_http(self->client);
 	margin_ms = MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, matrix_http_get_timeout(http) * 1000);
-	limit_ms = self->pos != NULL ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+	limit_ms = poll ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+	matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client), MATRIX_SYNC_STAGE_WAITING);
+	self->request_sent_us = g_get_monotonic_time();
 	matrix_http_request_with_timeout_internal(http, "POST", MATRIX_SLIDING_SYNC_PATH, query, body,
 	                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
 	                                          g_object_ref(self));

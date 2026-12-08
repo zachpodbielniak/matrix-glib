@@ -55,6 +55,7 @@ LIB_SOURCES = \
 	src/client/matrix-encryptor.c \
 	src/client/matrix-send-queue.c \
 	src/sync/matrix-sync-provider.c \
+	src/sync/matrix-sync-progress.c \
 	src/sync/matrix-sync-v2.c \
 	src/sync/matrix-sliding-sync.c \
 	src/client/matrix-client.c \
@@ -138,6 +139,7 @@ PUBLIC_HEADERS = \
 	src/client/matrix-encryptor.h \
 	src/client/matrix-send-queue.h \
 	src/sync/matrix-sync-provider.h \
+	src/sync/matrix-sync-progress.h \
 	src/sync/matrix-sync-v2.h \
 	src/sync/matrix-sliding-sync.h \
 	src/client/matrix-client.h \
