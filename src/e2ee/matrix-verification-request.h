@@ -12,6 +12,7 @@
 #endif
 
 #include <glib-object.h>
+#include "e2ee/matrix-qr-code.h"
 
 G_BEGIN_DECLS
 
@@ -47,6 +48,10 @@ G_BEGIN_DECLS
  *   (and its user's master key, if it was MACed) is now verified
  * @MATRIX_VERIFICATION_STATE_CANCELLED: cancelled by either side, by a
  *   protocol error or by the timeout; see the cancel code
+ * @MATRIX_VERIFICATION_STATE_RECIPROCATED: QR only: the other device scanned
+ *   the code we show and returned its secret: ask the user whether the
+ *   other device really scanned it, then call
+ *   matrix_verification_request_confirm_reciprocation() or cancel
  *
  * The state of a #MatrixVerificationRequest.  DONE and CANCELLED are
  * final.
@@ -59,7 +64,8 @@ typedef enum
 	MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED,
 	MATRIX_VERIFICATION_STATE_CONFIRMED,
 	MATRIX_VERIFICATION_STATE_DONE,
-	MATRIX_VERIFICATION_STATE_CANCELLED
+	MATRIX_VERIFICATION_STATE_CANCELLED,
+	MATRIX_VERIFICATION_STATE_RECIPROCATED
 } MatrixVerificationState;
 
 GType
@@ -160,6 +166,35 @@ matrix_verification_request_mismatch_sas(
 void
 matrix_verification_request_cancel(
 	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_can_show_qr_code(
+	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_can_scan_qr_code(
+	MatrixVerificationRequest *self
+);
+
+MatrixQrCode *
+matrix_verification_request_get_qr_code(
+	MatrixVerificationRequest *self,
+	GError                   **error
+);
+
+gboolean
+matrix_verification_request_scan_qr_code(
+	MatrixVerificationRequest *self,
+	GBytes                    *data,
+	GError                   **error
+);
+
+gboolean
+matrix_verification_request_confirm_reciprocation(
+	MatrixVerificationRequest *self,
+	GError                   **error
 );
 
 const gchar *

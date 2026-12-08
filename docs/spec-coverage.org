@@ -11,7 +11,7 @@ Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has thr
 - *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
 - *Docs* — documented under =docs/=.
 
-Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification). QR reciprocation, dehydrated devices and simplified sliding sync are next. Update this file in the same commit as the feature.
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification); v0.3.1 adds QR code verification. Dehydrated devices and simplified sliding sync are next. Update this file in the same commit as the feature.
 
 * Foundation
 
@@ -140,7 +140,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Recovery keys and passphrase keys | base58 recovery key, =m.pbkdf2= | 8 | DONE | DONE | DONE |
 | Identity reset detection | master key changes | 8 | DONE | DONE | DONE |
 | SAS verification flow (to-device and in-room) | =m.key.verification.*= | 8 | DONE | DONE | DONE |
-| QR code verification (payload encode/parse done in =matrix-qr-code.h=; =m.reciprocate.v1= flow TODO) | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | TODO | TODO | DONE |
+| QR code verification (modes 0x00, 0x01, 0x02; show and scan) | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | DONE | DONE | DONE |
 | Dehydrated devices (deferred) | MSC3814 | 8 | TODO | TODO | TODO |
 
 * MatrixRTC (separate optional library)

@@ -159,6 +159,10 @@ In encrypted rooms, verification messages are Megolm messages, and under the def
 
 An encrypted =m.key.verification.*= room event (or verification request message) is acted on only if it decrypted with a key directly from a device of its sender (=MATRIX_EVENT_VERIFICATION_VERIFIED= or =UNVERIFIED_DEVICE=); forwarded, backed-up or unattributable keys cannot drive a verification flow. Code: =matrix_crypto_machine_process_room_event_internal()=.
 
+** 38. QR verification: exact match, constant-time secret, trust only after confirmation — enforced
+
+A scanned QR code is accepted only for the flow it was shown for (=m.unknown_transaction= otherwise, so a stale or replayed code cannot be reused), only in the mode that fits the verification, and only if both keys are exactly the keys this device knows (=m.key_mismatch=); mode 0x02 additionally requires that the scanner already trusts the master key it vouches for. The shower compares the returned secret in constant time (=matrix_secure_equal()=) and marks nothing until the user confirms that the other device scanned. The scanner marks its key verified only after the shower's =m.key.verification.done=, not when it scans (the spec allows the scanner to mark at once). A master key is signed with our user-signing key only while it is still the user's current master key. Tests: =/e2ee/verification/qr-other-user=, =/e2ee/verification/qr-self-trusted=, =/e2ee/verification/qr-wrong-secret=, =/e2ee/verification/qr-wrong-key-and-stale=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].

@@ -31,6 +31,10 @@
 #include <string.h>
 
 #define SAS_METHOD        "m.sas.v1"
+#define QR_SHOW_METHOD    "m.qr_code.show.v1"
+#define QR_SCAN_METHOD    "m.qr_code.scan.v1"
+#define RECIPROCATE       "m.reciprocate.v1"
+#define QR_SECRET_LEN     (16)
 #define KEY_AGREEMENT     "curve25519-hkdf-sha256"
 #define HASH_METHOD       "sha256"
 #define MAC_METHOD        "hkdf-hmac-sha256.v2"
@@ -90,6 +94,13 @@ struct _MatrixVerificationRequest
 	gboolean                 their_mac_ok;
 	gboolean                 done_sent;
 	gboolean                 done_received;
+
+	/* QR codes. */
+	gboolean                 their_can_scan;  /* they advertised m.qr_code.scan.v1 */
+	gboolean                 their_can_show;  /* they advertised m.qr_code.show.v1 */
+	MatrixQrCode            *shown;           /* the code we show (holds the secret) */
+	MatrixQrCode            *scanned;         /* the code we scanned and accepted */
+	gboolean                 reciprocated;    /* shower: the secret came back */
 };
 
 G_DEFINE_FINAL_TYPE(MatrixVerificationRequest, matrix_verification_request, G_TYPE_OBJECT)
@@ -125,6 +136,7 @@ matrix_verification_state_get_type(void)
 		{ MATRIX_VERIFICATION_STATE_CONFIRMED, "MATRIX_VERIFICATION_STATE_CONFIRMED", "confirmed" },
 		{ MATRIX_VERIFICATION_STATE_DONE, "MATRIX_VERIFICATION_STATE_DONE", "done" },
 		{ MATRIX_VERIFICATION_STATE_CANCELLED, "MATRIX_VERIFICATION_STATE_CANCELLED", "cancelled" },
+		{ MATRIX_VERIFICATION_STATE_RECIPROCATED, "MATRIX_VERIFICATION_STATE_RECIPROCATED", "reciprocated" },
 		{ 0, NULL, NULL }
 	};
 
@@ -176,6 +188,8 @@ matrix_verification_request_finalize(
 	g_free(self->their_commitment);
 	g_free(self->their_key);
 	g_clear_pointer(&self->their_mac, json_object_unref);
+	g_clear_pointer(&self->shown, matrix_qr_code_free);
+	g_clear_pointer(&self->scanned, matrix_qr_code_free);
 	matrix_secure_wipe(self->emoji, sizeof(self->emoji));
 	matrix_secure_wipe(self->decimals, sizeof(self->decimals));
 	G_OBJECT_CLASS(matrix_verification_request_parent_class)->finalize(object);
@@ -459,6 +473,46 @@ on_timeout(
 	self->timeout_source = 0;
 	cancel_with(self, "m.timeout", "The verification timed out");
 	return G_SOURCE_REMOVE;
+}
+
+/* The methods we offer in request and ready. */
+static JsonArray *
+our_methods(void)
+{
+	JsonArray *methods;
+
+	methods = json_array_new();
+	json_array_add_string_element(methods, SAS_METHOD);
+	json_array_add_string_element(methods, QR_SHOW_METHOD);
+	json_array_add_string_element(methods, QR_SCAN_METHOD);
+	json_array_add_string_element(methods, RECIPROCATE);
+	return methods;
+}
+
+static gboolean json_array_has_string(JsonObject *object, const gchar *member, const gchar *value);
+
+/* Whether the other side offers a method we can complete. */
+static gboolean
+methods_usable(
+	JsonObject *content
+){
+	return json_array_has_string(content, "methods", SAS_METHOD) ||
+	       (json_array_has_string(content, "methods", RECIPROCATE) &&
+	        (json_array_has_string(content, "methods", QR_SHOW_METHOD) ||
+	         json_array_has_string(content, "methods", QR_SCAN_METHOD)));
+}
+
+/* Records which QR roles the other side offered. */
+static void
+note_their_methods(
+	MatrixVerificationRequest *self,
+	JsonObject                *content
+){
+	gboolean reciprocate;
+
+	reciprocate = json_array_has_string(content, "methods", RECIPROCATE);
+	self->their_can_scan = reciprocate && json_array_has_string(content, "methods", QR_SCAN_METHOD);
+	self->their_can_show = reciprocate && json_array_has_string(content, "methods", QR_SHOW_METHOD);
 }
 
 /* ── Construction ────────────────────────────────────────────────────── */
@@ -1076,10 +1130,27 @@ handle_mac(
 	}
 }
 
+static void qr_scanner_done(MatrixVerificationRequest *self);
+
 static void
 handle_done(
 	MatrixVerificationRequest *self
 ){
+	/* QR: the scanner learns the shower confirmed; the shower that
+	 * already confirmed learns the scanner finished. */
+	if (self->scanned != NULL && self->state == MATRIX_VERIFICATION_STATE_STARTED && !self->done_received)
+	{
+		self->done_received = TRUE;
+		qr_scanner_done(self);
+		return;
+	}
+	if (self->shown != NULL && self->reciprocated && !self->done_received)
+	{
+		self->done_received = TRUE;
+		if (self->done_sent)
+			set_state(self, MATRIX_VERIFICATION_STATE_DONE);
+		return;
+	}
 	if (self->state != MATRIX_VERIFICATION_STATE_CONFIRMED && self->state != MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED)
 	{
 		cancel_with(self, "m.unexpected_message", "Unexpected done");
@@ -1088,6 +1159,404 @@ handle_done(
 	self->done_received = TRUE;
 	if (self->done_sent && self->their_mac_ok)
 		set_state(self, MATRIX_VERIFICATION_STATE_DONE);
+}
+
+/* ── QR codes ────────────────────────────────────────────────────────── */
+
+/* Our own identity record, or NULL. */
+static MatrixUserIdentity *
+own_identity(
+	MatrixVerificationRequest *self
+){
+	return matrix_crypto_machine_get_user_identity(self->machine, self->machine->user_id);
+}
+
+/* Builds the code we show for this flow (once). */
+static MatrixQrCode *
+build_shown_code(
+	MatrixVerificationRequest *self,
+	GError                   **error
+){
+	MatrixCryptoMachine *machine;
+	MatrixUserIdentity *mine;
+	MatrixQrCodeMode mode;
+	const gchar *first;
+	const gchar *second;
+	guint8 raw[QR_SECRET_LEN];
+	g_autoptr(GBytes) secret = NULL;
+
+	machine = self->machine;
+	mine = own_identity(self);
+	first = NULL;
+	second = NULL;
+	if (g_strcmp0(self->other_user_id, machine->user_id) != 0)
+	{
+		MatrixUserIdentity *theirs;
+
+		/* 0x00: our master key, and what we believe is theirs. */
+		theirs = matrix_crypto_machine_get_user_identity(machine, self->other_user_id);
+		mode = MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER;
+		first = mine != NULL ? mine->master_key : NULL;
+		second = theirs != NULL ? theirs->master_key : NULL;
+	}
+	else
+	{
+		MatrixDevice *device;
+
+		device = matrix_crypto_machine_get_device(machine, self->other_user_id, self->other_device_id);
+		if (matrix_crypto_machine_own_identity_trusted_internal(machine))
+		{
+			/* 0x01: the master key we trust, and the other device's key. */
+			mode = MATRIX_QR_CODE_MODE_SELF_VERIFY_TRUSTED;
+			first = mine != NULL ? mine->master_key : NULL;
+			second = device != NULL ? device->ed25519 : NULL;
+		}
+		else
+		{
+			/* 0x02: our device key, and the master key we do not trust yet. */
+			mode = MATRIX_QR_CODE_MODE_SELF_VERIFY_UNTRUSTED;
+			first = machine->ed25519;
+			second = mine != NULL ? mine->master_key : NULL;
+		}
+	}
+	if (first == NULL || second == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_KEY,
+		                    "The keys a QR code needs are not known (cross-signing set up on both sides?)");
+		return NULL;
+	}
+	if (!matrix_secure_random(raw, sizeof(raw), error))
+		return NULL;
+	secret = matrix_secure_bytes_new(raw, sizeof(raw));
+	matrix_secure_wipe(raw, sizeof(raw));
+	return matrix_qr_code_new(mode, self->flow_id, first, second, secret, error);
+}
+
+/**
+ * matrix_verification_request_can_show_qr_code:
+ * @self: a #MatrixVerificationRequest
+ *
+ * Returns: %TRUE if the request is ready and the other side can scan a
+ *   code we show
+ */
+gboolean
+matrix_verification_request_can_show_qr_code(
+	MatrixVerificationRequest *self
+){
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), FALSE);
+	return self->state == MATRIX_VERIFICATION_STATE_READY && self->their_can_scan && self->machine != NULL;
+}
+
+/**
+ * matrix_verification_request_can_scan_qr_code:
+ * @self: a #MatrixVerificationRequest
+ *
+ * Returns: %TRUE if the request is ready and the other side can show a
+ *   code for us to scan
+ */
+gboolean
+matrix_verification_request_can_scan_qr_code(
+	MatrixVerificationRequest *self
+){
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), FALSE);
+	return self->state == MATRIX_VERIFICATION_STATE_READY && self->their_can_show && self->machine != NULL;
+}
+
+/**
+ * matrix_verification_request_get_qr_code:
+ * @self: a #MatrixVerificationRequest
+ * @error: return location for a #GError
+ *
+ * The QR payload to show for this flow (`m.qr_code.show.v1`): mode 0x00
+ * when verifying another user, 0x01 when verifying our own device while
+ * this device trusts our master key, 0x02 when it does not.  The code is
+ * created once per flow with a fresh 16-byte secret; render
+ * matrix_qr_code_encode() with any QR library.  When the other device
+ * scans it, the state becomes %MATRIX_VERIFICATION_STATE_RECIPROCATED.
+ *
+ * Returns: (transfer full) (nullable): the code, or %NULL
+ */
+MatrixQrCode *
+matrix_verification_request_get_qr_code(
+	MatrixVerificationRequest *self,
+	GError                   **error
+){
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	if (self->shown == NULL)
+	{
+		if (!matrix_verification_request_can_show_qr_code(self))
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "The other device cannot scan a QR code in this state");
+			return NULL;
+		}
+		self->shown = build_shown_code(self, error);
+		if (self->shown == NULL)
+			return NULL;
+	}
+	return matrix_qr_code_copy(self->shown);
+}
+
+/* Checks a scanned code against what we know; NULL code on success. */
+static const gchar *
+check_scanned(
+	MatrixVerificationRequest *self,
+	MatrixQrCode              *code
+){
+	MatrixCryptoMachine *machine;
+	MatrixUserIdentity *mine;
+	const gchar *first;
+	const gchar *second;
+	gboolean other_user;
+
+	machine = self->machine;
+	mine = own_identity(self);
+	first = matrix_qr_code_get_first_key(code);
+	second = matrix_qr_code_get_second_key(code);
+	other_user = g_strcmp0(self->other_user_id, machine->user_id) != 0;
+
+	switch (matrix_qr_code_get_mode(code))
+	{
+	case MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER:
+	{
+		MatrixUserIdentity *theirs;
+
+		/* Their master key as we know it; ours as they believe it. */
+		theirs = matrix_crypto_machine_get_user_identity(machine, self->other_user_id);
+		if (!other_user || theirs == NULL || theirs->master_key == NULL || mine == NULL || mine->master_key == NULL ||
+		    strcmp(first, theirs->master_key) != 0 || strcmp(second, mine->master_key) != 0)
+			return "m.key_mismatch";
+		return NULL;
+	}
+	case MATRIX_QR_CODE_MODE_SELF_VERIFY_TRUSTED:
+		/* Our master key (as published), and this very device. */
+		if (other_user || mine == NULL || mine->master_key == NULL || strcmp(first, mine->master_key) != 0 ||
+		    strcmp(second, machine->ed25519) != 0)
+			return "m.key_mismatch";
+		return NULL;
+	case MATRIX_QR_CODE_MODE_SELF_VERIFY_UNTRUSTED:
+	{
+		MatrixDevice *device;
+
+		/* The shower's device key, and the master key we must trust. */
+		device = matrix_crypto_machine_get_device(machine, self->other_user_id, self->other_device_id);
+		if (other_user || device == NULL || mine == NULL || mine->master_key == NULL ||
+		    !matrix_crypto_machine_own_identity_trusted_internal(machine) ||
+		    strcmp(first, device->ed25519) != 0 || strcmp(second, mine->master_key) != 0)
+			return "m.key_mismatch";
+		return NULL;
+	}
+	default:
+		return "m.key_mismatch";
+	}
+}
+
+/**
+ * matrix_verification_request_scan_qr_code:
+ * @self: a #MatrixVerificationRequest
+ * @data: the bytes read from the other device's QR code
+ * @error: return location for a #GError
+ *
+ * Scans the other device's code (`m.qr_code.scan.v1`).  The code must be
+ * for this very flow (else the flow is cancelled with
+ * `m.unknown_transaction`), carry the mode for this kind of verification
+ * and exactly the keys we know (else `m.key_mismatch`).  On success the
+ * shared secret goes back in `m.key.verification.start` with method
+ * `m.reciprocate.v1`; the keys the code vouches for are marked verified
+ * once the other device confirms with `m.key.verification.done`.
+ *
+ * Returns: %TRUE if the code was accepted
+ */
+gboolean
+matrix_verification_request_scan_qr_code(
+	MatrixVerificationRequest *self,
+	GBytes                    *data,
+	GError                   **error
+){
+	g_autoptr(MatrixQrCode) code = NULL;
+	g_autoptr(JsonObject) start = NULL;
+	const gchar *cancel_code;
+	GBytes *secret;
+	gchar *encoded;
+
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+	if (!matrix_verification_request_can_scan_qr_code(self))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "The other device cannot show a QR code in this state");
+		return FALSE;
+	}
+	code = matrix_qr_code_parse(data, error);
+	if (code == NULL)
+	{
+		cancel_with(self, "m.invalid_message", "Unreadable QR code");
+		return FALSE;
+	}
+
+	/* 1. This flow, not a stale or replayed one. */
+	if (strcmp(matrix_qr_code_get_flow_id(code), self->flow_id) != 0)
+	{
+		cancel_with(self, "m.unknown_transaction", "The QR code belongs to another verification");
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED, "The QR code is for another verification");
+		return FALSE;
+	}
+
+	/* 2. Exactly the keys we know. */
+	cancel_code = check_scanned(self, code);
+	if (cancel_code != NULL)
+	{
+		cancel_with(self, cancel_code, "The QR code does not show the expected keys");
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED, "The QR code shows unexpected keys");
+		return FALSE;
+	}
+
+	/* 3. Send the secret back. */
+	secret = matrix_qr_code_get_shared_secret(code);
+	encoded = matrix_unpadded_base64_encode(g_bytes_get_data(secret, NULL), g_bytes_get_size(secret));
+	start = json_object_new();
+	json_object_set_string_member(start, "from_device", self->machine->device_id);
+	json_object_set_string_member(start, "method", RECIPROCATE);
+	json_object_set_string_member(start, "secret", encoded);
+	matrix_secure_free_string(encoded);
+	send_message(self, "m.key.verification.start", start);
+	matrix_e2ee_json_wipe_object(start);
+	self->scanned = g_steal_pointer(&code);
+	set_state(self, MATRIX_VERIFICATION_STATE_STARTED);
+	return TRUE;
+}
+
+/* The shower receives the secret back. */
+static void
+handle_reciprocate(
+	MatrixVerificationRequest *self,
+	JsonObject                *content
+){
+	g_autofree guint8 *secret = NULL;
+	GBytes *expected;
+	gsize len;
+
+	if (self->state != MATRIX_VERIFICATION_STATE_READY || self->shown == NULL)
+	{
+		cancel_with(self, "m.unexpected_message", "Unexpected reciprocation");
+		return;
+	}
+	secret = matrix_unpadded_base64_decode(matrix_json_object_get_string(content, "secret"), 64, &len, NULL);
+	expected = matrix_qr_code_get_shared_secret(self->shown);
+	if (secret == NULL || len != g_bytes_get_size(expected) ||
+	    !matrix_secure_equal(secret, g_bytes_get_data(expected, NULL), len))
+	{
+		if (secret != NULL)
+			matrix_secure_wipe(secret, len);
+		cancel_with(self, "m.key_mismatch", "The QR code secret does not match");
+		return;
+	}
+	matrix_secure_wipe(secret, len);
+	self->reciprocated = TRUE;
+	set_state(self, MATRIX_VERIFICATION_STATE_RECIPROCATED);
+}
+
+/* Marks what a QR code vouched for: @trusted_key is the key the code
+ * proved, interpreted per @mode and whether we showed or scanned. */
+static void
+qr_mark(
+	MatrixVerificationRequest *self,
+	MatrixQrCodeMode           mode,
+	gboolean                   shower
+){
+	MatrixCryptoMachine *machine;
+	MatrixUserDevices *own;
+	MatrixQrCode *code;
+	const gchar *key;
+
+	machine = self->machine;
+	code = shower ? self->shown : self->scanned;
+	/* The shower learns about its second key, the scanner its first. */
+	key = shower ? matrix_qr_code_get_second_key(code) : matrix_qr_code_get_first_key(code);
+	own = matrix_crypto_machine_lookup_user_internal(machine, machine->user_id);
+
+	if (mode == MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER)
+	{
+		MatrixUserIdentity *theirs;
+
+		/* Their master key, if it is still the one in the code. */
+		theirs = matrix_crypto_machine_get_user_identity(machine, self->other_user_id);
+		if (theirs != NULL && g_strcmp0(theirs->master_key, key) == 0)
+			matrix_crypto_machine_verify_user_async(machine, self->other_user_id, NULL, NULL, NULL);
+	}
+	else if ((mode == MATRIX_QR_CODE_MODE_SELF_VERIFY_TRUSTED && shower) ||
+	         (mode == MATRIX_QR_CODE_MODE_SELF_VERIFY_UNTRUSTED && !shower))
+	{
+		MatrixDevice *device;
+
+		/* The other device's key; vouch for it with our self-signing key. */
+		device = matrix_crypto_machine_get_device(machine, self->other_user_id, self->other_device_id);
+		if (device != NULL && g_strcmp0(device->ed25519, key) == 0)
+		{
+			matrix_crypto_machine_set_device_local_trust(machine, self->other_user_id, self->other_device_id,
+			                                             MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, NULL);
+			matrix_crypto_machine_sign_own_device_internal(machine, self->other_device_id);
+		}
+	}
+	else if (own != NULL && own->identity != NULL && g_strcmp0(own->identity->master_key, key) == 0)
+	{
+		/* Our master key: this device trusts it from now on. */
+		g_free(own->identity->verified_master);
+		own->identity->verified_master = g_strdup(key);
+		matrix_crypto_machine_save_user_internal(machine, own);
+		matrix_crypto_machine_recompute_trust_internal(machine);
+	}
+	matrix_crypto_machine_emit_devices_changed_internal(machine, self->other_user_id);
+}
+
+/* The scanner: the shower confirmed; mark and finish. */
+static void
+qr_scanner_done(
+	MatrixVerificationRequest *self
+){
+	g_autoptr(JsonObject) done = NULL;
+
+	qr_mark(self, matrix_qr_code_get_mode(self->scanned), FALSE);
+	done = json_object_new();
+	send_message(self, "m.key.verification.done", done);
+	self->done_sent = TRUE;
+	set_state(self, MATRIX_VERIFICATION_STATE_DONE);
+}
+
+/**
+ * matrix_verification_request_confirm_reciprocation:
+ * @self: a #MatrixVerificationRequest
+ * @error: return location for a #GError
+ *
+ * The user confirmed that the other device scanned our QR code (state
+ * %MATRIX_VERIFICATION_STATE_RECIPROCATED): marks what the code proved
+ * and sends `m.key.verification.done`.  To deny, call
+ * matrix_verification_request_cancel().
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_verification_request_confirm_reciprocation(
+	MatrixVerificationRequest *self,
+	GError                   **error
+){
+	g_autoptr(JsonObject) done = NULL;
+
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+	if (self->state != MATRIX_VERIFICATION_STATE_RECIPROCATED || self->shown == NULL || self->machine == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Nothing to confirm");
+		return FALSE;
+	}
+	qr_mark(self, matrix_qr_code_get_mode(self->shown), TRUE);
+	done = json_object_new();
+	send_message(self, "m.key.verification.done", done);
+	self->done_sent = TRUE;
+	if (self->done_received)
+		set_state(self, MATRIX_VERIFICATION_STATE_DONE);
+	return TRUE;
 }
 
 /* Routes one message of an existing flow. */
@@ -1121,7 +1590,7 @@ dispatch(
 	if (strcmp(event_type, "m.key.verification.ready") == 0)
 	{
 		if (!self->we_started || self->state != MATRIX_VERIFICATION_STATE_REQUESTED || from_device == NULL ||
-		    !json_array_has_string(content, "methods", SAS_METHOD))
+		    !methods_usable(content))
 		{
 			cancel_with(self, "m.unexpected_message", "Unexpected ready");
 			return;
@@ -1133,6 +1602,7 @@ dispatch(
 			cancel_with(self, "m.user_mismatch", "Ready from another device");
 			return;
 		}
+		note_their_methods(self, content);
 		set_state(self, MATRIX_VERIFICATION_STATE_READY);
 		return;
 	}
@@ -1143,7 +1613,10 @@ dispatch(
 			cancel_with(self, "m.user_mismatch", "Start from another device");
 			return;
 		}
-		handle_start(self, content);
+		if (g_strcmp0(matrix_json_object_get_string(content, "method"), RECIPROCATE) == 0)
+			handle_reciprocate(self, content);
+		else
+			handle_start(self, content);
 		return;
 	}
 	if (strcmp(event_type, "m.key.verification.accept") == 0)
@@ -1207,12 +1680,13 @@ matrix_crypto_machine_handle_verification_internal(
 		/* Stale (over 10 min) or from the future (over 5 min): ignored. */
 		if (flow_id == NULL || strlen(flow_id) > 255 || from_device == NULL || strlen(from_device) > 255 ||
 		    timestamp < now - MATRIX_VERIFICATION_TIMEOUT_MS || timestamp > now + 5 * 60 * 1000 ||
-		    !json_array_has_string(content, "methods", SAS_METHOD) ||
+		    !methods_usable(content) ||
 		    g_hash_table_contains(self->verifications, flow_id) ||
 		    (g_strcmp0(sender, self->user_id) == 0 && g_strcmp0(from_device, self->device_id) == 0))
 			return;
 		created = matrix_verification_request_new_internal(self, flow_id, room_id, sender, from_device, FALSE,
 		                                                   timestamp);
+		note_their_methods(created, content);
 		g_hash_table_replace(self->verifications, g_strdup(flow_id), g_object_ref(created));
 		{
 			const gchar *users[2];
@@ -1290,8 +1764,7 @@ matrix_crypto_machine_request_device_verification(
 	g_hash_table_replace(self->verifications, g_strdup(flow_id), g_object_ref(request));
 	content = json_object_new();
 	json_object_set_string_member(content, "from_device", self->device_id);
-	methods = json_array_new();
-	json_array_add_string_element(methods, SAS_METHOD);
+	methods = our_methods();
 	json_object_set_array_member(content, "methods", methods);
 	json_object_set_int_member(content, "timestamp", now);
 	send_message(request, "m.key.verification.request", content);
@@ -1341,8 +1814,7 @@ matrix_crypto_machine_request_user_verification(
 	json_object_set_string_member(content, "body", "Verification request (your client does not support it)");
 	json_object_set_string_member(content, "from_device", self->device_id);
 	json_object_set_string_member(content, "to", user_id);
-	methods = json_array_new();
-	json_array_add_string_element(methods, SAS_METHOD);
+	methods = our_methods();
 	json_object_set_array_member(content, "methods", methods);
 	send_room_event(self, matrix_room_get_room_id(room), "m.room.message", content, request);
 	users[0] = user_id;
@@ -1490,8 +1962,7 @@ matrix_verification_request_accept(
 	}
 	content = json_object_new();
 	json_object_set_string_member(content, "from_device", self->machine->device_id);
-	methods = json_array_new();
-	json_array_add_string_element(methods, SAS_METHOD);
+	methods = our_methods();
 	json_object_set_array_member(content, "methods", methods);
 	send_message(self, "m.key.verification.ready", content);
 	set_state(self, MATRIX_VERIFICATION_STATE_READY);

@@ -141,7 +141,7 @@ Outbound session per room with =rotation_period_ms= / =rotation_period_msgs=, ro
 Retry on new keys, withheld codes (=m.room_key.withheld=), reporting reasons to the client.
 
 * Phase 8 — Trust
-Done in v0.3.0 except QR reciprocation and dehydrated devices ([[file:docs/e2ee/index.org][docs/e2ee]]).
+Done in v0.3.0 (QR verification in v0.3.1) except dehydrated devices ([[file:docs/e2ee/index.org][docs/e2ee]]).
 ** DONE Cross-signing
 Master, self-signing and user-signing keys; signing devices and users; trust propagation.
 ** DONE Secret storage (SSSS)
@@ -152,8 +152,8 @@ Master, self-signing and user-signing keys; signing devices and users; trust pro
 =m.secret.request= / =m.secret.send= to verified own devices only.
 ** DONE SAS verification
 In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and decimals.
-** TODO QR code verification
-Reciprocate and scan modes. Payload encoding and parsing are done (=matrix-qr-code.h=, v0.3.0); the =m.reciprocate.v1= flow is not.
+** DONE QR code verification
+Show and scan, modes 0x00/0x01/0x02, =m.reciprocate.v1= with a constant-time secret check (v0.3.1).
 ** TODO Dehydrated devices (MSC3814)
 Deferred past v0.3.0.
 

@@ -1,5 +1,5 @@
 #+title: Verification
-#+description: Interactive SAS verification (to-device and in-room), cancellation codes, QR payloads, what is deferred
+#+description: Interactive SAS and QR verification (to-device and in-room), cancellation codes, what is deferred
 #+authors: Zach Podbielniak
 #+created: 2026-12-07
 
@@ -44,15 +44,36 @@ Only =curve25519-hkdf-sha256= key agreement, =sha256= and the =hkdf-hmac-sha256.
 
 In an encrypted room the request and every later message are Megolm messages. Under the default policy (=MATRIX_KEY_SHARE_VERIFIED=) an unverified device never receives the room key, so in-room verification of a not-yet-verified user needs both sides' policies to reach the other device (e.g. =MATRIX_KEY_SHARE_ALL= or =CROSS_SIGNED=). To-device verification has no such requirement and is the recommended path. In-room messages from ourselves (our own echo) are ignored; only live events start or advance a flow.
 
-* QR codes
+* QR codes (m.qr_code.show.v1, m.qr_code.scan.v1, m.reciprocate.v1)
 
-=matrix-qr-code.h= encodes and parses the payload of =m.qr_code.show.v1= / =m.qr_code.scan.v1= (="MATRIX"=, version 2, mode, flow id, two Ed25519 keys, shared secret of at least 8 bytes; strict parsing, =MATRIX_ERROR_DECODE= on anything malformed); rendering is left to the frontend. The reciprocate flow (=m.reciprocate.v1=) is *not* implemented yet: payloads can be produced and checked, but no request offers the QR methods.
+Every request and ready offers =m.sas.v1=, =m.qr_code.show.v1=, =m.qr_code.scan.v1= and =m.reciprocate.v1=; a request or ready is accepted if it offers SAS, or =m.reciprocate.v1= with one of the QR methods. The methods the other side offered decide what this side may do once the flow is READY: =matrix_verification_request_can_show_qr_code()= (they can scan) and =matrix_verification_request_can_scan_qr_code()= (they can show).
+
+** Showing
+
+=matrix_verification_request_get_qr_code()= builds the payload once per flow, with a fresh 16-byte shared secret from the CSPRNG, and returns a =MatrixQrCode= copy; render =matrix_qr_code_encode()= with any QR library (lattice has qrencode). The mode follows the spec:
+
+| Mode | When | First key | Second key |
+|------+------+-----------+------------|
+| 0x00 =VERIFY_OTHER_USER= | verifying another user | our master key | the other user's master key as we know it |
+| 0x01 =SELF_VERIFY_TRUSTED= | our other device, this device trusts our master key | our master key | the other device's Ed25519 key as we know it |
+| 0x02 =SELF_VERIFY_UNTRUSTED= | our other device, this device does not trust our master key | this device's Ed25519 key | our master key as published |
+
+A key that is not known (no cross-signing on one side, device keys not fetched) makes the call fail with =MATRIX_ERROR_KEY=. When the other device returns the secret in =m.key.verification.start= with method =m.reciprocate.v1=, it is decoded and compared with ours in constant time (=matrix_secure_equal()=); a mismatch cancels with =m.key_mismatch=, a reciprocation for a flow that shows no code (or in the wrong state) with =m.unexpected_message=. A matching secret moves the flow to =MATRIX_VERIFICATION_STATE_RECIPROCATED=: the UI asks the user "did the other device scan the code?" and calls =matrix_verification_request_confirm_reciprocation()= (or =matrix_verification_request_cancel()=). Only then does the shower mark its *second* key verified and send =m.key.verification.done=: mode 0x00 the other user's master key (signed with our user-signing key, if it is still that user's current master key), mode 0x01 the other device (verified locally and signed with our self-signing key), mode 0x02 our master key (this device now trusts it).
+
+** Scanning
+
+=matrix_verification_request_scan_qr_code()= takes the scanned bytes. It refuses (returns =FALSE= with =MATRIX_ERROR_UNTRUSTED= and cancels the flow) anything that does not match exactly:
+
+- a malformed payload: =m.invalid_message=;
+- a flow id other than this flow's (a stale code, or one replayed from another verification): =m.unknown_transaction=;
+- a mode that does not fit (0x00 only for another user, 0x01/0x02 only for our own devices), or any key that differs from what we know: mode 0x00 needs the other user's master key first and our master key second; mode 0x01 our published master key first and this device's key second; mode 0x02 the other device's key first and a master key that this device already trusts second. All of these cancel with =m.key_mismatch=.
+
+On success the secret goes back in =m.key.verification.start= (=method= =m.reciprocate.v1=, =secret= unpadded base64) and the flow is STARTED. The scanner marks its *first* key verified only when the shower confirms with =m.key.verification.done= (stricter than the spec, which lets the scanner mark at once): mode 0x00 the other user's master key (signed with our user-signing key), mode 0x01 our master key (this device now trusts it, so devices our self-signing key signed become trusted), mode 0x02 the other device (verified locally, signed with our self-signing key). It then sends its own =done= and the flow is DONE.
 
 * Deferred
 
-- QR reciprocation (=m.reciprocate.v1=), see above.
 - Dehydrated devices (MSC3814).
 
 * Tests
 
-=tests/test-e2ee-verification.c=: =/e2ee/verification/sas-full= (matching emoji and decimals, nothing verified before both MACs, devices and master keys verified at the end), =/e2ee/verification/mac-mismatch=, =/e2ee/verification/commitment-mismatch=, =/e2ee/verification/mismatched-sas=, =/e2ee/verification/unexpected-message= (also a third party cannot interfere), =/e2ee/verification/timeout= (and a stale request ignored), =/e2ee/verification/in-room=. =tests/test-e2ee-primitives.c=: =/e2ee/qr/payload=, =/e2ee/sas/emoji-table=.
+=tests/test-e2ee-verification.c=: =/e2ee/verification/sas-full= (matching emoji and decimals, nothing verified before both MACs, devices and master keys verified at the end), =/e2ee/verification/mac-mismatch=, =/e2ee/verification/commitment-mismatch=, =/e2ee/verification/mismatched-sas=, =/e2ee/verification/unexpected-message= (also a third party cannot interfere), =/e2ee/verification/timeout= (and a stale request ignored), =/e2ee/verification/in-room=, =/e2ee/verification/qr-other-user= (mode 0x00 end to end: both master keys verified), =/e2ee/verification/qr-self-trusted= (mode 0x01 between two devices of one user: the new device verified and the master key trusted), =/e2ee/verification/qr-wrong-secret= (=m.key_mismatch=), =/e2ee/verification/qr-wrong-key-and-stale= (a code from another flow: =m.unknown_transaction=; a wrong key: =m.key_mismatch=; a reciprocation nobody asked for: =m.unexpected_message=). =tests/test-e2ee-primitives.c=: =/e2ee/qr/payload=, =/e2ee/sas/emoji-table=.

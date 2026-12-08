@@ -169,7 +169,7 @@ The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to e
 
 ** test-e2ee-verification.c
 
-=/e2ee/verification/sas-full=, =mac-mismatch=, =commitment-mismatch=, =mismatched-sas=, =unexpected-message=, =timeout=, =in-room=. The test-only hook =matrix_verification_set_timeout_for_testing()= shortens the ten-minute timeout.
+=/e2ee/verification/sas-full=, =mac-mismatch=, =commitment-mismatch=, =mismatched-sas=, =unexpected-message=, =timeout=, =in-room=, =qr-other-user=, =qr-self-trusted=, =qr-wrong-secret=, =qr-wrong-key-and-stale=. The test-only hook =matrix_verification_set_timeout_for_testing()= shortens the ten-minute timeout.
 
 * Adding tests
 

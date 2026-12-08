@@ -34,7 +34,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 ### E2EE invariants (enforced by `src/e2ee/`)
 
-These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (37 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
+These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (38 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
 
 - Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
 - Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).

@@ -421,6 +421,234 @@ test_sas_in_room(void)
 	flow_teardown(&f);
 }
 
+/* ── QR codes ────────────────────────────────────────────────────────── */
+
+/* Request from alice, accepted by bob: both READY. */
+static void
+run_to_ready(
+	Flow *f
+){
+	g_autoptr(GError) error = NULL;
+
+	f->outgoing = matrix_crypto_machine_request_device_verification(f->alice->machine, f->bob->user_id,
+	                                                                f->bob->device_id, &error);
+	g_assert_no_error(error);
+	e2ee_settle(f->alice, f->bob, NULL);
+	e2ee_sync(f->bob);
+	e2ee_settle(f->alice, f->bob, NULL);
+	g_assert_nonnull(f->incoming);
+	g_assert_true(matrix_verification_request_accept(f->incoming, &error));
+	e2ee_settle(f->alice, f->bob, NULL);
+	e2ee_sync(f->alice);
+	e2ee_settle(f->alice, f->bob, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(f->outgoing), ==, MATRIX_VERIFICATION_STATE_READY);
+	g_assert_true(matrix_verification_request_can_show_qr_code(f->incoming));
+	g_assert_true(matrix_verification_request_can_scan_qr_code(f->outgoing));
+}
+
+static GBytes *
+shown_bytes(
+	MatrixVerificationRequest *shower,
+	MatrixQrCodeMode           expected
+){
+	g_autoptr(MatrixQrCode) code = NULL;
+	g_autoptr(GError) error = NULL;
+
+	code = matrix_verification_request_get_qr_code(shower, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(code);
+	g_assert_cmpint(matrix_qr_code_get_mode(code), ==, expected);
+	g_assert_cmpstr(matrix_qr_code_get_flow_id(code), ==, matrix_verification_request_get_flow_id(shower));
+	return matrix_qr_code_encode(code);
+}
+
+static void
+test_qr_other_user(void)
+{
+	Flow f;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GError) error = NULL;
+
+	flow_setup(&f, TRUE);
+	run_to_ready(&f);
+
+	/* Bob shows (mode 0x00), alice scans and reciprocates. */
+	bytes = shown_bytes(f.incoming, MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER);
+	g_assert_true(matrix_verification_request_scan_qr_code(f.outgoing, bytes, &error));
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_RECIPROCATED);
+
+	/* Nothing is trusted until bob confirms the scan. */
+	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.alice->machine,
+	                                                                                        E2EE_USER_B)));
+	g_assert_true(matrix_verification_request_confirm_reciprocation(f.incoming, &error));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.alice->machine,
+	                                                                                       E2EE_USER_B)));
+	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
+	                                                                                       E2EE_USER_A)));
+	flow_teardown(&f);
+}
+
+static void
+test_qr_self_trusted(void)
+{
+	Flow f;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GAsyncResult) r1 = NULL;
+	g_autoptr(GAsyncResult) r2 = NULL;
+	const gchar *users[] = { E2EE_USER_A, NULL };
+	MatrixVerificationRequest *swap;
+
+	/* ALICE1 trusts the master key (it created it); ALICE2 is new. */
+	memset(&f, 0, sizeof(f));
+	f.server = mock_e2ee_new();
+	f.alice = e2ee_device_new(f.server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(f.alice);
+	f.bob = e2ee_device_new(f.server, E2EE_USER_A, "ALICE2");
+	matrix_crypto_machine_query_keys_async(f.alice->machine, users, NULL, mock_store_result, &r1);
+	matrix_crypto_machine_query_keys_async(f.bob->machine, users, NULL, mock_store_result, &r2);
+	mock_await(&r1);
+	mock_await(&r2);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
+	                                                                                        E2EE_USER_A)));
+	g_signal_connect(f.bob->machine, "verification-request", G_CALLBACK(on_request), &f);
+	run_to_ready(&f);
+
+	/* ALICE1 shows (mode 0x01): the master key and ALICE2's key. */
+	swap = f.outgoing;
+	bytes = shown_bytes(swap, MATRIX_QR_CODE_MODE_SELF_VERIFY_TRUSTED);
+	g_assert_true(matrix_verification_request_scan_qr_code(f.incoming, bytes, &error));
+	g_assert_no_error(error);
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_RECIPROCATED);
+	g_assert_true(matrix_verification_request_confirm_reciprocation(f.outgoing, &error));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+
+	/* ALICE1 vouched for ALICE2; ALICE2 now trusts the master key. */
+	g_assert_true(matrix_device_is_verified(matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_A,
+	                                                                         "ALICE2")));
+	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
+	                                                                                       E2EE_USER_A)));
+	g_assert_true(matrix_device_is_cross_signing_trusted(matrix_crypto_machine_get_device(f.bob->machine,
+	                                                                                      E2EE_USER_A, "ALICE1")));
+	flow_teardown(&f);
+}
+
+static void
+test_qr_wrong_secret(void)
+{
+	Flow f;
+	g_autoptr(GBytes) bytes = NULL;
+	JsonObject *start;
+
+	flow_setup(&f, TRUE);
+	run_to_ready(&f);
+	bytes = shown_bytes(f.incoming, MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER);
+	g_assert_true(matrix_verification_request_scan_qr_code(f.outgoing, bytes, NULL));
+	e2ee_settle(f.alice, f.bob, NULL);
+
+	/* The secret is altered in transit: bob refuses. */
+	start = inbox_find(&f, E2EE_USER_B "|BOB1", "m.key.verification.start");
+	g_assert_nonnull(start);
+	json_object_set_string_member(start, "secret", "AAAAAAAAAAAAAAAAAAAAAA");
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.incoming), ==, "m.key_mismatch");
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_false(matrix_verification_request_confirm_reciprocation(f.incoming, NULL));
+	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.alice->machine,
+	                                                                                        E2EE_USER_B)));
+	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
+	                                                                                        E2EE_USER_A)));
+	flow_teardown(&f);
+}
+
+static void
+test_qr_wrong_key_and_stale(void)
+{
+	Flow f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) seed = NULL;
+	g_autoptr(GBytes) secret = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GBytes) stale_bytes = NULL;
+	g_autoptr(MatrixQrCode) forged = NULL;
+	g_autoptr(MatrixQrCode) stale = NULL;
+	g_autofree gchar *rogue = NULL;
+	MatrixUserIdentity *mine;
+	guint8 raw[32];
+
+	flow_setup(&f, TRUE);
+	run_to_ready(&f);
+	g_assert_true(matrix_secure_random(raw, sizeof(raw), NULL));
+	seed = g_bytes_new(raw, sizeof(raw));
+	rogue = matrix_crypto_provider_ed25519_public_key(matrix_crypto_provider_get_default(), seed, NULL);
+	secret = g_bytes_new_static("0123456789abcdef", 16);
+	mine = matrix_crypto_machine_get_user_identity(f.alice->machine, E2EE_USER_A);
+
+	/* A replayed code from another flow: refused, flow cancelled. */
+	stale = matrix_qr_code_new(MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER, "an-old-transaction",
+	                           matrix_user_identity_get_master_key(
+	                               matrix_crypto_machine_get_user_identity(f.alice->machine, E2EE_USER_B)),
+	                           matrix_user_identity_get_master_key(mine), secret, NULL);
+	stale_bytes = matrix_qr_code_encode(stale);
+	g_assert_false(matrix_verification_request_scan_qr_code(f.outgoing, stale_bytes, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.outgoing), ==, "m.unknown_transaction");
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_clear_object(&f.outgoing);
+	g_clear_object(&f.incoming);
+
+	/* A code showing a key other than bob's master key: refused. */
+	run_to_ready(&f);
+	forged = matrix_qr_code_new(MATRIX_QR_CODE_MODE_VERIFY_OTHER_USER,
+	                            matrix_verification_request_get_flow_id(f.outgoing), rogue,
+	                            matrix_user_identity_get_master_key(mine), secret, NULL);
+	bytes = matrix_qr_code_encode(forged);
+	g_assert_false(matrix_verification_request_scan_qr_code(f.outgoing, bytes, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.outgoing), ==, "m.key_mismatch");
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.alice->machine,
+	                                                                                        E2EE_USER_B)));
+
+	/* A reciprocation for a code nobody showed: unexpected. */
+	g_clear_object(&f.outgoing);
+	g_clear_object(&f.incoming);
+	run_to_ready(&f);
+	{
+		g_autoptr(JsonObject) event = NULL;
+		JsonObject *content;
+
+		content = json_object_new();
+		json_object_set_string_member(content, "transaction_id", matrix_verification_request_get_flow_id(f.outgoing));
+		json_object_set_string_member(content, "from_device", "BOB1");
+		json_object_set_string_member(content, "method", "m.reciprocate.v1");
+		json_object_set_string_member(content, "secret", "AAAAAAAAAAAAAAAAAAAAAA");
+		event = json_object_new();
+		json_object_set_string_member(event, "type", "m.key.verification.start");
+		json_object_set_string_member(event, "sender", E2EE_USER_B);
+		json_object_set_object_member(event, "content", content);
+		matrix_crypto_machine_handle_to_device_internal(f.alice->machine, event);
+		g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.outgoing), ==, "m.unexpected_message");
+	}
+	flow_teardown(&f);
+}
+
 int
 main(
 	int   argc,
@@ -434,5 +662,9 @@ main(
 	g_test_add_func("/e2ee/verification/unexpected-message", test_sas_unexpected_message);
 	g_test_add_func("/e2ee/verification/timeout", test_sas_timeout);
 	g_test_add_func("/e2ee/verification/in-room", test_sas_in_room);
+	g_test_add_func("/e2ee/verification/qr-other-user", test_qr_other_user);
+	g_test_add_func("/e2ee/verification/qr-self-trusted", test_qr_self_trusted);
+	g_test_add_func("/e2ee/verification/qr-wrong-secret", test_qr_wrong_secret);
+	g_test_add_func("/e2ee/verification/qr-wrong-key-and-stale", test_qr_wrong_key_and_stale);
 	return g_test_run();
 }
