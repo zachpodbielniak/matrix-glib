@@ -90,3 +90,7 @@ Every statement that carries data uses =?= placeholders through =orm_connection_
 * Tests
 
 =tests/test-store.c= runs one contract against both backends (key/value, sync token and filter id, global vs per-room account data, state replace/list/delete with an empty state key, timeline append/prepend/page-back/in-place update/room isolation, pagination token, pickles with sorted listing, invalid arguments, oversized values), using SQL-injection-shaped room ids, types, state keys and pickle ids throughout. SQL only: directory 0700, file 0600, no SQLite plaintext header and no stored strings on disk; three reopen cycles with the same key keep the data and the schema version (idempotent migrations); missing and short keys refused; the wrong key and a non-database file give =MATRIX_ERROR_KEY=.
+
+* SQLCipher and plain SQLite in one process
+
+SQLCipher and plain SQLite export the same =sqlite3_*= symbols. If a library such as libsoup or GTK loads plain libsqlite3 before matrix-glib's SQLCipher, the dynamic linker binds the store's =sqlite3_open= to plain SQLite. Keying that handle would crash. Since orm-glib =v0.2.2= the keyed open first asks the active library whether it has the codec. If it does not, =matrix_store_sql_new()= fails with an error that says which SQLite won, and the store never opens unencrypted. Applications must place libsqlcipher, or libmatrix-glib, ahead of toolkit libraries in their link order. lattice's binary does this.

@@ -68,7 +68,7 @@ What each one is for:
 - =cargo= / =rust= — builds the vodozemac shim (=crypto-shim/=).
 - =gobject-introspection= — =Matrix-1.0.gir= and =.typelib= (optional; auto-detected).
 
-Two dependencies are git submodules pinned to release tags: =deps/vodozemac= (=0.12.0=) and =deps/orm-glib= (=v0.2.1=).
+Two dependencies are git submodules pinned to release tags: =deps/vodozemac= (=0.12.0=) and =deps/orm-glib= (=v0.2.2=).
 
 * Quick start
 

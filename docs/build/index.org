@@ -98,7 +98,7 @@ Both are git submodules pinned to upstream release tags:
 
 | Submodule | Tag | Built as |
 |-----------+-----+----------|
-| =deps/orm-glib= | =v0.2.1= | =$(ORM_GLIB_DIR)/build/release/liborm-glib-0.2.a= via =make -C $(ORM_GLIB_DIR) lib ENABLE_SQLITE=1 ENABLE_SQLCIPHER=1 ENABLE_POSTGRES=0 ENABLE_MYSQL=0 BUILD_GIR=0 BUILD_TESTS=0 BUILD_EXAMPLES=0 DEBUG=0 ASAN=0 UBSAN=0= |
+| =deps/orm-glib= | =v0.2.2= | =$(ORM_GLIB_DIR)/build/release/liborm-glib-0.2.a= via =make -C $(ORM_GLIB_DIR) lib ENABLE_SQLITE=1 ENABLE_SQLCIPHER=1 ENABLE_POSTGRES=0 ENABLE_MYSQL=0 BUILD_GIR=0 BUILD_TESTS=0 BUILD_EXAMPLES=0 DEBUG=0 ASAN=0 UBSAN=0= |
 | =deps/vodozemac= | =0.12.0= | through the shim, =build/cargo/release/libmvz.a= |
 
 orm-glib is always built in release mode without sanitizers, whatever the matrix-glib build type, so its archive is shared between build types.
