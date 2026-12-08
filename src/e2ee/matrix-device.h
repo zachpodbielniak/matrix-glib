@@ -89,6 +89,11 @@ matrix_device_is_signed_by_owner(
 );
 
 gboolean
+matrix_device_is_dehydrated(
+	MatrixDevice *self
+);
+
+gboolean
 matrix_device_is_verified(
 	MatrixDevice *self
 );

@@ -75,6 +75,41 @@ GType
 matrix_key_backup_state_get_type(void) G_GNUC_CONST;
 #define MATRIX_TYPE_KEY_BACKUP_STATE (matrix_key_backup_state_get_type ())
 
+/**
+ * MATRIX_DEHYDRATED_DEVICE_ROTATION_S:
+ *
+ * Default interval, in seconds, after which a dehydrated device this machine created is replaced by a fresh one (one week), so its one-time keys are not exhausted and old keys do not linger on the server.
+ */
+#define MATRIX_DEHYDRATED_DEVICE_ROTATION_S (7 * 24 * 60 * 60)
+
+/**
+ * MatrixDehydratedDeviceState:
+ * @MATRIX_DEHYDRATED_DEVICE_STATE_UNKNOWN: not checked yet
+ * @MATRIX_DEHYDRATED_DEVICE_STATE_NONE: the server holds no dehydrated
+ *   device for this user
+ * @MATRIX_DEHYDRATED_DEVICE_STATE_NO_KEY: a dehydrated device may exist
+ *   but this device does not hold the dehydration key (unlock secret
+ *   storage first)
+ * @MATRIX_DEHYDRATED_DEVICE_STATE_ACTIVE: this machine created the
+ *   current dehydrated device and rotates it
+ * @MATRIX_DEHYDRATED_DEVICE_STATE_REHYDRATED: the dehydrated device's
+ *   messages were imported and the device was replaced or removed
+ *
+ * The state of MSC3814 device dehydration as this device sees it.
+ */
+typedef enum
+{
+	MATRIX_DEHYDRATED_DEVICE_STATE_UNKNOWN,
+	MATRIX_DEHYDRATED_DEVICE_STATE_NONE,
+	MATRIX_DEHYDRATED_DEVICE_STATE_NO_KEY,
+	MATRIX_DEHYDRATED_DEVICE_STATE_ACTIVE,
+	MATRIX_DEHYDRATED_DEVICE_STATE_REHYDRATED
+} MatrixDehydratedDeviceState;
+
+GType
+matrix_dehydrated_device_state_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_DEHYDRATED_DEVICE_STATE (matrix_dehydrated_device_state_get_type ())
+
 #define MATRIX_TYPE_CRYPTO_MACHINE (matrix_crypto_machine_get_type ())
 
 G_DECLARE_FINAL_TYPE(MatrixCryptoMachine, matrix_crypto_machine, MATRIX, CRYPTO_MACHINE, GObject)
@@ -353,6 +388,54 @@ matrix_crypto_machine_restore_key_backup_finish(
 	MatrixCryptoMachine *self,
 	GAsyncResult        *result,
 	GError             **error
+);
+
+/* ── Dehydrated device (MSC3814) ─────────────────────────────────────── */
+
+void
+matrix_crypto_machine_create_dehydrated_device_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gchar *
+matrix_crypto_machine_create_dehydrated_device_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_rehydrate_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+guint
+matrix_crypto_machine_rehydrate_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+MatrixDehydratedDeviceState
+matrix_crypto_machine_get_dehydrated_device_state(
+	MatrixCryptoMachine *self
+);
+
+const gchar *
+matrix_crypto_machine_get_dehydrated_device_id(
+	MatrixCryptoMachine *self
+);
+
+void
+matrix_crypto_machine_set_dehydrated_device_rotation(
+	MatrixCryptoMachine *self,
+	guint                seconds
 );
 
 /* ── Verification ────────────────────────────────────────────────────── */

@@ -444,3 +444,43 @@ matrix_olm_account_create_inbound_session(
 	}
 	return klass->create_inbound_session(self, identity_key, prekey_message, plaintext, error);
 }
+
+/**
+ * matrix_olm_account_to_dehydrated_device:
+ * @self: a #MatrixOlmAccount with no Olm sessions (a fresh account)
+ * @key: the 32-byte dehydration key (the `org.matrix.msc3814` secret)
+ * @nonce: (out) (transfer full): the unpadded base64 nonce
+ * @error: return location for a #GError
+ *
+ * Encrypts the account as an MSC3814 dehydrated device (`device_pickle` of the `org.matrix.msc3814.v2` algorithm).  The account's one-time and fallback private keys travel inside, so upload their public halves with the device.  Providers that cannot produce this format fail with %MATRIX_ERROR_NOT_SUPPORTED.
+ *
+ * Returns: (transfer full) (nullable): the unpadded base64 ciphertext
+ */
+gchar *
+matrix_olm_account_to_dehydrated_device(
+	MatrixOlmAccount *self,
+	GBytes           *key,
+	gchar            **nonce,
+	GError           **error
+){
+	MatrixOlmAccountClass *klass;
+
+	g_return_val_if_fail(MATRIX_IS_OLM_ACCOUNT(self), NULL);
+	g_return_val_if_fail(nonce != NULL, NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	if (key == NULL || g_bytes_get_size(key) != MATRIX_PICKLE_KEY_LEN)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "the dehydration key must be exactly 32 bytes");
+		return NULL;
+	}
+
+	klass = MATRIX_OLM_ACCOUNT_GET_CLASS(self);
+	if (klass->to_dehydrated_device == NULL)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		            "%s does not implement to_dehydrated_device()", G_OBJECT_TYPE_NAME(self));
+		return NULL;
+	}
+	return klass->to_dehydrated_device(self, key, nonce, error);
+}

@@ -46,6 +46,7 @@ typedef struct MvzInboundGroupSession  MvzInboundGroupSession;
 typedef struct MvzSas                  MvzSas;
 typedef struct MvzEstablishedSas       MvzEstablishedSas;
 typedef struct MvzPkDecryption         MvzPkDecryption;
+typedef struct MvzHpke                 MvzHpke;
 
 /* general */
 const char *mvz_last_error (void);
@@ -75,6 +76,11 @@ int32_t     mvz_account_pickle (const MvzAccount *a, const uint8_t *pickle_key, 
 MvzAccount *mvz_account_unpickle (const char *pickle, const uint8_t *pickle_key);
 MvzSession *mvz_account_create_outbound_session (const MvzAccount *a, const char *their_identity_key,
                                                  const char *their_one_time_key);
+/* MSC3814 dehydrated devices (ChaCha20-Poly1305 under a 32-byte key) */
+int32_t     mvz_account_to_dehydrated_device (const MvzAccount *a, const uint8_t *key,
+                                              char **ciphertext_out, char **nonce_out);
+MvzAccount *mvz_account_from_dehydrated_device (const char *ciphertext, const char *nonce,
+                                                const uint8_t *key);
 MvzSession *mvz_account_create_inbound_session (MvzAccount *a, const char *their_identity_key,
                                                 const char *prekey_message_b64,
                                                 uint8_t **plaintext_out, size_t *plaintext_len_out);
@@ -144,5 +150,28 @@ int32_t          mvz_pk_decryption_decrypt (const MvzPkDecryption *d, const char
 int32_t          mvz_pk_encrypt (const char *public_key_b64, const uint8_t *plaintext,
                                  size_t plaintext_len, char **ciphertext_out, char **mac_out,
                                  char **ephemeral_out);
+
+/* HPKE secure channel (MSC4388, info "MATRIX_QR_CODE_LOGIN").  One handle
+ * per side walks: generator Recipient -accept-> -respond-> Established;
+ * scanner Sender -initiate-> -finish-> Established.  A failed transition
+ * leaves the handle spent (later calls fail with MVZ_ERR_INVALID_ARG). */
+MvzHpke *mvz_hpke_new_recipient (void);
+MvzHpke *mvz_hpke_new_sender (void);
+void     mvz_hpke_free (MvzHpke *h);
+int32_t  mvz_hpke_public_key (const MvzHpke *h, char **key_out);
+int32_t  mvz_hpke_sender_initiate (MvzHpke *h, const char *their_public_key, const uint8_t *plaintext,
+                                   size_t plaintext_len, const uint8_t *aad, size_t aad_len,
+                                   char **message_out);
+int32_t  mvz_hpke_recipient_accept (MvzHpke *h, const char *message_b64, const uint8_t *aad, size_t aad_len,
+                                    uint8_t **plaintext_out, size_t *plaintext_len_out);
+int32_t  mvz_hpke_recipient_respond (MvzHpke *h, const uint8_t *plaintext, size_t plaintext_len,
+                                     const uint8_t *aad, size_t aad_len, char **message_out);
+int32_t  mvz_hpke_sender_finish (MvzHpke *h, const char *message_b64, const uint8_t *aad, size_t aad_len,
+                                 uint8_t **plaintext_out, size_t *plaintext_len_out);
+int32_t  mvz_hpke_check_code (const MvzHpke *h, uint8_t *out);
+int32_t  mvz_hpke_seal (MvzHpke *h, const uint8_t *plaintext, size_t plaintext_len, const uint8_t *aad,
+                        size_t aad_len, char **message_out);
+int32_t  mvz_hpke_open (MvzHpke *h, const char *message_b64, const uint8_t *aad, size_t aad_len,
+                        uint8_t **plaintext_out, size_t *plaintext_len_out);
 
 #endif /* MVZ_H */

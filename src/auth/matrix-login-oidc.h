@@ -161,6 +161,59 @@ matrix_oidc_parse_redirect(
 	GError     **error
 );
 
+gboolean
+matrix_login_oidc_supports_device_authorization(
+	MatrixLoginOidc *self
+);
+
+void
+matrix_login_oidc_request_device_authorization_async(
+	MatrixLoginOidc    *self,
+	MatrixHttp         *http,
+	const gchar        *device_id,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_login_oidc_request_device_authorization_finish(
+	MatrixLoginOidc *self,
+	GAsyncResult    *result,
+	GError         **error
+);
+
+const gchar *
+matrix_login_oidc_get_user_code(
+	MatrixLoginOidc *self
+);
+
+const gchar *
+matrix_login_oidc_get_verification_uri(
+	MatrixLoginOidc *self
+);
+
+const gchar *
+matrix_login_oidc_get_verification_uri_complete(
+	MatrixLoginOidc *self
+);
+
+void
+matrix_login_oidc_poll_device_token_async(
+	MatrixLoginOidc    *self,
+	MatrixHttp         *http,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+MatrixSession *
+matrix_login_oidc_poll_device_token_finish(
+	MatrixLoginOidc *self,
+	GAsyncResult    *result,
+	GError         **error
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_LOGIN_OIDC_H */

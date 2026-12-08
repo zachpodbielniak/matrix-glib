@@ -1,0 +1,71 @@
+#+title: Dehydrated devices
+#+description: MSC3814 dehydrated devices: receiving room keys while no device is online, rotation and rehydration
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Model
+
+A dehydrated device ([[https://github.com/matrix-org/matrix-spec-proposals/pull/3814][MSC3814]], unstable prefix =org.matrix.msc3814.v1=) is an extra Olm device of the user whose account is stored on the homeserver, encrypted under a 32-byte key only the user holds. Other users share room keys with it like with any device, so a message sent while none of the user's devices is online can still be decrypted by the next login.
+
+- The *dehydration key* is the secret =org.matrix.msc3814= (=MATRIX_SECRET_DEHYDRATED_DEVICE= in =matrix-secret-storage.h=): 32 random bytes, kept in the local secret store (=e2ee-dehydrated-device-key=) and in secret storage, shared between our own verified devices like the other secrets. It is used directly as the ChaCha20-Poly1305 key, as MSC3814 specifies (no derivation).
+- The *pickle* is vodozemac's dehydrated-device format (=Account::to_dehydrated_device()=), reached only through =matrix_olm_account_to_dehydrated_device()= and =matrix_crypto_provider_account_from_dehydrated_device()=. A provider that cannot produce it (the native provider) fails with =MATRIX_ERROR_NOT_SUPPORTED=.
+- The *device id* is the account's Curve25519 key (unpadded base64), as MSC3814 requires. Device keys carry ="dehydrated": true=, covered by the device's own signature, so a server cannot flip it.
+
+=MatrixDehydratedDeviceState= (=matrix_crypto_machine_get_dehydrated_device_state()=):
+
+| State | Meaning |
+|-------+---------|
+| =UNKNOWN= | not checked yet |
+| =NONE= | the server holds no dehydrated device for the user |
+| =NO_KEY= | rehydration was asked for but the dehydration key is not held: unlock secret storage first |
+| =ACTIVE= | this machine created the current dehydrated device and rotates it |
+| =REHYDRATED= | its messages were imported and it was deleted (no self-signing key to make a replacement) |
+
+* API
+
+| Function | Purpose |
+|----------+---------|
+| =matrix_crypto_machine_create_dehydrated_device_async()= / =_finish()= | create or replace the dehydrated device; returns its id |
+| =matrix_crypto_machine_rehydrate_async()= / =_finish()= | import the room keys sent to it; returns how many new ones |
+| =matrix_crypto_machine_get_dehydrated_device_state()= | see the table above |
+| =matrix_crypto_machine_get_dehydrated_device_id()= | the id this machine created, or =NULL= |
+| =matrix_crypto_machine_set_dehydrated_device_rotation()= | rotation interval in seconds (default =MATRIX_DEHYDRATED_DEVICE_ROTATION_S=, one week, minimum 60) |
+| =matrix_device_is_dehydrated()= | whether a listed device is a dehydrated device |
+
+* Creating
+
+=matrix_crypto_machine_create_dehydrated_device_async()=:
+
+1. Requires the self-signing key (=MATRIX_ERROR_UNTRUSTED= otherwise): MSC3814 forbids encrypting to a dehydrated device its owner did not cross-sign, so an uncross-signed one would be useless.
+2. Requires the dehydration key, or open secret storage to create one in (=MATRIX_ERROR_NOT_SUPPORTED= otherwise). A key that existed only on this device would be lost with it.
+3. Creates a fresh account, 50 one-time keys and a fallback key; signs the device keys (with ="dehydrated": true=) with the account and with our self-signing key, and each one-time/fallback key with the account.
+4. Encrypts the account with the dehydration key and sends =PUT /_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device= with =device_id=, =device_data= (={"algorithm": "org.matrix.msc3814.v2", "device_pickle", "nonce"}=), =initial_device_display_name=, =device_keys=, =one_time_keys= and =fallback_keys=. The server replaces any previous dehydrated device. A reply naming another device id fails with =MATRIX_ERROR_PROTOCOL=.
+5. Arms the rotation timer: every rotation interval the device is replaced by a fresh one (new account, new one-time keys), so keys do not run out and old key material does not stay on the server. The timer lives as long as the machine.
+
+* Rehydrating
+
+=matrix_crypto_machine_rehydrate_async()=, typically right after a new login once =matrix_crypto_machine_unlock_secret_storage_async()= has fetched the dehydration key:
+
+1. =GET .../dehydrated_device=; =404= finishes with 0 and state =NONE=.
+2. Checks the shape (=MATRIX_ERROR_PROTOCOL= for an unknown algorithm or missing fields), decrypts the pickle (=MATRIX_ERROR_PICKLE= for a wrong key or tampering) and requires the device id to equal the account's Curve25519 key (=MATRIX_ERROR_UNTRUSTED=).
+3. Pages through =GET .../dehydrated_device/{device_id}/events?from=<next_batch>= while =next_batch= is present (an empty page does not mean done). A repeated token, more than 200 pages or more than 10000 events stops the paging with a security warning.
+4. Olm-decrypts each =m.room.encrypted= to-device event with the rehydrated account (at most =MATRIX_E2EE_MAX_OLM_PER_SENDER= sessions per sender key). Only =m.room_key= payloads are kept, and only if they name the event sender, us as recipient and the dehydrated device's own Ed25519 key as =recipient_keys=. Anything else (forwarded keys, secrets, verification) is dropped with a security warning.
+5. Brings every sender's device list up to date, then imports each key through the same path as an =m.room_key= delivered over Olm to this device: the sender's device must be listed with the Curve25519 key the message came from and the Ed25519 key the payload claims, and must not itself be a dehydrated device. The imported session therefore has exactly the trust of a directly delivered key (=MATRIX_KEY_SOURCE_DIRECT=); events decrypted with it are attributed to the sender's device and show its verification state.
+6. Replaces the consumed dehydrated device with a new one when the self-signing key is held, else deletes it (=DELETE .../dehydrated_device=, state =REHYDRATED=). The rehydrated account and its Olm sessions are dropped; they never become this device's identity.
+
+* Other devices' dehydrated devices
+
+- Room keys are withheld (=m.unverified=) from a dehydrated device its owner has not cross-signed, whatever its local trust or the share policy says (stricter-than-spec invariant 39).
+- Secrets are never requested from or sent to a dehydrated device, and an Olm message claiming to come from one is dropped (invariant 40).
+
+* Interoperability
+
+The format follows the MSC3814 text and vodozemac's implementation (used by matrix-rust-sdk). Synapse serves the endpoints when =experimental_features: msc3814_enabled: true=. Wire compatibility with Element's dehydrated devices has not yet been tested against a live server; the MSC is still a draft, so the unstable prefix and details may change.
+
+* Tests
+
+=tests/test-e2ee-dehydrated.c= against the MSC3814 endpoints of =tests/mock-e2ee.c=: =/e2ee/dehydrated/rehydrate-reads-offline-message= (a message sent while the user has no device online is decrypted after a new login rehydrates, with one-event paging; the device is replaced), =/rehydrate-none=, =/create-preconditions=, =/rehydrate-tampered= (swapped id, flipped ciphertext byte, unknown algorithm, missing nonce), =/uncross-signed-never-shared=, =/rotation=, =/rehydrate-only-room-keys=. Primitive tests: =/crypto/account/dehydrated-device= in =tests/test-crypto-vodozemac.c=.
+
+* Interoperability of the pickle key
+
+Checked against matrix-rust-sdk on 2026-12-07 (=crates/matrix-sdk-crypto/src/dehydrated_devices.rs= and =store/types.rs=). There the secret stored in secret storage under =org.matrix.msc3814= is the unpadded base64 of 32 random bytes (=DehydratedDeviceKey=). Those raw 32 bytes go straight to vodozemac's =Account::dehydrate= / =from_dehydrated_device=, and the SDK derives nothing itself. Any HKDF happens inside vodozemac. matrix-glib does the same: it passes the 32 decoded bytes to the same vodozemac functions through the shim. A device that Element (matrix-rust-sdk) dehydrates can therefore be rehydrated here, and the reverse also works.

@@ -99,6 +99,14 @@ matrix_auth_flow_login_async(MATRIX_AUTH_FLOW(oidc), http, ...);           /* 5.
    Query and fragment response modes are both accepted. The state is single-use.
 5. *Exchange* — =POST token_endpoint= (form): =grant_type=authorization_code=, =code=, =code_verifier=, =redirect_uri=, =client_id=. Code and verifier leave the object at this point and are wiped (a second login without a new attempt fails with =MATRIX_ERROR_INVALID_ARGUMENT=). The token response must have a bounded =access_token=, =token_type= =Bearer= (case-insensitive), optionally =refresh_token= and =expires_in= (0..10 years). Then =GET /_matrix/client/v3/account/whoami= *with the new token*: =user_id= must be valid, and a returned =device_id= must equal the one we requested, else =MATRIX_ERROR_UNTRUSTED=. The session records issuer and client id.
 
+** Device authorization grant (RFC 8628)
+
+For a device that cannot open a browser itself (sign in with QR, [[file:../e2ee/qr-login.org][qr-login.org]]):
+
+- =matrix_login_oidc_supports_device_authorization()= — the metadata has a =device_authorization_endpoint= (validated like the other endpoints). Dynamic registration then also asks for the =urn:ietf:params:oauth:grant-type:device_code= grant.
+- =matrix_login_oidc_request_device_authorization_async(oidc, http, device_id, ...)= / =_finish= — =POST= =client_id= and =scope=openid urn:matrix:client:api:* urn:matrix:client:device:<device_id>= (the device id is generated unless given). The response must have a bounded =device_code= (kept secret, wiped once used) and =user_code=, an https (or allowed loopback) =verification_uri= and optional =verification_uri_complete=, and =expires_in= in 1..1800 s; =interval= defaults to 5 s. Getters: =matrix_login_oidc_get_user_code()=, =_get_verification_uri()=, =_get_verification_uri_complete()=.
+- =matrix_login_oidc_poll_device_token_async(oidc, http, ...)= / =_finish= — polls the token endpoint with =grant_type=urn:ietf:params:oauth:grant-type:device_code=: =authorization_pending= keeps polling, =slow_down= adds 5 s (at most 60 s), =access_denied= is =G_IO_ERROR_PERMISSION_DENIED=, =expired_token= or the local deadline =G_IO_ERROR_TIMED_OUT=. On success the token response is validated and =/account/whoami= must name the requested device, exactly as for the authorization code flow.
+
 ** Refresh and revocation
 
 - =matrix_login_oidc_refresh_async(oidc, http, session, ...)= / =_finish=: =refresh_token= grant at the token endpoint; returns a new session (rotation honoured).

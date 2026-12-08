@@ -5,6 +5,8 @@
  */
 #include "matrix-glib.h"
 
+#include <string.h>
+
 /**
  * MatrixCryptoProvider:
  *
@@ -623,4 +625,89 @@ matrix_crypto_provider_ed25519_sign(
 		return NULL;
 	}
 	return klass->ed25519_sign(self, seed, message, error);
+}
+
+/**
+ * matrix_crypto_provider_account_from_dehydrated_device:
+ * @self: a #MatrixCryptoProvider
+ * @ciphertext: the dehydrated device's `device_pickle`
+ * @nonce: the dehydrated device's `nonce`
+ * @key: the 32-byte dehydration key
+ * @error: return location for a #GError
+ *
+ * Decrypts an MSC3814 dehydrated device (from the server, so untrusted) back into an account.  A wrong key or a tampered ciphertext fails with %MATRIX_ERROR_PICKLE.
+ *
+ * Returns: (transfer full) (nullable): the rehydrated account
+ */
+MatrixOlmAccount *
+matrix_crypto_provider_account_from_dehydrated_device(
+	MatrixCryptoProvider *self,
+	const gchar          *ciphertext,
+	const gchar          *nonce,
+	GBytes               *key,
+	GError               **error
+){
+	MatrixCryptoProviderInterface *klass;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_PROVIDER(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	if (ciphertext == NULL || nonce == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "ciphertext and nonce must not be NULL");
+		return NULL;
+	}
+	if (strlen(ciphertext) > 1024 * 1024 || strlen(nonce) > 64)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE, "dehydrated device is too large");
+		return NULL;
+	}
+	if (key == NULL || g_bytes_get_size(key) != MATRIX_PICKLE_KEY_LEN)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "the dehydration key must be exactly 32 bytes");
+		return NULL;
+	}
+
+	klass = MATRIX_CRYPTO_PROVIDER_GET_IFACE(self);
+	if (klass->account_from_dehydrated_device == NULL)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		            "%s does not implement account_from_dehydrated_device()", G_OBJECT_TYPE_NAME(self));
+		return NULL;
+	}
+	return klass->account_from_dehydrated_device(self, ciphertext, nonce, key, error);
+}
+
+/**
+ * matrix_crypto_provider_create_secure_channel:
+ * @self: a #MatrixCryptoProvider
+ * @role: which side of the channel to create
+ * @error: return location for a #GError
+ *
+ * Creates one side of an MSC4388 secure channel with a fresh ephemeral key.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixSecureChannel
+ */
+MatrixSecureChannel *
+matrix_crypto_provider_create_secure_channel(
+	MatrixCryptoProvider    *self,
+	MatrixSecureChannelRole  role,
+	GError                 **error
+){
+	MatrixCryptoProviderInterface *klass;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_PROVIDER(self), NULL);
+	g_return_val_if_fail(role == MATRIX_SECURE_CHANNEL_ROLE_GENERATOR || role == MATRIX_SECURE_CHANNEL_ROLE_SCANNER,
+	                     NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	klass = MATRIX_CRYPTO_PROVIDER_GET_IFACE(self);
+	if (klass->create_secure_channel == NULL)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		            "%s does not implement create_secure_channel()", G_OBJECT_TYPE_NAME(self));
+		return NULL;
+	}
+	return klass->create_secure_channel(self, role, error);
 }

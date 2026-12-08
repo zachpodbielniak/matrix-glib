@@ -630,6 +630,284 @@ test_secure_helpers(void)
 	matrix_secure_free_string(g_strdup("pw"));
 }
 
+/* MSC3814: an account survives dehydration only under the right key. */
+static void
+test_dehydrated_device(
+	Fixture       *f,
+	gconstpointer  data
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) key = make_key(0x42);
+	g_autoptr(GBytes) wrong = make_key(0x43);
+	g_autoptr(GBytes) short_key = g_bytes_new("short", 5);
+	g_autoptr(MatrixOlmAccount) back = NULL;
+	g_autoptr(MatrixOlmAccount) none = NULL;
+	g_autoptr(GHashTable) otks = NULL;
+	g_autoptr(MatrixOlmSession) outbound = NULL;
+	g_autoptr(MatrixOlmSession) inbound = NULL;
+	g_autoptr(GBytes) msg = text("to the dehydrated device");
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autofree gchar *nonce = NULL;
+	g_autofree gchar *ct = NULL;
+	g_autofree gchar *ed1 = NULL;
+	g_autofree gchar *ed2 = NULL;
+	g_autofree gchar *curve = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *tampered = NULL;
+	guint type;
+
+	(void)data;
+	g_assert_true(matrix_olm_account_generate_one_time_keys(f->alice, 3, &error));
+	otks = matrix_olm_account_get_one_time_keys(f->alice, &error);
+	g_assert_no_error(error);
+	ct = matrix_olm_account_to_dehydrated_device(f->alice, key, &nonce, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(ct);
+	g_assert_nonnull(nonce);
+
+	/* Wrong-size key is refused before the provider sees it. */
+	{
+		gchar *unused = NULL;
+
+		g_assert_null(matrix_olm_account_to_dehydrated_device(f->alice, short_key, &unused, &error));
+		g_assert_null(unused);
+	}
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* Round trip: same identity, and the one-time keys still work. */
+	back = matrix_crypto_provider_account_from_dehydrated_device(f->provider, ct, nonce, key, &error);
+	g_assert_no_error(error);
+	ed1 = matrix_olm_account_get_ed25519_key(f->alice);
+	ed2 = matrix_olm_account_get_ed25519_key(back);
+	g_assert_cmpstr(ed1, ==, ed2);
+	curve = matrix_olm_account_get_curve25519_key(back);
+	outbound = matrix_olm_account_create_outbound_session(f->bob, curve, first_value(otks), &error);
+	g_assert_no_error(error);
+	body = matrix_olm_session_encrypt(outbound, msg, &type, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(type, ==, 0);
+	{
+		g_autofree gchar *bob_curve = matrix_olm_account_get_curve25519_key(f->bob);
+
+		inbound = matrix_olm_account_create_inbound_session(back, bob_curve, body, &plaintext, &error);
+	}
+	g_assert_no_error(error);
+	g_assert_true(bytes_equal_str(plaintext, "to the dehydrated device"));
+
+	/* Wrong key, tampered ciphertext, bad nonce, garbage: all PICKLE. */
+	none = matrix_crypto_provider_account_from_dehydrated_device(f->provider, ct, nonce, wrong, &error);
+	g_assert_null(none);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+	g_clear_error(&error);
+	tampered = g_strdup(ct);
+	tampered[10] = tampered[10] == 'A' ? 'B' : 'A';
+	g_assert_null(matrix_crypto_provider_account_from_dehydrated_device(f->provider, tampered, nonce, key, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+	g_clear_error(&error);
+	g_assert_null(matrix_crypto_provider_account_from_dehydrated_device(f->provider, ct, "AAAA", key, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+	g_clear_error(&error);
+	g_assert_null(matrix_crypto_provider_account_from_dehydrated_device(f->provider, "!!!", "%%", key, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+	g_clear_error(&error);
+	g_assert_null(matrix_crypto_provider_account_from_dehydrated_device(f->provider, ct, nonce, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+}
+
+/* Builds the MSC4388 AAD for (base_url, id, token). */
+static GBytes *
+qr_aad(
+	const gchar *token
+){
+	GByteArray *a;
+	const gchar *parts[3];
+	guint i;
+
+	parts[0] = "https://hs.example.org";
+	parts[1] = "rv1";
+	parts[2] = token;
+	a = g_byte_array_new();
+	for (i = 0; i < 3; i++)
+	{
+		guint8 len;
+
+		len = (guint8)strlen(parts[i]);
+		g_byte_array_append(a, &len, 1);
+		g_byte_array_append(a, (const guint8 *)parts[i], len);
+	}
+	return g_byte_array_free_to_bytes(a);
+}
+
+/* Runs the MSC4388 handshake between two fresh channels. */
+static void
+channel_pair(
+	MatrixCryptoProvider  *provider,
+	MatrixSecureChannel  **generator_out,
+	MatrixSecureChannel  **scanner_out
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixSecureChannel) g = NULL;
+	g_autoptr(MatrixSecureChannel) sc = NULL;
+	g_autoptr(GBytes) initiate = text("MATRIX_QR_CODE_LOGIN_INITIATE");
+	g_autoptr(GBytes) ok = text("MATRIX_QR_CODE_LOGIN_OK");
+	g_autoptr(GBytes) aad1 = qr_aad("1");
+	g_autoptr(GBytes) aad2 = qr_aad("2");
+	g_autoptr(GBytes) got1 = NULL;
+	g_autoptr(GBytes) got2 = NULL;
+	g_autofree gchar *gp = NULL;
+	g_autofree gchar *m1 = NULL;
+	g_autofree gchar *m2 = NULL;
+
+	g = matrix_crypto_provider_create_secure_channel(provider, MATRIX_SECURE_CHANNEL_ROLE_GENERATOR, &error);
+	g_assert_no_error(error);
+	sc = matrix_crypto_provider_create_secure_channel(provider, MATRIX_SECURE_CHANNEL_ROLE_SCANNER, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_secure_channel_get_role(g), ==, MATRIX_SECURE_CHANNEL_ROLE_GENERATOR);
+	gp = matrix_secure_channel_get_public_key(g, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(strlen(gp), ==, 43);
+	m1 = matrix_secure_channel_initiate(sc, gp, initiate, aad1, &error);
+	g_assert_no_error(error);
+	got1 = matrix_secure_channel_accept(g, m1, aad1, &error);
+	g_assert_no_error(error);
+	g_assert_true(bytes_equal_str(got1, "MATRIX_QR_CODE_LOGIN_INITIATE"));
+	m2 = matrix_secure_channel_respond(g, ok, aad2, &error);
+	g_assert_no_error(error);
+	got2 = matrix_secure_channel_finish(sc, m2, aad2, &error);
+	g_assert_no_error(error);
+	g_assert_true(bytes_equal_str(got2, "MATRIX_QR_CODE_LOGIN_OK"));
+	*generator_out = g_steal_pointer(&g);
+	*scanner_out = g_steal_pointer(&sc);
+}
+
+/* MSC4388: handshake, matching check codes, both directions, ordering. */
+static void
+test_secure_channel(void)
+{
+	MatrixCryptoProvider *p;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixSecureChannel) g = NULL;
+	g_autoptr(MatrixSecureChannel) sc = NULL;
+	g_autoptr(GBytes) aad = qr_aad("3");
+	g_autoptr(GBytes) other_aad = qr_aad("4");
+	g_autoptr(GBytes) hello = text("{\"type\":\"m.login.protocols\"}");
+	g_autoptr(GBytes) out = NULL;
+	g_autofree gchar *c1 = NULL;
+	g_autofree gchar *c2 = NULL;
+	g_autofree gchar *c3 = NULL;
+	g_autofree gchar *tampered = NULL;
+	guint8 code_g[2];
+	guint8 code_s[2];
+	guint digits;
+
+	p = matrix_crypto_provider_get_default();
+	channel_pair(p, &g, &sc);
+	g_assert_true(matrix_secure_channel_get_check_code(g, code_g, &error));
+	g_assert_true(matrix_secure_channel_get_check_code(sc, code_s, &error));
+	g_assert_no_error(error);
+	g_assert_cmpmem(code_g, 2, code_s, 2);
+	digits = matrix_secure_channel_get_check_code_digits(g, &error);
+	g_assert_cmpuint(digits, >=, 10);
+	g_assert_cmpuint(digits, <=, 99);
+	g_assert_cmpuint(digits, ==, matrix_secure_channel_get_check_code_digits(sc, NULL));
+
+	/* G -> S and S -> G. */
+	c1 = matrix_secure_channel_seal(g, hello, aad, &error);
+	g_assert_no_error(error);
+	out = matrix_secure_channel_open(sc, c1, aad, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, hello));
+	g_clear_pointer(&out, g_bytes_unref);
+	c2 = matrix_secure_channel_seal(sc, hello, aad, &error);
+	g_assert_no_error(error);
+
+	/* Wrong AAD and a flipped bit fail; the genuine message still opens
+	 * afterwards (a failed open does not advance the sequence). */
+	g_assert_null(matrix_secure_channel_open(g, c2, other_aad, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_CRYPTO);
+	g_clear_error(&error);
+	tampered = g_strdup(c2);
+	tampered[5] = tampered[5] == 'A' ? 'B' : 'A';
+	g_assert_null(matrix_secure_channel_open(g, tampered, aad, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	out = matrix_secure_channel_open(g, c2, aad, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, hello));
+	g_clear_pointer(&out, g_bytes_unref);
+
+	/* Replay of an already-opened message fails (sequence advanced). */
+	g_assert_null(matrix_secure_channel_open(g, c2, aad, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_CRYPTO);
+	g_clear_error(&error);
+
+	/* Garbage and oversize input. */
+	g_assert_null(matrix_secure_channel_open(g, "not base64 !!", aad, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	c3 = g_strnfill(20000, 'A');
+	g_assert_null(matrix_secure_channel_open(g, c3, aad, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+}
+
+/* MSC4388: a MITM / wrong AAD during establishment aborts; out-of-order
+ * calls fail without crashing. */
+static void
+test_secure_channel_negative(void)
+{
+	MatrixCryptoProvider *p;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixSecureChannel) g = NULL;
+	g_autoptr(MatrixSecureChannel) sc = NULL;
+	g_autoptr(MatrixSecureChannel) mitm = NULL;
+	g_autoptr(GBytes) initiate = text("MATRIX_QR_CODE_LOGIN_INITIATE");
+	g_autoptr(GBytes) aad1 = qr_aad("1");
+	g_autoptr(GBytes) aad9 = qr_aad("9");
+	g_autofree gchar *gp = NULL;
+	g_autofree gchar *mp = NULL;
+	g_autofree gchar *m1 = NULL;
+	guint8 code[2];
+
+	p = matrix_crypto_provider_get_default();
+	g = matrix_crypto_provider_create_secure_channel(p, MATRIX_SECURE_CHANNEL_ROLE_GENERATOR, NULL);
+	sc = matrix_crypto_provider_create_secure_channel(p, MATRIX_SECURE_CHANNEL_ROLE_SCANNER, NULL);
+	mitm = matrix_crypto_provider_create_secure_channel(p, MATRIX_SECURE_CHANNEL_ROLE_GENERATOR, NULL);
+	gp = matrix_secure_channel_get_public_key(g, NULL);
+	mp = matrix_secure_channel_get_public_key(mitm, NULL);
+
+	/* Not established yet: no check code, no seal, scanner has no key. */
+	g_assert_false(matrix_secure_channel_get_check_code(g, code, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_assert_null(matrix_secure_channel_seal(sc, initiate, aad1, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_assert_null(matrix_secure_channel_get_public_key(sc, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_assert_null(matrix_secure_channel_initiate(sc, "short", initiate, aad1, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+
+	/* The scanner encrypted to the attacker's key: G cannot open it. */
+	m1 = matrix_secure_channel_initiate(sc, mp, initiate, aad1, &error);
+	g_assert_no_error(error);
+	g_assert_null(matrix_secure_channel_accept(g, m1, aad1, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_CRYPTO);
+	g_clear_error(&error);
+	/* ...and G's channel is now spent. */
+	g_assert_null(matrix_secure_channel_respond(g, initiate, aad1, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+
+	/* A message bound to a different sequence token is rejected. */
+	g_assert_null(matrix_secure_channel_accept(mitm, m1, aad9, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_CRYPTO);
+	g_clear_error(&error);
+	(void)gp;
+}
+
 int
 main(
 	int   argc,
@@ -655,6 +933,10 @@ main(
 	g_test_add_func("/crypto/pk/backup", test_pk_backup);
 	g_test_add_func("/crypto/abstract/missing-vfunc", test_missing_vfunc);
 	g_test_add_func("/crypto/secure/helpers", test_secure_helpers);
+	g_test_add("/crypto/account/dehydrated-device", Fixture, NULL, fixture_setup,
+	           test_dehydrated_device, fixture_teardown);
+	g_test_add_func("/crypto/secure-channel/handshake", test_secure_channel);
+	g_test_add_func("/crypto/secure-channel/negative", test_secure_channel_negative);
 
 	return g_test_run();
 }

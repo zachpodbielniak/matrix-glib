@@ -28,6 +28,7 @@ static const gchar *const SECRET_NAMES[] = {
 	MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING,
 	MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING,
 	MATRIX_SECRET_MEGOLM_BACKUP,
+	MATRIX_SECRET_DEHYDRATED_DEVICE,
 	NULL
 };
 
@@ -68,6 +69,8 @@ import_secret(
 	}
 	if (strcmp(name, MATRIX_SECRET_MEGOLM_BACKUP) == 0)
 		return matrix_crypto_machine_import_backup_key_internal(self, raw, error);
+	if (strcmp(name, MATRIX_SECRET_DEHYDRATED_DEVICE) == 0)
+		return matrix_crypto_machine_import_dehydration_key_internal(self, raw, error);
 	return matrix_crypto_machine_import_cross_signing_seed_internal(self, name, raw, error);
 }
 
@@ -741,7 +744,8 @@ matrix_crypto_machine_request_secrets(
 			MatrixDevice *device;
 
 			device = value;
-			if (g_strcmp0(device->device_id, self->device_id) != 0 && matrix_device_is_verified(device))
+			if (g_strcmp0(device->device_id, self->device_id) != 0 && !device->dehydrated &&
+			    matrix_device_is_verified(device))
 				json_object_set_object_member(per_user, device->device_id, json_object_ref(content));
 		}
 		if (json_object_get_size(per_user) == 0)
@@ -797,7 +801,7 @@ matrix_crypto_machine_handle_secret_request_internal(
 	    request_id == NULL || strlen(request_id) > 255 || g_strcmp0(requesting, self->device_id) == 0)
 		return;
 	device = matrix_crypto_machine_get_device(self, sender, requesting);
-	if (device == NULL || !matrix_device_is_verified(device))
+	if (device == NULL || device->dehydrated || !matrix_device_is_verified(device))
 	{
 		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
 		                                                "Refused a secret request from an unverified device");

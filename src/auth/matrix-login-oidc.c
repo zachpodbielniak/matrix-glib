@@ -23,6 +23,13 @@
  *      must be the one we asked for.
  *
  * Refresh (refresh_token grant) and revocation (RFC 7009) complete it.
+ *
+ * The RFC 8628 device authorization grant (used by sign in with QR,
+ * MSC4108) is the alternative to steps 3-5 for a device without a
+ * browser: matrix_login_oidc_request_device_authorization_async() gets a
+ * device code and the verification URI another device opens, and
+ * matrix_login_oidc_poll_device_token_async() polls the token endpoint
+ * until the user approved (or denied, or the code expired).
  * The verifier and code are single-use and wiped after the exchange.
  */
 
@@ -38,6 +45,10 @@
 #define DEVICE_ID_LEN        (10)
 #define SCOPE_API            "urn:matrix:client:api:*"
 #define SCOPE_DEVICE_PREFIX  "urn:matrix:client:device:"
+#define GRANT_DEVICE_CODE    "urn:ietf:params:oauth:grant-type:device_code"
+#define DEVICE_POLL_DEFAULT_MS (5000)
+#define DEVICE_POLL_MAX_MS     (60000)
+#define DEVICE_CODE_MAX_S      (G_GINT64_CONSTANT(1800))
 
 /**
  * MatrixLoginOidc:
@@ -65,6 +76,7 @@ struct _MatrixLoginOidc
 	gchar    *registration_endpoint;
 	gchar    *revocation_endpoint;
 	gchar    *account_management_uri;
+	gchar    *device_authorization_endpoint;
 
 	gchar    *client_id;
 	gchar    *registered_issuer;  /* issuer of a dynamic registration */
@@ -75,6 +87,15 @@ struct _MatrixLoginOidc
 	gchar    *nonce;
 	gchar    *code_verifier;
 	gchar    *code;
+
+	/* One device authorization (RFC 8628); the device code is secret. */
+	gchar    *device_code;
+	gchar    *user_code;
+	gchar    *verification_uri;
+	gchar    *verification_uri_complete;
+	gint64    device_deadline_us;   /* monotonic */
+	guint     poll_interval_ms;
+	guint     poll_interval_override_ms;  /* tests */
 };
 
 static void matrix_login_oidc_auth_flow_init(MatrixAuthFlowInterface *iface);
@@ -91,6 +112,10 @@ clear_attempt(
 	g_clear_pointer(&self->nonce, matrix_secure_free_string);
 	g_clear_pointer(&self->code_verifier, matrix_secure_free_string);
 	g_clear_pointer(&self->code, matrix_secure_free_string);
+	g_clear_pointer(&self->device_code, matrix_secure_free_string);
+	g_clear_pointer(&self->user_code, matrix_secure_free_string);
+	g_clear_pointer(&self->verification_uri, g_free);
+	g_clear_pointer(&self->verification_uri_complete, g_free);
 }
 
 static void
@@ -104,6 +129,7 @@ clear_metadata(
 	g_clear_pointer(&self->registration_endpoint, g_free);
 	g_clear_pointer(&self->revocation_endpoint, g_free);
 	g_clear_pointer(&self->account_management_uri, g_free);
+	g_clear_pointer(&self->device_authorization_endpoint, g_free);
 }
 
 static void
@@ -377,7 +403,9 @@ parse_metadata(
 	    !take_endpoint(self, object, "token_endpoint", TRUE, &self->token_endpoint, error) ||
 	    !take_endpoint(self, object, "registration_endpoint", FALSE, &self->registration_endpoint, error) ||
 	    !take_endpoint(self, object, "revocation_endpoint", FALSE, &self->revocation_endpoint, error) ||
-	    !take_endpoint(self, object, "account_management_uri", FALSE, &self->account_management_uri, error))
+	    !take_endpoint(self, object, "account_management_uri", FALSE, &self->account_management_uri, error) ||
+	    !take_endpoint(self, object, "device_authorization_endpoint", FALSE, &self->device_authorization_endpoint,
+	                   error))
 	{
 		clear_metadata(self);
 		return FALSE;
@@ -673,6 +701,8 @@ matrix_login_oidc_register_client_async(
 	json_builder_begin_array(builder);
 	json_builder_add_string_value(builder, "authorization_code");
 	json_builder_add_string_value(builder, "refresh_token");
+	if (self->device_authorization_endpoint != NULL)
+		json_builder_add_string_value(builder, GRANT_DEVICE_CODE);
 	json_builder_end_array(builder);
 	json_builder_set_member_name(builder, "response_types");
 	json_builder_begin_array(builder);
@@ -1262,6 +1292,426 @@ matrix_login_oidc_auth_flow_init(
 	iface->get_name = oidc_get_name;
 	iface->login_async = oidc_login_async;
 	iface->login_finish = oidc_login_finish;
+}
+
+/* ── Device authorization grant (RFC 8628) ───────────────────────────── */
+
+/* The OAuth "error" code of a token endpoint failure, or NULL.  The
+ * transport reports OAuth errors as MATRIX_ERROR_HTTP with the message
+ * "HTTP <status>: <code>[: <description>]". */
+static gchar *
+oauth_error_code(
+	const GError *error
+){
+	const gchar *start;
+	const gchar *end;
+
+	if (error == NULL || !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) ||
+	    !g_str_has_prefix(error->message, "HTTP "))
+		return NULL;
+	start = strstr(error->message, ": ");
+	if (start == NULL)
+		return NULL;
+	start += 2;
+	end = strstr(start, ": ");
+	return end != NULL ? g_strndup(start, end - start) : g_strdup(start);
+}
+
+/* A verification URI must be one we can safely hand to a browser. */
+static gboolean
+check_verification_uri(
+	MatrixLoginOidc *self,
+	const gchar     *uri
+){
+	return uri != NULL && strlen(uri) <= 2048 && matrix_http_check_url(uri, self->allow_insecure_loopback, NULL);
+}
+
+static void
+on_device_authorization(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	MatrixLoginOidc *self;
+	JsonNode *node;
+	JsonObject *object;
+	const gchar *device_code;
+	const gchar *user_code;
+	const gchar *uri;
+	const gchar *uri_complete;
+	gint64 expires_in;
+	gint64 interval;
+	GError *error;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	error = NULL;
+	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (node == NULL)
+	{
+		check_client_rejected(self, error);
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+
+	/* Untrusted: every field bounded and the URIs policy-checked. */
+	object = json_node_get_object(node);
+	device_code = matrix_json_object_get_string(object, "device_code");
+	user_code = matrix_json_object_get_string(object, "user_code");
+	uri = matrix_json_object_get_string(object, "verification_uri");
+	uri_complete = matrix_json_object_get_string(object, "verification_uri_complete");
+	if (!matrix_auth_check_text(device_code, MAX_TOKEN_LEN) || !matrix_auth_check_text(user_code, 64) ||
+	    !check_verification_uri(self, uri) ||
+	    (json_object_has_member(object, "verification_uri_complete") &&
+	     !check_verification_uri(self, uri_complete)) ||
+	    !matrix_json_object_get_int(object, "expires_in", &expires_in) || expires_in <= 0 ||
+	    expires_in > DEVICE_CODE_MAX_S)
+	{
+		matrix_json_node_free_wiped(node);
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
+		                        "Device authorization response is malformed");
+		g_object_unref(task);
+		return;
+	}
+	if (!matrix_json_object_get_int(object, "interval", &interval) || interval < 1)
+		interval = DEVICE_POLL_DEFAULT_MS / 1000;
+	self->device_code = g_strdup(device_code);
+	self->user_code = g_strdup(user_code);
+	self->verification_uri = g_strdup(uri);
+	self->verification_uri_complete = g_strdup(uri_complete);
+	self->device_deadline_us = g_get_monotonic_time() + expires_in * G_USEC_PER_SEC;
+	self->poll_interval_ms = (guint)MIN(interval * 1000, (gint64)DEVICE_POLL_MAX_MS);
+	matrix_json_node_free_wiped(node);
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
+}
+
+/**
+ * matrix_login_oidc_supports_device_authorization:
+ * @self: a discovered #MatrixLoginOidc
+ *
+ * Whether the authorization server advertised a `device_authorization_endpoint` (RFC 8628), which sign in with QR needs.
+ *
+ * Returns: %TRUE if the device authorization grant can be used
+ */
+gboolean
+matrix_login_oidc_supports_device_authorization(
+	MatrixLoginOidc *self
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), FALSE);
+	return self->discovered && self->device_authorization_endpoint != NULL;
+}
+
+/**
+ * matrix_login_oidc_request_device_authorization_async:
+ * @self: a discovered #MatrixLoginOidc with a client id
+ * @http: the #MatrixHttp for the homeserver
+ * @device_id: (nullable): the device id to request, or %NULL to generate one
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the request completes
+ * @user_data: data for @callback
+ *
+ * Starts an RFC 8628 device authorization for the Matrix API and device scopes.  On success the user code and verification URIs are available from the getters, and matrix_login_oidc_poll_device_token_async() completes the login once the user approved on another device.
+ */
+void
+matrix_login_oidc_request_device_authorization_async(
+	MatrixLoginOidc    *self,
+	MatrixHttp         *http,
+	const gchar        *device_id,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GHashTable) form = NULL;
+	GError *error;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_LOGIN_OIDC(self));
+	g_return_if_fail(MATRIX_IS_HTTP(http));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	if (!self->discovered || self->client_id == NULL || self->device_authorization_endpoint == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		                        "The authorization server does not offer the device authorization grant, "
+		                        "or no client is registered");
+		g_object_unref(task);
+		return;
+	}
+	if (device_id != NULL && !matrix_auth_check_text(device_id, 255))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid device id");
+		g_object_unref(task);
+		return;
+	}
+	clear_attempt(self);
+	error = NULL;
+	g_free(self->device_id);
+	self->device_id = device_id != NULL ? g_strdup(device_id) : generate_device_id(&error);
+	if (self->device_id == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	form = new_form();
+	g_hash_table_insert(form, "client_id", g_strdup(self->client_id));
+	g_hash_table_insert(form, "scope", g_strconcat("openid ", SCOPE_API, " ", SCOPE_DEVICE_PREFIX, self->device_id,
+	                                               NULL));
+	matrix_http_request_url_async(http, "POST", self->device_authorization_endpoint, form, NULL,
+	                              MATRIX_HTTP_FLAG_NO_AUTH | MATRIX_HTTP_FLAG_NO_RETRY, cancellable,
+	                              on_device_authorization, task);
+}
+
+/**
+ * matrix_login_oidc_request_device_authorization_finish:
+ * @self: a #MatrixLoginOidc
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE if a device code was obtained
+ */
+gboolean
+matrix_login_oidc_request_device_authorization_finish(
+	MatrixLoginOidc *self,
+	GAsyncResult    *result,
+	GError         **error
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
+ * matrix_login_oidc_get_user_code:
+ * @self: a #MatrixLoginOidc
+ *
+ * Returns: (transfer none) (nullable): the user code of the current device authorization, to display
+ */
+const gchar *
+matrix_login_oidc_get_user_code(
+	MatrixLoginOidc *self
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), NULL);
+	return self->user_code;
+}
+
+/**
+ * matrix_login_oidc_get_verification_uri:
+ * @self: a #MatrixLoginOidc
+ *
+ * Returns: (transfer none) (nullable): the verification URI of the current device authorization
+ */
+const gchar *
+matrix_login_oidc_get_verification_uri(
+	MatrixLoginOidc *self
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), NULL);
+	return self->verification_uri;
+}
+
+/**
+ * matrix_login_oidc_get_verification_uri_complete:
+ * @self: a #MatrixLoginOidc
+ *
+ * Returns: (transfer none) (nullable): the verification URI with the user code embedded, if the server gave one
+ */
+const gchar *
+matrix_login_oidc_get_verification_uri_complete(
+	MatrixLoginOidc *self
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), NULL);
+	return self->verification_uri_complete;
+}
+
+/* Tests: poll every @ms milliseconds regardless of the server's interval. */
+void
+matrix_login_oidc_set_poll_interval_for_testing(
+	MatrixLoginOidc *self,
+	guint            ms
+){
+	self->poll_interval_override_ms = ms;
+}
+
+static void poll_device_token(GTask *task);
+
+static gboolean
+on_poll_due(
+	gpointer user_data
+){
+	poll_device_token(G_TASK(user_data));
+	return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_poll(
+	GTask *task
+){
+	MatrixLoginOidc *self;
+
+	self = g_task_get_source_object(task);
+	g_timeout_add(self->poll_interval_override_ms != 0 ? self->poll_interval_override_ms : self->poll_interval_ms,
+	              on_poll_due, task);
+}
+
+static void
+on_device_token(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	MatrixLoginOidc *self;
+	TokenData *data;
+	JsonNode *node;
+	g_autofree gchar *code = NULL;
+	g_autofree gchar *url = NULL;
+	GError *error;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	data = g_task_get_task_data(task);
+	error = NULL;
+	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (node == NULL)
+	{
+		/* RFC 8628 section 3.5: pending and slow_down keep polling. */
+		code = oauth_error_code(error);
+		if (g_strcmp0(code, "authorization_pending") == 0 || g_strcmp0(code, "slow_down") == 0)
+		{
+			g_clear_error(&error);
+			if (g_strcmp0(code, "slow_down") == 0)
+				self->poll_interval_ms = MIN(self->poll_interval_ms + 5000, (guint)DEVICE_POLL_MAX_MS);
+			schedule_poll(task);
+			return;
+		}
+		if (g_strcmp0(code, "access_denied") == 0)
+		{
+			g_clear_error(&error);
+			error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED, "The user declined the sign in");
+		}
+		else if (g_strcmp0(code, "expired_token") == 0)
+		{
+			g_clear_error(&error);
+			error = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "The device code expired");
+		}
+		else
+			check_client_rejected(self, error);
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	if (!parse_token_response(node, data, &error))
+	{
+		matrix_json_node_free_wiped(node);
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	matrix_json_node_free_wiped(node);
+	g_clear_pointer(&self->device_code, matrix_secure_free_string);
+
+	/* Who is this token for?  Asked with the new token, to the homeserver. */
+	url = matrix_http_build_url(data->http, "/_matrix/client/v3/account/whoami", NULL, &error);
+	if (url == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	matrix_http_send_internal(data->http, "GET", url, NULL, NULL, MATRIX_HTTP_FLAG_NONE,
+	                          data->access_token, g_task_get_cancellable(task), on_whoami, task);
+}
+
+static void
+poll_device_token(
+	GTask *task
+){
+	MatrixLoginOidc *self;
+	TokenData *data;
+	g_autoptr(GHashTable) form = NULL;
+
+	self = g_task_get_source_object(task);
+	data = g_task_get_task_data(task);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (self->device_code == NULL || g_get_monotonic_time() >= self->device_deadline_us)
+	{
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "The device code expired");
+		g_object_unref(task);
+		return;
+	}
+	form = new_form();
+	g_hash_table_insert(form, "grant_type", g_strdup(GRANT_DEVICE_CODE));
+	g_hash_table_insert(form, "device_code", g_strdup(self->device_code));
+	g_hash_table_insert(form, "client_id", g_strdup(self->client_id));
+	matrix_http_request_url_async(data->http, "POST", self->token_endpoint, form, NULL,
+	                              MATRIX_HTTP_FLAG_NO_AUTH | MATRIX_HTTP_FLAG_NO_RETRY, g_task_get_cancellable(task),
+	                              on_device_token, task);
+	/* The form held the device code: wipe our copy of it. */
+	matrix_secure_wipe(g_hash_table_lookup(form, "device_code"), strlen(self->device_code));
+}
+
+/**
+ * matrix_login_oidc_poll_device_token_async:
+ * @self: a #MatrixLoginOidc after matrix_login_oidc_request_device_authorization_finish()
+ * @http: the #MatrixHttp for the homeserver
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when the login completes or fails
+ * @user_data: data for @callback
+ *
+ * Polls the token endpoint at the server's interval until the user approves the device authorization on another device, then checks with `/account/whoami` that the token belongs to the requested device.  A denial fails with %G_IO_ERROR_PERMISSION_DENIED, an expired code with %G_IO_ERROR_TIMED_OUT.
+ */
+void
+matrix_login_oidc_poll_device_token_async(
+	MatrixLoginOidc    *self,
+	MatrixHttp         *http,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TokenData *data;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_LOGIN_OIDC(self));
+	g_return_if_fail(MATRIX_IS_HTTP(http));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	if (self->device_code == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "No device authorization in progress");
+		g_object_unref(task);
+		return;
+	}
+	data = g_new0(TokenData, 1);
+	data->http = g_object_ref(http);
+	g_task_set_task_data(task, data, token_data_free);
+	poll_device_token(task);
+}
+
+/**
+ * matrix_login_oidc_poll_device_token_finish:
+ * @self: a #MatrixLoginOidc
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the new session
+ */
+MatrixSession *
+matrix_login_oidc_poll_device_token_finish(
+	MatrixLoginOidc *self,
+	GAsyncResult    *result,
+	GError         **error
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /* ── Refresh ─────────────────────────────────────────────────────────── */

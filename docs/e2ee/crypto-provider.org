@@ -65,6 +65,8 @@ Declared in =matrix-crypto-vodozemac.h=. Returns the process-wide default provid
 | =matrix_crypto_provider_ed25519_verify(self, public_key, message, signature, error)= | =gboolean= | strict Ed25519 verification of =message= (=GBytes=, canonical JSON); a bad signature is =MATRIX_ERROR_SIGNATURE= |
 | =matrix_crypto_provider_ed25519_public_key(self, seed, error)= | =gchar *= | public key of an Ed25519 key given as its 32-byte seed (cross-signing keys); a seed of another length is =MATRIX_ERROR_INVALID_ARGUMENT= |
 | =matrix_crypto_provider_ed25519_sign(self, seed, message, error)= | =gchar *= | signs =message= with the seed's key; the seed is borrowed, never kept |
+| =matrix_crypto_provider_account_from_dehydrated_device(self, ciphertext, nonce, key, error)= | =MatrixOlmAccount *= | decrypts an MSC3814 dehydrated device (untrusted input); wrong key or tampering is =MATRIX_ERROR_PICKLE= |
+| =matrix_crypto_provider_create_secure_channel(self, role, error)= | =MatrixSecureChannel *= | one side of the MSC4388 HPKE channel (sign in with QR) |
 
 Full prototypes:
 
@@ -84,6 +86,8 @@ gboolean                    matrix_crypto_provider_pk_encrypt(MatrixCryptoProvid
 gboolean                    matrix_crypto_provider_ed25519_verify(MatrixCryptoProvider *self, const gchar *public_key, GBytes *message, const gchar *signature, GError **error);
 gchar                      *matrix_crypto_provider_ed25519_public_key(MatrixCryptoProvider *self, GBytes *seed, GError **error);
 gchar                      *matrix_crypto_provider_ed25519_sign(MatrixCryptoProvider *self, GBytes *seed, GBytes *message, GError **error);
+MatrixOlmAccount *          matrix_crypto_provider_account_from_dehydrated_device(MatrixCryptoProvider *self, const gchar *ciphertext, const gchar *nonce, GBytes *key, GError **error);
+MatrixSecureChannel *       matrix_crypto_provider_create_secure_channel(MatrixCryptoProvider *self, MatrixSecureChannelRole role, GError **error);
 #+end_src
 
 Error behaviour of the vodozemac implementation: a pickle that fails to decrypt or parse (including a wrong pickle key) is =MATRIX_ERROR_PICKLE=; a malformed Megolm session or exported key is =MATRIX_ERROR_DECODE=; an invalid backup secret key is =MATRIX_ERROR_KEY=; for =ed25519_verify=, a malformed public key is =MATRIX_ERROR_KEY=, a malformed signature =MATRIX_ERROR_DECODE=, a non-verifying signature =MATRIX_ERROR_SIGNATURE=.
@@ -106,6 +110,7 @@ gboolean          matrix_olm_account_mark_keys_as_published(MatrixOlmAccount *se
 gchar *           matrix_olm_account_pickle(MatrixOlmAccount *self, GBytes *pickle_key, GError **error);
 MatrixOlmSession *matrix_olm_account_create_outbound_session(MatrixOlmAccount *self, const gchar *identity_key, const gchar *one_time_key, GError **error);
 MatrixOlmSession *matrix_olm_account_create_inbound_session(MatrixOlmAccount *self, const gchar *identity_key, const gchar *prekey_message, GBytes **plaintext, GError **error);
+gchar *           matrix_olm_account_to_dehydrated_device(MatrixOlmAccount *self, GBytes *key, gchar **nonce, GError **error);
 #+end_src
 
 - =get_ed25519_key= / =get_curve25519_key= — the identity (fingerprint) and Curve25519 identity keys, 43-character unpadded base64.
@@ -116,6 +121,8 @@ MatrixOlmSession *matrix_olm_account_create_inbound_session(MatrixOlmAccount *se
 - =pickle= — encrypted pickle; free with =matrix_secure_free_string()=. The pickle does not contain public keys in clear.
 - =create_outbound_session= — starts an Olm session to a device given its Curve25519 identity key and a one-time or fallback key *whose signature the caller has already verified*.
 - =create_inbound_session= — creates a session from a received type-0 (pre-key) message and returns the decrypted first message in =*plaintext= (wipe-on-free). It consumes the one-time key used, so the account must be re-pickled afterwards. A pre-key message whose sender identity does not match =identity_key= fails (=MATRIX_ERROR_CRYPTO=) and leaves =*plaintext= NULL.
+
+- =to_dehydrated_device= — encrypts a fresh account (no sessions) as an MSC3814 dehydrated device under a 32-byte key; returns the =device_pickle= and sets =*nonce=. See [[file:dehydrated-devices.org][dehydrated-devices.org]].
 
 * MatrixOlmSession
 
@@ -201,6 +208,27 @@ GBytes *  matrix_pk_decryption_decrypt(MatrixPkDecryption *self, const gchar *ci
 - =decrypt= — decrypts one backed-up session (=session_data.ciphertext=, =mac=, =ephemeral=); returns wipe-on-free plaintext.
 - The encryption half is the stateless =matrix_crypto_provider_pk_encrypt()=.
 
+* MatrixSecureChannel
+
+Abstract (=MATRIX_TYPE_SECURE_CHANNEL=, =matrix-secure-channel.h=). One side of the MSC4388 secure channel used by sign in with QR: HPKE (RFC 9180) base mode with DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, info ="MATRIX_QR_CODE_LOGIN"=, made bidirectional as in RFC 9458. =MatrixSecureChannelRole= is =GENERATOR= (shows the QR code; its public key is in it; HPKE recipient) or =SCANNER= (HPKE sender).
+
+#+begin_src c
+MatrixSecureChannelRole matrix_secure_channel_get_role(MatrixSecureChannel *self);
+gchar *  matrix_secure_channel_get_public_key(MatrixSecureChannel *self, GError **error);
+gchar *  matrix_secure_channel_initiate(MatrixSecureChannel *self, const gchar *their_public_key, GBytes *plaintext, GBytes *aad, GError **error);   /* scanner */
+GBytes * matrix_secure_channel_accept(MatrixSecureChannel *self, const gchar *message, GBytes *aad, GError **error);                                  /* generator */
+gchar *  matrix_secure_channel_respond(MatrixSecureChannel *self, GBytes *plaintext, GBytes *aad, GError **error);                                    /* generator */
+GBytes * matrix_secure_channel_finish(MatrixSecureChannel *self, const gchar *message, GBytes *aad, GError **error);                                  /* scanner */
+gboolean matrix_secure_channel_get_check_code(MatrixSecureChannel *self, guint8 *code, GError **error);
+guint    matrix_secure_channel_get_check_code_digits(MatrixSecureChannel *self, GError **error);
+gchar *  matrix_secure_channel_seal(MatrixSecureChannel *self, GBytes *plaintext, GBytes *aad, GError **error);
+GBytes * matrix_secure_channel_open(MatrixSecureChannel *self, const gchar *message, GBytes *aad, GError **error);
+#+end_src
+
+- Order: the scanner =initiate=s (=Sp || ciphertext=), the generator =accept=s then =respond=s (=nonce || ciphertext=), the scanner =finish=es; then both =seal= and =open=. The caller checks the handshake plaintexts (="MATRIX_QR_CODE_LOGIN_INITIATE"= / ="MATRIX_QR_CODE_LOGIN_OK"=) and supplies the AAD (=MatrixQrLogin= builds it from the rendezvous base URL, id and sequence token).
+- A failed step leaves the channel unusable; messages must be opened in order (a replayed, reordered, tampered or wrong-AAD message is =MATRIX_ERROR_CRYPTO=); messages over 16 KiB are =MATRIX_ERROR_TOO_LARGE=.
+- =get_check_code= exports two bytes (=Export("MATRIX_QR_CODE_LOGIN_CHECKCODE" || Gp || Sp, 2)=); =get_check_code_digits= renders them as MSC4388's two-digit code (10..99).
+
 * MatrixCryptoVodozemac
 
 =G_DECLARE_FINAL_TYPE(MatrixCryptoVodozemac, matrix_crypto_vodozemac, MATRIX, CRYPTO_VODOZEMAC, GObject)=, implementing =MatrixCryptoProvider=. Declared in =matrix-crypto-vodozemac.h=.
@@ -215,6 +243,10 @@ MatrixCryptoProvider * matrix_crypto_provider_get_default(void);
 - Olm sessions and Megolm sessions use vodozemac's =version_1= session configs (libolm-compatible wire format).
 - Shim status codes map to =MatrixError= one to one (=MVZ_ERR_INVALID_ARG= → =INVALID_ARGUMENT=, =DECODE= → =DECODE=, =CRYPTO= → =CRYPTO=, =PICKLE= → =PICKLE=, =KEY= → =KEY=, =UNKNOWN_INDEX= → =UNKNOWN_MESSAGE_INDEX=, =SIGNATURE= → =SIGNATURE=, anything else → =FAILED=); the message is ="<operation>: <shim reason>"=, and the shim reason never contains key material.
 - It is the only translation unit that includes =mvz.h=. See [[file:vodozemac-shim.org][vodozemac-shim.org]].
+
+* MatrixCryptoNative
+
+=G_DECLARE_FINAL_TYPE(MatrixCryptoNative, matrix_crypto_native, MATRIX, CRYPTO_NATIVE, GObject)=, implementing =MatrixCryptoProvider=, declared in =matrix-crypto-native.h=. =matrix_crypto_native_new()= returns a new instance; =get_name= returns ="native"=. Opt-in and unaudited, wire-compatible with vodozemac, its own pickle format, no dehydrated devices or secure channel. See [[file:native-provider.org][native-provider.org]].
 
 * Worked examples
 

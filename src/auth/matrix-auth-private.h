@@ -42,6 +42,13 @@ matrix_auth_check_text(
 	gsize        max_len
 );
 
+/* Tests: fixed device-grant poll interval in ms (0 = the server's). */
+G_GNUC_INTERNAL void
+matrix_login_oidc_set_poll_interval_for_testing(
+	MatrixLoginOidc *self,
+	guint            ms
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_AUTH_PRIVATE_H */

@@ -565,6 +565,31 @@ vz_olm_account_create_inbound_session(
 	return vz_olm_session_wrap(session);
 }
 
+static gchar *
+vz_olm_account_to_dehydrated_device(
+	MatrixOlmAccount  *account,
+	GBytes            *key,
+	gchar            **nonce,
+	GError           **error
+){
+	MatrixVzOlmAccount *self;
+	char *ct;
+	char *n;
+	gint32 rc;
+
+	self = MATRIX_VZ_OLM_ACCOUNT(account);
+	ct = NULL;
+	n = NULL;
+	rc = mvz_account_to_dehydrated_device(self->account, g_bytes_get_data(key, NULL), &ct, &n);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Dehydrate account");
+		return NULL;
+	}
+	*nonce = take_string(n);
+	return take_string(ct);
+}
+
 static void
 matrix_vz_olm_account_finalize(
 	GObject *object
@@ -597,6 +622,7 @@ matrix_vz_olm_account_class_init(
 	account_class->pickle = vz_olm_account_pickle;
 	account_class->create_outbound_session = vz_olm_account_create_outbound_session;
 	account_class->create_inbound_session = vz_olm_account_create_inbound_session;
+	account_class->to_dehydrated_device = vz_olm_account_to_dehydrated_device;
 }
 
 static void
@@ -1190,6 +1216,269 @@ matrix_vz_pk_decryption_init(
 	(void)self;
 }
 
+/* ------------------------------------------------------ secure channel -- */
+
+#define MATRIX_TYPE_VZ_SECURE_CHANNEL (matrix_vz_secure_channel_get_type ())
+G_DECLARE_FINAL_TYPE(MatrixVzSecureChannel, matrix_vz_secure_channel, MATRIX, VZ_SECURE_CHANNEL, MatrixSecureChannel)
+
+struct _MatrixVzSecureChannel
+{
+	MatrixSecureChannel      parent_instance;
+	MatrixSecureChannelRole  role;
+	MvzHpke                 *hpke;
+};
+
+G_DEFINE_FINAL_TYPE(MatrixVzSecureChannel, matrix_vz_secure_channel, MATRIX_TYPE_SECURE_CHANNEL)
+
+/* The AAD bytes of an optional GBytes (NULL = empty). */
+static const guint8 *
+aad_data(
+	GBytes *aad,
+	gsize  *len
+){
+	if (aad == NULL)
+	{
+		*len = 0;
+		return NULL;
+	}
+	return g_bytes_get_data(aad, len);
+}
+
+static MatrixSecureChannelRole
+vz_channel_get_role(
+	MatrixSecureChannel *channel
+){
+	return MATRIX_VZ_SECURE_CHANNEL(channel)->role;
+}
+
+static gchar *
+vz_channel_get_public_key(
+	MatrixSecureChannel  *channel,
+	GError              **error
+){
+	char *key;
+	gint32 rc;
+
+	key = NULL;
+	rc = mvz_hpke_public_key(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, &key);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel public key");
+		return NULL;
+	}
+	return take_string(key);
+}
+
+static gchar *
+vz_channel_initiate(
+	MatrixSecureChannel  *channel,
+	const gchar          *their_public_key,
+	GBytes               *plaintext,
+	GBytes               *aad,
+	GError              **error
+){
+	MatrixVzSecureChannel *self;
+	gconstpointer pt;
+	const guint8 *ad;
+	gsize pt_len;
+	gsize ad_len;
+	char *out;
+	gint32 rc;
+
+	self = MATRIX_VZ_SECURE_CHANNEL(channel);
+	pt = g_bytes_get_data(plaintext, &pt_len);
+	ad = aad_data(aad, &ad_len);
+	out = NULL;
+	rc = mvz_hpke_sender_initiate(self->hpke, their_public_key, pt, pt_len, ad, ad_len, &out);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel initiate");
+		return NULL;
+	}
+	return take_string(out);
+}
+
+static GBytes *
+vz_channel_accept(
+	MatrixSecureChannel  *channel,
+	const gchar          *message,
+	GBytes               *aad,
+	GError              **error
+){
+	const guint8 *ad;
+	gsize ad_len;
+	uint8_t *pt;
+	size_t pt_len;
+	gint32 rc;
+
+	ad = aad_data(aad, &ad_len);
+	pt = NULL;
+	pt_len = 0;
+	rc = mvz_hpke_recipient_accept(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, message, ad, ad_len, &pt, &pt_len);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel accept");
+		return NULL;
+	}
+	return take_bytes(pt, pt_len);
+}
+
+static gchar *
+vz_channel_respond(
+	MatrixSecureChannel  *channel,
+	GBytes               *plaintext,
+	GBytes               *aad,
+	GError              **error
+){
+	gconstpointer pt;
+	const guint8 *ad;
+	gsize pt_len;
+	gsize ad_len;
+	char *out;
+	gint32 rc;
+
+	pt = g_bytes_get_data(plaintext, &pt_len);
+	ad = aad_data(aad, &ad_len);
+	out = NULL;
+	rc = mvz_hpke_recipient_respond(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, pt, pt_len, ad, ad_len, &out);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel respond");
+		return NULL;
+	}
+	return take_string(out);
+}
+
+static GBytes *
+vz_channel_finish(
+	MatrixSecureChannel  *channel,
+	const gchar          *message,
+	GBytes               *aad,
+	GError              **error
+){
+	const guint8 *ad;
+	gsize ad_len;
+	uint8_t *pt;
+	size_t pt_len;
+	gint32 rc;
+
+	ad = aad_data(aad, &ad_len);
+	pt = NULL;
+	pt_len = 0;
+	rc = mvz_hpke_sender_finish(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, message, ad, ad_len, &pt, &pt_len);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel finish");
+		return NULL;
+	}
+	return take_bytes(pt, pt_len);
+}
+
+static gboolean
+vz_channel_get_check_code(
+	MatrixSecureChannel  *channel,
+	guint8               *code,
+	GError              **error
+){
+	gint32 rc;
+
+	rc = mvz_hpke_check_code(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, code);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel check code");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static gchar *
+vz_channel_seal(
+	MatrixSecureChannel  *channel,
+	GBytes               *plaintext,
+	GBytes               *aad,
+	GError              **error
+){
+	gconstpointer pt;
+	const guint8 *ad;
+	gsize pt_len;
+	gsize ad_len;
+	char *out;
+	gint32 rc;
+
+	pt = g_bytes_get_data(plaintext, &pt_len);
+	ad = aad_data(aad, &ad_len);
+	out = NULL;
+	rc = mvz_hpke_seal(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, pt, pt_len, ad, ad_len, &out);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel seal");
+		return NULL;
+	}
+	return take_string(out);
+}
+
+static GBytes *
+vz_channel_open(
+	MatrixSecureChannel  *channel,
+	const gchar          *message,
+	GBytes               *aad,
+	GError              **error
+){
+	const guint8 *ad;
+	gsize ad_len;
+	uint8_t *pt;
+	size_t pt_len;
+	gint32 rc;
+
+	ad = aad_data(aad, &ad_len);
+	pt = NULL;
+	pt_len = 0;
+	rc = mvz_hpke_open(MATRIX_VZ_SECURE_CHANNEL(channel)->hpke, message, ad, ad_len, &pt, &pt_len);
+	if (rc != MVZ_OK)
+	{
+		set_mvz_error(error, rc, "Secure channel open");
+		return NULL;
+	}
+	return take_bytes(pt, pt_len);
+}
+
+static void
+matrix_vz_secure_channel_finalize(
+	GObject *object
+){
+	MatrixVzSecureChannel *self;
+
+	self = MATRIX_VZ_SECURE_CHANNEL(object);
+	g_clear_pointer(&self->hpke, mvz_hpke_free);
+	G_OBJECT_CLASS(matrix_vz_secure_channel_parent_class)->finalize(object);
+}
+
+static void
+matrix_vz_secure_channel_class_init(
+	MatrixVzSecureChannelClass *klass
+){
+	MatrixSecureChannelClass *channel_class;
+
+	G_OBJECT_CLASS(klass)->finalize = matrix_vz_secure_channel_finalize;
+	channel_class = MATRIX_SECURE_CHANNEL_CLASS(klass);
+	channel_class->get_role = vz_channel_get_role;
+	channel_class->get_public_key = vz_channel_get_public_key;
+	channel_class->initiate = vz_channel_initiate;
+	channel_class->accept = vz_channel_accept;
+	channel_class->respond = vz_channel_respond;
+	channel_class->finish = vz_channel_finish;
+	channel_class->get_check_code = vz_channel_get_check_code;
+	channel_class->seal = vz_channel_seal;
+	channel_class->open = vz_channel_open;
+}
+
+static void
+matrix_vz_secure_channel_init(
+	MatrixVzSecureChannel *self
+){
+	(void)self;
+}
+
 /* ------------------------------------------------------------ provider -- */
 
 /**
@@ -1502,6 +1791,42 @@ vz_ed25519_sign(
 	return take_string(signature);
 }
 
+static MatrixOlmAccount *
+vz_account_from_dehydrated_device(
+	MatrixCryptoProvider  *provider,
+	const gchar           *ciphertext,
+	const gchar           *nonce,
+	GBytes                *key,
+	GError               **error
+){
+	MvzAccount *account;
+
+	(void)provider;
+	account = mvz_account_from_dehydrated_device(ciphertext, nonce, g_bytes_get_data(key, NULL));
+	if (account == NULL)
+	{
+		set_mvz_error(error, MVZ_ERR_PICKLE, "Rehydrate account");
+		return NULL;
+	}
+	return vz_olm_account_wrap(account);
+}
+
+static MatrixSecureChannel *
+vz_create_secure_channel(
+	MatrixCryptoProvider     *provider,
+	MatrixSecureChannelRole   role,
+	GError                  **error
+){
+	MatrixVzSecureChannel *channel;
+
+	(void)provider;
+	(void)error;
+	channel = g_object_new(MATRIX_TYPE_VZ_SECURE_CHANNEL, NULL);
+	channel->role = role;
+	channel->hpke = role == MATRIX_SECURE_CHANNEL_ROLE_GENERATOR ? mvz_hpke_new_recipient() : mvz_hpke_new_sender();
+	return MATRIX_SECURE_CHANNEL(channel);
+}
+
 static void
 matrix_crypto_vodozemac_provider_init(
 	MatrixCryptoProviderInterface *iface
@@ -1521,6 +1846,8 @@ matrix_crypto_vodozemac_provider_init(
 	iface->ed25519_verify = vz_ed25519_verify;
 	iface->ed25519_public_key = vz_ed25519_public_key;
 	iface->ed25519_sign = vz_ed25519_sign;
+	iface->account_from_dehydrated_device = vz_account_from_dehydrated_device;
+	iface->create_secure_channel = vz_create_secure_channel;
 }
 
 static void

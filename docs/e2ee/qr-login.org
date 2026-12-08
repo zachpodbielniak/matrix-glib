@@ -1,0 +1,151 @@
+#+title: Sign in with QR
+#+description: MSC4108 sign in with QR over the MSC4388 rendezvous and secure channel: API, protocol, security rules, tests
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* What it does
+
+A user signs in a new device by scanning a QR code with an already signed-in device (or the other way round). The two devices meet on a short-lived rendezvous session on the homeserver, build an end-to-end encrypted channel whose two-digit check code the user compares, and then:
+
+1. the new device obtains an OAuth 2.0 login through the device authorization grant (RFC 8628), and the existing device opens the consent page so the user approves it;
+2. the existing device shares the cross-signing keys and the key backup key with the new device over the channel, so the new device is verified and can read history at once.
+
+=MatrixQrLogin= (=matrix-qr-login.h=) implements both sides. It follows [[https://github.com/matrix-org/matrix-spec-proposals/pull/4108][MSC4108]] (the 2025 HPKE revision, messages =m.login.*=) over [[https://github.com/matrix-org/matrix-spec-proposals/pull/4388][MSC4388]] (rendezvous API and secure channel).
+
+* Which protocol Synapse serves
+
+Current Synapse (=synapse/rest/client/rendezvous.py=, =synapse/config/experimental.py=) serves two rendezvous APIs, both only with Matrix Authentication Service (=matrix_authentication_service.enabled=):
+
+| Config | Endpoint | Shape |
+|--------+----------+-------|
+| =msc4108_enabled= (or =msc4108_delegation_endpoint=) | =POST /_matrix/client/unstable/org.matrix.msc4108/rendezvous= then =GET/PUT/DELETE /_synapse/client/rendezvous/{id}= | the 2024 MSC4108 rendezvous: raw =text/plain= bodies, =ETag= / =If-Match=; its secure channel was ECIES |
+| =msc4388_mode: open= or =authenticated= | =GET/POST /_matrix/client/unstable/io.element.msc4388/rendezvous=, =GET/DELETE .../{id}=, =PUT .../{id}/{txn}= | MSC4388: JSON ={data, sequence_token, expires_in_ms}=, compare-and-swap on the sequence token, idempotent transaction ids, 4 KiB payloads, 2-5 minute sessions |
+
+The 2024 MSC4108 rendezvous and its ECIES channel are superseded: the current MSC4108 text runs on MSC4388, and Synapse tracks them as separate issues. matrix-glib implements *MSC4388 only*; =MatrixQrLogin= therefore needs a Synapse with =experimental_features: msc4388_mode: open= (an existing device may also create the session in =authenticated= mode, but a new device that shows the QR code needs =open=). The ECIES primitive is not exposed.
+
+* Next-generation auth is required
+
+The only MSC4108 login protocol is =m.device_authorization_grant=. The new device discovers the OAuth 2.0 server through =/_matrix/client/v1/auth_metadata=, registers dynamically if needed, and needs a =device_authorization_endpoint=. A homeserver with only the legacy =/login= API (no MAS, or MAS without the device grant) cannot do sign in with QR: the new device answers =m.login.failure= with =m.unsupported_protocol= and fails with =MATRIX_ERROR_NOT_SUPPORTED=; the existing device fails with =MATRIX_ERROR_PROTOCOL=. =MatrixLoginOidc= gained the RFC 8628 client for this (below).
+
+* API
+
+** MatrixQrLogin
+
+| Call | Side | Purpose |
+|------+------+---------|
+| =matrix_qr_login_new_for_existing_device(client, machine)= | existing | the machine must hold the cross-signing keys |
+| =matrix_qr_login_new_for_new_device(oidc, http)= | new | =http= may be =NULL= when scanning: the QR code names the homeserver |
+| =matrix_qr_login_set_allow_insecure_loopback(self, allow)= | new | loopback =http://= for development and tests, as =matrix_http_new()= |
+| =matrix_qr_login_show_async()= / =_finish()= | generator | creates the ephemeral key and the rendezvous session; returns the binary QR payload |
+| =matrix_qr_login_connect_async(self, scanned_qr, ...)= / =_finish()= | both | =NULL= on the generator (waits for the scan), the scanned bytes on the scanner; establishes the channel |
+| =matrix_qr_login_get_check_code()= | both | two digits, 10..99; the scanner displays it |
+| =matrix_qr_login_confirm_check_code(self, code, error)= | generator | the code the user typed; a mismatch closes the session for good |
+| =matrix_qr_login_run_async()= / =_finish()= | both | MSC4108 itself |
+| =MatrixQrLogin::verification-uri= | existing | open the URI for the user's consent and return =TRUE= |
+| =MatrixQrLogin::user-code=, =matrix_qr_login_get_user_code()= | new | the code the consent page shows |
+| =matrix_qr_login_get_session()= | new | the new =MatrixSession= after =run= |
+| =matrix_qr_login_import_secrets_async()= / =_finish()= | new | import the shared secrets into the new session's started =MatrixCryptoMachine= |
+| =matrix_qr_login_cancel()= | both | tell the other side =m.user_cancelled= and stop |
+| =matrix_qr_login_encode_qr()=, =matrix_qr_login_parse_qr()= | — | the binary QR payload |
+
+The order on each device:
+
+#+begin_src c
+/* Device showing the code (either kind). */
+matrix_qr_login_show_async(login, NULL, on_shown, ud);         /* -> GBytes to render as a binary QR code */
+matrix_qr_login_connect_async(login, NULL, NULL, on_up, ud);   /* waits for the other device to scan */
+/* ask the user for the two digits shown on the other device */
+matrix_qr_login_confirm_check_code(login, typed, &error);
+matrix_qr_login_run_async(login, NULL, on_done, ud);
+
+/* Device scanning the code. */
+matrix_qr_login_connect_async(login, scanned_bytes, NULL, on_up, ud);
+/* display matrix_qr_login_get_check_code(login) */
+matrix_qr_login_run_async(login, NULL, on_done, ud);
+
+/* New device, afterwards. */
+session = matrix_qr_login_get_session(login);                  /* build a MatrixClient + MatrixCryptoMachine */
+matrix_qr_login_import_secrets_async(login, machine, NULL, on_imported, ud);
+#+end_src
+
+** Device authorization grant in MatrixLoginOidc
+
+| Function | Purpose |
+|----------+---------|
+| =matrix_login_oidc_supports_device_authorization()= | the server metadata has a =device_authorization_endpoint= |
+| =matrix_login_oidc_request_device_authorization_async()= / =_finish()= | POST =client_id= and scope =openid urn:matrix:client:api:* urn:matrix:client:device:<id>=; the device id is generated unless given |
+| =matrix_login_oidc_get_user_code()=, =_get_verification_uri()=, =_get_verification_uri_complete()= | the response, validated (bounded, URIs https or allowed loopback) |
+| =matrix_login_oidc_poll_device_token_async()= / =_finish()= | polls the token endpoint at the server's interval (=slow_down= adds 5 s, at most 60 s) until approved; =access_denied= is =G_IO_ERROR_PERMISSION_DENIED=, =expired_token= or the local deadline =G_IO_ERROR_TIMED_OUT=; then =/account/whoami= must name the requested device |
+
+Dynamic registration now also asks for the =urn:ietf:params:oauth:grant-type:device_code= grant when the server offers device authorization. The device code is wiped once used.
+
+* Protocol
+
+** QR code
+
+Binary, rendered at error correction level Q: prefix =IO_ELEMENT_MSC4388= (the unstable prefix; =MATRIX= is accepted when parsing), type byte =0x03=, intent (=0x00= new device generated it, =0x01= existing device), the generator's raw 32-byte Curve25519 key, then the rendezvous id and the homeserver base URL, each preceded by a one-byte length. The base URL is used byte-exact in the AAD. The parser rejects other types (=0x02= is the verification QR code), trailing bytes, ids outside the opaque-identifier grammar and URLs that are not https (or loopback http).
+
+** Channel
+
+HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, info =MATRIX_QR_CODE_LOGIN=, through =MatrixSecureChannel= (=matrix_crypto_provider_create_secure_channel()=, vodozemac's =hpke= module):
+
+1. The generator =POST=s ={"data": ""}= (token 1) and shows the QR code.
+2. The scanner =GET=s (the payload must be empty), encapsulates to the key in the QR code, seals =MATRIX_QR_CODE_LOGIN_INITIATE= with AAD(token 1) and =PUT=s it (token 2).
+3. The generator opens it with AAD(token 1), seals =MATRIX_QR_CODE_LOGIN_OK= in the response context (fresh 32-byte response nonce) with AAD(token 2) and =PUT=s it (token 3).
+4. The scanner opens it with AAD(token 2).
+5. Both export the check code =Export("MATRIX_QR_CODE_LOGIN_CHECKCODE" || Gp || Sp, 2)= and render it as =((b0 % 9) + 1) * 10 + (b1 % 10)=.
+
+AAD = len8(base URL) || base URL || len8(id) || id || len8(token) || token, with the token of the payload being replaced. Every later message is sealed the same way and written with =PUT= (compare-and-swap); the reader polls =GET= until the sequence token changes. A failed open, an unexpected handshake plaintext or a concurrent write aborts; =404= means the session expired or was closed (=G_IO_ERROR_TIMED_OUT=).
+
+** Messages (MSC4108)
+
+| # | From | Message | Checks |
+|---+------+---------+--------|
+| 1 | existing | =m.login.protocols= ={protocols: ["m.device_authorization_grant"], base_url}= | new device: =base_url= must be the session's homeserver |
+| 2 | new | =m.login.protocol= ={protocol, device_id, verification_uri, verification_uri_complete}= | existing device: known protocol, sane device id, URIs https (or allowed loopback); =GET /devices/{id}= must be =404= (else =m.device_already_exists=) |
+| 3 | existing | =m.login.protocol_accepted= | after =::verification-uri= returned =TRUE= (else =m.unable_to_open_verification_uri=) |
+| 4 | new | =m.login.success= / =m.login.declined= / =m.login.failure= (=m.authorization_expired=) | after polling the token endpoint |
+| 5 | existing | =m.login.secrets= ={secrets: {m.cross_signing.master, .self_signing, .user_signing[, m.megolm_backup.v1]}[, backup: {algorithm, version}]}= | existing device: =GET /devices/{id}= must answer =200= within 10 s (else =m.device_not_found=, nothing shared) |
+
+The new device then closes the rendezvous session. Either side may send =m.login.failure= (reasons as in MSC4108); a remote failure ends the local run with an error naming the (sanitised) reason.
+
+** Importing the secrets
+
+=matrix_qr_login_import_secrets_async()= requires a started machine for exactly the new session's user and device. It refreshes our own keys, imports each cross-signing seed only if its public key is the one the homeserver lists for us (the same rule as for secret storage and secret sharing), checks the key backup and imports the backup key only for the announced, current backup version and only if it matches the backup's public key, and finally signs this device with the self-signing key. The new device's own device keys were uploaded by its machine on start, so the signature arrives as a separate =/keys/signatures/upload= rather than together with the keys as MSC4108 suggests.
+
+* Security rules (stricter than the MSCs)
+
+Invariant 41 in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]]:
+
+- The device that showed the QR code neither sends nor acts on any MSC4108 message until the user confirmed the check code; a wrong code closes the rendezvous session and the object cannot be retried.
+- A tampered handshake closes the session; a tampered message ends the run. Nothing is retried with a new write.
+- An existing device scanning a code only joins a session on its own homeserver; each side checks the =base_url= the other announces against the session's homeserver.
+- An existing device without the cross-signing keys refuses to run, so the user never approves a device that then cannot be verified.
+- Secrets are sent only after the new device exists on the server under the id the user approved, and are imported only after the public-key checks above. Secrets are wipe-on-free in memory and never logged.
+- URIs handed to a browser and every server-supplied field are bounded and validated; the QR code and the rendezvous ids are parsed strictly.
+
+* Interoperability and limits
+
+- The wire format follows MSC4388 as merged and MSC4108 as proposed (unstable prefixes). It has been tested against the in-process mock only, not yet against Element X or a live MAS/Synapse.
+- No support for the 2024 =org.matrix.msc4108= rendezvous or its ECIES channel (see above).
+- The existing device must already have the cross-signing keys; sharing only a backup key is not offered.
+- The rendezvous is polled every second; MSC4388 sessions last two to five minutes.
+
+* Tests
+
+=tests/test-qr-login.c=, against an in-process MSC4388 rendezvous server and a minimal OAuth 2.0 device-grant server added to =tests/mock-e2ee.c=:
+
+| Test | What |
+|------+------|
+| =/qr-login/happy/existing-device-shows= | existing device generates, new device scans; consent, token, secrets; the new device imports four secrets, has the cross-signing keys, an =ENABLED= backup, and is cross-signed and verified as seen from the old device |
+| =/qr-login/happy/new-device-shows= | the same with the roles of the QR code swapped |
+| =/qr-login/tampered-message= | a flipped byte in =m.login.protocols= fails the new device with =MATRIX_ERROR_CRYPTO=; no consent is asked |
+| =/qr-login/tampered-handshake= | a flipped byte in the INITIATE: the generator aborts with =MATRIX_ERROR_CRYPTO= and closes the session; the scanner sees it vanish |
+| =/qr-login/wrong-check-code= | a wrong code cancels (=MATRIX_ERROR_UNTRUSTED=), cannot be retried, and the other side's next write finds the session gone |
+| =/qr-login/unconfirmed-refused= | =run= before confirming is refused |
+| =/qr-login/expired= | nobody scans in time; scanning an expired code |
+| =/qr-login/declined= | consent denied: =G_IO_ERROR_PERMISSION_DENIED= on both sides |
+| =/qr-login/no-device-grant= | a server without device authorization: =MATRIX_ERROR_NOT_SUPPORTED= / =MATRIX_ERROR_PROTOCOL= |
+| =/qr-login/qr-payload= | encoding against the MSC4388 example layout, stable prefix, wrong type/intent, trailing and truncated bytes, http URL, garbage, a code for another homeserver or of the wrong intent |
+
+Primitive tests: =/crypto/secure-channel/handshake= and =/crypto/secure-channel/negative= in =tests/test-crypto-vodozemac.c=.

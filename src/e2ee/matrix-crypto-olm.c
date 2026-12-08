@@ -836,6 +836,14 @@ check_and_dispatch(
 		                                                "match the sending device");
 		return;
 	}
+	/* MSC3814: a dehydrated device never sends; anything claiming to come
+	 * from one is dropped. */
+	if (device->dehydrated)
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+		                                                "Dropped an Olm message from a dehydrated device");
+		return;
+	}
 	dispatch_payload(self, sender, device, sender_key, payload);
 }
 

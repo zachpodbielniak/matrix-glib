@@ -35,6 +35,8 @@ orm-glib with =ENABLE_SQLCIPHER=1=: accounts, sync tokens, rooms, events, crypto
 =m.login.sso= with identity-provider list and the loopback redirect flow; =m.login.token=.
 ** DONE OIDC / next-gen auth
 MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration (loopback redirect registered without a port per RFC 8252, registration reuse and renewal, v0.3.2), token refresh, account management URL.
+** DONE Sign in with QR (MSC4108 over MSC4388)
+Both roles (show or scan), HPKE secure channel with check code, RFC 8628 device authorization grant, cross-signing and backup keys shared and imported with public-key checks ([[file:docs/e2ee/qr-login.org][qr-login.org]]). Requires next-generation (OAuth 2.0) auth.
 ** DONE User-interactive authentication (UIA)
 Generic flow driver for =/delete_devices=, key uploads and other UIA-protected endpoints.
 ** TODO Registration
@@ -141,7 +143,7 @@ Outbound session per room with =rotation_period_ms= / =rotation_period_msgs=, ro
 Retry on new keys, withheld codes (=m.room_key.withheld=), reporting reasons to the client.
 
 * Phase 8 — Trust
-Done in v0.3.0 (QR verification in v0.3.1) except dehydrated devices ([[file:docs/e2ee/index.org][docs/e2ee]]).
+Done in v0.3.0 (QR verification in v0.3.1; dehydrated devices after v0.3.4) ([[file:docs/e2ee/index.org][docs/e2ee]]).
 ** DONE Cross-signing
 Master, self-signing and user-signing keys; signing devices and users; trust propagation.
 ** DONE Secret storage (SSSS)
@@ -154,8 +156,8 @@ Master, self-signing and user-signing keys; signing devices and users; trust pro
 In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and decimals.
 ** DONE QR code verification
 Show and scan, modes 0x00/0x01/0x02, =m.reciprocate.v1= with a constant-time secret check (v0.3.1).
-** TODO Dehydrated devices (MSC3814)
-Deferred past v0.3.0.
+** DONE Dehydrated devices (MSC3814)
+Create (cross-signed, key in secret storage), weekly rotation, rehydration on login with direct-delivery trust ([[file:docs/e2ee/dehydrated-devices.org][dehydrated-devices.org]]).
 
 * Phase 9 — MatrixRTC calls
 Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.
@@ -167,5 +169,7 @@ Shipped as a *separate, optional library* so matrix-glib stays free of media dep
 Focus discovery, JWT service, end-to-end encrypted media keys.
 
 * Phase 10 — Native C crypto provider
-** TODO Native implementation of =MatrixCryptoProvider=
-A second provider in C (Olm, Megolm, SAS, PK) that passes the same contract tests as =MatrixCryptoVodozemac=, cross-checked against vodozemac for interoperability, before it can ever be made the default.
+** DONE Native implementation of =MatrixCryptoProvider= (opt-in)
+=MatrixCryptoNative=: Olm, Megolm, SAS, PK and Ed25519 in C over OpenSSL, wire-compatible with vodozemac and cross-checked against it in both directions ([[file:docs/e2ee/native-provider.org][native-provider.org]]). Built always, selected only explicitly.
+** TODO Independent audit of the native provider
+Required before it could ever become the default; also: strict Ed25519 verification parity, dehydrated-device pickles and the MSC4388 secure channel (OpenSSL HPKE).

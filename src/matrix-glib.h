@@ -58,7 +58,9 @@
 #include "crypto/matrix-megolm-inbound-session.h"
 #include "crypto/matrix-sas.h"
 #include "crypto/matrix-pk-decryption.h"
+#include "crypto/matrix-secure-channel.h"
 #include "crypto/vodozemac/matrix-crypto-vodozemac.h"
+#include "crypto/native/matrix-crypto-native.h"
 #include "e2ee/matrix-canonical-json.h"
 #include "e2ee/matrix-crypto-policy.h"
 #include "e2ee/matrix-device.h"
@@ -66,6 +68,7 @@
 #include "e2ee/matrix-qr-code.h"
 #include "e2ee/matrix-verification-request.h"
 #include "e2ee/matrix-crypto-machine.h"
+#include "e2ee/matrix-qr-login.h"
 
 #undef MATRIX_INSIDE
 

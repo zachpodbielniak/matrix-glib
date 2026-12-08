@@ -55,6 +55,7 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_SECRET_SELF_SIGNING  "e2ee-cross-signing-self-signing"
 #define MATRIX_E2EE_SECRET_USER_SIGNING  "e2ee-cross-signing-user-signing"
 #define MATRIX_E2EE_SECRET_BACKUP        "e2ee-megolm-backup"
+#define MATRIX_E2EE_SECRET_DEHYDRATED    "e2ee-dehydrated-device-key"
 
 /* Bounds on state derived from the network. */
 #define MATRIX_E2EE_MAX_DEVICES_PER_USER   (1000)
@@ -86,6 +87,7 @@ struct _MatrixDevice
 	gboolean                cross_signing_trusted;  /* computed */
 	gboolean                signed_by_owner;        /* computed */
 	gboolean                deleted;
+	gboolean                dehydrated;         /* MSC3814 "dehydrated": true */
 };
 
 struct _MatrixUserIdentity
@@ -275,6 +277,15 @@ struct _MatrixCryptoMachine
 
 	/* Verification. */
 	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
+
+	/* Dehydrated device (MSC3814). */
+	GBytes               *dehydration_key;     /* 32 bytes, wipe-on-free, or NULL */
+	gint                  dehydrated_state;    /* MatrixDehydratedDeviceState */
+	gchar                *dehydrated_device_id;
+	gboolean              dehydrating;         /* a create is in flight */
+	guint                 dehydration_timer;   /* rotation source, or 0 */
+	guint                 dehydration_rotation_s;
+	guint                 dehydration_rotation_ms; /* tests: overrides _s when non-zero */
 };
 
 /* ── Machine core (matrix-crypto-machine.c) ──────────────────────────── */
@@ -825,6 +836,34 @@ G_GNUC_INTERNAL GBytes *
 matrix_crypto_machine_get_local_secret_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *spec_name
+);
+
+/* ── Dehydrated device (matrix-crypto-dehydrated.c) ──────────────────── */
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_import_dehydration_key_internal(
+	MatrixCryptoMachine *self,
+	GBytes              *key,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_stop_dehydration_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(
+	MatrixCryptoMachine *self,
+	guint                ms
+);
+
+/* ── Sign in with QR (matrix-qr-login.c) ─────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_qr_login_set_poll_interval_for_testing(
+	MatrixQrLogin *self,
+	guint          ms
 );
 
 /* ── Key backup (matrix-crypto-backup.c) ─────────────────────────────── */

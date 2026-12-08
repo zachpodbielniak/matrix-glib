@@ -73,7 +73,13 @@ LIB_SOURCES = \
 	src/crypto/matrix-megolm-inbound-session.c \
 	src/crypto/matrix-sas.c \
 	src/crypto/matrix-pk-decryption.c \
+	src/crypto/matrix-secure-channel.c \
 	src/crypto/vodozemac/matrix-crypto-vodozemac.c \
+	src/crypto/native/matrix-native-primitives.c \
+	src/crypto/native/matrix-native-olm.c \
+	src/crypto/native/matrix-native-megolm.c \
+	src/crypto/native/matrix-native-sas-pk.c \
+	src/crypto/native/matrix-crypto-native.c \
 	src/e2ee/matrix-crypto-symmetric.c \
 	src/e2ee/matrix-canonical-json.c \
 	src/e2ee/matrix-crypto-policy.c \
@@ -87,7 +93,9 @@ LIB_SOURCES = \
 	src/e2ee/matrix-crypto-megolm.c \
 	src/e2ee/matrix-crypto-cross-signing.c \
 	src/e2ee/matrix-crypto-ssss.c \
-	src/e2ee/matrix-crypto-backup.c
+	src/e2ee/matrix-crypto-backup.c \
+	src/e2ee/matrix-crypto-dehydrated.c \
+	src/e2ee/matrix-qr-login.c
 
 PUBLIC_HEADERS = \
 	src/matrix-glib.h \
@@ -136,14 +144,17 @@ PUBLIC_HEADERS = \
 	src/crypto/matrix-megolm-inbound-session.h \
 	src/crypto/matrix-sas.h \
 	src/crypto/matrix-pk-decryption.h \
+	src/crypto/matrix-secure-channel.h \
 	src/crypto/vodozemac/matrix-crypto-vodozemac.h \
+	src/crypto/native/matrix-crypto-native.h \
 	src/e2ee/matrix-canonical-json.h \
 	src/e2ee/matrix-crypto-policy.h \
 	src/e2ee/matrix-device.h \
 	src/e2ee/matrix-secret-storage.h \
 	src/e2ee/matrix-qr-code.h \
 	src/e2ee/matrix-verification-request.h \
-	src/e2ee/matrix-crypto-machine.h
+	src/e2ee/matrix-crypto-machine.h \
+	src/e2ee/matrix-qr-login.h
 
 GENERATED_HEADERS = $(OUTDIR)/matrix-version-generated.h
 
