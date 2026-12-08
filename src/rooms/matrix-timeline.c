@@ -1053,6 +1053,25 @@ matrix_timeline_local_echo_sent_internal(
 		matrix_timeline_remove_local_echo_internal(self, echo);
 		return;
 	}
+
+	/* A reaction echo: its annotation on the target carries the
+	 * placeholder id; give it the real one, so un-reacting redacts the
+	 * event the server knows. */
+	if (MATRIX_IS_REACTION_EVENT(echo))
+	{
+		const gchar *target_id;
+		MatrixEvent *target;
+
+		target_id = relation_target(echo);
+		target = target_id != NULL ? g_hash_table_lookup(self->by_id, target_id) : NULL;
+		if (target != NULL && matrix_event_get_reactions(target) != NULL &&
+		    matrix_reaction_summary_rename_event(matrix_event_get_reactions(target),
+		                                         matrix_event_get_event_id(echo), event_id))
+		{
+			matrix_event_reactions_changed_internal(target);
+			item_changed(self, target);
+		}
+	}
 	matrix_event_set_event_id_internal(echo, event_id);
 	index_event(self, echo);
 }

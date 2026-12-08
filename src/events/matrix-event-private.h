@@ -81,6 +81,13 @@ matrix_reaction_summary_add(
 );
 
 G_GNUC_INTERNAL gboolean
+matrix_reaction_summary_rename_event(
+	MatrixReactionSummary *self,
+	const gchar           *old_id,
+	const gchar           *new_id
+);
+
+G_GNUC_INTERNAL gboolean
 matrix_reaction_summary_remove_event(
 	MatrixReactionSummary *self,
 	const gchar           *reaction_event_id

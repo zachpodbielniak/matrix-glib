@@ -1126,6 +1126,63 @@ test_media_cache_key(void)
 	mock_homeserver_free(mock);
 }
 
+/* Un-reacting after the echo must redact the real event, never the
+ * local placeholder id. */
+static void
+test_reaction_real_id(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GPtrArray) redacts = NULL;
+	g_autofree gchar *sync = NULL;
+	MatrixReactionSummary *summary;
+	MatrixEvent *target;
+	const gchar *placeholder;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.reaction/*", 200, "{\"event_id\":\"$react1\"}",
+	                             NULL, NULL);
+	echo = matrix_room_send_reaction(f.room, "$bobmsg", "👍", &error);
+	g_assert_no_error(error);
+	target = matrix_timeline_lookup_event(matrix_room_get_timeline(f.room), "$bobmsg");
+	summary = matrix_event_get_reactions(target);
+	placeholder = matrix_reaction_summary_get_reaction_event_id(summary, "👍", "@alice:example.org");
+	g_assert_true(g_str_has_prefix(placeholder, "$local."));
+
+	/* The send response carries the real id. */
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	summary = matrix_event_get_reactions(target);
+	g_assert_cmpstr(matrix_reaction_summary_get_reaction_event_id(summary, "👍", "@alice:example.org"), ==,
+	                "$react1");
+
+	/* The remote echo keeps it (and does not double count). */
+	sync = g_strdup_printf("{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                       "{\"type\":\"m.reaction\",\"event_id\":\"$react1\",\"sender\":\"@alice:example.org\","
+	                       "\"origin_server_ts\":5,\"content\":{\"m.relates_to\":{\"rel_type\":\"m.annotation\","
+	                       "\"event_id\":\"$bobmsg\",\"key\":\"👍\"}},"
+	                       "\"unsigned\":{\"transaction_id\":\"%s\"}}]}}}}}", matrix_event_get_transaction_id(echo));
+	feed(&f, sync);
+	summary = matrix_event_get_reactions(target);
+	g_assert_cmpuint(matrix_reaction_summary_get_count(summary, "👍"), ==, 1);
+	g_assert_cmpstr(matrix_reaction_summary_get_reaction_event_id(summary, "👍", "@alice:example.org"), ==,
+	                "$react1");
+
+	/* Un-react: the redaction targets $react1. */
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/redact/$react1/*", 200, "{\"event_id\":\"$red\"}",
+	                             NULL, NULL);
+	matrix_room_redact_async(f.room, matrix_reaction_summary_get_reaction_event_id(summary, "👍",
+	                                                                                "@alice:example.org"),
+	                         NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_room_redact_finish(f.room, result, &error));
+	g_assert_no_error(error);
+	redacts = requests_with_prefix(&f, ROOM_PATH "/redact/$react1/");
+	g_assert_cmpuint(redacts->len, ==, 1);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1133,6 +1190,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/send/local-echo", test_local_echo);
+	g_test_add_func("/send/reaction-real-id", test_reaction_real_id);
 	g_test_add_func("/send/remote-echo-first", test_remote_echo_first);
 	g_test_add_func("/send/retry-and-failure", test_retry_and_failure);
 	g_test_add_func("/send/permanent-failure-and-cancel", test_permanent_failure_and_cancel);

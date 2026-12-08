@@ -573,6 +573,35 @@ matrix_reaction_summary_remove_event(
 	return FALSE;
 }
 
+/*
+ * matrix_reaction_summary_rename_event:
+ * The annotation recorded under @old_id (a local echo's placeholder id)
+ * now has the server-assigned @new_id, so a later redaction targets the
+ * real event.  Returns TRUE if an entry was renamed.
+ */
+gboolean
+matrix_reaction_summary_rename_event(
+	MatrixReactionSummary *self,
+	const gchar           *old_id,
+	const gchar           *new_id
+){
+	guint i;
+
+	for (i = 0; i < self->entries->len; i++)
+	{
+		ReactionEntry *entry;
+
+		entry = g_ptr_array_index(self->entries, i);
+		if (strcmp(entry->event_id, old_id) == 0)
+		{
+			g_free(entry->event_id);
+			entry->event_id = g_strdup(new_id);
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 /**
  * matrix_reaction_summary_ref:
  * @self: a #MatrixReactionSummary
