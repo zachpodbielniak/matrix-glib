@@ -40,6 +40,13 @@ G_BEGIN_DECLS
 #define MATRIX_HTTP_MAX_RETRY_DELAY_MS (60000)
 
 /**
+ * MATRIX_HTTP_MAX_TIMEOUT:
+ *
+ * The largest per-request timeout, in seconds (one hour).
+ */
+#define MATRIX_HTTP_MAX_TIMEOUT (3600)
+
+/**
  * MatrixHttpFlags:
  * @MATRIX_HTTP_FLAG_NONE: default behaviour: send the access token (to the
  *   homeserver origin only), expect a JSON object back.
@@ -142,6 +149,29 @@ void
 matrix_http_set_max_retries(
 	MatrixHttp *self,
 	guint       max_retries
+);
+
+gboolean
+matrix_http_set_proxy(
+	MatrixHttp  *self,
+	const gchar *proxy,
+	GError     **error
+);
+
+const gchar *
+matrix_http_get_proxy(
+	MatrixHttp *self
+);
+
+void
+matrix_http_set_timeout(
+	MatrixHttp *self,
+	guint       seconds
+);
+
+guint
+matrix_http_get_timeout(
+	MatrixHttp *self
 );
 
 void

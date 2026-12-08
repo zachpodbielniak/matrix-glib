@@ -719,6 +719,49 @@ matrix_client_set_encryptor(
 }
 
 /**
+ * matrix_client_set_proxy:
+ * @self: a #MatrixClient
+ * @proxy: (nullable): `http://`, `https://` or `socks5://` proxy URI, or
+ *   %NULL for the system default
+ * @error: return location for a #GError
+ *
+ * Routes every request of this client through @proxy: the client's
+ * #MatrixHttp is shared by sync, rooms, media, the send queue, the E2EE
+ * machine and authentication flows.  For discovery before a client
+ * exists, use matrix_discovery_resolve_with_http_async().  A failing
+ * proxy never falls back to a direct connection (see
+ * matrix_http_set_proxy()).
+ *
+ * Returns: %TRUE if the proxy was set
+ */
+gboolean
+matrix_client_set_proxy(
+	MatrixClient *self,
+	const gchar  *proxy,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	return matrix_http_set_proxy(self->http, proxy, error);
+}
+
+/**
+ * matrix_client_set_request_timeout:
+ * @self: a #MatrixClient
+ * @seconds: seconds an ordinary request may take (0: no limit)
+ *
+ * Sets the client transport's #MatrixHttp:timeout.  The sync long-poll
+ * keeps its own, longer limit.
+ */
+void
+matrix_client_set_request_timeout(
+	MatrixClient *self,
+	guint         seconds
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	matrix_http_set_timeout(self->http, seconds);
+}
+
+/**
  * matrix_client_get_server_info:
  * @self: a #MatrixClient
  *

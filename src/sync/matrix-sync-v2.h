@@ -30,6 +30,14 @@ G_BEGIN_DECLS
  */
 #define MATRIX_SYNC_V2_MAX_BACKOFF_MS (60000)
 
+/**
+ * MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS:
+ *
+ * The minimum slack the client allows a long-poll beyond the server-side
+ * `timeout` before it gives up on the request (30 seconds).
+ */
+#define MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS (30000)
+
 #define MATRIX_TYPE_SYNC_V2 (matrix_sync_v2_get_type ())
 
 G_DECLARE_FINAL_TYPE(MatrixSyncV2, matrix_sync_v2, MATRIX, SYNC_V2, GObject)

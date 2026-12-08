@@ -68,6 +68,30 @@ matrix_http_build_url(
 	GError     **error
 );
 
+/* A request without any time limit (the initial sync). */
+#define MATRIX_HTTP_TIMEOUT_NONE (G_MAXUINT)
+
+G_GNUC_INTERNAL void
+matrix_http_request_with_timeout_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonNode           *body,
+	MatrixHttpFlags     flags,
+	guint               timeout_ms,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_http_copy_settings_internal(
+	MatrixHttp *dst,
+	MatrixHttp *src,
+	GError    **error
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_http_host_is_loopback(
 	const gchar *host

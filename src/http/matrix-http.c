@@ -45,6 +45,10 @@ struct _MatrixHttp
 	guint64      max_response_size;
 	guint        max_retries;
 	gboolean     allow_insecure_loopback;
+	gchar       *proxy;            /* NULL: the system default resolver */
+	GProxyResolver *resolver;      /* what the session uses */
+	guint        timeout;          /* seconds per ordinary request; 0: none */
+	GPtrArray   *retired;          /* sessions replaced by a proxy change */
 };
 
 enum
@@ -56,6 +60,8 @@ enum
 	PROP_ALLOW_INSECURE_LOOPBACK,
 	PROP_MAX_RESPONSE_SIZE,
 	PROP_MAX_RETRIES,
+	PROP_PROXY,
+	PROP_TIMEOUT,
 	N_PROPS
 };
 
@@ -264,6 +270,9 @@ matrix_http_finalize(
 
 	self = MATRIX_HTTP(object);
 	g_clear_object(&self->session);
+	g_clear_pointer(&self->retired, g_ptr_array_unref);
+	g_clear_object(&self->resolver);
+	g_clear_pointer(&self->proxy, g_free);
 	g_clear_pointer(&self->homeserver, g_free);
 	g_clear_pointer(&self->homeserver_uri, g_uri_unref);
 	g_clear_pointer(&self->access_token, matrix_secure_free_string);
@@ -299,6 +308,12 @@ matrix_http_get_property(
 	case PROP_MAX_RETRIES:
 		g_value_set_uint(value, self->max_retries);
 		break;
+	case PROP_PROXY:
+		g_value_set_string(value, self->proxy);
+		break;
+	case PROP_TIMEOUT:
+		g_value_set_uint(value, self->timeout);
+		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 		break;
@@ -331,6 +346,17 @@ matrix_http_set_property(
 		break;
 	case PROP_MAX_RETRIES:
 		matrix_http_set_max_retries(self, g_value_get_uint(value));
+		break;
+	case PROP_PROXY:
+		{
+			g_autoptr(GError) error = NULL;
+
+			if (!matrix_http_set_proxy(self, g_value_get_string(value), &error))
+				g_warning("Ignoring an invalid proxy: %s", error->message);
+		}
+		break;
+	case PROP_TIMEOUT:
+		matrix_http_set_timeout(self, g_value_get_uint(value));
 		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -409,6 +435,28 @@ matrix_http_class_init(
 		                  MATRIX_HTTP_DEFAULT_MAX_RETRIES,
 		                  G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
 
+	/**
+	 * MatrixHttp:proxy:
+	 *
+	 * The proxy every request goes through (`http://`, `https://` or
+	 * `socks5://` URI), or %NULL for the system default proxy settings.
+	 * See matrix_http_set_proxy().
+	 */
+	properties[PROP_PROXY] =
+		g_param_spec_string("proxy", NULL, NULL, NULL,
+		                    G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+
+	/**
+	 * MatrixHttp:timeout:
+	 *
+	 * Seconds an ordinary request (connect, send and read the whole
+	 * response) may take before it fails with %MATRIX_ERROR_HTTP; 0 means
+	 * no limit.  The sync long-poll uses its own, longer limit.
+	 */
+	properties[PROP_TIMEOUT] =
+		g_param_spec_uint("timeout", NULL, NULL, 0, MATRIX_HTTP_MAX_TIMEOUT, 0,
+		                  G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 
 	/**
@@ -435,7 +483,10 @@ matrix_http_init(
 	self->max_response_size = MATRIX_HTTP_DEFAULT_MAX_RESPONSE_SIZE;
 	self->max_retries = MATRIX_HTTP_DEFAULT_MAX_RETRIES;
 	self->user_agent = g_strdup("matrix-glib/" MATRIX_GLIB_VERSION_STRING);
-	self->session = soup_session_new_with_options("user-agent", self->user_agent, NULL);
+	self->resolver = g_object_ref(g_proxy_resolver_get_default());
+	self->retired = g_ptr_array_new_with_free_func(g_object_unref);
+	self->session = soup_session_new_with_options("user-agent", self->user_agent,
+	                                              "proxy-resolver", self->resolver, NULL);
 }
 
 /**
@@ -661,6 +712,164 @@ matrix_http_set_max_retries(
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_RETRIES]);
 }
 
+/*
+ * check_proxy_uri:
+ * A proxy URI must be http, https or socks5 with a host, an optional
+ * port, and nothing else (no credentials, path, query or fragment).
+ */
+static gboolean
+check_proxy_uri(
+	const gchar *proxy,
+	GError     **error
+){
+	g_autoptr(GUri) uri = NULL;
+	const gchar *scheme;
+	const gchar *path;
+
+	uri = g_uri_parse(proxy, G_URI_FLAGS_NONE, NULL);
+	if (uri == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The proxy is not a valid URI");
+		return FALSE;
+	}
+	scheme = g_uri_get_scheme(uri);
+	if (g_ascii_strcasecmp(scheme, "http") != 0 && g_ascii_strcasecmp(scheme, "https") != 0 &&
+	    g_ascii_strcasecmp(scheme, "socks5") != 0)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "Only http://, https:// and socks5:// proxies are supported");
+		return FALSE;
+	}
+	path = g_uri_get_path(uri);
+	if (g_uri_get_host(uri) == NULL || *g_uri_get_host(uri) == '\0' || g_uri_get_userinfo(uri) != NULL ||
+	    (path != NULL && *path != '\0' && strcmp(path, "/") != 0) || g_uri_get_query(uri) != NULL ||
+	    g_uri_get_fragment(uri) != NULL || g_uri_get_port(uri) == 0 || g_uri_get_port(uri) > 65535)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "A proxy URI is scheme://host[:port] (credentials are not supported)");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/**
+ * matrix_http_set_proxy:
+ * @self: a #MatrixHttp
+ * @proxy: (nullable): `http://host:port`, `https://host:port` or
+ *   `socks5://host:port`, or %NULL for the system default proxy settings
+ * @error: return location for a #GError
+ *
+ * Routes every request of this transport through @proxy: requests to the
+ * homeserver, media, OAuth endpoints and anything else that uses this
+ * #MatrixHttp.  A configured proxy is used for every host (loopback
+ * included) and there is never a fallback to a direct connection: if the
+ * proxy cannot be reached the request fails with %MATRIX_ERROR_HTTP.
+ * Connections opened earlier are not reused after a change.  An invalid
+ * URI is refused with %MATRIX_ERROR_INVALID_ARGUMENT and changes nothing.
+ *
+ * Returns: %TRUE if the proxy was set
+ */
+gboolean
+matrix_http_set_proxy(
+	MatrixHttp  *self,
+	const gchar *proxy,
+	GError     **error
+){
+	GProxyResolver *resolver;
+
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	if (proxy != NULL && *proxy == '\0')
+		proxy = NULL;
+	if (proxy != NULL && !check_proxy_uri(proxy, error))
+		return FALSE;
+	if (g_strcmp0(proxy, self->proxy) == 0)
+		return TRUE;
+
+	/* A resolver that only ever answers the proxy: no direct:// entry,
+	 * so a failing proxy never turns into a direct connection. */
+	resolver = proxy != NULL ? g_simple_proxy_resolver_new(proxy, NULL) : g_object_ref(g_proxy_resolver_get_default());
+	g_set_object(&self->resolver, resolver);
+	g_object_unref(resolver);
+	g_free(self->proxy);
+	self->proxy = g_strdup(proxy);
+
+	/* A fresh session: pooled connections of the old one bypass the new
+	 * settings.  Requests in flight finish on the old one. */
+	g_ptr_array_add(self->retired, self->session);
+	self->session = soup_session_new_with_options("user-agent", self->user_agent,
+	                                              "proxy-resolver", self->resolver, NULL);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PROXY]);
+	return TRUE;
+}
+
+/**
+ * matrix_http_get_proxy:
+ * @self: a #MatrixHttp
+ *
+ * Returns: (nullable): the configured proxy URI, or %NULL for the system
+ *   default
+ */
+const gchar *
+matrix_http_get_proxy(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	return self->proxy;
+}
+
+/**
+ * matrix_http_set_timeout:
+ * @self: a #MatrixHttp
+ * @seconds: the per-request limit in seconds (0: none; at most
+ *   %MATRIX_HTTP_MAX_TIMEOUT)
+ *
+ * Sets #MatrixHttp:timeout.
+ */
+void
+matrix_http_set_timeout(
+	MatrixHttp *self,
+	guint       seconds
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	g_return_if_fail(seconds <= MATRIX_HTTP_MAX_TIMEOUT);
+	if (self->timeout == seconds)
+		return;
+	self->timeout = seconds;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_TIMEOUT]);
+}
+
+/**
+ * matrix_http_get_timeout:
+ * @self: a #MatrixHttp
+ *
+ * Returns: the per-request limit in seconds (0: none)
+ */
+guint
+matrix_http_get_timeout(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), 0);
+	return self->timeout;
+}
+
+/*
+ * matrix_http_copy_settings_internal:
+ * Gives @dst the proxy, timeout and user agent of @src (discovery makes
+ * its own transports and must not bypass the caller's proxy).
+ */
+gboolean
+matrix_http_copy_settings_internal(
+	MatrixHttp *dst,
+	MatrixHttp *src,
+	GError    **error
+){
+	matrix_http_set_user_agent(dst, src->user_agent);
+	matrix_http_set_timeout(dst, src->timeout);
+	return matrix_http_set_proxy(dst, src->proxy, error);
+}
+
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 
 /**
@@ -864,6 +1073,12 @@ typedef struct
 	gboolean         raw;         /* return the body bytes, not JSON */
 	guint64          max_size;    /* response cap for this request */
 	gchar           *response_content_type;
+	guint            timeout_ms;  /* per attempt; 0: none */
+	GSource         *deadline_source;
+	GCancellable    *op;          /* cancels the network operations */
+	GCancellable    *outer;       /* the caller's cancellable */
+	gulong           outer_handler;
+	gboolean         timed_out;
 } RequestData;
 
 static void
@@ -879,6 +1094,11 @@ request_data_clear_sources(
 	{
 		g_source_destroy(data->cancel_source);
 		g_clear_pointer(&data->cancel_source, g_source_unref);
+	}
+	if (data->deadline_source != NULL)
+	{
+		g_source_destroy(data->deadline_source);
+		g_clear_pointer(&data->deadline_source, g_source_unref);
 	}
 }
 
@@ -904,6 +1124,10 @@ request_data_free(
 	data = (RequestData *)user_data;
 	request_data_clear_sources(data);
 	request_data_reset_buffer(data);
+	if (data->outer != NULL && data->outer_handler != 0)
+		g_cancellable_disconnect(data->outer, data->outer_handler);
+	g_clear_object(&data->outer);
+	g_clear_object(&data->op);
 	g_clear_object(&data->self);
 	g_clear_pointer(&data->method, g_free);
 	g_clear_pointer(&data->uri, g_uri_unref);
@@ -927,6 +1151,14 @@ return_http_error(
 
 	data = g_task_get_task_data(task);
 	request_data_reset_buffer(data);
+	/* Our deadline cancelled the operation: report a timeout, never a
+	 * cancellation (callers treat those as "stop quietly"). */
+	if (data->timed_out && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) &&
+	    (data->outer == NULL || !g_cancellable_is_cancelled(data->outer)))
+	{
+		g_error_free(error);
+		error = g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP, "Request timed out after %u ms", data->timeout_ms);
+	}
 	g_task_return_error(task, error);
 	g_object_unref(task);
 }
@@ -998,6 +1230,13 @@ schedule_retry(
 	data = g_task_get_task_data(task);
 	context = g_task_get_context(task);
 	cancellable = g_task_get_cancellable(task);
+
+	/* The finished attempt's deadline must not cut the next one. */
+	if (data->deadline_source != NULL)
+	{
+		g_source_destroy(data->deadline_source);
+		g_clear_pointer(&data->deadline_source, g_source_unref);
+	}
 
 	data->timeout_source = g_timeout_source_new(delay_ms);
 	g_source_set_callback(data->timeout_source, on_retry_timeout, task, NULL);
@@ -1253,7 +1492,7 @@ on_read(
 	data->len += size;
 
 	g_input_stream_read_bytes_async(data->stream, READ_CHUNK_SIZE, G_PRIORITY_DEFAULT,
-	                                g_task_get_cancellable(task), on_read, task);
+	                                data->op, on_read, task);
 }
 
 /* Follows one redirect by hand; never with credentials. */
@@ -1365,7 +1604,28 @@ on_sent(
 
 	request_data_reset_buffer(data);
 	g_input_stream_read_bytes_async(data->stream, READ_CHUNK_SIZE, G_PRIORITY_DEFAULT,
-	                                g_task_get_cancellable(task), on_read, task);
+	                                data->op, on_read, task);
+}
+
+static gboolean
+on_deadline(
+	gpointer user_data
+){
+	RequestData *data;
+
+	data = g_task_get_task_data(G_TASK(user_data));
+	data->timed_out = TRUE;
+	g_clear_pointer(&data->deadline_source, g_source_unref);
+	g_cancellable_cancel(data->op);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_outer_cancelled(
+	GCancellable *cancellable,
+	gpointer      user_data
+){
+	g_cancellable_cancel(G_CANCELLABLE(user_data));
 }
 
 static void
@@ -1410,8 +1670,20 @@ start_attempt(
 	if (data->body != NULL)
 		soup_message_set_request_body_from_bytes(data->msg, data->content_type, data->body);
 
+	/* The deadline covers this attempt: connect, send, read. */
+	if (data->deadline_source != NULL)
+	{
+		g_source_destroy(data->deadline_source);
+		g_clear_pointer(&data->deadline_source, g_source_unref);
+	}
+	if (data->timeout_ms > 0)
+	{
+		data->deadline_source = g_timeout_source_new(data->timeout_ms);
+		g_source_set_callback(data->deadline_source, on_deadline, task, NULL);
+		g_source_attach(data->deadline_source, g_task_get_context(task));
+	}
 	soup_session_send_async(data->self->session, data->msg, G_PRIORITY_DEFAULT,
-	                        g_task_get_cancellable(task), on_sent, task);
+	                        data->op, on_sent, task);
 }
 
 /*
@@ -1429,6 +1701,7 @@ send_common(
 	const gchar        *token_override,
 	gboolean            raw,
 	guint64             max_size,
+	guint               timeout_ms,
 	GCancellable       *cancellable,
 	GAsyncReadyCallback callback,
 	gpointer            user_data
@@ -1448,6 +1721,18 @@ send_common(
 	data->flags = flags;
 	data->raw = raw;
 	data->max_size = max_size > 0 ? max_size : self->max_response_size;
+	/* 0: the transport's timeout; MATRIX_HTTP_TIMEOUT_NONE: none. */
+	if (timeout_ms == MATRIX_HTTP_TIMEOUT_NONE)
+		data->timeout_ms = 0;
+	else
+		data->timeout_ms = timeout_ms > 0 ? timeout_ms : self->timeout * 1000;
+	data->op = g_cancellable_new();
+	if (cancellable != NULL)
+	{
+		data->outer = g_object_ref(cancellable);
+		data->outer_handler = g_cancellable_connect(cancellable, G_CALLBACK(on_outer_cancelled),
+		                                            g_object_ref(data->op), g_object_unref);
+	}
 	g_task_set_task_data(task, data, request_data_free);
 
 	error = NULL;
@@ -1492,7 +1777,7 @@ matrix_http_send_internal(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
-	send_common(self, method, url, body, content_type, flags, token_override, FALSE, 0,
+	send_common(self, method, url, body, content_type, flags, token_override, FALSE, 0, 0,
 	            cancellable, callback, user_data);
 }
 
@@ -1516,7 +1801,7 @@ matrix_http_send_raw_internal(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
-	send_common(self, method, url, body, content_type, flags, NULL, TRUE, max_size,
+	send_common(self, method, url, body, content_type, flags, NULL, TRUE, max_size, 0,
 	            cancellable, callback, user_data);
 }
 
@@ -1706,4 +1991,41 @@ matrix_http_request_url_finish(
 	GError      **error
 ){
 	return matrix_http_request_finish(self, result, status, error);
+}
+
+/*
+ * matrix_http_request_with_timeout_internal:
+ * matrix_http_request_async() with its own per-attempt limit
+ * (@timeout_ms; MATRIX_HTTP_TIMEOUT_NONE for none) instead of the
+ * transport's; the sync long-poll uses it.  Finish with
+ * matrix_http_request_finish().
+ */
+void
+matrix_http_request_with_timeout_internal(
+	MatrixHttp         *self,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonNode           *body,
+	MatrixHttpFlags     flags,
+	guint               timeout_ms,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *url = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	GError *error;
+
+	error = NULL;
+	url = matrix_http_build_url(self, path, query, &error);
+	if (url == NULL)
+	{
+		g_task_report_error(self, callback, user_data, matrix_http_send_internal, error);
+		return;
+	}
+	if (body != NULL)
+		bytes = matrix_json_to_secure_bytes(body);
+	send_common(self, method, url, bytes, "application/json", flags, NULL, FALSE, 0, timeout_ms,
+	            cancellable, callback, user_data);
 }

@@ -341,6 +341,7 @@ typedef struct
 	gchar      *fallback_url;
 	MatrixHttp *http;
 	gchar      *base_url;
+	MatrixHttp *settings;   /* proxy/timeout template, or NULL */
 } DiscoveryData;
 
 static void
@@ -352,6 +353,7 @@ discovery_data_free(
 	data = (DiscoveryData *)user_data;
 	g_free(data->fallback_url);
 	g_clear_object(&data->http);
+	g_clear_object(&data->settings);
 	g_free(data->base_url);
 	g_free(data);
 }
@@ -411,6 +413,12 @@ query_versions(
 	if (data->http == NULL)
 	{
 		g_prefix_error(&error, "Homeserver base URL refused: ");
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	if (data->settings != NULL && !matrix_http_copy_settings_internal(data->http, data->settings, &error))
+	{
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
@@ -503,6 +511,33 @@ matrix_discovery_resolve_async(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
+	matrix_discovery_resolve_with_http_async(server_or_user_id, allow_insecure_loopback, NULL, cancellable,
+	                                         callback, user_data);
+}
+
+/**
+ * matrix_discovery_resolve_with_http_async:
+ * @server_or_user_id: a server name or a user id
+ * @allow_insecure_loopback: as for matrix_discovery_resolve_async()
+ * @settings: (nullable): a #MatrixHttp whose proxy, timeout and user
+ *   agent discovery's own requests use (e.g. the client's), so discovery
+ *   never bypasses a configured proxy
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when discovery completes
+ * @user_data: data for @callback
+ *
+ * Like matrix_discovery_resolve_async(), honouring @settings.  Finish
+ * with matrix_discovery_resolve_finish().
+ */
+void
+matrix_discovery_resolve_with_http_async(
+	const gchar        *server_or_user_id,
+	gboolean            allow_insecure_loopback,
+	MatrixHttp         *settings,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
 	GTask *task;
 	DiscoveryData *data;
 	g_autofree gchar *server = NULL;
@@ -514,6 +549,7 @@ matrix_discovery_resolve_async(
 	g_task_set_source_tag(task, matrix_discovery_resolve_async);
 	data = g_new0(DiscoveryData, 1);
 	data->allow_insecure_loopback = allow_insecure_loopback;
+	data->settings = settings != NULL ? g_object_ref(settings) : NULL;
 	g_task_set_task_data(task, data, discovery_data_free);
 
 	error = NULL;
@@ -534,7 +570,8 @@ matrix_discovery_resolve_async(
 	data->fallback_url = g_strdup_printf("%s://%s", scheme, server);
 
 	data->http = matrix_http_new(data->fallback_url, allow_insecure_loopback, &error);
-	if (data->http == NULL)
+	if (data->http == NULL ||
+	    (data->settings != NULL && !matrix_http_copy_settings_internal(data->http, data->settings, &error)))
 	{
 		g_task_return_error(task, error);
 		g_object_unref(task);

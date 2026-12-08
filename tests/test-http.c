@@ -593,6 +593,186 @@ test_transaction_ids(void)
 	}
 }
 
+/* ── Proxy and timeout ───────────────────────────────────────────────── */
+
+static void
+test_proxy_validation(void)
+{
+	static const gchar *const refused[] = {
+		"ftp://proxy.example:21", "http://user:secret@proxy.example:3128", "http://proxy.example:3128/path",
+		"socks5://", "not a uri", "http://proxy.example:3128?x=1", "socks4://proxy.example:1080", NULL
+	};
+	static const gchar *const accepted[] = {
+		"http://proxy.example:3128", "https://proxy.example", "socks5://127.0.0.1:9050", "HTTP://p.example:1/",
+		NULL
+	};
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	http = matrix_http_new("https://matrix.example.org", FALSE, &error);
+	g_assert_null(matrix_http_get_proxy(http));
+	for (i = 0; accepted[i] != NULL; i++)
+	{
+		g_assert_true(matrix_http_set_proxy(http, accepted[i], &error));
+		g_assert_no_error(error);
+		g_assert_cmpstr(matrix_http_get_proxy(http), ==, accepted[i]);
+	}
+	for (i = 0; refused[i] != NULL; i++)
+	{
+		g_assert_false(matrix_http_set_proxy(http, refused[i], &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		/* Nothing changed. */
+		g_assert_cmpstr(matrix_http_get_proxy(http), ==, accepted[3]);
+	}
+	g_assert_true(matrix_http_set_proxy(http, NULL, &error));
+	g_assert_null(matrix_http_get_proxy(http));
+	g_assert_true(matrix_http_set_proxy(http, "", &error));
+	g_assert_null(matrix_http_get_proxy(http));
+
+	/* The timeout property. */
+	g_assert_cmpuint(matrix_http_get_timeout(http), ==, 0);
+	g_object_set(http, "timeout", 20, NULL);
+	g_assert_cmpuint(matrix_http_get_timeout(http), ==, 20);
+}
+
+/* A proxy that cannot be reached fails the request: no direct fallback. */
+static void
+test_proxy_no_direct_fallback(void)
+{
+	static const gchar *const dead[] = { "socks5://127.0.0.1:1", "http://127.0.0.1:1", NULL };
+	MockHomeserver *mock;
+	guint i;
+
+	mock = mock_homeserver_new();
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/versions", 200, "{\"versions\":[\"v1.11\"]}",
+	                             NULL, NULL);
+	for (i = 0; dead[i] != NULL; i++)
+	{
+		g_autoptr(MatrixHttp) http = NULL;
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(GError) error = NULL;
+
+		http = mock_http_new(mock);
+		matrix_http_set_max_retries(http, 0);
+		g_assert_true(matrix_http_set_proxy(http, dead[i], &error));
+		node = do_request(http, "GET", "/_matrix/client/versions", NULL, NULL, MATRIX_HTTP_FLAG_NO_AUTH, NULL, NULL,
+		                  &error);
+		g_assert_null(node);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, "/_matrix/client/versions"), ==, 0);
+
+	/* Discovery made from such a transport does not bypass it either. */
+	{
+		g_autoptr(MatrixHttp) settings = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(GUri) uri = NULL;
+		g_autofree gchar *server = NULL;
+		GAsyncResult *result;
+		MatrixServerInfo *info;
+
+		settings = mock_http_new(mock);
+		g_assert_true(matrix_http_set_proxy(settings, dead[0], NULL));
+		uri = g_uri_parse(mock_homeserver_get_url(mock), G_URI_FLAGS_NONE, NULL);
+		server = g_strdup_printf("localhost:%d", g_uri_get_port(uri));
+		result = NULL;
+		matrix_discovery_resolve_with_http_async(server, TRUE, settings, NULL, mock_store_result, &result);
+		mock_await(&result);
+		info = matrix_discovery_resolve_finish(result, &error);
+		g_object_unref(result);
+		g_assert_null(info);
+		g_assert_nonnull(error);
+		g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 0);
+	}
+	mock_homeserver_free(mock);
+}
+
+/* An HTTP proxy is really used: the homeserver itself is unreachable,
+ * only the proxy (the mock, answering absolute-form requests) is. */
+static void
+test_proxy_used(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+
+	mock = mock_homeserver_new();
+	mock_homeserver_add_response(mock, "GET", "/_matrix/client/versions", 200, "{\"versions\":[\"v1.11\"]}",
+	                             NULL, NULL);
+	http = matrix_http_new("http://127.0.0.2:9", TRUE, &error);
+	matrix_http_set_max_retries(http, 0);
+	g_assert_true(matrix_http_set_proxy(http, mock_homeserver_get_url(mock), &error));
+	node = do_request(http, "GET", "/_matrix/client/versions", NULL, NULL, MATRIX_HTTP_FLAG_NO_AUTH, NULL, NULL,
+	                  &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(node);
+	g_assert_cmpuint(mock_homeserver_count(mock, "/_matrix/client/versions"), ==, 1);
+	mock_homeserver_free(mock);
+}
+
+/* Never answers (the message stays paused). */
+static void
+hang_handler(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	g_ptr_array_add((GPtrArray *)user_data, g_object_ref(msg));
+	soup_server_message_pause(msg);
+}
+
+static void
+test_request_timeout(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GCancellable) cancellable = NULL;
+	g_autoptr(GPtrArray) hung = NULL;
+	GAsyncResult *result;
+	gint64 started;
+	guint i;
+
+	mock = mock_homeserver_new();
+	hung = g_ptr_array_new_with_free_func(g_object_unref);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/slow", hang_handler, hung);
+	http = mock_http_new(mock);
+	matrix_http_set_max_retries(http, 0);
+	matrix_http_set_timeout(http, 1);
+
+	/* The deadline fails the request as a timeout, not a cancellation. */
+	started = g_get_monotonic_time();
+	node = do_request(http, "GET", "/_matrix/client/v3/slow", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_assert_nonnull(strstr(error->message, "timed out"));
+	g_assert_cmpint(g_get_monotonic_time() - started, <, 10 * G_USEC_PER_SEC);
+	g_clear_error(&error);
+
+	/* The caller's cancellation is still reported as one. */
+	cancellable = g_cancellable_new();
+	matrix_http_set_timeout(http, 30);
+	result = NULL;
+	matrix_http_request_async(http, "GET", "/_matrix/client/v3/slow", NULL, NULL, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                          mock_store_result, &result);
+	while (hung->len < 2)
+		g_main_context_iteration(NULL, TRUE);
+	g_cancellable_cancel(cancellable);
+	mock_await(&result);
+	node = matrix_http_request_finish(http, result, NULL, &error);
+	g_object_unref(result);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+
+	for (i = 0; i < hung->len; i++)
+		soup_server_message_unpause(g_ptr_array_index(hung, i));
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int   argc,
@@ -611,5 +791,9 @@ main(
 	g_test_add_func("/http/token-not-cross-origin", test_token_not_cross_origin);
 	g_test_add_func("/http/http-refused-non-loopback", test_http_refused_non_loopback);
 	g_test_add_func("/http/transaction-ids", test_transaction_ids);
+	g_test_add_func("/http/proxy/validation", test_proxy_validation);
+	g_test_add_func("/http/proxy/no-direct-fallback", test_proxy_no_direct_fallback);
+	g_test_add_func("/http/proxy/used", test_proxy_used);
+	g_test_add_func("/http/timeout", test_request_timeout);
 	return g_test_run();
 }

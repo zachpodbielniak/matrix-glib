@@ -20,6 +20,7 @@
  */
 
 #include "matrix-glib.h"
+#include "http/matrix-http-private.h"
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
@@ -606,8 +607,21 @@ request_sync(
 		g_hash_table_insert(query, (gpointer)"full_state", (gpointer)"true");
 		self->full_state = FALSE;
 	}
-	matrix_http_request_async(matrix_client_get_http(self->client), "GET", "/_matrix/client/v3/sync", query,
-	                          NULL, MATRIX_HTTP_FLAG_NO_RETRY, self->cancellable, on_sync, g_object_ref(self));
+	/* The long-poll gets its own limit: the server's timeout plus a
+	 * margin (at least the transport's own timeout, and 30 s).  The
+	 * initial sync may legitimately take minutes: no limit. */
+	{
+		MatrixHttp *http;
+		guint limit_ms;
+		guint margin_ms;
+
+		http = matrix_client_get_http(self->client);
+		margin_ms = MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, matrix_http_get_timeout(http) * 1000);
+		limit_ms = self->since != NULL ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+		matrix_http_request_with_timeout_internal(http, "GET", "/_matrix/client/v3/sync", query, NULL,
+		                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
+		                                          g_object_ref(self));
+	}
 }
 
 /* ── Public accessors ────────────────────────────────────────────────── */

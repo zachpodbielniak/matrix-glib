@@ -13,6 +13,7 @@
 
 #include <gio/gio.h>
 #include <json-glib/json-glib.h>
+#include "http/matrix-http.h"
 
 G_BEGIN_DECLS
 
@@ -93,6 +94,16 @@ void
 matrix_discovery_resolve_async(
 	const gchar        *server_or_user_id,
 	gboolean            allow_insecure_loopback,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+void
+matrix_discovery_resolve_with_http_async(
+	const gchar        *server_or_user_id,
+	gboolean            allow_insecure_loopback,
+	MatrixHttp         *settings,
 	GCancellable       *cancellable,
 	GAsyncReadyCallback callback,
 	gpointer            user_data

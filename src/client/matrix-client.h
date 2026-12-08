@@ -159,6 +159,19 @@ matrix_client_set_encryptor(
 	MatrixEncryptor *encryptor
 );
 
+gboolean
+matrix_client_set_proxy(
+	MatrixClient *self,
+	const gchar  *proxy,
+	GError      **error
+);
+
+void
+matrix_client_set_request_timeout(
+	MatrixClient *self,
+	guint         seconds
+);
+
 MatrixServerInfo *
 matrix_client_get_server_info(
 	MatrixClient *self
