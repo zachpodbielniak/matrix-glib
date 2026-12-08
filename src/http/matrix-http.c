@@ -31,6 +31,8 @@
 #include <libsoup/soup.h>
 
 #define READ_CHUNK_SIZE   (64 * 1024)
+/* Response bodies at least this large are parsed on a worker thread. */
+#define MATRIX_HTTP_THREADED_PARSE_MIN (256 * 1024)
 #define BACKOFF_BASE_MS   (500)
 
 struct _MatrixHttp
@@ -1328,15 +1330,105 @@ error_from_response(
 	                   SOUP_STATUS_IS_SUCCESSFUL(data->status) ? "" : " without a Matrix error body");
 }
 
+static void finish_parsed(GTask *task, JsonNode *root, GError *parse_error);
+
+/*
+ * ParseJob:
+ * A response body handed to a worker thread for parsing.  The worker owns
+ * the buffer (it was stolen from the RequestData) and wipes it.
+ */
+typedef struct
+{
+	guint8 *buf;
+	gsize   len;
+	gsize   cap;
+} ParseJob;
+
+static void
+parse_job_free(
+	gpointer user_data
+){
+	ParseJob *job;
+
+	job = user_data;
+	if (job->buf != NULL)
+	{
+		matrix_secure_wipe(job->buf, job->cap);
+		g_free(job->buf);
+	}
+	g_free(job);
+}
+
+/* Timed JSON parse of a response body (any thread). */
+static JsonNode *
+parse_body(
+	const guint8 *buf,
+	gsize         len,
+	const gchar  *where,
+	GError      **error
+){
+	JsonNode *root;
+	gint64 started;
+
+	started = g_get_monotonic_time();
+	root = matrix_json_parse_object((const gchar *)buf, len, error);
+	g_debug("parsed a %u-byte response in %.1f ms%s", (guint)len, (g_get_monotonic_time() - started) / 1000.0,
+	        where);
+	return root;
+}
+
+/*
+ * parse_in_thread:
+ * The worker half of a large response: parse, wipe the body, return the
+ * tree.  json-glib parsing touches nothing but the buffer and the new
+ * nodes, and the GTask hands the tree back to the request's main context
+ * with the needed memory barrier.
+ */
+static void
+parse_in_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	ParseJob *job;
+	JsonNode *root;
+	GError *error;
+
+	job = task_data;
+	error = NULL;
+	root = parse_body(job->buf, job->len, " (worker thread)", &error);
+	matrix_secure_wipe(job->buf, job->cap);
+	g_clear_pointer(&job->buf, g_free);
+	if (root == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, root, (GDestroyNotify)matrix_json_node_free_wiped);
+}
+
+static void
+on_parsed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GError *error;
+	JsonNode *root;
+
+	error = NULL;
+	root = g_task_propagate_pointer(G_TASK(result), &error);
+	finish_parsed(G_TASK(user_data), root, error);
+}
+
 static void
 finish_response(
 	GTask *task
 ){
 	RequestData *data;
-	g_autoptr(JsonNode) root = NULL;
-	g_autoptr(GError) parse_error = NULL;
-	JsonObject *object;
-	gboolean rate_limited;
+	g_autoptr(GTask) parse = NULL;
+	GError *parse_error;
+	JsonNode *root;
+	ParseJob *job;
 
 	data = g_task_get_task_data(task);
 
@@ -1360,9 +1452,49 @@ finish_response(
 		return;
 	}
 
-	if (data->len > 0)
-		root = matrix_json_parse_object((const gchar *)data->buf, data->len, &parse_error);
+	/* A large body (a first sync can be megabytes) is parsed on a worker
+	 * thread so the main loop keeps running; the rest of the request
+	 * continues on the request's main context once the tree is back. */
+	if (data->len >= MATRIX_HTTP_THREADED_PARSE_MIN)
+	{
+		job = g_new0(ParseJob, 1);
+		job->buf = g_steal_pointer(&data->buf);
+		job->len = data->len;
+		job->cap = data->cap;
+		data->len = 0;
+		data->cap = 0;
+		parse = g_task_new(NULL, NULL, on_parsed, task);
+		g_task_set_source_tag(parse, parse_in_thread);
+		g_task_set_task_data(parse, job, parse_job_free);
+		g_task_run_in_thread(parse, parse_in_thread);
+		return;
+	}
+
+	parse_error = NULL;
+	root = data->len > 0 ? parse_body(data->buf, data->len, "", &parse_error) : NULL;
 	request_data_reset_buffer(data);
+	finish_parsed(task, root, parse_error);
+}
+
+/*
+ * finish_parsed:
+ * The rest of a JSON response once its body is parsed (@root and
+ * @parse_error are taken; both NULL for an empty body): rate-limit
+ * retries, success, UIA challenges and errors.
+ */
+static void
+finish_parsed(
+	GTask    *task,
+	JsonNode *root_in,
+	GError   *parse_error_in
+){
+	RequestData *data;
+	g_autoptr(JsonNode) root = root_in;
+	g_autoptr(GError) parse_error = parse_error_in;
+	JsonObject *object;
+	gboolean rate_limited;
+
+	data = g_task_get_task_data(task);
 	object = root != NULL ? json_node_get_object(root) : NULL;
 
 	/* Rate limiting: bounded, cancellable retries. */
