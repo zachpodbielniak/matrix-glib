@@ -86,7 +86,18 @@ Previews reveal the URL (and the fact that it was posted) to the homeserver. =ma
 
 ** Async upload (create + upload)
 
-The asynchronous upload flow (=POST /_matrix/media/v1/create=, then =PUT /_matrix/media/v3/upload/{serverName}/{mediaId}=, v1.7) is not implemented yet; uploads use the one-shot =POST /_matrix/media/v3/upload=. The error codes it needs (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=) are already mapped in =MatrixServerError=.
+Spec v1.7 lets a client reserve an =mxc://= URI before the bytes exist, so an event can reference media that is still uploading:
+
+| Function | Request |
+|----------+---------|
+| =matrix_media_manager_create_content_async()= / =finish(&unused_expires_at)= | =POST /_matrix/media/v1/create= → the validated =content_uri= and when the reservation lapses |
+| =matrix_media_manager_upload_to_async(mxc, data, content_type, filename)= | =PUT /_matrix/media/v3/upload/{serverName}/{mediaId}?filename== (URI parsed and path-escaped; size limit checked first) |
+
+A second upload to the same URI fails with =MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA=. Until the bytes arrive, downloads answer =M_NOT_YET_UPLOADED=: =download_async()= (and thumbnails) then wait and retry, by default =MATRIX_MEDIA_PENDING_RETRIES= (5) times starting at =MATRIX_MEDIA_PENDING_DELAY_MS= (1 s) and doubling; =matrix_media_manager_set_pending_retry(retries, delay_ms)= tunes it (0 disables). When the retries run out the error is returned. Uploading in one shot with =upload_async()= remains the simple path.
+
+** Media configuration and upload limits
+
+=matrix_media_manager_get_config_async()= reads =GET /_matrix/client/v1/media/config= (or =/_matrix/media/v3/config= under the legacy policy). Its =m.upload.size= (=matrix_media_manager_get_server_upload_limit()=; 0 when unknown, absent or nonsensical) is then enforced on every upload (=upload_async=, =upload_encrypted_async=, =upload_to_async=) *before* any request, together with =max-upload-size=: the smaller limit wins, and a larger payload fails with =MATRIX_ERROR_TOO_LARGE=. Fetch it once after login.
 
 * MatrixEncryptedFile — encrypted attachments
 
@@ -172,3 +183,5 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 | =/media/cache/tampered= | tampered and truncated entries discarded and refetched |
 | =/media/cache/eviction= | total size stays within the bound, LRU order, oversized items not cached |
 | =/media/preview-url= | off by default, refused for encrypted rooms, http(s) only, request shape |
+
+=tests/test-media-async.c=: =/media/async/create-and-upload= (reservation, PUT shape, =M_CANNOT_OVERWRITE_MEDIA=, hostile =content_uri=, hostile mxc URI), =/media/async/config-limit= (server limit enforced before any request for both upload paths, own lower cap, nonsensical config ignored), =/media/async/not-yet-uploaded= (retries until the media exists; error once retries are exhausted).

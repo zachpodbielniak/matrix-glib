@@ -24,12 +24,14 @@
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
+#include "sync/matrix-sync-private.h"
 
 #include <string.h>
 
-#define MAX_TOKEN_LEN      (4096)
-#define MAX_TO_DEVICE      (1000)
-#define MAX_DEVICE_LIST    (10000)
+/* Version of the uploaded filter's shape; bump when it changes. */
+#define FILTER_VERSION_KEY "matrix.filter_version"
+#define FILTER_VERSION     "2"
+
 
 struct _MatrixSyncV2
 {
@@ -345,20 +347,6 @@ fail(
 
 /* ── Filter ──────────────────────────────────────────────────────────── */
 
-static gboolean
-valid_token(
-	const gchar *token
-){
-	const gchar *p;
-
-	if (token == NULL || *token == '\0' || strlen(token) > MAX_TOKEN_LEN)
-		return FALSE;
-	for (p = token; *p != '\0'; p++)
-		if ((guchar)*p < 0x20 || *p == 0x7f)
-			return FALSE;
-	return TRUE;
-}
-
 static void
 on_filter_uploaded(
 	GObject      *source,
@@ -384,14 +372,15 @@ on_filter_uploaded(
 		return;
 	}
 	filter_id = matrix_json_object_get_string(json_node_get_object(root), "filter_id");
-	if (!valid_token(filter_id) || strlen(filter_id) > 255 || strchr(filter_id, '{') != NULL)
+	if (!matrix_sync_token_is_valid_internal(filter_id) || strlen(filter_id) > 255 || strchr(filter_id, '{') != NULL)
 	{
 		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Filter response has no valid filter_id"));
 		return;
 	}
 	g_free(self->filter_id);
 	self->filter_id = g_strdup(filter_id);
-	if (!matrix_store_set_filter_id(matrix_client_get_store(self->client), filter_id, &error))
+	if (!matrix_store_set_filter_id(matrix_client_get_store(self->client), filter_id, &error) ||
+	    !matrix_store_set_value(matrix_client_get_store(self->client), FILTER_VERSION_KEY, FILTER_VERSION, &error))
 	{
 		g_debug("Could not store the filter id: %s", error->message);
 		g_clear_error(&error);
@@ -415,7 +404,15 @@ ensure_filter(
 	const gchar *user_id;
 
 	if (self->filter_id == NULL)
-		self->filter_id = matrix_store_get_filter_id(matrix_client_get_store(self->client), &error);
+	{
+		g_autofree gchar *version = NULL;
+
+		/* A filter stored by an older release lacks fields this one
+		 * needs (unread_thread_notifications): upload a new one. */
+		version = matrix_store_get_value(matrix_client_get_store(self->client), FILTER_VERSION_KEY, NULL);
+		if (g_strcmp0(version, FILTER_VERSION) == 0)
+			self->filter_id = matrix_store_get_filter_id(matrix_client_get_store(self->client), &error);
+	}
 	if (self->filter_id != NULL)
 	{
 		request_sync(self);
@@ -428,7 +425,8 @@ ensure_filter(
 		return;
 	}
 	body = json_from_string("{\"room\":{\"state\":{\"lazy_load_members\":true},"
-	                        "\"timeline\":{\"lazy_load_members\":true,\"limit\":50}}}", NULL);
+	                        "\"timeline\":{\"lazy_load_members\":true,\"limit\":50,"
+	                        "\"unread_thread_notifications\":true}}}", NULL);
 	user = matrix_http_escape_path_segment(user_id);
 	path = g_strconcat("/_matrix/client/v3/user/", user, "/filter", NULL);
 	matrix_http_request_async(matrix_client_get_http(self->client), "POST", path, NULL, body,
@@ -442,78 +440,11 @@ emit_e2ee_signals(
 	MatrixSyncV2 *self,
 	JsonObject   *response
 ){
-	JsonArray *events;
-	JsonObject *device_lists;
-	JsonObject *counts;
-	JsonNode *fallback_node;
-	guint i;
-
-	/* to_device: each event checked for shape, then handed on. */
-	events = matrix_json_get_array(matrix_json_get_object(response, "to_device"), "events");
-	for (i = 0; events != NULL && i < json_array_get_length(events) && i < MAX_TO_DEVICE; i++)
-	{
-		JsonNode *element;
-		JsonObject *event;
-		const gchar *type;
-
-		element = json_array_get_element(events, i);
-		if (!JSON_NODE_HOLDS_OBJECT(element))
-			continue;
-		event = json_node_get_object(element);
-		type = matrix_json_object_get_string(event, "type");
-		if (type == NULL || *type == '\0' || strlen(type) > 255 ||
-		    !matrix_id_is_valid_user_id(matrix_json_object_get_string(event, "sender")) ||
-		    matrix_json_get_object(event, "content") == NULL)
-		{
-			g_debug("Skipping a malformed to-device event");
-			continue;
-		}
-		g_signal_emit_by_name(self, "to-device-event", event);
-	}
-
-	/* device_lists: changed / left user ids. */
-	device_lists = matrix_json_get_object(response, "device_lists");
-	if (device_lists != NULL)
-	{
-		g_auto(GStrv) changed = NULL;
-		g_auto(GStrv) left = NULL;
-
-		changed = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "changed"),
-		                                       matrix_id_is_valid_user_id, MAX_DEVICE_LIST);
-		left = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "left"),
-		                                    matrix_id_is_valid_user_id, MAX_DEVICE_LIST);
-		if (changed[0] != NULL || left[0] != NULL)
-			g_signal_emit_by_name(self, "device-lists-changed", changed, left);
-	}
-
-	/* One-time key counts (non-negative integers only) and fallback keys. */
-	counts = matrix_json_get_object(response, "device_one_time_keys_count");
-	fallback_node = json_object_get_member(response, "device_unused_fallback_key_types");
-	if (counts != NULL || fallback_node != NULL)
-	{
-		g_autoptr(JsonObject) clean = NULL;
-		g_auto(GStrv) fallback = NULL;
-
-		clean = json_object_new();
-		if (counts != NULL)
-		{
-			JsonObjectIter iter;
-			const gchar *algorithm;
-			JsonNode *value;
-
-			json_object_iter_init(&iter, counts);
-			while (json_object_iter_next(&iter, &algorithm, &value))
-			{
-				gint64 n;
-
-				if (strlen(algorithm) <= 255 && matrix_json_object_get_int(counts, algorithm, &n) && n >= 0)
-					json_object_set_int_member(clean, algorithm, n);
-			}
-		}
-		if (fallback_node != NULL && JSON_NODE_HOLDS_ARRAY(fallback_node))
-			fallback = matrix_json_array_to_id_strv(json_node_get_array(fallback_node), NULL, 100);
-		g_signal_emit_by_name(self, "one-time-keys-count", clean, fallback);
-	}
+	matrix_sync_emit_e2ee_internal(MATRIX_SYNC_PROVIDER(self),
+	                               matrix_json_get_array(matrix_json_get_object(response, "to_device"), "events"),
+	                               matrix_json_get_object(response, "device_lists"),
+	                               matrix_json_get_object(response, "device_one_time_keys_count"),
+	                               json_object_get_member(response, "device_unused_fallback_key_types"));
 }
 
 /* ── /sync ───────────────────────────────────────────────────────────── */
@@ -546,7 +477,7 @@ on_sync(
 	}
 	response = json_node_get_object(root);
 	next_batch = matrix_json_object_get_string(response, "next_batch");
-	if (!valid_token(next_batch))
+	if (!matrix_sync_token_is_valid_internal(next_batch))
 	{
 		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Sync response has no valid next_batch"));
 		return;

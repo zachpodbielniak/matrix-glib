@@ -10,6 +10,7 @@
 | =matrix-client.h= (=src/client/=) | =MatrixClient=, =MatrixPresence=, =MatrixRoomPreset=, =MATRIX_CLIENT_SESSION_SECRET=, =MATRIX_CLIENT_MEDIA_CACHE_SECRET= |
 | =matrix-send-queue.h= | =MatrixSendQueue= |
 | =matrix-encryptor.h= | =MatrixEncryptor= (=GInterface=) |
+| =matrix-account.h= | =MatrixDeviceInfo=, =MatrixThirdPartyId=, =MatrixIdentityProvider=, account management (devices, 3PIDs, password, deactivation, user reports), =matrix_login_flows_fetch_async()= |
 
 * MatrixClient
 
@@ -42,11 +43,11 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 
 ** Sync and rooms
 
-=load_from_store()= (idempotent; =start_sync()= calls it), =start_sync()=, =stop_sync()=, =get_sync_state()=, =get_room(id)=, =get_rooms()= (a =GListModel=, the =MatrixRoomList=). Signals: =sync-state-changed=, =room-added=, =room-removed=.
+=load_from_store()= (idempotent; =start_sync()= calls it), =start_sync()=, =stop_sync()=, =get_sync_state()=, =get_room(id)=, =get_rooms()= (a =GListModel=, the =MatrixRoomList=). Signals: =sync-state-changed=, =room-added=, =room-removed=. =set_sync_mode()= / =get_sync_mode()= and the =sync-provider= property choose between sync v2 and simplified sliding sync (default: sliding sync when the server advertises it), see [[file:../sync/index.org][sync]].
 
 ** Account data, profile, presence
 
-=get_account_data(type)= (global, raw), =get_direct_rooms(user_id)= (=m.direct=), =get_ignored_users()= (=m.ignored_user_list=), =get_push_rules()= (raw =m.push_rules=; evaluation is a later milestone), =get_presence(user_id)=; =set_account_data_async=, =ignore_user_async=, =get_profile_async= (display name sanitised, avatar validated), =set_display_name_async=, =set_avatar_url_async=, =set_presence_async=. Signals: =account-data-changed=, =presence-changed=. =MatrixRoom:is-direct= follows =m.direct=.
+=get_account_data(type)= (global, raw), =get_direct_rooms(user_id)= (=m.direct=), =get_ignored_users()= and =is_user_ignored()= (=m.ignored_user_list=; signal =ignored-users-changed=), =get_push_rules()= (the parsed =MatrixPushRules=, see [[file:../notifications/index.org][notifications]]; the raw content is =get_account_data("m.push_rules")=), =get_presence(user_id)=; =set_account_data_async=, =ignore_user_async=, =get_profile_async= (display name sanitised, avatar validated), =set_display_name_async=, =set_avatar_url_async=, =set_presence_async=. Signals: =account-data-changed=, =presence-changed=. =MatrixRoom:is-direct= follows =m.direct=.
 
 ** Creating, joining, discovering
 
@@ -62,6 +63,25 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 | =search_user_directory_async(term, limit)= | =POST /user_directory/search= |
 
 Directory, hierarchy and user-search results are returned as the raw (untrusted) =JsonNode=.
+
+** Account management (=matrix-account.h=)
+
+| Function | Request |
+|----------+---------|
+| =matrix_client_get_devices_async()= / =finish()= | =GET /devices= → =GListModel= of =MatrixDeviceInfo= (id, name, last seen IP, time and user agent, =is_current()=), the current device first, then most recently seen |
+| =matrix_client_rename_device_async(device_id, name)= | =PUT /devices/{deviceId}= |
+| =matrix_client_delete_devices_async(ids, stage_func, ...)= | =POST /delete_devices= with user-interactive auth |
+| =matrix_client_get_3pids_async()= | =GET /account/3pid= → =GListModel= of =MatrixThirdPartyId= |
+| =matrix_client_generate_client_secret()= | 32 CSPRNG bytes, base64url, for a validation session |
+| =matrix_client_request_email_token_async(email, secret, attempt, next_link)= | =POST /account/3pid/email/requestToken= → =sid= |
+| =matrix_client_add_3pid_async(secret, sid, stage_func, ...)= | =POST /account/3pid/add= (UIA) |
+| =matrix_client_delete_3pid_async(medium, address)= | =POST /account/3pid/delete= |
+| =matrix_client_change_password_async(new_password, logout_devices, stage_func, ...)= | =POST /account/password= (UIA) |
+| =matrix_client_deactivate_account_async(erase, confirm, stage_func, ...)= | =POST /account/deactivate= (UIA); =confirm= must be =TRUE= or nothing is sent |
+| =matrix_client_report_user_async(user_id, reason)= | =POST /users/{userId}/report= |
+| =matrix_login_flows_fetch_async(http)= / =finish(&flow_types)= | =GET /login= (unauthenticated) → the flow types and the =m.login.sso= identity providers (=MatrixIdentityProvider=: id for =matrix_sso_get_redirect_url()=, name, brand, =mxc://= icon only) |
+
+UIA calls take a =MatrixUiaStageFunc= (see [[file:../auth/index.org][authentication]]) that answers each stage. The new password is never logged and the request body carrying it is wiped once the UIA driver copied it (the driver wipes its own copy). Device ids are 1-255 printable bytes without =/=; client secrets and session ids must match =[0-9a-zA-Z.=_-]{1,255}=.
 
 ** Media
 

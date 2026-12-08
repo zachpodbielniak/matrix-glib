@@ -297,6 +297,14 @@ matrix_room_get_user_receipt(
 	MatrixReceiptType  receipt_type
 );
 
+const gchar *
+matrix_room_get_user_thread_receipt(
+	MatrixRoom        *self,
+	const gchar       *user_id,
+	MatrixReceiptType  receipt_type,
+	const gchar       *thread_id
+);
+
 MatrixTimeline *
 matrix_room_get_timeline(
 	MatrixRoom *self
@@ -318,6 +326,12 @@ matrix_room_get_state_event(
 	MatrixRoom  *self,
 	const gchar *event_type,
 	const gchar *state_key
+);
+
+GListModel *
+matrix_room_get_state_events(
+	MatrixRoom  *self,
+	const gchar *event_type
 );
 
 JsonObject *

@@ -35,7 +35,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 ### E2EE invariants (enforced by `src/e2ee/`)
 
-These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (42 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
+These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (55 invariants, 42 of them for E2EE, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
 
 - Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
 - Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).
@@ -105,10 +105,15 @@ src/auth/                           MatrixSession, MatrixAuthFlow (password, log
 src/secret/                         MatrixSecretStore: libsecret, passphrase file, memory
 src/store/                          MatrixStore: SQLCipher via orm-glib (migrations), memory
 src/media/                          MatrixMediaManager, MatrixEncryptedFile, encrypted media cache
-src/events/                         MatrixEvent + kinds, MatrixEventRegistry, MatrixMediaInfo, relations
-src/rooms/                          MatrixRoom, MatrixRoomMember, MatrixRoomList, MatrixTimeline
-src/sync/                           MatrixSyncProvider interface, MatrixSyncV2
-src/client/                         MatrixClient (composition root), MatrixSendQueue, MatrixEncryptor
+src/events/                         MatrixEvent + kinds, MatrixEventRegistry, MatrixMediaInfo, relations,
+                                    poll tallies, location/beacons, emote packs
+src/rooms/                          MatrixRoom, MatrixRoomMember, MatrixRoomList, MatrixTimeline, MatrixThread,
+                                    room settings (previews, ACLs, restricted joins, upgrades)
+src/sync/                           MatrixSyncProvider interface, MatrixSyncV2, MatrixSlidingSync (MSC4186)
+src/notifications/                  push rules (parse, evaluate, edit), pushers, notifications list
+src/client/                         MatrixClient (composition root; the client API is split across
+                                    matrix-client.c, matrix-account.c and the feature files, sharing
+                                    matrix-client-private.h), MatrixSendQueue, MatrixEncryptor
 src/crypto/                         MatrixCryptoProvider interface + abstract classes:
                                     matrix-crypto-provider, matrix-olm-account, matrix-olm-session,
                                     matrix-megolm-session, matrix-megolm-inbound-session,
@@ -211,7 +216,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 ## Workflow
 
 - Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
-- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `e2ee`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `core`, `build`, `deps`, `docs`, `tests`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `e2ee`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `notifications`, `core`, `build`, `deps`, `docs`, `tests`.
 - Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
 - Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
 - Never commit secrets, `crypto-shim/vendor/` or `build/`.

@@ -151,6 +151,30 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 
 6 tests under =/sync/= with the fixtures: full processing of a multi-room initial and incremental sync, restore before network, commit-after-processing with a store that fails mid-batch, back-off on 500/429/502 and malformed responses, cancellation, soft-logout refresh and hard logout. See [[file:../sync/index.org][sync]].
 
+** test-sliding-sync.c
+
+8 tests under =/sliding-sync/=: request body, processing and positions, leaves and the tombstone filter, =M_UNKNOWN_POS=, malformed batches, invalid tokens, provider selection, and E2EE over sliding sync with the stateful E2EE mock (a Megolm message decrypted after the room key arrived through the to-device extension). See [[file:../sync/index.org][sync]].
+
+** test-push-rules.c
+
+9 tests under =/push-rules/=: server-default rules, custom rules and every condition kind with hostile shapes, oversized patterns, evaluation after decryption, local unread counts with threaded receipts, ignored-user filtering, the editing API (and refusals without requests), pushers (gateway URL policy) and the notifications list. See [[file:../notifications/index.org][notifications]].
+
+** test-threads.c
+
+6 tests under =/threads/=: the thread model and summaries, the reply fallback, pagination, =/threads=, =/relations= and =/context=. See [[file:../rooms-timeline/index.org][rooms and timelines]].
+
+** test-rich-content.c
+
+9 tests under =/polls/=, =/location/= and =/emotes/=: tally rules (latest vote, spoiled votes, valid ends, undisclosed results, encrypted responses, loading), geo URI validation, location and live-location sending and parsing, emote pack parsing, sources and publishing with the power check. See [[file:../events/index.org][events]].
+
+** test-account.c
+
+9 tests under =/account/= and =/rooms/=: devices (list order, rename, UIA delete), 3PIDs, password change and deactivation (explicit confirmation), login flows and identity providers, reports, room previews with the unstable fallback, server ACLs, restricted joins and upgrade links. See [[file:../client/index.org][client]].
+
+** test-media-async.c
+
+3 tests under =/media/async/=: =/create= and PUT uploads, the server's upload limit, =M_NOT_YET_UPLOADED= retries. See [[file:../media/index.org][media]].
+
 ** test-send.c
 
 12 tests under =/send/=: local and remote echo, retries and failures with ordering, cancel, the encrypted-room refusal without an encryptor (including entries queued before encryption), sending through an encryptor, message shapes (reply without fallback, threads, edits, polls, stickers, location), the request shape of every room and client action, login/restore/logout, homeserver mismatch, the media cache key. See [[file:../client/index.org][client]].

@@ -1,0 +1,99 @@
+#+title: Notifications
+#+description: Push rules (parsing, local evaluation, editing), unread counts for encrypted rooms, pushers (HTTP and UnifiedPush) and the notifications list
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+| Header | Declares |
+|--------+----------|
+| =matrix-push-rules.h= (=src/notifications/=) | =MatrixPushRules= (=GListModel= of =MatrixPushRule=), =MatrixPushRule=, =MatrixPushResult= (boxed), =MatrixPushRuleKind=, =matrix_client_get_push_rules()=, =matrix_room_compute_unread_counts()=, the rule editing API |
+| =matrix-pushers.h= (=src/notifications/=) | =MatrixPusher=, =MatrixNotification=, =matrix_client_get/set/remove_pusher*=, =matrix_client_get_notifications_*=, =MATRIX_PUSH_GATEWAY_PATH= |
+
+The homeserver evaluates push rules for its push gateways and its unread counts, but it cannot read encrypted events: for end-to-end-encrypted rooms its counts are wrong ("Receiving notifications", client-server spec v1.17). matrix-glib therefore evaluates the same rules locally, after decryption, and computes unread counts itself.
+
+* Push rules
+
+** Model
+
+=matrix_client_get_push_rules()= returns the account's =MatrixPushRules=. It is parsed from the =m.push_rules= account data and reloaded in place whenever sync delivers a new version (=GListModel::items-changed=). Until the server's rules arrive it holds the spec's server-default rules (=matrix_push_rules_is_server_default()=); their user-specific values (=[the user's Matrix ID]=, its localpart) are filled in at evaluation time. A malformed =m.push_rules= (no =global= object) keeps the previous rules. =matrix_push_rules_new_from_json()= parses any content, for tests or tools.
+
+Rules are kept in evaluation order: =override=, =content=, =room=, =sender=, =underride=, each in the server's order. Each =MatrixPushRule= exposes its kind, id, =default=, =enabled=, pattern (content rules), the raw conditions and actions, and the interpreted actions: =notify=, the =highlight= tweak, the =sound= tweak. Helpers: =matrix_push_rules_lookup()=, =get_keywords()= (non-default content rules), =is_room_muted()= / =is_user_muted()=.
+
+** Evaluation
+
+=matrix_push_rules_evaluate(rules, event, room, own_user_id)= runs the first enabled rule whose conditions all hold and returns a =MatrixPushResult= (=notify=, =highlight= only together with notify, =sound=, the matching rule id and kind; no match: nothing). An =m.room.encrypted= event that has been decrypted is evaluated as its plaintext; before decryption it is what the server sees (=.m.rule.encrypted=).
+
+| Condition | Implementation |
+|-----------+----------------|
+| =event_match= | glob (=*=, =?=) compiled to a regex with every other character escaped; case-insensitive; must match the whole value, except for =content.body=, where it matches a substring between word boundaries (characters outside =[A-Za-z0-9_]=); the value must be a string |
+| =event_property_is= | exact equality of string, integer, boolean or =null=; floats never match (the spec forbids them) |
+| =event_property_contains= | the array at the key holds an exactly equal value |
+| =contains_display_name= | the user's display name in the room, between word boundaries, case-insensitive; empty names never match |
+| =room_member_count= | ===N=, =<N=, =>N=, =<=N=, =>=N= or a bare =N= against the joined member count |
+| =sender_notification_permission= | the sender's power level reaches =notifications[key]= (default 50) |
+| anything else | the rule never matches (spec) |
+
+Keys are dotted paths; =\.= is a literal dot and =\\= a literal backslash (spec v1.7+), so =content.m\.mentions.user_ids= works. Content rules match their pattern against =content.body=; room rules compare =room_id=; sender rules compare the sender. Actions: =notify=, ={"set_tweak": "highlight", "value": bool}= (value defaults to true), ={"set_tweak": "sound", "value": "..."}=; the legacy =dont_notify= and =coalesce= are accepted and ignored (no notification), as the spec now says.
+
+Bounds: at most =MATRIX_PUSH_RULES_MAX_RULES= rules, 32 conditions per rule (more makes the rule never match), patterns up to =MATRIX_PUSH_RULES_MAX_PATTERN_LEN= bytes (a longer content pattern disables its rule, a longer condition pattern makes it never match), key depth 16, and event bodies matched on their first 64 KiB.
+
+** Editing
+
+Every call sends one request; the local rule set updates when =m.push_rules= comes back through sync.
+
+| Function | Request |
+|----------+---------|
+| =matrix_client_set_push_rule_enabled_async()= | =PUT /pushrules/global/{kind}/{ruleId}/enabled= |
+| =matrix_client_set_push_rule_actions_async()= | =PUT .../actions= |
+| =matrix_client_add_push_rule_async()= | =PUT /pushrules/global/{kind}/{ruleId}?before=&after== (conditions for override/underride, pattern for content); ids starting with =.= are reserved and refused |
+| =matrix_client_delete_push_rule_async()= | =DELETE /pushrules/global/{kind}/{ruleId}= |
+| =matrix_client_add_push_keyword_async()= / =remove_push_keyword_async()= | a content rule (id and pattern = the keyword) that notifies, highlights and plays the default sound |
+| =matrix_client_set_room_muted_async()= | an override rule (id = room id, condition =event_match room_id=, no actions) that silences everything in the room, mentions included, as Element and FluffyChat do; unmuting deletes it |
+| =matrix_client_set_user_muted_async()= | a sender rule without actions; unmuting deletes it |
+
+Invalid kinds, rule ids (empty, over 255 bytes, invalid UTF-8), actions that are not strings or objects, and content rules without a pattern fail with =MATRIX_ERROR_INVALID_ARGUMENT= before any request.
+
+* Unread counts
+
+=matrix_room_compute_unread_counts(room, thread_id, &notifications, &highlights)= walks the room's loaded timeline after the user's newest read receipt (public or private; for a thread the thread's receipt and the unthreaded one, for the main timeline the unthreaded and the =main= receipt) and counts the events the push rules say notify or highlight. The user's own events and local echoes never count. Thread replies count only for their thread; the main timeline counts everything else. It returns =TRUE= when the receipt was found in the loaded window (exact counts) and =FALSE= when the counts cover the whole window. Use it for encrypted rooms; =matrix_room_get_notification_count()= and =matrix_room_get_highlight_count()= remain the server's numbers. =matrix_thread_get_unread_counts()= picks the local computation in encrypted rooms and the server's per-thread counts otherwise.
+
+* Pushers
+
+=MatrixPusher= describes an HTTP pusher. =matrix_pusher_new_http(pushkey, app_id, app_display_name, device_display_name, lang, url, format)= validates everything before a request can be built:
+
+- =pushkey= 1-512 bytes, =app_id= 1-64 bytes, names up to 1024 bytes, no control characters;
+- =url= must be =https://= (plain =http://= only to a loopback host, for development), without credentials or fragment, and its path must end in =/_matrix/push/v1/notify= (=MATRIX_PUSH_GATEWAY_PATH=);
+- =format= is =NULL= (full events) or =event_id_only= (recommended for privacy: the gateway then sees no content).
+
+UnifiedPush: the Matrix gateway of the user's distributor (ntfy, the UnifiedPush common-proxies) exposes =/_matrix/push/v1/notify=; pass that URL as =url= and the distributor endpoint as =pushkey=.
+
+| Function | Request |
+|----------+---------|
+| =matrix_client_set_pusher_async(client, pusher, append)= | =POST /pushers/set= (the URL is checked again) |
+| =matrix_client_remove_pusher_async(client, app_id, pushkey)= | =POST /pushers/set= with =kind: null= |
+| =matrix_client_get_pushers_async()= / =finish()= | =GET /pushers= → =GListModel= of =MatrixPusher= (entries without pushkey, kind or app id skipped) |
+
+* The notifications list
+
+=matrix_client_get_notifications_async(client, from, limit, only_highlight)= fetches =GET /notifications=; =finish()= returns a =GListModel= of =MatrixNotification= (the event, room id, =read=, =ts=, =profile_tag=, and the highlight and sound tweaks of the server's actions) and the =next_token=. Entries with an invalid room id or an event that fails validation are skipped. Encrypted events arrive encrypted; the server's actions for them are its guess (evaluate locally after decryption for the truth).
+
+* Ignored users
+
+=m.ignored_user_list= is account data, handled by the client: =matrix_client_is_user_ignored()= answers from the parsed list (valid user ids only), =matrix_client_ignore_user_async()= edits it, and when it changes, =MatrixClient::ignored-users-changed= is emitted after the events of newly ignored users were removed from every loaded timeline. New events from ignored users are dropped as they arrive (sync, back-pagination, the store); their state events are kept, since they define the room. Reactions they contributed before stay until the timeline reloads.
+
+* Tests
+
+=tests/test-push-rules.c=:
+
+| Test path | Checks |
+|-----------+--------|
+| =/push-rules/defaults= | the server-default rules: 1:1 vs group messages, notices, mentions (escaped key), display name and user name with word boundaries, =@room= with and without power, edits, reactions, invites, tombstones, evaluation without a room |
+| =/push-rules/custom= | globs (=?=, =*=, whole value vs word boundary, case), escaped keys, exact values and types, =null= in arrays, unknown conditions, floats, legacy actions, member counts (valid and invalid), content, room and sender rules, malformed rules skipped, a broken =m.push_rules= keeping the old rules |
+| =/push-rules/from-json-negative= | no =global=; oversized patterns never match |
+| =/push-rules/encrypted-after-decryption= | the same event before and after decryption |
+| =/push-rules/unread-counts= | receipts (public, private, threaded), own events, notices, thread replies, muting |
+| =/push-rules/ignored-users= | loaded events dropped, new ones filtered, state kept, signal only on change |
+| =/push-rules/editing= | every editing request's path and body; invalid kinds, reserved ids, missing patterns, bad room ids and bad actions send nothing |
+| =/push-rules/pushers= | URL policy (https, path, credentials, fragment, loopback http), format, set, remove, list with malformed entries |
+| =/push-rules/notifications= | parsing, tweaks, malformed entries skipped, paging token, =only=highlight= |

@@ -75,6 +75,9 @@ struct _MatrixRoom
 	gchar                 **pinned;
 	gchar                 **typing;
 	gchar                  *fully_read;
+	GHashTable             *threads;       /* root id -> MatrixThread* */
+	GListStore             *thread_list;   /* MatrixThread, as discovered */
+	GHashTable             *thread_counts; /* root id -> guint[2] (server) */
 
 	gboolean                restoring;      /* do not re-persist restored state */
 	gboolean                names_dirty;
@@ -317,6 +320,9 @@ matrix_room_finalize(
 	g_strfreev(self->pinned);
 	g_strfreev(self->typing);
 	g_free(self->fully_read);
+	g_hash_table_unref(self->threads);
+	g_object_unref(self->thread_list);
+	g_hash_table_unref(self->thread_counts);
 	G_OBJECT_CLASS(matrix_room_parent_class)->finalize(object);
 }
 
@@ -548,6 +554,32 @@ matrix_room_init(
 	self->space_parents = g_new0(gchar *, 1);
 	self->pinned = g_new0(gchar *, 1);
 	self->typing = g_new0(gchar *, 1);
+	self->threads = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	self->thread_list = g_list_store_new(MATRIX_TYPE_THREAD);
+	self->thread_counts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+}
+
+/* ── Thread internals (matrix-thread.c) ──────────────────────────────── */
+
+GHashTable *
+matrix_room_get_thread_table_internal(
+	MatrixRoom *self
+){
+	return self->threads;
+}
+
+GListStore *
+matrix_room_get_thread_store_internal(
+	MatrixRoom *self
+){
+	return self->thread_list;
+}
+
+GHashTable *
+matrix_room_get_thread_counts_internal(
+	MatrixRoom *self
+){
+	return self->thread_counts;
 }
 
 /* ── Internal construction ───────────────────────────────────────────── */
@@ -1799,6 +1831,36 @@ matrix_room_process_sync_internal(
 		}
 	}
 
+	/* Per-thread server counts (filter unread_thread_notifications). */
+	{
+		JsonObject *by_thread;
+
+		by_thread = matrix_json_get_object(room_json, "unread_thread_notifications");
+		if (by_thread != NULL)
+		{
+			JsonObjectIter iter;
+			const gchar *root_id;
+			JsonNode *value;
+
+			json_object_iter_init(&iter, by_thread);
+			while (json_object_iter_next(&iter, &root_id, &value))
+			{
+				guint *counts;
+				gint64 n;
+
+				if (!matrix_id_is_valid_event_id(root_id) || !JSON_NODE_HOLDS_OBJECT(value) ||
+				    g_hash_table_size(self->thread_counts) >= MATRIX_THREAD_MAX_REPLIES)
+					continue;
+				counts = g_new0(guint, 2);
+				if (matrix_json_object_get_int(json_node_get_object(value), "notification_count", &n) && n >= 0)
+					counts[0] = (guint)MIN(n, (gint64)G_MAXUINT);
+				if (matrix_json_object_get_int(json_node_get_object(value), "highlight_count", &n) && n >= 0)
+					counts[1] = (guint)MIN(n, (gint64)G_MAXUINT);
+				g_hash_table_replace(self->thread_counts, g_strdup(root_id), counts);
+			}
+		}
+	}
+
 	/* Membership: the section, refined to ban by our own member event. */
 	if (section == MATRIX_MEMBERSHIP_LEAVE)
 	{
@@ -2460,6 +2522,39 @@ matrix_room_get_user_receipt(
 }
 
 /**
+ * matrix_room_get_user_thread_receipt:
+ * @self: a #MatrixRoom
+ * @user_id: a user id
+ * @receipt_type: public or private
+ * @thread_id: (nullable): `""` or %NULL for the unthreaded receipt,
+ *   `main` for the main timeline, or a thread root event id
+ *
+ * Unlike matrix_room_get_user_receipt(), which falls back from the
+ * unthreaded receipt to the main-thread one, this returns exactly the
+ * receipt of @thread_id (threaded read receipts, spec "Threaded read
+ * receipts").
+ *
+ * Returns: (nullable): the event the receipt points at, or %NULL
+ */
+const gchar *
+matrix_room_get_user_thread_receipt(
+	MatrixRoom       *self,
+	const gchar      *user_id,
+	MatrixReceiptType receipt_type,
+	const gchar      *thread_id
+){
+	g_autofree gchar *key = NULL;
+	MatrixReceipt *receipt;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	g_return_val_if_fail(user_id != NULL, NULL);
+	key = g_strdup_printf("%s" STATE_KEY_SEP "%d" STATE_KEY_SEP "%s", user_id, (gint)receipt_type,
+	                      thread_id != NULL ? thread_id : "");
+	receipt = g_hash_table_lookup(self->receipts, key);
+	return receipt != NULL ? matrix_receipt_get_event_id(receipt) : NULL;
+}
+
+/**
  * matrix_room_get_timeline:
  * @self: a #MatrixRoom
  *
@@ -2528,6 +2623,49 @@ matrix_room_get_state_event(
 	g_return_val_if_fail(state_key != NULL, NULL);
 	key = g_strconcat(event_type, STATE_KEY_SEP, state_key, NULL);
 	return g_hash_table_lookup(self->state, key);
+}
+
+static gint
+compare_state_keys(
+	gconstpointer a,
+	gconstpointer b,
+	gpointer      user_data
+){
+	return g_strcmp0(matrix_event_get_state_key((MatrixEvent *)a), matrix_event_get_state_key((MatrixEvent *)b));
+}
+
+/**
+ * matrix_room_get_state_events:
+ * @self: a #MatrixRoom
+ * @event_type: a state event type
+ *
+ * Every current state event of @event_type, whatever its state key
+ * (e.g. `m.space.child`, `im.ponies.room_emotes`, live-location
+ * `beacon_info`).
+ *
+ * Returns: (transfer full): a #GListModel of #MatrixEvent, ordered by
+ *   state key
+ */
+GListModel *
+matrix_room_get_state_events(
+	MatrixRoom  *self,
+	const gchar *event_type
+){
+	g_autofree gchar *prefix = NULL;
+	GListStore *store;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	g_return_val_if_fail(event_type != NULL, NULL);
+	store = g_list_store_new(MATRIX_TYPE_EVENT);
+	prefix = g_strconcat(event_type, STATE_KEY_SEP, NULL);
+	g_hash_table_iter_init(&iter, self->state);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		if (g_str_has_prefix(key, prefix))
+			g_list_store_insert_sorted(store, value, compare_state_keys, NULL);
+	return G_LIST_MODEL(store);
 }
 
 /**
@@ -2836,7 +2974,11 @@ matrix_room_send_thread_reply(
 	json_object_set_string_member(relates_to, "event_id", thread_root);
 	json_object_set_boolean_member(relates_to, "is_falling_back", in_reply_to == NULL);
 	reply = json_object_new();
-	json_object_set_string_member(reply, "event_id", in_reply_to != NULL ? in_reply_to : thread_root);
+	/* Without an explicit reply, the fallback points at the newest event
+	 * of the thread (spec "Threading": fallback for clients without
+	 * thread support), or at the root when no reply is known. */
+	json_object_set_string_member(reply, "event_id", in_reply_to != NULL ? in_reply_to
+	                              : matrix_room_thread_latest_internal(self, thread_root));
 	json_object_set_object_member(relates_to, "m.in_reply_to", reply);
 	json_object_set_object_member(content, "m.relates_to", relates_to);
 	if (in_reply_to != NULL)
@@ -3032,7 +3174,10 @@ matrix_room_send_sticker(
  * @geo_uri: a `geo:` URI (RFC 5870)
  * @error: return location for a #GError
  *
- * Sends a static `m.location` message (with the MSC3488 location block).
+ * Sends a static `m.location` message (with the MSC3488 location, asset
+ * and timestamp blocks) of the sender's own position; @geo_uri is
+ * validated strictly (RFC 5870, see matrix_geo_uri_parse()).  See
+ * matrix_room_send_location_asset() for pins.
  *
  * Returns: (transfer full) (nullable): the local echo
  */
@@ -3043,25 +3188,7 @@ matrix_room_send_location(
 	const gchar *geo_uri,
 	GError     **error
 ){
-	JsonObject *content;
-	JsonObject *location;
-
-	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
-	g_return_val_if_fail(body != NULL, NULL);
-	if (geo_uri == NULL || !g_str_has_prefix(geo_uri, "geo:") || strlen(geo_uri) > 1024)
-	{
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid geo: URI");
-		return NULL;
-	}
-	content = json_object_new();
-	json_object_set_string_member(content, "msgtype", "m.location");
-	json_object_set_string_member(content, "body", body);
-	json_object_set_string_member(content, "geo_uri", geo_uri);
-	location = json_object_new();
-	json_object_set_string_member(location, "uri", geo_uri);
-	json_object_set_string_member(location, "description", body);
-	json_object_set_object_member(content, "org.matrix.msc3488.location", location);
-	return send_content(self, "m.room.message", content, error);
+	return matrix_room_send_location_asset(self, body, geo_uri, MATRIX_LOCATION_ASSET_SELF, error);
 }
 
 /**

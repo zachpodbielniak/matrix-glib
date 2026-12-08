@@ -33,17 +33,16 @@ The design goals, in order:
 - Media: authenticated media (v1.11) with a guarded legacy fallback, uploads, thumbnails, encrypted attachments (hash checked before decryption), an encrypted on-disk cache, opt-in URL previews.
 - End-to-end encryption (=MatrixCryptoMachine=, installed as the client's =MatrixEncryptor=): device tracking with signature-checked device keys, one-time and fallback key upload and replenishment, Olm to-device messaging with every payload binding checked, Megolm room encryption with rotation, room keys shared only with verified devices by default (=m.room_key.withheld= for the rest), replay protection, room binding and sender-device attribution on decryption, unable-to-decrypt retry, key requests and forwarding between our own verified devices only, persistence as encrypted pickles. Decrypted events carry a =MatrixEventVerification= verdict for frontends.
 - Trust: cross-signing (bootstrap with user-interactive auth, signing devices and users, identity-reset detection), secret storage (=m.secret_storage.v1.aes-hmac-sha2= with recovery keys or PBKDF2 passphrases, MAC checked before decryption), secret sharing, server-side key backup (used only when trusted; restore marks keys untrusted), and SAS verification with emoji and decimals plus QR code verification (show and scan, =m.reciprocate.v1=), to-device and in-room, MSC3814 dehydrated devices (cross-signed, rotated, rehydrated on login), and sign in with QR (MSC4108 over MSC4388, both roles, for servers with next-generation auth). Canonical JSON and QR payloads are public helpers. See [[file:docs/e2ee/index.org][docs/e2ee]].
+- Protocol completeness (unreleased, on top of v0.3.4): simplified sliding sync (MSC4186, =MatrixSlidingSync=, chosen automatically when the server advertises it, feeding the same room, timeline and E2EE machinery); push rules parsed and evaluated locally after decryption, with editing, pushers (HTTP and UnifiedPush gateways) and the notifications list, and unread counts computed locally for encrypted rooms; threads (=MatrixThread=, =/threads=, =/relations=, threaded receipts and counts), =/context=; poll tallies; strict geo URIs and live location (MSC3488, MSC3489); MSC2545 emote and sticker packs; async uploads (=/create=), the server's upload limit and =M_NOT_YET_UPLOADED= retries; room previews (MSC3266), room and user reports, server ACLs, restricted join rules, verified upgrade links, ignored-user filtering; device management, 3PIDs, password change and account deactivation with user-interactive auth, and the SSO identity providers of =/login=.
 - A hermetic GTest suite with negative tests for every primitive and parser, an in-process mock homeserver with JSON fixtures for the protocol layers, and ASan/UBSan builds.
 
-Simplified sliding sync is next on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks every feature against the target spec version, Matrix v1.17.
+MatrixRTC calls are next on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-coverage.org][docs/spec-coverage.org]] tracks every feature against the target spec version, Matrix v1.17.
 
 * Planned features
 
-- Authentication: registration, device management, multiple accounts.
-- Simplified sliding sync (MSC4186).
-- Messaging: the threads list, =/context=, =/relations=, server-side and local search.
-- Media: async uploads (=/create=), voice messages.
-- Rich content: MSC2545 emote packs, poll tallies, live location, push-rule evaluation, pushers.
+- Authentication: registration, multiple accounts.
+- Messaging: server-side and local search.
+- Media: voice messages.
 - MatrixRTC calls as a separate optional library; an independent audit of the opt-in native C crypto provider.
 
 * Build dependencies

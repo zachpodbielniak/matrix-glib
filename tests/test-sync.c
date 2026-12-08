@@ -462,6 +462,7 @@ test_sync_full(void)
 	/* The filter: lazy-loaded members; the first sync does not wait. */
 	request = mock_homeserver_last(f.mock, FILTER_PATH);
 	g_assert_nonnull(strstr(request->body, "\"lazy_load_members\":true"));
+	g_assert_nonnull(strstr(request->body, "\"unread_thread_notifications\":true"));
 	request = mock_homeserver_last(f.mock, SYNC_PATH);
 	g_assert_nonnull(strstr(request->query, "timeout=0"));
 	g_assert_nonnull(strstr(request->query, "filter=f1"));
@@ -482,6 +483,7 @@ test_sync_full(void)
 	g_assert_nonnull(strstr(request->query, "since=s1"));
 	g_assert_nonnull(strstr(request->query, "timeout=30000"));
 	g_assert_cmpuint(mock_homeserver_count(f.mock, FILTER_PATH), ==, 1);
+
 	g_clear_pointer(&token, g_free);
 	token = matrix_store_get_sync_token(f.store, NULL);
 	g_assert_cmpstr(token, ==, "s2");
@@ -537,6 +539,22 @@ test_sync_full(void)
 		room = matrix_client_get_room(restored, "!knock:example.org");
 		g_assert_cmpint(matrix_room_get_membership(room), ==, MATRIX_MEMBERSHIP_KNOCK);
 	}
+	/* A filter id stored by an older release (no shape version) is not
+	 * reused: the current filter is uploaded again. */
+	{
+		MatrixSyncProvider *fresh;
+
+		g_assert_true(matrix_store_set_value(f.store, "matrix.filter_version", NULL, NULL));
+		fresh = MATRIX_SYNC_PROVIDER(matrix_sync_v2_new(f.client));
+		g_signal_connect(fresh, "synced", G_CALLBACK(on_synced), &f);
+		f.synced = 0;
+		matrix_sync_provider_start(fresh);
+		while (matrix_sync_provider_get_state(fresh) != MATRIX_SYNC_STATE_STOPPED)
+			g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpuint(mock_homeserver_count(f.mock, FILTER_PATH), ==, 2);
+		g_object_unref(fresh);
+	}
+
 	fixture_teardown(&f);
 }
 

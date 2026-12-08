@@ -91,13 +91,17 @@ disconnect_sync(
 	MatrixSyncProvider *sync;
 	guint i;
 
-	sync = self->client != NULL ? matrix_client_get_sync_provider(self->client) : NULL;
+	sync = self->sync_connected;
 	for (i = 0; i < G_N_ELEMENTS(self->sync_handlers); i++)
 	{
 		if (self->sync_handlers[i] != 0 && sync != NULL)
 			g_signal_handler_disconnect(sync, self->sync_handlers[i]);
 		self->sync_handlers[i] = 0;
 	}
+	g_clear_object(&self->sync_connected);
+	if (self->client != NULL && self->provider_changed_id != 0)
+		g_signal_handler_disconnect(self->client, self->provider_changed_id);
+	self->provider_changed_id = 0;
 }
 
 static void
@@ -1125,6 +1129,43 @@ matrix_crypto_machine_encryptor_init(
 
 static void start_with_pickle_key(GTask *task, GBytes *key);
 
+/* Connects the E2EE hooks to the client's current sync provider (sync v2
+ * or sliding sync: both emit the same signals). */
+static void
+connect_sync(
+	MatrixCryptoMachine *self
+){
+	MatrixSyncProvider *sync;
+	guint i;
+
+	if (self->sync_connected != NULL)
+		for (i = 0; i < G_N_ELEMENTS(self->sync_handlers); i++)
+		{
+			if (self->sync_handlers[i] != 0)
+				g_signal_handler_disconnect(self->sync_connected, self->sync_handlers[i]);
+			self->sync_handlers[i] = 0;
+		}
+	g_clear_object(&self->sync_connected);
+	sync = self->client != NULL ? matrix_client_get_sync_provider(self->client) : NULL;
+	if (sync == NULL)
+		return;
+	self->sync_connected = g_object_ref(sync);
+	self->sync_handlers[0] = g_signal_connect(sync, "to-device-event", G_CALLBACK(on_sync_to_device), self);
+	self->sync_handlers[1] = g_signal_connect(sync, "device-lists-changed", G_CALLBACK(on_sync_device_lists), self);
+	self->sync_handlers[2] = g_signal_connect(sync, "one-time-keys-count", G_CALLBACK(on_sync_key_counts), self);
+	self->sync_handlers[3] = g_signal_connect(sync, "synced", G_CALLBACK(on_synced), self);
+}
+
+/* The client switched sync providers (sync mode or server features). */
+static void
+on_sync_provider_changed(
+	GObject    *client,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	connect_sync(MATRIX_CRYPTO_MACHINE(user_data));
+}
+
 static void
 on_cross_signing_loaded(
 	GObject      *source,
@@ -1134,7 +1175,6 @@ on_cross_signing_loaded(
 	MatrixCryptoMachine *self;
 	g_autoptr(GTask) task = NULL;
 	g_autoptr(GError) error = NULL;
-	MatrixSyncProvider *sync;
 	const gchar *own[2];
 
 	self = MATRIX_CRYPTO_MACHINE(source);
@@ -1151,16 +1191,9 @@ on_cross_signing_loaded(
 	/* Install: encryptor, sync hooks. */
 	self->ready = TRUE;
 	matrix_client_set_encryptor(self->client, MATRIX_ENCRYPTOR(self));
-	sync = matrix_client_get_sync_provider(self->client);
-	if (sync != NULL)
-	{
-		self->sync_handlers[0] = g_signal_connect(sync, "to-device-event", G_CALLBACK(on_sync_to_device), self);
-		self->sync_handlers[1] = g_signal_connect(sync, "device-lists-changed",
-		                                          G_CALLBACK(on_sync_device_lists), self);
-		self->sync_handlers[2] = g_signal_connect(sync, "one-time-keys-count",
-		                                          G_CALLBACK(on_sync_key_counts), self);
-		self->sync_handlers[3] = g_signal_connect(sync, "synced", G_CALLBACK(on_synced), self);
-	}
+	connect_sync(self);
+	self->provider_changed_id = g_signal_connect(self->client, "notify::sync-provider",
+	                                             G_CALLBACK(on_sync_provider_changed), self);
 
 	/* Our own devices are always tracked, and so are the members of
 	 * every encrypted room we know. */

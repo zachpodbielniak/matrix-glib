@@ -45,11 +45,20 @@ LIB_SOURCES = \
 	src/rooms/matrix-timeline.c \
 	src/rooms/matrix-room.c \
 	src/rooms/matrix-room-list.c \
+	src/rooms/matrix-thread.c \
+	src/events/matrix-poll-tally.c \
+	src/events/matrix-location.c \
+	src/events/matrix-emote-pack.c \
+	src/rooms/matrix-room-settings.c \
+	src/client/matrix-account.c \
 	src/client/matrix-encryptor.c \
 	src/client/matrix-send-queue.c \
 	src/sync/matrix-sync-provider.c \
 	src/sync/matrix-sync-v2.c \
+	src/sync/matrix-sliding-sync.c \
 	src/client/matrix-client.c \
+	src/notifications/matrix-push-rules.c \
+	src/notifications/matrix-pushers.c \
 	src/util/matrix-secure.c \
 	src/util/matrix-util-private.c \
 	src/http/matrix-http.c \
@@ -117,11 +126,20 @@ PUBLIC_HEADERS = \
 	src/rooms/matrix-timeline.h \
 	src/rooms/matrix-room.h \
 	src/rooms/matrix-room-list.h \
+	src/rooms/matrix-thread.h \
+	src/events/matrix-poll-tally.h \
+	src/events/matrix-location.h \
+	src/events/matrix-emote-pack.h \
+	src/rooms/matrix-room-settings.h \
+	src/client/matrix-account.h \
 	src/client/matrix-encryptor.h \
 	src/client/matrix-send-queue.h \
 	src/sync/matrix-sync-provider.h \
 	src/sync/matrix-sync-v2.h \
+	src/sync/matrix-sliding-sync.h \
 	src/client/matrix-client.h \
+	src/notifications/matrix-push-rules.h \
+	src/notifications/matrix-pushers.h \
 	src/util/matrix-secure.h \
 	src/http/matrix-http.h \
 	src/auth/matrix-session.h \
