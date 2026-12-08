@@ -649,6 +649,114 @@ test_olm_unwedge(void)
 	pair_teardown(&p);
 }
 
+/* ── Application to-device messages ──────────────────────────────────── */
+
+typedef struct
+{
+	guint  count;
+	gchar *sender;
+	gchar *device_id;
+	gchar *type;
+	gchar *value;
+} AppMessages;
+
+static void
+on_app_message(
+	MatrixCryptoMachine *machine,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	const gchar         *event_type,
+	JsonObject          *content,
+	gpointer             user_data
+){
+	AppMessages *seen;
+
+	seen = user_data;
+	seen->count++;
+	g_free(seen->sender);
+	g_free(seen->device_id);
+	g_free(seen->type);
+	g_free(seen->value);
+	seen->sender = g_strdup(sender);
+	seen->device_id = g_strdup(matrix_device_get_device_id(device));
+	seen->type = g_strdup(event_type);
+	seen->value = g_strdup(json_object_get_string_member_with_default(content, "value", ""));
+}
+
+static void
+test_app_to_device(void)
+{
+	Pair p;
+	AppMessages seen;
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixDevice *bob_device;
+	gulong handler;
+	const gchar * const reserved[] = { "m.room_key", "m.secret.send", "m.key.verification.start", "m.dummy", NULL };
+	guint i;
+
+	memset(&seen, 0, sizeof seen);
+	pair_setup(&p, TRUE);
+	handler = g_signal_connect(p.bob->machine, "to-device-decrypted", G_CALLBACK(on_app_message), &seen);
+	bob_device = matrix_crypto_machine_get_device(p.alice->machine, E2EE_USER_B, "BOB1");
+	g_assert_nonnull(bob_device);
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, bob_device);
+	content = json_object_new();
+	json_object_set_string_member(content, "value", "hello");
+
+	/* Encrypted: surfaced with the authenticated sender device. */
+	matrix_crypto_machine_send_encrypted_to_device_async(p.alice->machine, devices, "org.example.app", content,
+	                                                     NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_send_encrypted_to_device_finish(p.alice->machine, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	e2ee_settle(p.alice, p.bob, NULL);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(seen.count, ==, 1);
+	g_assert_cmpstr(seen.sender, ==, E2EE_USER_A);
+	g_assert_cmpstr(seen.device_id, ==, "ALICE1");
+	g_assert_cmpstr(seen.type, ==, "org.example.app");
+	g_assert_cmpstr(seen.value, ==, "hello");
+
+	/* The machine's own protocol types cannot be sent this way. */
+	for (i = 0; reserved[i] != NULL; i++)
+	{
+		g_autoptr(GError) local_error = NULL;
+
+		matrix_crypto_machine_send_encrypted_to_device_async(p.alice->machine, devices, reserved[i], content,
+		                                                     NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_crypto_machine_send_encrypted_to_device_finish(p.alice->machine, result,
+		                                                                     &local_error));
+		g_assert_error(local_error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_object(&result);
+	}
+
+	/* A plaintext to-device message of the same type is never surfaced. */
+	{
+		g_autoptr(JsonObject) event = NULL;
+
+		event = json_object_new();
+		json_object_set_string_member(event, "type", "org.example.app");
+		json_object_set_string_member(event, "sender", E2EE_USER_A);
+		json_object_set_object_member(event, "content", json_object_ref(content));
+		matrix_crypto_machine_handle_to_device_internal(p.bob->machine, event);
+		g_assert_cmpuint(seen.count, ==, 1);
+	}
+
+	g_signal_handler_disconnect(p.bob->machine, handler);
+	g_free(seen.sender);
+	g_free(seen.device_id);
+	g_free(seen.type);
+	g_free(seen.value);
+	pair_teardown(&p);
+}
+
 /* ── Megolm: policy, withheld, replay, room binding ──────────────────── */
 
 static void
@@ -1245,6 +1353,7 @@ main(
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
 	g_test_add_func("/e2ee/olm/unwedge", test_olm_unwedge);
+	g_test_add_func("/e2ee/olm/application-to-device", test_app_to_device);
 	g_test_add_func("/e2ee/megolm/withheld-unverified", test_megolm_withheld_unverified);
 	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
 	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
