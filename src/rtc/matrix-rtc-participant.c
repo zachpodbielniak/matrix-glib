@@ -7,7 +7,10 @@
  * identities, the Matrix user and device), what the participant publishes,
  * mute and speaking state from the SFU, and whether we hold a media key
  * for them.  Every property notifies on change.  The SFU's names are
- * untrusted display data.
+ * untrusted display data.  Tracks are told apart by their LiveKit source:
+ * a screen share (SCREEN_SHARE, a video track of its own) never counts
+ * as the camera, and its audio (SCREEN_SHARE_AUDIO) never as the
+ * microphone.
  */
 
 #include "rtc/matrix-rtc-participant-private.h"
@@ -29,6 +32,8 @@ struct _MatrixRtcParticipant
 	gboolean   has_video;
 	gboolean   audio_muted;
 	gboolean   video_muted;
+	gboolean   has_screen_share;
+	gboolean   screen_share_muted;
 	gboolean   speaking;
 	gdouble    level;
 	gboolean   encrypted;
@@ -48,6 +53,8 @@ enum
 	PROP_SPEAKING,
 	PROP_AUDIO_LEVEL,
 	PROP_ENCRYPTED,
+	PROP_HAS_SCREEN_SHARE,
+	PROP_SCREEN_SHARE_MUTED,
 	N_PROPS
 };
 
@@ -93,6 +100,8 @@ matrix_rtc_participant_get_property(
 	case PROP_SPEAKING: g_value_set_boolean(value, self->speaking); break;
 	case PROP_AUDIO_LEVEL: g_value_set_double(value, self->level); break;
 	case PROP_ENCRYPTED: g_value_set_boolean(value, self->encrypted); break;
+	case PROP_HAS_SCREEN_SHARE: g_value_set_boolean(value, self->has_screen_share); break;
+	case PROP_SCREEN_SHARE_MUTED: g_value_set_boolean(value, self->screen_share_muted); break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 	}
 }
@@ -169,6 +178,19 @@ matrix_rtc_participant_class_init(
 	 * be decrypted); always %TRUE for ourselves in an encrypted call.
 	 */
 	properties[PROP_ENCRYPTED] = g_param_spec_boolean("encrypted", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:has-screen-share:
+	 *
+	 * Whether a screen share track (LiveKit source `SCREEN_SHARE`) is
+	 * published; for ourselves, whether we share our screen.
+	 */
+	properties[PROP_HAS_SCREEN_SHARE] = g_param_spec_boolean("has-screen-share", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:screen-share-muted:
+	 *
+	 * Whether the screen share track is muted (paused).
+	 */
+	properties[PROP_SCREEN_SHARE_MUTED] = g_param_spec_boolean("screen-share-muted", NULL, NULL, FALSE, RO);
 #undef RO
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 }
@@ -220,24 +242,37 @@ set_bool(
 	g_object_notify_by_pspec(G_OBJECT(self), properties[prop]);
 }
 
+/* has-audio/has-video come from the microphone and camera tracks only
+ * (a track without a source counts by its type, as before LiveKit sent
+ * sources); the screen share is its own flag. */
 static void
 recompute_tracks(
 	MatrixRtcParticipant *self
 ){
 	gboolean audio;
 	gboolean video;
+	gboolean screen;
 	gboolean audio_muted;
 	gboolean video_muted;
+	gboolean screen_muted;
 	guint i;
 
-	audio = video = FALSE;
-	audio_muted = video_muted = FALSE;
+	audio = video = screen = FALSE;
+	audio_muted = video_muted = screen_muted = FALSE;
 	for (i = 0; i < self->tracks->len; i++)
 	{
 		MatrixRtcLkTrack *t;
 
 		t = g_ptr_array_index(self->tracks, i);
-		if (t->type == MATRIX_RTC_LK_TRACK_AUDIO)
+		if (t->source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && t->type == MATRIX_RTC_LK_TRACK_VIDEO)
+		{
+			screen = TRUE;
+			screen_muted = t->muted;
+		}
+		else if (t->source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE ||
+		         t->source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
+			continue;   /* the shared screen's audio (or a malformed track) */
+		else if (t->type == MATRIX_RTC_LK_TRACK_AUDIO)
 		{
 			audio = TRUE;
 			audio_muted = t->muted;
@@ -252,6 +287,8 @@ recompute_tracks(
 	set_bool(self, &self->has_video, video, PROP_HAS_VIDEO);
 	set_bool(self, &self->audio_muted, audio_muted, PROP_AUDIO_MUTED);
 	set_bool(self, &self->video_muted, video_muted, PROP_VIDEO_MUTED);
+	set_bool(self, &self->has_screen_share, screen, PROP_HAS_SCREEN_SHARE);
+	set_bool(self, &self->screen_share_muted, screen_muted, PROP_SCREEN_SHARE_MUTED);
 }
 
 void
@@ -326,6 +363,35 @@ matrix_rtc_participant_set_local_media_internal(
 	set_bool(self, &self->audio_muted, audio_muted, PROP_AUDIO_MUTED);
 	set_bool(self, &self->has_video, has_video, PROP_HAS_VIDEO);
 	set_bool(self, &self->video_muted, video_muted, PROP_VIDEO_MUTED);
+}
+
+void
+matrix_rtc_participant_set_local_screen_share_internal(
+	MatrixRtcParticipant *self,
+	gboolean              sharing
+){
+	set_bool(self, &self->has_screen_share, sharing, PROP_HAS_SCREEN_SHARE);
+	set_bool(self, &self->screen_share_muted, FALSE, PROP_SCREEN_SHARE_MUTED);
+}
+
+/* The LiveKit source of one of our tracks, or UNKNOWN when we do not
+ * know the track. */
+guint
+matrix_rtc_participant_get_track_source_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *track_sid
+){
+	guint i;
+
+	for (i = 0; track_sid != NULL && i < self->tracks->len; i++)
+	{
+		MatrixRtcLkTrack *t;
+
+		t = g_ptr_array_index(self->tracks, i);
+		if (g_strcmp0(t->sid, track_sid) == 0)
+			return t->source;
+	}
+	return MATRIX_RTC_LK_SOURCE_UNKNOWN;
 }
 
 void
@@ -533,4 +599,33 @@ matrix_rtc_participant_is_encrypted(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
 	return self->encrypted;
+}
+
+/**
+ * matrix_rtc_participant_has_screen_share:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether the participant shares a screen (a track with the
+ *   LiveKit source `SCREEN_SHARE`); for ourselves, whether we do
+ */
+gboolean
+matrix_rtc_participant_has_screen_share(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->has_screen_share;
+}
+
+/**
+ * matrix_rtc_participant_is_screen_share_muted:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether the screen share track is muted (paused)
+ */
+gboolean
+matrix_rtc_participant_is_screen_share_muted(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->screen_share_muted;
 }

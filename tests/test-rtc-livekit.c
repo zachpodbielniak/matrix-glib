@@ -11,6 +11,10 @@
  * (membership, token, join, participants, reconnection, leave), plus the
  * encrypted-room refusal.  The webrtcbin media path is covered by
  * test-rtc-frame.c's loopback (skipped without libnice's plugin).
+ * Screen sharing: remote screen shares told apart from cameras (media
+ * off), the refusals, and, where libnice's plugin is installed, a
+ * published share from a videotestsrc (AddTrackRequest fields, the
+ * renegotiated publisher offers) with nothing but test sources.
  */
 
 #include "mock-homeserver.c"
@@ -35,6 +39,8 @@ typedef struct
 	gchar                   *last_query;
 	guint                    connections;
 	gboolean                 answer_pings;
+	gboolean                 publish_tracks;   /* answer AddTrackRequests */
+	guint                    published;
 	gint                     ping_interval;
 	gint                     ping_timeout;
 } MockSfu;
@@ -126,6 +132,18 @@ sfu_on_message(
 		pong->pong = request->ping;
 		pong->pong_ts = 1;
 		sfu_send(sfu, pong);
+	}
+	if (request->kind == MATRIX_RTC_LK_REQ_ADD_TRACK && sfu->publish_tracks)
+	{
+		g_autoptr(MatrixRtcLkResponse) published = NULL;
+
+		published = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_TRACK_PUBLISHED);
+		published->cid = g_strdup(request->add_track.cid);
+		published->track = g_new0(MatrixRtcLkTrack, 1);
+		published->track->sid = g_strdup_printf("TR_mine%u", ++sfu->published);
+		published->track->type = request->add_track.type;
+		published->track->source = request->add_track.source;
+		sfu_send(sfu, published);
 	}
 }
 
@@ -779,6 +797,319 @@ test_call_media_requirements(void)
 	call_fixture_teardown(&f);
 }
 
+/* ── Screen sharing ──────────────────────────────────────────────────── */
+
+static gboolean
+bob_sharing(
+	gpointer data
+){
+	g_autoptr(MatrixRtcParticipant) bob = NULL;
+
+	bob = g_list_model_get_item(matrix_rtc_call_get_participants(MATRIX_RTC_CALL(data)), 1);
+	return bob != NULL && matrix_rtc_participant_has_screen_share(bob);
+}
+
+static gboolean
+bob_share_muted(
+	gpointer data
+){
+	g_autoptr(MatrixRtcParticipant) bob = NULL;
+
+	bob = g_list_model_get_item(matrix_rtc_call_get_participants(MATRIX_RTC_CALL(data)), 1);
+	return bob != NULL && matrix_rtc_participant_is_screen_share_muted(bob);
+}
+
+static gboolean
+bob_not_sharing(
+	gpointer data
+){
+	g_autoptr(MatrixRtcParticipant) bob = NULL;
+
+	bob = g_list_model_get_item(matrix_rtc_call_get_participants(MATRIX_RTC_CALL(data)), 1);
+	return bob != NULL && !matrix_rtc_participant_has_screen_share(bob);
+}
+
+/* bob's ParticipantInfo with a microphone and, if @screen, a screen share
+ * (and its audio). */
+static void
+send_bob(
+	MockSfu  *sfu,
+	gboolean  screen
+){
+	g_autoptr(MatrixRtcLkResponse) update = NULL;
+	MatrixRtcLkParticipant *bob;
+	MatrixRtcLkTrack *t;
+
+	update = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_UPDATE);
+	update->participants = g_ptr_array_new_with_free_func(matrix_rtc_lk_participant_free);
+	bob = participant("PA_bob", "@bob:example.org:BOB", 2);
+	if (screen)
+	{
+		t = g_new0(MatrixRtcLkTrack, 1);
+		t->sid = g_strdup("TR_screen");
+		t->type = MATRIX_RTC_LK_TRACK_VIDEO;
+		t->source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+		t->name = g_strdup("screen_share");
+		t->width = 1920;
+		t->height = 1080;
+		g_ptr_array_add(bob->tracks, t);
+		t = g_new0(MatrixRtcLkTrack, 1);
+		t->sid = g_strdup("TR_screen_audio");
+		t->type = MATRIX_RTC_LK_TRACK_AUDIO;
+		t->source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO;
+		g_ptr_array_add(bob->tracks, t);
+	}
+	g_ptr_array_add(update->participants, bob);
+	sfu_send(sfu, update);
+}
+
+/* A remote screen share is not a camera: has-screen-share, its own mute,
+ * gone when the track goes; the microphone flags are untouched. */
+static void
+test_call_screen_share_remote(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(MatrixRtcParticipant) bob = NULL;
+
+	call_fixture_setup(&f, FALSE);
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	matrix_rtc_call_set_media_enabled(call, FALSE);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, NULL));
+	bob = g_list_model_get_item(matrix_rtc_call_get_participants(call), 1);
+	g_assert_false(matrix_rtc_participant_has_screen_share(bob));
+
+	send_bob(f.sfu, TRUE);
+	wait_until(bob_sharing, call, 10);
+	g_assert_false(matrix_rtc_participant_has_video(bob));   /* no camera */
+	g_assert_true(matrix_rtc_participant_has_audio(bob));    /* the microphone */
+	g_assert_false(matrix_rtc_participant_is_audio_muted(bob));
+	g_assert_false(matrix_rtc_participant_is_screen_share_muted(bob));
+	{
+		gboolean sharing;
+
+		g_object_get(bob, "has-screen-share", &sharing, NULL);
+		g_assert_true(sharing);
+	}
+
+	/* the SFU pauses it */
+	{
+		g_autoptr(MatrixRtcLkResponse) mute = NULL;
+
+		mute = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_MUTE);
+		mute->mute.sid = g_strdup("TR_screen");
+		mute->mute.muted = TRUE;
+		sfu_send(f.sfu, mute);
+		wait_until(bob_share_muted, call, 10);
+		g_assert_false(matrix_rtc_participant_is_audio_muted(bob));
+	}
+
+	/* bob stops sharing */
+	send_bob(f.sfu, FALSE);
+	wait_until(bob_not_sharing, call, 10);
+	g_assert_false(matrix_rtc_participant_is_screen_share_muted(bob));
+	g_assert_true(matrix_rtc_participant_has_audio(bob));
+	g_assert_false(matrix_rtc_call_get_screen_sharing(call));
+	call_fixture_teardown(&f);
+}
+
+/* Sharing needs a connected call with media; nothing is announced
+ * otherwise. */
+static void
+test_call_screen_share_refused(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	call_fixture_setup(&f, FALSE);
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	matrix_rtc_call_set_media_enabled(call, FALSE);
+	g_assert_false(matrix_rtc_call_start_screen_share(call, gst_element_factory_make("videotestsrc", NULL), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_VIDEO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, NULL));
+	g_assert_false(matrix_rtc_call_start_screen_share(call, gst_element_factory_make("videotestsrc", NULL), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_assert_false(matrix_rtc_call_get_screen_sharing(call));
+	g_assert_false(matrix_rtc_participant_has_screen_share(matrix_rtc_call_get_local_participant(call)));
+	matrix_rtc_call_stop_screen_share(call);   /* not sharing: nothing to do */
+	g_assert_cmpuint(count_requests(f.sfu, MATRIX_RTC_LK_REQ_ADD_TRACK), ==, 0);
+	call_fixture_teardown(&f);
+}
+
+/* The newest publisher offer's SDP. */
+static const gchar *
+last_offer(
+	MockSfu *sfu
+){
+	guint i;
+
+	for (i = sfu->requests->len; i > 0; i--)
+	{
+		MatrixRtcLkRequest *r;
+
+		r = g_ptr_array_index(sfu->requests, i - 1);
+		if (r->kind == MATRIX_RTC_LK_REQ_OFFER)
+			return r->sdp.sdp;
+	}
+	return NULL;
+}
+
+/* The media section of @sdp whose msid names @cid, or NULL. */
+static gchar *
+media_for_cid(
+	const gchar *sdp,
+	const gchar *cid
+){
+	g_auto(GStrv) sections = NULL;
+	g_autofree gchar *needle = NULL;
+	guint i;
+
+	sections = g_strsplit(sdp, "\r\nm=", -1);
+	needle = g_strdup_printf("a=msid:%s %s", cid, cid);
+	for (i = 1; sections[i] != NULL; i++)
+		if (strstr(sections[i], needle) != NULL)
+			return g_strdup(sections[i]);
+	return NULL;
+}
+
+static void
+count_notify(
+	GObject    *object,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	(*(guint *)user_data)++;
+}
+
+/* With media (libnice's plugin installed): a share from videotestsrc is
+ * announced as LiveKit's screen share track and renegotiated in and out
+ * of the publisher; only test sources are used. */
+static void
+test_call_screen_share_publish(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *section = NULL;
+	MatrixRtcLkRequest *add;
+	MatrixRtcLkLayer *layer;
+	GstElementFactory *nice;
+	GstElement *mic;
+	GstElement *screen;
+	RequestWait w;
+	guint notified;
+	guint i;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	nice = gst_element_factory_find("nicesrc");
+	if (nice == NULL)
+	{
+		g_test_skip("libnice's GStreamer plugin is not installed");
+		return;
+	}
+	gst_object_unref(nice);
+	call_fixture_setup(&f, FALSE);
+	f.sfu->publish_tracks = TRUE;
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	mic = gst_element_factory_make("audiotestsrc", NULL);
+	g_object_set(mic, "is-live", TRUE, "volume", 0.0, NULL);
+	matrix_rtc_call_set_audio_source(call, mic);
+	notified = 0;
+	g_signal_connect(call, "notify::screen-sharing", G_CALLBACK(count_notify), &notified);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_no_error(error);
+	/* the microphone: AddTrack, TrackPublished, the first offer */
+	w.sfu = f.sfu;
+	w.kind = MATRIX_RTC_LK_REQ_OFFER;
+	w.n = 1;
+	wait_until(has_requests, &w, 20);
+	/* the offer names the microphone's m-line by its cid (a=msid:cid cid),
+	 * which is how LiveKit matches it to the AddTrackRequest */
+	add = g_ptr_array_index(f.sfu->requests, 0);
+	for (i = 0; add->kind != MATRIX_RTC_LK_REQ_ADD_TRACK; i++)
+		add = g_ptr_array_index(f.sfu->requests, i + 1);
+	section = media_for_cid(last_offer(f.sfu), add->add_track.cid);
+	g_assert_nonnull(section);
+	g_assert_true(g_str_has_prefix(section, "audio "));
+	g_clear_pointer(&section, g_free);
+
+	/* Start: a video AddTrackRequest with the screen share source. */
+	screen = gst_element_factory_make("videotestsrc", NULL);
+	g_object_set(screen, "is-live", TRUE, "pattern", 0, NULL);
+	g_assert_true(matrix_rtc_call_start_screen_share(call, screen, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_rtc_call_get_screen_sharing(call));
+	g_assert_true(matrix_rtc_participant_has_screen_share(matrix_rtc_call_get_local_participant(call)));
+	g_assert_cmpuint(notified, ==, 1);
+	w.kind = MATRIX_RTC_LK_REQ_ADD_TRACK;
+	w.n = 2;
+	wait_until(has_requests, &w, 10);
+	add = NULL;
+	for (i = 0; i < f.sfu->requests->len; i++)
+	{
+		MatrixRtcLkRequest *r;
+
+		r = g_ptr_array_index(f.sfu->requests, i);
+		if (r->kind == MATRIX_RTC_LK_REQ_ADD_TRACK && r->add_track.source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE)
+			add = r;
+	}
+	g_assert_nonnull(add);
+	g_assert_cmpuint(add->add_track.type, ==, MATRIX_RTC_LK_TRACK_VIDEO);
+	g_assert_cmpstr(add->add_track.name, ==, "screen_share");
+	g_assert_cmpuint(add->add_track.width, ==, MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH);
+	g_assert_cmpuint(add->add_track.height, ==, MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT);
+	g_assert_cmpuint(add->add_track.encryption, ==, MATRIX_RTC_LK_ENCRYPTION_NONE);   /* unencrypted room */
+	g_assert_false(add->add_track.muted);
+	g_assert_nonnull(add->add_track.layers);
+	g_assert_cmpuint(add->add_track.layers->len, ==, 1);
+	layer = g_ptr_array_index(add->add_track.layers, 0);
+	g_assert_cmpuint(layer->quality, ==, MATRIX_RTC_LK_QUALITY_HIGH);
+	/* a second offer (after TrackPublished) carries the share, sending */
+	w.kind = MATRIX_RTC_LK_REQ_OFFER;
+	w.n = 2;
+	wait_until(has_requests, &w, 20);
+	section = media_for_cid(last_offer(f.sfu), add->add_track.cid);
+	g_assert_nonnull(section);
+	g_assert_true(g_str_has_prefix(section, "video "));
+	g_assert_nonnull(strstr(section, "VP8/90000"));
+	g_assert_nonnull(strstr(section, "a=sendonly"));
+	g_clear_pointer(&section, g_free);
+
+	/* Sharing twice is refused. */
+	g_assert_false(matrix_rtc_call_start_screen_share(call, gst_element_factory_make("videotestsrc", NULL), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* Stop: a third offer withdraws it (inactive). */
+	matrix_rtc_call_stop_screen_share(call);
+	g_assert_false(matrix_rtc_call_get_screen_sharing(call));
+	g_assert_false(matrix_rtc_participant_has_screen_share(matrix_rtc_call_get_local_participant(call)));
+	g_assert_cmpuint(notified, ==, 2);
+	w.n = 3;
+	wait_until(has_requests, &w, 20);
+	section = media_for_cid(last_offer(f.sfu), add->add_track.cid);
+	g_assert_nonnull(section);
+	g_assert_nonnull(strstr(section, "a=inactive"));
+
+	g_clear_object(&result);
+	matrix_rtc_call_leave_async(call, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_leave_finish(call, result, NULL));
+	call_fixture_teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -792,5 +1123,8 @@ main(
 	g_test_add_func("/rtc/call/leave-while-connecting", test_call_leave_while_connecting);
 	g_test_add_func("/rtc/call/encryption-required", test_call_encryption_required);
 	g_test_add_func("/rtc/call/media-requirements", test_call_media_requirements);
+	g_test_add_func("/rtc/call/screen-share-remote", test_call_screen_share_remote);
+	g_test_add_func("/rtc/call/screen-share-refused", test_call_screen_share_refused);
+	g_test_add_func("/rtc/call/screen-share-publish", test_call_screen_share_publish);
 	return g_test_run();
 }

@@ -84,6 +84,16 @@ matrix_rtc_participant_is_encrypted(
 	MatrixRtcParticipant *self
 );
 
+gboolean
+matrix_rtc_participant_has_screen_share(
+	MatrixRtcParticipant *self
+);
+
+gboolean
+matrix_rtc_participant_is_screen_share_muted(
+	MatrixRtcParticipant *self
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_RTC_PARTICIPANT_H */

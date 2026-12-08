@@ -20,6 +20,17 @@
  *             attempt the call is FAILED (membership left).
  *   leave     LeaveRequest, close, stop media and key exchange, leave the
  *             session -> ENDED.
+ *   screen    matrix_rtc_call_start_screen_share() publishes a caller-
+ *             supplied source as a video track of its own (LiveKit source
+ *             SCREEN_SHARE, encrypted like the camera): AddTrackRequest,
+ *             then a new publisher offer on its TrackPublishedResponse;
+ *             stopping removes its branch and renegotiates (the
+ *             transceiver turns inactive).  Reconnecting re-publishes a
+ *             running share.  Remote screen shares are told apart from
+ *             cameras by their TrackInfo source and handed out through
+ *             ::remote-screen-share-added.  The MatrixRTC membership
+ *             carries no screen-share metadata: Element Call signals a
+ *             screen share only through LiveKit (as here).
  *
  * Security: a call in an encrypted room is refused (FAILED,
  * MATRIX_ERROR_UNTRUSTED) unless media encryption can be used (a crypto
@@ -37,6 +48,15 @@
 #include "rtc/matrix-rtc-media-private.h"
 
 #include <string.h>
+
+/* MatrixRtcTrackSource mirrors LiveKit's TrackSource values. */
+G_STATIC_ASSERT(MATRIX_RTC_TRACK_SOURCE_CAMERA == MATRIX_RTC_LK_SOURCE_CAMERA);
+G_STATIC_ASSERT(MATRIX_RTC_TRACK_SOURCE_MICROPHONE == MATRIX_RTC_LK_SOURCE_MICROPHONE);
+G_STATIC_ASSERT(MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE);
+G_STATIC_ASSERT(MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO);
+
+/* The name LiveKit clients give a screen share track. */
+#define SCREEN_SHARE_TRACK_NAME "screen_share"
 
 #define JOIN_TIMEOUT_S        (15)
 #define DEFAULT_RECONNECT_MS  (1000)
@@ -66,6 +86,12 @@ struct _MatrixRtcCall
 	MatrixRtcSinkFactory     sink_factory;
 	gpointer                 sink_data;
 	GDestroyNotify           sink_destroy;
+	MatrixRtcSinkFactory     screen_sink_factory;
+	gpointer                 screen_sink_data;
+	GDestroyNotify           screen_sink_destroy;
+	GstElement              *screen_source;  /* while sharing (ref) */
+	gboolean                 screen_sharing;
+	gchar                   *screen_cid;     /* the share's cid on this connection */
 
 	MatrixRtcSfuCredentials *credentials;
 	MatrixRtcLivekitSignal  *signal;
@@ -76,8 +102,8 @@ struct _MatrixRtcCall
 	guint                    attempts;
 	guint                    max_attempts;
 	guint                    reconnect_ms;
-	GHashTable              *pending_cids;   /* cid -> kind */
-	GHashTable              *local_tracks;   /* kind -> track sid */
+	GHashTable              *pending_cids;   /* cid -> LiveKit TrackSource */
+	GHashTable              *local_tracks;   /* LiveKit TrackSource -> track sid */
 	gulong                   key_set_handler;
 	GCancellable            *cancellable;
 };
@@ -91,12 +117,14 @@ enum
 	PROP_CAMERA_ENABLED,
 	PROP_RECONNECT_DELAY_MS,
 	PROP_MAX_RECONNECT_ATTEMPTS,
+	PROP_SCREEN_SHARING,
 	N_PROPS
 };
 
 enum
 {
 	SIGNAL_REMOTE_TRACK_ADDED,
+	SIGNAL_REMOTE_SCREEN_SHARE_ADDED,
 	N_SIGNALS
 };
 
@@ -106,6 +134,7 @@ static guint signals[N_SIGNALS];
 G_DEFINE_FINAL_TYPE(MatrixRtcCall, matrix_rtc_call, G_TYPE_OBJECT)
 
 static void teardown_connection(MatrixRtcCall *self);
+static void forget_screen_share(MatrixRtcCall *self);
 
 static void
 matrix_rtc_call_dispose(
@@ -136,6 +165,13 @@ matrix_rtc_call_dispose(
 		self->sink_destroy(self->sink_data);
 	self->sink_destroy = NULL;
 	self->sink_data = NULL;
+	if (self->screen_sink_destroy != NULL && self->screen_sink_data != NULL)
+		self->screen_sink_destroy(self->screen_sink_data);
+	self->screen_sink_destroy = NULL;
+	self->screen_sink_data = NULL;
+	if (self->screen_source != NULL)
+		gst_clear_object(&self->screen_source);
+	g_clear_pointer(&self->screen_cid, g_free);
 	g_clear_object(&self->cancellable);
 	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
 	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->dispose(object);
@@ -173,6 +209,7 @@ matrix_rtc_call_get_property(
 	case PROP_CAMERA_ENABLED: g_value_set_boolean(value, self->camera_enabled); break;
 	case PROP_RECONNECT_DELAY_MS: g_value_set_uint(value, self->reconnect_ms); break;
 	case PROP_MAX_RECONNECT_ATTEMPTS: g_value_set_uint(value, self->max_attempts); break;
+	case PROP_SCREEN_SHARING: g_value_set_boolean(value, self->screen_sharing); break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 	}
 }
@@ -251,6 +288,13 @@ matrix_rtc_call_class_init(
 	 */
 	properties[PROP_MAX_RECONNECT_ATTEMPTS] = g_param_spec_uint("max-reconnect-attempts", NULL, NULL, 0, 100,
 		DEFAULT_MAX_ATTEMPTS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	/**
+	 * MatrixRtcCall:screen-sharing:
+	 *
+	 * Whether we share a screen (matrix_rtc_call_start_screen_share()).
+	 */
+	properties[PROP_SCREEN_SHARING] = g_param_spec_boolean("screen-sharing", NULL, NULL, FALSE,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 
 	/**
@@ -260,11 +304,28 @@ matrix_rtc_call_class_init(
 	 * @kind: audio or video
 	 * @sink: the element the decoded media is rendered into
 	 *
-	 * Emitted when a remote track starts playing.
+	 * Emitted when a remote camera or microphone track starts playing
+	 * (and the audio of a shared screen); a shared screen's video comes
+	 * with #MatrixRtcCall::remote-screen-share-added instead.
 	 */
 	signals[SIGNAL_REMOTE_TRACK_ADDED] = g_signal_new("remote-track-added", G_TYPE_FROM_CLASS(klass),
 		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3, MATRIX_RTC_TYPE_PARTICIPANT,
 		MATRIX_RTC_TYPE_MEDIA_KIND, GST_TYPE_ELEMENT);
+	/**
+	 * MatrixRtcCall::remote-screen-share-added:
+	 * @self: the call
+	 * @participant: who shares
+	 * @sink: the element the decoded screen is rendered into: an RGBA
+	 *   `appsink` unless matrix_rtc_call_set_screen_share_sink_factory()
+	 *   set a factory
+	 *
+	 * Emitted when a remote screen share (LiveKit source `SCREEN_SHARE`)
+	 * starts playing.  #MatrixRtcParticipant:has-screen-share says when it
+	 * stops.
+	 */
+	signals[SIGNAL_REMOTE_SCREEN_SHARE_ADDED] = g_signal_new("remote-screen-share-added",
+		G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2,
+		MATRIX_RTC_TYPE_PARTICIPANT, GST_TYPE_ELEMENT);
 }
 
 static void
@@ -303,6 +364,7 @@ fail(
 	self->error = error;
 	g_message("MatrixRTC: the call failed: %s", error->message);
 	teardown_connection(self);
+	forget_screen_share(self);
 	if (self->keys != NULL)
 		matrix_rtc_key_exchange_stop(self->keys);
 	if (matrix_rtc_session_is_joined(self->session))
@@ -427,6 +489,7 @@ update_local_media(
 	video = self->intent == MATRIX_RTC_CALL_INTENT_VIDEO;
 	matrix_rtc_participant_set_local_media_internal(self->local, TRUE, self->mic_muted, video,
 	                                                video && !self->camera_enabled);
+	matrix_rtc_participant_set_local_screen_share_internal(self->local, self->screen_sharing);
 }
 
 /* ── Media plumbing ──────────────────────────────────────────────────── */
@@ -435,6 +498,7 @@ static gchar *
 media_identity(
 	const gchar *track_sid,
 	const gchar *stream_id,
+	guint       *source,
 	gpointer     user_data
 ){
 	MatrixRtcCall *self;
@@ -451,7 +515,10 @@ media_identity(
 		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
 		if (!matrix_rtc_participant_is_local(p) && *track_sid != '\0' &&
 		    matrix_rtc_participant_owns_track_internal(p, track_sid))
+		{
+			*source = matrix_rtc_participant_get_track_source_internal(p, track_sid);
 			return g_strdup(matrix_rtc_participant_get_identity(p));
+		}
 	}
 	/* LiveKit stream ids are "<participant sid>|<track sid>". */
 	bar = strchr(stream_id, '|');
@@ -463,7 +530,10 @@ media_identity(
 		sid = g_strndup(stream_id, (gsize)(bar - stream_id));
 		p = find_participant(self, sid, NULL, NULL);
 		if (p != NULL && !matrix_rtc_participant_is_local(p))
+		{
+			*source = matrix_rtc_participant_get_track_source_internal(p, bar + 1);
 			return g_strdup(matrix_rtc_participant_get_identity(p));
+		}
 	}
 	return NULL;
 }
@@ -472,6 +542,7 @@ static GstElement *
 media_sink(
 	const gchar        *identity,
 	MatrixRtcMediaKind  kind,
+	guint               source,
 	gpointer            user_data
 ){
 	MatrixRtcCall *self;
@@ -479,7 +550,13 @@ media_sink(
 
 	self = user_data;
 	p = find_participant(self, NULL, identity, NULL);
-	if (self->sink_factory == NULL || p == NULL)
+	if (p == NULL)
+		return NULL;
+	/* a screen share never lands in a camera sink: its own factory, or
+	 * the default appsink */
+	if (source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE)
+		return self->screen_sink_factory != NULL ? self->screen_sink_factory(p, kind, self->screen_sink_data) : NULL;
+	if (self->sink_factory == NULL)
 		return NULL;
 	return self->sink_factory(p, kind, self->sink_data);
 }
@@ -489,6 +566,7 @@ on_remote_sink(
 	MatrixRtcMedia     *media,
 	const gchar        *identity,
 	MatrixRtcMediaKind  kind,
+	guint               source,
 	GstElement         *sink,
 	gpointer            user_data
 ){
@@ -497,7 +575,11 @@ on_remote_sink(
 
 	self = user_data;
 	p = find_participant(self, NULL, identity, NULL);
-	if (p != NULL)
+	if (p == NULL)
+		return;
+	if (source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE)
+		g_signal_emit(self, signals[SIGNAL_REMOTE_SCREEN_SHARE_ADDED], 0, p, sink);
+	else
 		g_signal_emit(self, signals[SIGNAL_REMOTE_TRACK_ADDED], 0, p, kind, sink);
 }
 
@@ -560,6 +642,46 @@ on_media_error(
 	g_message("MatrixRTC: media: %s", error->message);
 }
 
+/*
+ * publish_screen_share:
+ *
+ * Adds the screen share's send bin to the media (a new publisher
+ * transceiver) and announces it with an AddTrackRequest: a video track
+ * with the LiveKit source SCREEN_SHARE, encrypted like the camera, one
+ * HIGH layer at the largest size sent.  The publisher offer follows its
+ * TrackPublishedResponse.
+ */
+static gboolean
+publish_screen_share(
+	MatrixRtcCall  *self,
+	GError        **error
+){
+	g_autoptr(MatrixRtcLkRequest) request = NULL;
+	g_autofree gchar *cid = NULL;
+
+	cid = matrix_rtc_random_hex(8);
+	if (!matrix_rtc_media_add_local_track(self->media, MATRIX_RTC_MEDIA_KIND_VIDEO, MATRIX_RTC_LK_SOURCE_SCREEN_SHARE,
+	                                      cid, self->screen_source, error))
+		return FALSE;
+	g_free(self->screen_cid);
+	self->screen_cid = g_strdup(cid);
+	g_hash_table_insert(self->pending_cids, g_strdup(cid), GUINT_TO_POINTER(MATRIX_RTC_LK_SOURCE_SCREEN_SHARE));
+	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_ADD_TRACK);
+	request->add_track.cid = g_strdup(cid);
+	request->add_track.name = g_strdup(SCREEN_SHARE_TRACK_NAME);
+	request->add_track.type = MATRIX_RTC_LK_TRACK_VIDEO;
+	request->add_track.source = MATRIX_RTC_LK_SOURCE_SCREEN_SHARE;
+	request->add_track.width = MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH;
+	request->add_track.height = MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT;
+	request->add_track.encryption = self->encrypted ? MATRIX_RTC_LK_ENCRYPTION_GCM : MATRIX_RTC_LK_ENCRYPTION_NONE;
+	request->add_track.layers = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	g_ptr_array_add(request->add_track.layers,
+	                matrix_rtc_lk_layer_new(MATRIX_RTC_LK_QUALITY_HIGH, MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH,
+	                                        MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT, 2500000));
+	matrix_rtc_livekit_signal_send(self->signal, request);
+	return TRUE;
+}
+
 /* Builds the media engine and announces our tracks (AddTrackRequest);
  * the offer follows the last TrackPublished. */
 static gboolean
@@ -598,20 +720,21 @@ start_media(
 		g_autofree gchar *cid = NULL;
 		GstElement *source;
 		MatrixRtcMediaKind kind;
+		guint lk_source;
 
 		kind = k == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
+		lk_source = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_SOURCE_MICROPHONE : MATRIX_RTC_LK_SOURCE_CAMERA;
 		source = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? self->audio_source : self->video_source;
 		cid = matrix_rtc_random_hex(8);
-		if (!matrix_rtc_media_add_local_track(self->media, kind, cid, source, error))
+		if (!matrix_rtc_media_add_local_track(self->media, kind, lk_source, cid, source, error))
 			return FALSE;
-		g_hash_table_insert(self->pending_cids, g_strdup(cid), GUINT_TO_POINTER(kind));
+		g_hash_table_insert(self->pending_cids, g_strdup(cid), GUINT_TO_POINTER(lk_source));
 		request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_ADD_TRACK);
 		request->add_track.cid = g_strdup(cid);
 		request->add_track.name = g_strdup(kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? "microphone" : "camera");
 		request->add_track.type = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_TRACK_AUDIO
 		                                                              : MATRIX_RTC_LK_TRACK_VIDEO;
-		request->add_track.source = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_SOURCE_MICROPHONE
-		                                                                : MATRIX_RTC_LK_SOURCE_CAMERA;
+		request->add_track.source = lk_source;
 		request->add_track.muted = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? self->mic_muted : !self->camera_enabled;
 		request->add_track.encryption = self->encrypted ? MATRIX_RTC_LK_ENCRYPTION_GCM
 		                                                : MATRIX_RTC_LK_ENCRYPTION_NONE;
@@ -622,6 +745,9 @@ start_media(
 		}
 		matrix_rtc_livekit_signal_send(self->signal, request);
 	}
+	/* a share that was running when the connection dropped goes on */
+	if (self->screen_sharing && !publish_screen_share(self, error))
+		return FALSE;
 	return matrix_rtc_media_start(self->media, error);
 }
 
@@ -785,10 +911,16 @@ on_signal_response(
 			if (g_strcmp0(value, response->mute.sid) == 0)
 			{
 				ours = TRUE;
-				if (GPOINTER_TO_UINT(key) == MATRIX_RTC_MEDIA_KIND_AUDIO)
+				if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_MICROPHONE)
 					matrix_rtc_call_set_microphone_muted(self, response->mute.muted);
-				else
+				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_CAMERA)
 					matrix_rtc_call_set_camera_enabled(self, !response->mute.muted);
+				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && response->mute.muted)
+				{
+					/* the SFU (a moderator) stopped our screen share */
+					matrix_rtc_call_stop_screen_share(self);
+					break;
+				}
 			}
 		if (!ours)
 		{
@@ -1148,6 +1280,7 @@ matrix_rtc_call_leave_async(
 	}
 	g_clear_handle_id(&self->reconnect_source, g_source_remove);
 	teardown_connection(self);
+	forget_screen_share(self);
 	matrix_rtc_key_exchange_stop(self->keys);
 	if (self->join_task != NULL)
 	{
@@ -1513,7 +1646,9 @@ send_mute(
 	g_autoptr(MatrixRtcLkRequest) request = NULL;
 	const gchar *sid;
 
-	sid = g_hash_table_lookup(self->local_tracks, GUINT_TO_POINTER(kind));
+	sid = g_hash_table_lookup(self->local_tracks,
+	                          GUINT_TO_POINTER(kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_SOURCE_MICROPHONE
+	                                                                               : MATRIX_RTC_LK_SOURCE_CAMERA));
 	if (sid == NULL || self->signal == NULL)
 		return;
 	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_MUTE);
@@ -1597,4 +1732,159 @@ matrix_rtc_call_get_camera_enabled(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
 	return self->camera_enabled;
+}
+
+/* ── Screen sharing ──────────────────────────────────────────────────── */
+
+/* Drops the share without telling anyone (the connection is gone). */
+static void
+forget_screen_share(
+	MatrixRtcCall *self
+){
+	g_clear_pointer(&self->screen_cid, g_free);
+	if (self->screen_source != NULL)
+		gst_clear_object(&self->screen_source);
+	if (!self->screen_sharing)
+		return;
+	self->screen_sharing = FALSE;
+	update_local_media(self);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SCREEN_SHARING]);
+}
+
+/**
+ * matrix_rtc_call_start_screen_share:
+ * @self: a #MatrixRtcCall
+ * @source: (transfer floating): the element producing the raw video to
+ *   share, e.g. `pipewiresrc` for a screen picked through the desktop's
+ *   ScreenCast portal, or `videotestsrc`
+ * @error: return location for a #GError
+ *
+ * Publishes @source as a screen share: a video track of its own (LiveKit
+ * source `SCREEN_SHARE`, named "screen_share", as Element Call publishes
+ * one), scaled down to at most %MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH x
+ * %MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT at
+ * %MATRIX_RTC_SCREEN_SHARE_MAX_FRAMERATE frames per second, VP8, and
+ * frame-encrypted with our media key exactly like the camera in an
+ * encrypted call.  The library never captures a screen by itself: the
+ * caller picks (and asks the user for) the source.  A running share is
+ * published again after a reconnection.
+ *
+ * Fails with %MATRIX_ERROR_INVALID_ARGUMENT when not connected or already
+ * sharing, and %MATRIX_ERROR_NOT_SUPPORTED when the call has no media
+ * (matrix_rtc_call_set_media_enabled()).
+ *
+ * Returns: %TRUE when the share is being published
+ */
+gboolean
+matrix_rtc_call_start_screen_share(
+	MatrixRtcCall *self,
+	GstElement    *source,
+	GError       **error
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	g_return_val_if_fail(GST_IS_ELEMENT(source), FALSE);
+	gst_object_ref_sink(source);
+	if (self->state != MATRIX_RTC_CALL_STATE_CONNECTED)
+	{
+		gst_object_unref(source);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not connected to the call");
+		return FALSE;
+	}
+	if (self->screen_sharing)
+	{
+		gst_object_unref(source);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Already sharing a screen");
+		return FALSE;
+	}
+	if (!self->media_enabled || self->media == NULL)
+	{
+		gst_object_unref(source);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The call has no media to share into");
+		return FALSE;
+	}
+	self->screen_source = source;
+	if (!publish_screen_share(self, error))
+	{
+		gst_clear_object(&self->screen_source);
+		g_clear_pointer(&self->screen_cid, g_free);
+		return FALSE;
+	}
+	self->screen_sharing = TRUE;
+	update_local_media(self);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SCREEN_SHARING]);
+	return TRUE;
+}
+
+/**
+ * matrix_rtc_call_stop_screen_share:
+ * @self: a #MatrixRtcCall
+ *
+ * Stops sharing: the source is stopped (set to %GST_STATE_NULL) and
+ * released, and the publisher renegotiates so the SFU withdraws the track.
+ * Not sharing is not an error.
+ */
+void
+matrix_rtc_call_stop_screen_share(
+	MatrixRtcCall *self
+){
+	g_autofree gchar *cid = NULL;
+	gboolean removed;
+	gboolean published;
+
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	if (!self->screen_sharing)
+		return;
+	cid = g_steal_pointer(&self->screen_cid);
+	removed = self->media != NULL && cid != NULL && matrix_rtc_media_remove_local_track(self->media, cid);
+	if (cid != NULL)
+		g_hash_table_remove(self->pending_cids, cid);
+	published = g_hash_table_remove(self->local_tracks, GUINT_TO_POINTER(MATRIX_RTC_LK_SOURCE_SCREEN_SHARE));
+	/* an offer carried the track: withdraw it (its transceiver is now
+	 * inactive); a track the SFU never acknowledged was never offered */
+	if (removed && published)
+		matrix_rtc_media_create_offer(self->media);
+	forget_screen_share(self);
+}
+
+/**
+ * matrix_rtc_call_get_screen_sharing:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether we share a screen
+ */
+gboolean
+matrix_rtc_call_get_screen_sharing(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->screen_sharing;
+}
+
+/**
+ * matrix_rtc_call_set_screen_share_sink_factory:
+ * @self: a #MatrixRtcCall
+ * @factory: (nullable) (scope notified) (closure user_data) (destroy destroy):
+ *   creates the sink of each remote screen share (@kind is always
+ *   %MATRIX_RTC_MEDIA_KIND_VIDEO)
+ * @user_data: data for @factory
+ * @destroy: (nullable): frees @user_data
+ *
+ * As matrix_rtc_call_set_sink_factory(), for remote screen shares only;
+ * the camera factory is never asked for one.  Without a factory a screen
+ * share goes to an RGBA `appsink` handed out by
+ * #MatrixRtcCall::remote-screen-share-added.
+ */
+void
+matrix_rtc_call_set_screen_share_sink_factory(
+	MatrixRtcCall        *self,
+	MatrixRtcSinkFactory  factory,
+	gpointer              user_data,
+	GDestroyNotify        destroy
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	if (self->screen_sink_destroy != NULL && self->screen_sink_data != NULL)
+		self->screen_sink_destroy(self->screen_sink_data);
+	self->screen_sink_factory = factory;
+	self->screen_sink_data = user_data;
+	self->screen_sink_destroy = destroy;
 }

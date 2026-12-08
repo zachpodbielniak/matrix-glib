@@ -169,6 +169,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Media key exchange over Olm (members only, rotation) | MSC4143 | 9 | DONE | DONE | DONE |
 | LiveKit frame encryption (AES-GCM, GStreamer elements) | LiveKit E2EE | 9 | DONE | DONE | DONE |
 | LiveKit signalling (WebSocket + protobuf), webrtcbin publisher/subscriber | LiveKit | 9 | DONE | DONE (loopback needs libnice's plugin) | DONE |
+| Screen sharing (LiveKit =SCREEN_SHARE= track, publish and receive) | LiveKit / Element Call | 9 | DONE | DONE (publishing needs libnice's plugin) | DONE |
 | Multi-SFU subscription (=multi_sfu=) | MSC4143 | 9 | TODO | TODO | DONE |
 | Interop run against a real LiveKit SFU / Element Call | n/a | 9 | TODO | TODO | DONE |
 

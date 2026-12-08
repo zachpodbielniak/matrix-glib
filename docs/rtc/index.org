@@ -3,8 +3,8 @@
 #+authors: Zach Podbielniak
 #+categories: rtc calls livekit gstreamer e2ee
 #+created: 2026-12-07T00:00:00+00:00
-#+updated: 2026-12-07T00:00:00+00:00
-#+version: 0.1
+#+updated: 2026-12-08T00:00:00+00:00
+#+version: 0.2
 
 * Overview
 
@@ -21,7 +21,7 @@ Two additions to the core library support it (both general-purpose and documente
 
 | Layer | Header | Media needed | Purpose |
 |-------+--------+--------------+---------|
-| Types | =matrix-rtc-types.h= | no | enums, wire type constants, =matrix_rtc_init()=, =matrix_rtc_hash_identity()= |
+| Types | =matrix-rtc-types.h= | no | enums (=MatrixRtcTrackSource= among them), wire type constants, screen share limits, =matrix_rtc_init()=, =matrix_rtc_hash_identity()= |
 | Transports | =matrix-rtc-transport.h= | no | =MatrixRtcTransport= (=livekit= / =m.livekit=), discovery |
 | Memberships | =matrix-rtc-membership.h= | no | =MatrixRtcMembership=: legacy state and sticky parsing |
 | Ringing | =matrix-rtc-notification.h= | no | =MatrixRtcNotification=, MSC4075 content, MSC4310 decline |
@@ -77,7 +77,7 @@ start_call(
 }
 #+end_src
 
-Useful knobs: =matrix_rtc_call_set_microphone_muted()=, =matrix_rtc_call_set_camera_enabled()=, =matrix_rtc_call_set_audio_device()= / =set_video_device()= (a =GstDevice= from a =GstDeviceMonitor=), =matrix_rtc_call_set_audio_source()= / =set_video_source()= (any element producing raw media, e.g. =audiotestsrc=), =matrix_rtc_call_set_sink_factory()= (render remote tracks into toolkit sinks), =matrix_rtc_call_set_media_enabled(FALSE)= (membership, keys and signalling only), =matrix_rtc_session_set_membership_kind()= on =matrix_rtc_call_get_session()= (state or sticky memberships), =matrix_rtc_key_exchange_set_device_trust()= on =matrix_rtc_call_get_key_exchange()=.
+Useful knobs: =matrix_rtc_call_set_microphone_muted()=, =matrix_rtc_call_set_camera_enabled()=, =matrix_rtc_call_start_screen_share()= / =stop_screen_share()= (see "Screen sharing"), =matrix_rtc_call_set_audio_device()= / =set_video_device()= (a =GstDevice= from a =GstDeviceMonitor=), =matrix_rtc_call_set_audio_source()= / =set_video_source()= (any element producing raw media, e.g. =audiotestsrc=), =matrix_rtc_call_set_sink_factory()= (render remote tracks into toolkit sinks), =matrix_rtc_call_set_media_enabled(FALSE)= (membership, keys and signalling only), =matrix_rtc_session_set_membership_kind()= on =matrix_rtc_call_get_session()= (state or sticky memberships), =matrix_rtc_key_exchange_set_device_trust()= on =matrix_rtc_call_get_key_exchange()=.
 
 * MatrixRtcCall
 
@@ -96,7 +96,7 @@ Useful knobs: =matrix_rtc_call_set_microphone_muted()=, =matrix_rtc_call_set_cam
 
 ** Participants
 
-=matrix_rtc_call_get_participants()= is a =GListModel= of =MatrixRtcParticipant=, ourselves first: identity (and Matrix user/device for =user:device= identities), SFU sid and name (untrusted), =has-audio=, =has-video=, =audio-muted=, =video-muted=, =speaking=, =audio-level= (from SpeakersChanged), =encrypted= (we hold a media key for them). Participants whose LiveKit state becomes DISCONNECTED are removed.
+=matrix_rtc_call_get_participants()= is a =GListModel= of =MatrixRtcParticipant=, ourselves first: identity (and Matrix user/device for =user:device= identities), SFU sid and name (untrusted), =has-audio=, =has-video=, =audio-muted=, =video-muted=, =has-screen-share=, =screen-share-muted=, =speaking=, =audio-level= (from SpeakersChanged), =encrypted= (we hold a media key for them). Tracks are classified by their LiveKit =TrackInfo.source=: =has-audio=/=has-video= are the microphone and the camera only (a track without a source counts by its type), a =SCREEN_SHARE= video track is =has-screen-share=, and =SCREEN_SHARE_AUDIO= is neither. Participants whose LiveKit state becomes DISCONNECTED are removed.
 
 ** Reconnection
 
@@ -105,6 +105,33 @@ A closed signalling socket, a missed pong (=ping_timeout= of the JoinResponse), 
 ** Leaving
 
 =matrix_rtc_call_leave_async()= sends a LeaveRequest, closes the socket, stops media, stops the key exchange (wiping every key) and leaves the session (cancel delayed leave, publish the leave).
+
+* Screen sharing
+
+A screen share is published the way Element Call (livekit-client's =setScreenShareEnabled()=) publishes one: a *video track of its own*, beside the camera, that LiveKit tells apart only by its =TrackSource=.
+
+** Publishing
+
+=matrix_rtc_call_start_screen_share(call, source, error)= takes any =GstElement= (or bin) producing raw video. The library never captures a screen itself and has no desktop dependency: the application picks the source and asks the user (a desktop would use the XDG ScreenCast portal and =pipewiresrc=; tests use =videotestsrc=). It requires a =CONNECTED= call with media (=MATRIX_ERROR_INVALID_ARGUMENT= when not connected or already sharing, =MATRIX_ERROR_NOT_SUPPORTED= with media disabled), then:
+
+1. Builds the send bin (=matrix_rtc_media_make_send_bin()=, shared with the camera and microphone): =source ! videoconvert ! videoscale ! capsfilter ! videorate ! valve ! vp8enc ! matrixrtcencrypt ! matrixrtcvp8pay ! queue=. The capsfilter keeps square pixels and at most =MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH= x =MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT= (1920x1080; larger captures are scaled down with their aspect ratio, smaller ones are sent as they are); =videorate= drops to at most =MATRIX_RTC_SCREEN_SHARE_MAX_FRAMERATE= (15) frames per second; VP8 at 2.5 Mbit/s (livekit-client's 1080p/15 screen share preset). The frame encryption is the camera's: same keyring, same send key, same =matrixrtcencrypt=.
+2. Links it to a new publisher transceiver (=sendonly=) while the pipeline plays.
+3. Sends an =AddTrackRequest=: =name= ="screen_share"=, =type= =VIDEO=, =source= =SCREEN_SHARE= (3), =width=/=height= 1920x1080, one =VideoLayer= (=HIGH=, 1920x1080, 2.5 Mbit/s), =encryption= =GCM= in an encrypted call.
+4. On its =TrackPublishedResponse=, renegotiates: a new publisher offer carries the track (its m-line's =a=msid= rewritten to =<cid> <cid>=).
+
+=MatrixRtcCall:screen-sharing= notifies and our local participant's =has-screen-share= follows. A running share survives a reconnection: the new connection publishes it again.
+
+** Stopping
+
+=matrix_rtc_call_stop_screen_share()= sets the send bin (and the caller's source with it) to =NULL=, removes it from the pipeline, releases the source and turns the transceiver =inactive=; if the SFU had acknowledged the track, a new publisher offer withdraws it (the m-line stays, inactive, until the next reconnection; at most 32 publisher transceivers per connection). A =MuteTrackRequest= from the SFU for our screen share (moderation) stops it the same way. Leaving or a failed call drops the share.
+
+** Receiving
+
+A remote track's source comes from the sender's =TrackInfo= (found by the track sid in the subscriber offer's =a=msid=). A =SCREEN_SHARE= video track is rendered into the screen share sink factory's element (=matrix_rtc_call_set_screen_share_sink_factory()=), else an RGBA =appsink=, and handed out with =MatrixRtcCall::remote-screen-share-added= (participant, sink); the camera's sink factory and =::remote-track-added= are never used for it, so a frontend that knows nothing about screen sharing never mistakes a shared screen for a camera. Its audio (=SCREEN_SHARE_AUDIO=) plays like a microphone (=::remote-track-added=, audio). =has-screen-share= going =FALSE= says the share ended. A source that does not fit its media (a =SCREEN_SHARE= audio m-line) counts as unknown.
+
+** MatrixRTC metadata
+
+None. The old full-mesh MSC3401 calls described streams with =feeds= (=purpose=: =m.usermedia= / =m.screenshare=) in the membership; Element Call's LiveKit-based memberships (legacy state and MSC4143 sticky) carry no feed or screen share field, and Element Call learns about a screen share only from LiveKit's =TrackSource=. This library does the same and changes nothing in the membership.
 
 * Transports and discovery
 
@@ -232,9 +259,9 @@ The encryptor drops frames while no send key is selected (never clear media); th
 | request | =offer= (1), =answer= (2), =trickle= (3), =add_track= (4), =mute= (5), =subscription= (6), =leave= (8), =ping= (14), =ping_req= (16) |
 | response | =join= (1), =answer= (2), =offer= (3), =trickle= (4), =update= (5), =track_published= (6), =leave= (8), =mute= (9), =speakers_changed= (10), =pong= (18), =pong_resp= (20) |
 
-Nested: =JoinResponse= (room sid/name, participant, other_participants, server_version, ice_servers, subscriber_primary, ping_timeout, ping_interval), =ParticipantInfo= (sid, identity, state, tracks, metadata, name, is_publisher), =TrackInfo= (sid, type, name, muted, width, height, source, mime_type, mid, encryption), =SessionDescription= (type, sdp, id), =TrickleRequest= (candidateInit JSON, target, final), =AddTrackRequest= (cid, name, type, width, height, muted, disable_dtx, source, encryption), =TrackPublishedResponse=, =SpeakerInfo= (sid, level as float, active), =LeaveRequest= (can_reconnect, reason, action), =MuteTrackRequest=, =UpdateSubscription=, =Ping=/=Pong=, =ICEServer=.
+Nested: =JoinResponse= (room sid/name, participant, other_participants, server_version, ice_servers, subscriber_primary, ping_timeout, ping_interval), =ParticipantInfo= (sid, identity, state, tracks, metadata, name, is_publisher), =TrackInfo= (sid 1, type 2, name 3, muted 4, width 5, height 6, simulcast 7, source 9, layers 10, mime_type 11, mid 12, encryption 16, stream 17), =VideoLayer= (quality 1, width 2, height 3, bitrate 4, ssrc 5), =SessionDescription= (type, sdp, id), =TrickleRequest= (candidateInit JSON, target, final), =AddTrackRequest= (cid 1, name 2, type 3, width 4, height 5, muted 6, disable_dtx 7, source 8, layers 9, encryption 14, stream 15), =TrackPublishedResponse=, =SpeakerInfo= (sid, level as float, active), =LeaveRequest= (can_reconnect, reason, action), =MuteTrackRequest=, =UpdateSubscription=, =Ping=/=Pong=, =ICEServer=.
 
-Decoding treats every frame as hostile: frames over 1 MiB are refused before parsing; varints over 10 bytes, lengths past the end, group wire types (3, 4) and wire types 6/7, field number 0, strings that are not UTF-8 or contain NUL, strings over their bound (64 KiB; 512 KiB for SDP; 256 bytes for sids), more than 1024 participants, 64 tracks, 32 ICE servers or 16 URLs are errors; unknown fields of every wire type and unknown top-level messages are skipped. The client drops a malformed frame and counts it; 16 malformed frames close the connection as lost. Text frames are ignored.
+Decoding treats every frame as hostile: frames over 1 MiB are refused before parsing; varints over 10 bytes, lengths past the end, group wire types (3, 4) and wire types 6/7, field number 0, strings that are not UTF-8 or contain NUL, strings over their bound (64 KiB; 512 KiB for SDP; 256 bytes for sids and stream names), more than 1024 participants, 64 tracks, 8 video layers per track, 32 ICE servers or 16 URLs are errors; unknown fields of every wire type and unknown top-level messages are skipped. The client drops a malformed frame and counts it; 16 malformed frames close the connection as lost. Text frames are ignored.
 
 Pings: after the JoinResponse the client sends =ping= and =ping_req= every =ping_interval= seconds and declares the connection lost when no pong arrives within =ping_timeout=.
 
@@ -242,7 +269,7 @@ Pings: after the JoinResponse the client sends =ping= and =ping_req= every =ping
 
 Two =webrtcbin= elements in one pipeline, both =max-bundle=:
 
-- publisher (we offer): =source ! convert ! resample/scale ! valve ! opusenc|vp8enc ! matrixrtcencrypt ! rtpopuspay|matrixrtcvp8pay ! queue ! webrtcbin= (=rtpvp8pay= and no encryptor in unencrypted calls). The valve implements mute without renegotiation. Each published m-line's =a=msid= is rewritten to =<cid> <cid>= so the SFU matches it to our =AddTrackRequest=.
+- publisher (we offer): one send bin per track, =source ! convert ! resample/scale ! valve ! opusenc|vp8enc ! matrixrtcencrypt ! rtpopuspay|matrixrtcvp8pay ! queue ! webrtcbin= (=rtpvp8pay= and no encryptor in unencrypted calls; a screen share adds scaling and rate limiting, see "Screen sharing"). The valve implements mute without renegotiation. Each transceiver gets its codec as =codec-preferences= up front, so an offer made before the encoder's first caps (an SFU that acknowledges the track quickly) still has the m-line. Each published m-line's =a=msid= is rewritten to =<cid> <cid>= so the SFU matches it to our =AddTrackRequest=; the m-line is found from webrtcbin's =a=ssrc:<n> msid:<cid> ...= line, or, before the first caps, from the transceiver order (webrtcbin assigns m-lines in it). (Earlier releases looked for the transceiver's =mlineindex=, which webrtcbin sets only after the offer is applied, so it never matched; it was found and fixed with screen sharing.)
 - subscriber (the SFU offers): every new pad becomes =rtpopusdepay|rtpvp8depay ! matrixrtcdecrypt ! opusdec|vp8dec ! convert ! sink=. The sender is found from the offer's =a=msid= (LiveKit: =<participant sid>|<track sid> <track sid>=) and the participants' track lists; a track from no known participant is not played. Only Opus and VP8 are accepted.
 
 Default sinks are =autoaudiosink= and an RGBA =appsink= (=drop=, =max-buffers= 2) handed out with =remote-track-added=, so a frontend can render into any toolkit without this library linking GTK; a =MatrixRtcSinkFactory= replaces them. ICE servers from the JoinResponse become =stun-server= and =add-turn-server= (credentials URI-escaped and wiped). Candidates trickle both ways as =RTCIceCandidateInit= JSON.
@@ -263,6 +290,7 @@ Not verified locally (no copy of livekit-client, the LiveKit protocol =.proto= f
 - The LiveKit protobuf field numbers were written from the published protocol definitions (livekit/protocol v1.x), not generated from a local =.proto=; the codec is self-consistent (round trips, pinned bytes) but has not been exchanged with a real SFU. Protocol version 15 is announced.
 - The frame cryptor details that come from livekit-client source (salt, 128-byte zero info, AES-128, trailer, unencrypted header sizes) match its documented behaviour and matrix-rust-rtc's configuration but were not run against livekit-client or libwebrtc's =FrameCryptor=. LiveKit's server-injected-frame (SIF) trailer is not recognised: such frames are dropped by the decryptor.
 - The publisher msid rewrite (=cid=) is how LiveKit matches tracks for browser clients; whether the server accepts it from a non-browser client was not tested. No data channels are opened.
+- Screen sharing: the =AddTrackRequest= and =TrackInfo= fields it uses (=source= 8/9, =layers= 9/10, =stream= 15/17, =VideoLayer=) were written from the published protocol definitions; withdrawing a track by turning its transceiver =inactive= (rather than livekit-client's =removeTrack=, which webrtcbin does not offer) was not run against a real SFU. Remote screen shares were tested at the signalling level (=TrackInfo= sources), not with media from a real sender.
 - Multi-SFU (=multi_sfu= focus selection, MSC4143 sticky memberships each on their own transport): this library connects to one SFU (the =oldest_membership= focus for legacy calls, our own transport for sticky ones) and does not subscribe across SFUs.
 - The webrtcbin loopback test (=/rtc/pipeline/webrtcbin-loopback=) runs only where libnice's GStreamer plugin is installed; it was skipped on the development host.
 - Encrypted sticky memberships require the sender's Megolm key; until it arrives the membership is not visible.
@@ -273,11 +301,11 @@ All hermetic (no network beyond 127.0.0.1, no devices, no display):
 
 | Suite | What |
 |-------+------|
-| =test-rtc-proto= | every request/response round trip, pinned wire bytes, unknown fields, malformed frames (truncation, overlong varints, groups, bad UTF-8, oversize, too many repeated entries), 20 000 random/mutated frames |
-| =test-rtc-frame= | keyring bounds and HKDF vector, round trips, the independent vector, tamper rejection at every byte, IV uniqueness, Opus and VP8 pipelines (and a wrong key yielding nothing), webrtcbin loopback (skipped without libnice's plugin) |
+| =test-rtc-proto= | every request/response round trip, pinned wire bytes, unknown fields, malformed frames (truncation, overlong varints, groups, bad UTF-8, oversize, too many repeated entries), 20 000 random/mutated frames; =/rtc/proto/screen-share=: the screen share =AddTrackRequest= (source, layers, stream) and =TrackInfo= (simulcast, layers, stream) round trips, pinned bytes, a deep copy, too many layers, layers with wrong wire types or past the end, an oversized stream name |
+| =test-rtc-frame= | keyring bounds and HKDF vector, round trips, the independent vector, tamper rejection at every byte, IV uniqueness, Opus and VP8 pipelines (and a wrong key yielding nothing), =/rtc/pipeline/screen-share-encrypted= (the screen share send bin from a =videotestsrc= bin: 1440p scaled to 1080p, a small window kept, about 15 of 30 fps, encrypted; a wrong key yields nothing; missing source or keyring refused), webrtcbin loopback (skipped without libnice's plugin) |
 | =test-rtc-signalling= | MSC4195 vectors, transport discovery and parsing, legacy/sticky/Element Call 2025 memberships, session join/restart/404-republish/leave (legacy and sticky), servers without delayed events, the memberships model and expiry, OpenID + =/sfu/get= (and hostile answers), MSC4195 =get_token=, ringing content and session signals |
 | =test-rtc-keys= | key exchange between real clients over Olm, non-member and buffered keys, wrong room/device/call/encoding/length/index, plaintext keys, trust policy, rotation on leave and join, fresh-key sharing, index wraparound, requirements |
-| =test-rtc-livekit= | signalling URL, join, trickle, malformed-frame tolerance and limit, ping timeout, a full =MatrixRtcCall= (media off) with participants, speakers, mute, reconnection, leave, giving up, the encrypted-room refusal and the missing-libnice refusal |
+| =test-rtc-livekit= | signalling URL, join, trickle, malformed-frame tolerance and limit, ping timeout, a full =MatrixRtcCall= (media off) with participants, speakers, mute, reconnection, leave, giving up, the encrypted-room refusal and the missing-libnice refusal; =/rtc/call/screen-share-remote= (a remote =SCREEN_SHARE= track is =has-screen-share=, not =has-video=; its mute; its end), =/rtc/call/screen-share-refused= (not connected, media off), =/rtc/call/screen-share-publish= (media on with =audiotestsrc= and =videotestsrc=, skipped without libnice's plugin: the =AddTrackRequest= fields, the microphone's =a=msid= in the first offer, the share's =sendonly= VP8 m-line in the renegotiated offer, =inactive= after stopping, the property and the local participant) |
 
 * Packages
 

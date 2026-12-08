@@ -9,6 +9,8 @@
  * audiotestsrc/videotestsrc -> encoder -> matrixrtcencrypt -> RTP
  * payloader -> depayloader -> matrixrtcdecrypt -> decoder, proving media
  * flows encrypted end to end and that a wrong key yields nothing.  The
+ * screen share send bin (the same encoder and encryptor as the camera,
+ * plus scaling to 1080p and 15 fps) runs from a videotestsrc bin.  The
  * webrtcbin loopback runs only when libnice's GStreamer plugin is
  * installed (it is skipped otherwise).  No devices, display or network.
  */
@@ -450,6 +452,181 @@ test_pipeline(
 	g_assert_cmpuint(dropped, >, 0);
 }
 
+/* The element made by @factory inside @bin (no reference), or NULL. */
+static GstElement *
+find_by_factory(
+	GstBin      *bin,
+	const gchar *factory
+){
+	GstIterator *it;
+	GValue item = G_VALUE_INIT;
+	GstElement *found;
+
+	found = NULL;
+	it = gst_bin_iterate_recurse(bin);
+	while (found == NULL && gst_iterator_next(it, &item) == GST_ITERATOR_OK)
+	{
+		GstElement *e;
+		GstElementFactory *f;
+
+		e = g_value_get_object(&item);
+		f = gst_element_get_factory(e);
+		if (f != NULL && g_strcmp0(gst_plugin_feature_get_name(GST_PLUGIN_FEATURE(f)), factory) == 0)
+			found = e;
+		g_value_reset(&item);
+	}
+	g_value_unset(&item);
+	gst_iterator_free(it);
+	return found;
+}
+
+/*
+ * Runs a screen share send bin over a test pattern of @width x @height at
+ * 30 fps: send bin -> rtpvp8depay -> matrixrtcdecrypt -> vp8dec -> RGBA
+ * appsink.  Returns the frames decoded; out_w and out_h get the size of
+ * the last one.
+ */
+static guint
+run_screen_share(
+	guint             width,
+	guint             height,
+	MatrixRtcKeyring *send_ring,
+	MatrixRtcKeyring *recv_ring,
+	guint            *out_w,
+	guint            *out_h,
+	guint            *dropped,
+	guint            *encrypted
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *description = NULL;
+	GstElement *source;
+	GstElement *send;
+	GstElement *pipeline;
+	GstElement *receive;
+	GstElement *sink;
+	GstElement *dec;
+	GstElement *enc;
+	GstPad *src;
+	GstPad *sinkpad;
+	guint frames;
+
+	/* the caller-supplied source may itself be a bin */
+	description = g_strdup_printf("videotestsrc num-buffers=20 pattern=smpte ! capsfilter "
+	                              "caps=video/x-raw,width=%u,height=%u,framerate=30/1", width, height);
+	source = gst_parse_bin_from_description(description, TRUE, &error);
+	g_assert_no_error(error);
+	send = matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_VIDEO,
+	                                      MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE, source, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(send);
+	/* the camera's encryptor and the encrypted VP8 payloader, plus the
+	 * scaling and rate limiting of a screen share */
+	enc = find_by_factory(GST_BIN(send), "matrixrtcencrypt");
+	g_assert_nonnull(enc);
+	g_assert_nonnull(find_by_factory(GST_BIN(send), "matrixrtcvp8pay"));
+	g_assert_nonnull(find_by_factory(GST_BIN(send), "videorate"));
+	receive = gst_parse_bin_from_description("rtpvp8depay ! matrixrtcdecrypt name=dec ! vp8dec ! videoconvert ! "
+	                                         "video/x-raw,format=RGBA ! appsink name=out sync=false", TRUE, &error);
+	g_assert_no_error(error);
+	pipeline = gst_pipeline_new(NULL);
+	gst_bin_add_many(GST_BIN(pipeline), send, receive, NULL);
+	src = gst_element_get_static_pad(send, "src");
+	sinkpad = gst_element_get_static_pad(receive, "sink");
+	g_assert_cmpint(gst_pad_link(src, sinkpad), ==, GST_PAD_LINK_OK);
+	gst_object_unref(src);
+	gst_object_unref(sinkpad);
+	dec = gst_bin_get_by_name(GST_BIN(receive), "dec");
+	sink = gst_bin_get_by_name(GST_BIN(receive), "out");
+	g_object_set(dec, "keyring", recv_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_VIDEO, NULL);
+	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+	frames = 0;
+	*out_w = *out_h = 0;
+	for (;;)
+	{
+		GstSample *sample;
+		GstStructure *st;
+
+		sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 5 * GST_SECOND);
+		if (sample == NULL)
+			break;
+		st = gst_caps_get_structure(gst_sample_get_caps(sample), 0);
+		g_assert_true(gst_structure_get_int(st, "width", (gint *)out_w));
+		g_assert_true(gst_structure_get_int(st, "height", (gint *)out_h));
+		frames++;
+		gst_sample_unref(sample);
+	}
+	g_object_get(dec, "dropped", dropped, NULL);
+	g_object_get(enc, "processed", encrypted, NULL);
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(dec);
+	gst_object_unref(sink);
+	gst_object_unref(pipeline);
+	return frames;
+}
+
+/* A screen share: scaled into 1920x1080 (aspect kept, never enlarged),
+ * at most 15 frames per second, encrypted like the camera. */
+static void
+test_screen_share_pipeline(void)
+{
+	static const gchar * const elements[] = {
+		"videotestsrc", "vp8enc", "rtpvp8depay", "vp8dec", "videorate", "videoscale", "appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) wrong_ring = NULL;
+	g_autoptr(GError) error = NULL;
+	guint frames;
+	guint width;
+	guint height;
+	guint dropped;
+	guint encrypted;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(elements))
+	{
+		g_test_skip("the vpx/videotestsrc GStreamer plugins are not installed");
+		return;
+	}
+	send_ring = keyring_with(ME, 2, 0x40);
+	recv_ring = keyring_with(ME, 2, 0x40);
+
+	/* 1440p in: 1080p out, encrypted, about half the frames (30 -> 15 fps). */
+	frames = run_screen_share(2560, 1440, send_ring, recv_ring, &width, &height, &dropped, &encrypted);
+	g_assert_cmpuint(frames, >=, 5);
+	g_assert_cmpuint(frames, <=, 12);
+	g_assert_cmpuint(width, ==, MATRIX_RTC_SCREEN_SHARE_MAX_WIDTH);
+	g_assert_cmpuint(height, ==, MATRIX_RTC_SCREEN_SHARE_MAX_HEIGHT);
+	g_assert_cmpuint(dropped, ==, 0);
+	g_assert_cmpuint(encrypted, >, 0);
+
+	/* A small window is sent as it is. */
+	frames = run_screen_share(800, 600, send_ring, recv_ring, &width, &height, &dropped, &encrypted);
+	g_assert_cmpuint(frames, >, 0);
+	g_assert_cmpuint(width, ==, 800);
+	g_assert_cmpuint(height, ==, 600);
+
+	/* Another key: nothing decodes. */
+	wrong_ring = keyring_with(ME, 2, 0x41);
+	frames = run_screen_share(1280, 720, send_ring, wrong_ring, &width, &height, &dropped, &encrypted);
+	g_assert_cmpuint(frames, ==, 0);
+	g_assert_cmpuint(dropped, >, 0);
+
+	/* A screen share needs a video source; an encrypted one a keyring. */
+	g_assert_null(matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_VIDEO,
+	                                             MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_AUDIO,
+	                                             MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE,
+	                                             gst_element_factory_make("audiotestsrc", NULL), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_rtc_media_make_send_bin(NULL, ME, TRUE, MATRIX_RTC_MEDIA_KIND_VIDEO,
+	                                             MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE,
+	                                             gst_element_factory_make("videotestsrc", NULL), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+}
+
 /* Two webrtcbin peers on loopback, media encrypted end to end. */
 typedef struct
 {
@@ -603,6 +780,7 @@ main(
 	g_test_add_func("/rtc/frame/iv-unique", test_frame_iv_unique);
 	g_test_add_data_func("/rtc/pipeline/opus-encrypted", GUINT_TO_POINTER(FALSE), test_pipeline);
 	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
+	g_test_add_func("/rtc/pipeline/screen-share-encrypted", test_screen_share_pipeline);
 	g_test_add_func("/rtc/pipeline/webrtcbin-loopback", test_webrtcbin_loopback);
 	return g_test_run();
 }

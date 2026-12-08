@@ -18,14 +18,17 @@ G_BEGIN_DECLS
 
 G_DECLARE_FINAL_TYPE(MatrixRtcMedia, matrix_rtc_media, MATRIX_RTC, MEDIA, GObject)
 
-/* Maps a remote track (by its SDP msid) to the sender's identity. */
+/* Maps a remote track (by its SDP msid) to the sender's identity, and
+ * sets *source to the track's LiveKit TrackSource when known. */
 typedef gchar *(*MatrixRtcMediaIdentityFunc)(const gchar *track_sid,
                                               const gchar *stream_id,
+                                              guint       *source,
                                               gpointer     user_data);
 
 /* Creates the sink for a remote track (NULL: the default sink). */
 typedef GstElement *(*MatrixRtcMediaSinkFunc)(const gchar        *identity,
                                                MatrixRtcMediaKind  kind,
+                                               guint               source,
                                                gpointer            user_data);
 
 G_GNUC_INTERNAL gboolean
@@ -61,13 +64,31 @@ matrix_rtc_media_set_ice_servers(
 	GPtrArray      *servers
 );
 
+G_GNUC_INTERNAL GstElement *
+matrix_rtc_media_make_send_bin(
+	MatrixRtcKeyring   *keyring,
+	const gchar        *identity,
+	gboolean            encrypted,
+	MatrixRtcMediaKind  kind,
+	guint               source_kind,
+	GstElement         *source,
+	GError            **error
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_rtc_media_add_local_track(
 	MatrixRtcMedia     *self,
 	MatrixRtcMediaKind  kind,
+	guint               source_kind,
 	const gchar        *cid,
 	GstElement         *source,
 	GError            **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_remove_local_track(
+	MatrixRtcMedia *self,
+	const gchar    *cid
 );
 
 G_GNUC_INTERNAL gboolean

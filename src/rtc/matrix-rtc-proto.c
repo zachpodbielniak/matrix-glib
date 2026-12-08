@@ -376,7 +376,122 @@ matrix_rtc_lk_track_free(
 	g_free(track->name);
 	g_free(track->mime_type);
 	g_free(track->mid);
+	g_free(track->stream);
+	if (track->layers != NULL)
+		g_ptr_array_unref(track->layers);
 	g_free(track);
+}
+
+/* A VideoLayer (ssrc 0: the SFU learns it from the SDP). */
+MatrixRtcLkLayer *
+matrix_rtc_lk_layer_new(
+	guint quality,
+	guint width,
+	guint height,
+	guint bitrate
+){
+	MatrixRtcLkLayer *layer;
+
+	layer = g_new0(MatrixRtcLkLayer, 1);
+	layer->quality = quality;
+	layer->width = width;
+	layer->height = height;
+	layer->bitrate = bitrate;
+	return layer;
+}
+
+void
+matrix_rtc_lk_layer_free(
+	gpointer layer
+){
+	g_free(layer);
+}
+
+/* A deep copy of a layer list (NULL stays NULL). */
+static GPtrArray *
+layers_copy(
+	const GPtrArray *layers
+){
+	GPtrArray *copy;
+	guint i;
+
+	if (layers == NULL)
+		return NULL;
+	copy = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	for (i = 0; i < layers->len; i++)
+		g_ptr_array_add(copy, g_memdup2(g_ptr_array_index((GPtrArray *)layers, i), sizeof(MatrixRtcLkLayer)));
+	return copy;
+}
+
+/* VideoLayer { quality = 1; width = 2; height = 3; bitrate = 4; ssrc = 5; } */
+static GByteArray *
+encode_layer(
+	const MatrixRtcLkLayer *layer
+){
+	GByteArray *out;
+
+	out = g_byte_array_new();
+	put_uint(out, 1, layer->quality);
+	put_uint(out, 2, layer->width);
+	put_uint(out, 3, layer->height);
+	put_uint(out, 4, layer->bitrate);
+	put_uint(out, 5, layer->ssrc);
+	return out;
+}
+
+static void
+put_layers(
+	GByteArray      *out,
+	guint            field,
+	const GPtrArray *layers
+){
+	guint i;
+
+	for (i = 0; layers != NULL && i < layers->len; i++)
+		put_message(out, field, encode_layer(g_ptr_array_index((GPtrArray *)layers, i)));
+}
+
+/* Decodes one embedded VideoLayer into *@layers (made on first use; at
+ * most MATRIX_RTC_LK_MAX_LAYERS). */
+static gboolean
+append_layer(
+	Reader     *r,
+	guint       wire,
+	GPtrArray **layers,
+	GError    **error
+){
+	Reader sub;
+	MatrixRtcLkLayer *layer;
+	guint field;
+	guint w;
+	gboolean ok;
+
+	if (!read_sub(r, wire, &sub, error))
+		return FALSE;
+	if (*layers == NULL)
+		*layers = g_ptr_array_new_with_free_func(matrix_rtc_lk_layer_free);
+	if ((*layers)->len >= MATRIX_RTC_LK_MAX_LAYERS)
+		return fail(error, "too many video layers");
+	layer = g_new0(MatrixRtcLkLayer, 1);
+	FOR_EACH_FIELD(&sub, field, w, error)
+	{
+		switch (field)
+		{
+		case 1: ok = read_u32(&sub, w, &layer->quality, error); break;
+		case 2: ok = read_u32(&sub, w, &layer->width, error); break;
+		case 3: ok = read_u32(&sub, w, &layer->height, error); break;
+		case 4: ok = read_u32(&sub, w, &layer->bitrate, error); break;
+		case 5: ok = read_u32(&sub, w, &layer->ssrc, error); break;
+		default: ok = skip_field(&sub, w, error); break;
+		}
+		if (!ok)
+			goto failed;
+	}
+	g_ptr_array_add(*layers, layer);
+	return TRUE;
+failed:
+	g_free(layer);
+	return FALSE;
 }
 
 MatrixRtcLkTrack *
@@ -390,6 +505,8 @@ matrix_rtc_lk_track_copy(
 	copy->name = g_strdup(track->name);
 	copy->mime_type = g_strdup(track->mime_type);
 	copy->mid = g_strdup(track->mid);
+	copy->stream = g_strdup(track->stream);
+	copy->layers = layers_copy(track->layers);
 	return copy;
 }
 
@@ -495,10 +612,13 @@ encode_track(
 	put_bool(out, 4, t->muted);
 	put_uint(out, 5, t->width);
 	put_uint(out, 6, t->height);
+	put_bool(out, 7, t->simulcast);
 	put_uint(out, 9, t->source);
+	put_layers(out, 10, t->layers);
 	put_string(out, 11, t->mime_type);
 	put_string(out, 12, t->mid);
 	put_uint(out, 16, t->encryption);
+	put_string(out, 17, t->stream);
 	return out;
 }
 
@@ -523,10 +643,13 @@ decode_track(
 		case 4: ok = read_bool(r, wire, &t->muted, error); break;
 		case 5: ok = read_u32(r, wire, &t->width, error); break;
 		case 6: ok = read_u32(r, wire, &t->height, error); break;
+		case 7: ok = read_bool(r, wire, &t->simulcast, error); break;
 		case 9: ok = read_u32(r, wire, &t->source, error); break;
+		case 10: ok = append_layer(r, wire, &t->layers, error); break;
 		case 11: ok = read_string(r, wire, 256, &t->mime_type, error); break;
 		case 12: ok = read_string(r, wire, 256, &t->mid, error); break;
 		case 16: ok = read_u32(r, wire, &t->encryption, error); break;
+		case 17: ok = read_string(r, wire, 256, &t->stream, error); break;
 		default: ok = skip_field(r, wire, error); break;
 		}
 		if (!ok)
@@ -860,6 +983,9 @@ matrix_rtc_lk_request_free(
 	g_free(request->trickle.candidate_init);
 	g_free(request->add_track.cid);
 	g_free(request->add_track.name);
+	g_free(request->add_track.stream);
+	if (request->add_track.layers != NULL)
+		g_ptr_array_unref(request->add_track.layers);
 	g_free(request->mute.sid);
 	g_strfreev(request->track_sids);
 	g_free(request);
@@ -893,7 +1019,9 @@ matrix_rtc_lk_request_encode(
 		put_bool(sub, 6, request->add_track.muted);
 		put_bool(sub, 7, request->add_track.disable_dtx);
 		put_uint(sub, 8, request->add_track.source);
+		put_layers(sub, 9, request->add_track.layers);
 		put_uint(sub, 14, request->add_track.encryption);
+		put_string(sub, 15, request->add_track.stream);
 		put_message(out, request->kind, sub);
 		break;
 	case MATRIX_RTC_LK_REQ_MUTE:
@@ -984,7 +1112,9 @@ matrix_rtc_lk_request_decode(
 				case 6: ok = read_bool(&sub, w, &request->add_track.muted, error); break;
 				case 7: ok = read_bool(&sub, w, &request->add_track.disable_dtx, error); break;
 				case 8: ok = read_u32(&sub, w, &request->add_track.source, error); break;
+				case 9: ok = append_layer(&sub, w, &request->add_track.layers, error); break;
 				case 14: ok = read_u32(&sub, w, &request->add_track.encryption, error); break;
+				case 15: ok = read_string(&sub, w, 256, &request->add_track.stream, error); break;
 				default: ok = skip_field(&sub, w, error); break;
 				}
 				if (!ok)
