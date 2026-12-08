@@ -171,6 +171,18 @@ The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to e
 
 =/e2ee/verification/sas-full=, =mac-mismatch=, =commitment-mismatch=, =mismatched-sas=, =unexpected-message=, =timeout=, =in-room=, =qr-other-user=, =qr-self-trusted=, =qr-wrong-secret=, =qr-wrong-key-and-stale=. The test-only hook =matrix_verification_set_timeout_for_testing()= shortens the ten-minute timeout.
 
+** test-e2ee-dehydrated.c
+
+=/e2ee/dehydrated/*=: a message sent while the user has no device online decrypts after a new login rehydrates (paged events, the device replaced afterwards); no device on the server; creation preconditions; tampered pickle, id, algorithm and nonce; an uncross-signed dehydrated device never receives keys; rotation; only room keys are taken from the inbox. See [[file:../e2ee/dehydrated-devices.org][dehydrated-devices.org]].
+
+** test-qr-login.c
+
+=/qr-login/*= against an in-process MSC4388 rendezvous server and RFC 8628 device-grant mock: both happy paths with secret import, tampered message and handshake, wrong check code, unconfirmed run, expiry, declined consent, no device grant, QR payloads. See [[file:../e2ee/qr-login.org][qr-login.org]].
+
+** test-crypto-native.c
+
+=/crypto-native/*=: every primitive of the native provider against vodozemac in both directions, the negative cases, and the E2EE machine with one native and one vodozemac device (=e2ee_next_provider= in =mock-e2ee.c= picks the provider of the next device). See [[file:../e2ee/native-provider.org][native-provider.org]].
+
 * Adding tests
 
 1. Create =tests/test-<area>.c= (it is picked up by the wildcard) with an SPDX header, =#include "matrix-glib.h"=, and a =main()= that calls =g_test_init()=, registers paths with =g_test_add_func()= / =g_test_add()=, and returns =g_test_run()=.

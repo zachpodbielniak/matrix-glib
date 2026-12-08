@@ -145,6 +145,30 @@ Because =mvz_sas_diffie_hellman= consumes the pre-agreement object, =MatrixVzSas
 
 =insecure-pk-encryption= is enabled because =m.megolm_backup.v1.curve25519-aes-sha2= needs it; the scheme does not authenticate ciphertexts (its MAC is legacy), so matrix-glib verifies backup trust separately via signatures.
 
+** Dehydrated devices (MSC3814)
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_account_to_dehydrated_device(a, key[32], &ciphertext, &nonce)= | =Account::to_dehydrated_device()=: ChaCha20-Poly1305 dehydrated-device pickle of a fresh account |
+| =mvz_account_from_dehydrated_device(ciphertext, nonce, key[32])= | =Account::from_dehydrated_device()=; NULL (=MVZ_ERR_PICKLE=) for a wrong key, tampering or a bad nonce |
+
+** HPKE secure channel (MSC4388)
+
+One opaque =MvzHpke= handle per side, a small state machine over vodozemac's =hpke= module (info ="MATRIX_QR_CODE_LOGIN"=). A transition consumes the previous state; if it fails the handle is left spent and every later call fails with =MVZ_ERR_INVALID_ARG=.
+
+| Function | Purpose |
+|----------+---------|
+| =mvz_hpke_new_recipient()= / =mvz_hpke_new_sender()= / =mvz_hpke_free(h)= | generator (QR shown, key in the QR) / scanner |
+| =mvz_hpke_public_key(h, &key)= | our ephemeral key (generator, or once established) |
+| =mvz_hpke_sender_initiate(h, their_key, pt, len, aad, aad_len, &msg)= | scanner: encapsulate and seal the initial message |
+| =mvz_hpke_recipient_accept(h, msg, aad, aad_len, &pt, &len)= | generator: open it |
+| =mvz_hpke_recipient_respond(h, pt, len, aad, aad_len, &msg)= | generator: seal the initial response; established |
+| =mvz_hpke_sender_finish(h, msg, aad, aad_len, &pt, &len)= | scanner: open the response; established |
+| =mvz_hpke_check_code(h, out[2])= | the two raw check-code bytes |
+| =mvz_hpke_seal(h, ...)= / =mvz_hpke_open(h, ...)= | messages after establishment |
+
+The =hpke= crate was already a dependency of vodozemac 0.12.0, so =Cargo.lock= did not change.
+
 * How the provider consumes the shim
 
 =matrix-crypto-vodozemac.c= applies three rules at every call site:
