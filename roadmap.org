@@ -20,7 +20,7 @@ Three-file GNU make layout (=config.mk= / =rules.mk= / =Makefile=), hardened fla
 ** DONE Crypto provider interface and vodozemac provider
 =MatrixCryptoProvider=, the abstract Olm/Megolm/SAS/PK classes, =MatrixCryptoVodozemac= over the =mvz= shim (vodozemac 0.12.0), contract and negative tests.
 ** DONE HTTP transport on libsoup 3
-Async request layer, JSON bodies, typed errors from =errcode=, =M_LIMIT_EXCEEDED= / =Retry-After= rate limiting with backoff, response size limits, TLS always verified, =http://= only for loopback, cancellation.
+Async request layer, JSON bodies, typed errors from =errcode=, =M_LIMIT_EXCEEDED= / =Retry-After= rate limiting with backoff, response size limits, TLS always verified, =http://= only for loopback, cancellation, per-request timeouts and an explicit proxy (http/https/socks5, no direct fallback) (v0.3.2).
 ** DONE Server discovery
 =/.well-known/matrix/client= and =/_matrix/client/versions= (spec versions and =unstable_features=). =/capabilities= probing moves to phase 2 with the client object.
 ** DONE Local store on SQLCipher
@@ -34,7 +34,7 @@ orm-glib with =ENABLE_SQLCIPHER=1=: accounts, sync tokens, rooms, events, crypto
 ** DONE SSO login
 =m.login.sso= with identity-provider list and the loopback redirect flow; =m.login.token=.
 ** DONE OIDC / next-gen auth
-MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration, token refresh, account management URL.
+MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration (loopback redirect registered without a port per RFC 8252, registration reuse and renewal, v0.3.2), token refresh, account management URL.
 ** DONE User-interactive authentication (UIA)
 Generic flow driver for =/delete_devices=, key uploads and other UIA-protected endpoints.
 ** TODO Registration

@@ -21,6 +21,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Library version API | n/a | 0 | DONE | DONE | DONE |
 | Secret-handling helpers (=matrix_secure_*=) | n/a | 0 | DONE | DONE | DONE |
 | HTTP transport (libsoup 3) | CS API "API standards" | 0 | DONE | DONE | DONE |
+| Proxy (http, https, socks5; no direct fallback) and request timeouts | n/a | 0 | DONE | DONE | DONE |
 | Rate limiting (=M_LIMIT_EXCEEDED=, =Retry-After=) | CS API "Rate limiting" | 0 | DONE | DONE | DONE |
 | Spec version negotiation =/versions= | CS API "Server discovery" | 0 | DONE | DONE | DONE |
 | =.well-known/matrix/client= discovery | CS API "Well-known URIs" | 0 | DONE | DONE | DONE |
@@ -35,6 +36,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Password login | =m.login.password= | 1 | DONE | DONE | DONE |
 | SSO login | =m.login.sso=, =m.login.token= | 1 | DONE | DONE | DONE |
 | OIDC-native auth with PKCE | MSC2965, MSC3861 (OAuth 2.0 API in v1.15+), RFC 7591, RFC 7636, RFC 7009 | 1 | DONE | DONE | DONE |
+| OAuth loopback redirect without port, client registration reuse | RFC 8252 section 7.3 | 1 | DONE | DONE | DONE |
 | User-interactive auth | CS API "User-Interactive Authentication API" | 1 | DONE | DONE | DONE |
 | Registration (tokens, terms, captcha) | =/register=, =m.login.registration_token= | 1 | TODO | TODO | TODO |
 | Refresh tokens and soft logout | =refresh_token=, =soft_logout= | 1 | DONE | DONE | DONE |
