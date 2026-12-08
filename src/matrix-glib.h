@@ -58,6 +58,7 @@
 #include "crypto/matrix-megolm-inbound-session.h"
 #include "crypto/matrix-sas.h"
 #include "crypto/matrix-pk-decryption.h"
+#include "crypto/matrix-secure-channel.h"
 #include "crypto/vodozemac/matrix-crypto-vodozemac.h"
 #include "e2ee/matrix-canonical-json.h"
 #include "e2ee/matrix-crypto-policy.h"

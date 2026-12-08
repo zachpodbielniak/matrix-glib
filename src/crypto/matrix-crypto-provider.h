@@ -12,6 +12,7 @@
 
 #include <glib-object.h>
 #include "core/matrix-types.h"
+#include "crypto/matrix-secure-channel.h"
 
 G_BEGIN_DECLS
 
@@ -37,6 +38,8 @@ G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO
  * @ed25519_verify: implements matrix_crypto_provider_ed25519_verify()
  * @ed25519_public_key: implements matrix_crypto_provider_ed25519_public_key()
  * @ed25519_sign: implements matrix_crypto_provider_ed25519_sign()
+ * @account_from_dehydrated_device: implements matrix_crypto_provider_account_from_dehydrated_device()
+ * @create_secure_channel: implements matrix_crypto_provider_create_secure_channel()
  *
  * Supplies the Olm/Megolm/SAS/PK primitives matrix-glib's E2EE layer is built on.  Everything above this interface (device tracking, key sharing, trust, verification flows) is provider-independent, so an audited implementation (vodozemac, #MatrixCryptoVodozemac) and a future native C one are interchangeable.
  */
@@ -59,6 +62,8 @@ struct _MatrixCryptoProviderInterface
 	gboolean (*ed25519_verify)(MatrixCryptoProvider *self, const gchar *public_key, GBytes *message, const gchar *signature, GError **error);
 	gchar *(*ed25519_public_key)(MatrixCryptoProvider *self, GBytes *seed, GError **error);
 	gchar *(*ed25519_sign)(MatrixCryptoProvider *self, GBytes *seed, GBytes *message, GError **error);
+	MatrixOlmAccount *(*account_from_dehydrated_device)(MatrixCryptoProvider *self, const gchar *ciphertext, const gchar *nonce, GBytes *key, GError **error);
+	MatrixSecureChannel *(*create_secure_channel)(MatrixCryptoProvider *self, MatrixSecureChannelRole role, GError **error);
 };
 
 const gchar *
@@ -170,6 +175,22 @@ matrix_crypto_provider_ed25519_sign(
 	GBytes               *seed,
 	GBytes               *message,
 	GError               **error
+);
+
+MatrixOlmAccount *
+matrix_crypto_provider_account_from_dehydrated_device(
+	MatrixCryptoProvider *self,
+	const gchar          *ciphertext,
+	const gchar          *nonce,
+	GBytes               *key,
+	GError               **error
+);
+
+MatrixSecureChannel *
+matrix_crypto_provider_create_secure_channel(
+	MatrixCryptoProvider    *self,
+	MatrixSecureChannelRole  role,
+	GError                 **error
 );
 
 G_END_DECLS

@@ -22,6 +22,7 @@ typedef struct _MatrixMegolmSession         MatrixMegolmSession;
 typedef struct _MatrixMegolmInboundSession  MatrixMegolmInboundSession;
 typedef struct _MatrixSas                   MatrixSas;
 typedef struct _MatrixPkDecryption          MatrixPkDecryption;
+typedef struct _MatrixSecureChannel         MatrixSecureChannel;
 
 /**
  * MATRIX_PICKLE_KEY_LEN:

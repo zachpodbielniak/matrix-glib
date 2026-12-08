@@ -35,6 +35,7 @@ G_DECLARE_DERIVABLE_TYPE(MatrixOlmAccount, matrix_olm_account, MATRIX, OLM_ACCOU
  * @pickle: implements matrix_olm_account_pickle()
  * @create_outbound_session: implements matrix_olm_account_create_outbound_session()
  * @create_inbound_session: implements matrix_olm_account_create_inbound_session()
+ * @to_dehydrated_device: implements matrix_olm_account_to_dehydrated_device()
  *
  * An Olm account: a device's long-term Ed25519/Curve25519 identity keys plus its one-time and fallback keys.  Abstract; a #MatrixCryptoProvider creates concrete instances.  The account holds private keys: persist it only via matrix_olm_account_pickle() with a key from the secret store.
  */
@@ -55,9 +56,10 @@ struct _MatrixOlmAccountClass
 	gchar *(*pickle)(MatrixOlmAccount *self, GBytes *pickle_key, GError **error);
 	MatrixOlmSession *(*create_outbound_session)(MatrixOlmAccount *self, const gchar *identity_key, const gchar *one_time_key, GError **error);
 	MatrixOlmSession *(*create_inbound_session)(MatrixOlmAccount *self, const gchar *identity_key, const gchar *prekey_message, GBytes **plaintext, GError **error);
+	gchar *(*to_dehydrated_device)(MatrixOlmAccount *self, GBytes *key, gchar **nonce, GError **error);
 
 	/*< private >*/
-	gpointer padding[8];
+	gpointer padding[7];
 };
 
 gchar *
@@ -140,6 +142,14 @@ matrix_olm_account_create_inbound_session(
 	const gchar      *identity_key,
 	const gchar      *prekey_message,
 	GBytes           **plaintext,
+	GError           **error
+);
+
+gchar *
+matrix_olm_account_to_dehydrated_device(
+	MatrixOlmAccount *self,
+	GBytes           *key,
+	gchar            **nonce,
 	GError           **error
 );
 

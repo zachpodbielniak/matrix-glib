@@ -22,6 +22,11 @@ use std::cell::RefCell;
 use std::ffi::{CStr, CString, c_char};
 use std::ptr;
 
+use vodozemac::hpke::{
+    EstablishedHpkeChannel, HpkeRecipientChannel, HpkeSenderChannel,
+    InitialMessage as HpkeInitialMessage, InitialResponse as HpkeInitialResponse,
+    Message as HpkeMessage, UnidirectionalRecipientChannel, UnidirectionalSenderChannel,
+};
 use vodozemac::megolm::{
     ExportedSessionKey, GroupSession, GroupSessionPickle, InboundGroupSession,
     InboundGroupSessionPickle, MegolmMessage, SessionConfig as MegolmSessionConfig, SessionKey,
@@ -874,5 +879,261 @@ pub extern "C" fn mvz_pk_encrypt(
         out_string(ciphertext_out, base64_encode(&msg.ciphertext))?;
         out_string(mac_out, base64_encode(&msg.mac))?;
         out_string(ephemeral_out, msg.ephemeral_key.to_base64())
+    })())
+}
+
+// ------------------------------------------------------ dehydrated device --
+
+/// Encrypts a fresh account as an MSC3814 dehydrated device with the
+/// 32-byte `key` (ChaCha20-Poly1305, vodozemac's dehydrated-device pickle).
+/// Writes the unpadded base64 ciphertext and 12-byte nonce.  The account
+/// must not have Olm sessions (the format does not store them).
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_account_to_dehydrated_device(
+    a: *const Account,
+    key: *const u8,
+    ciphertext_out: *mut *mut c_char,
+    nonce_out: *mut *mut c_char,
+) -> i32 {
+    status((|| {
+        let acc = obj(a, "account")?;
+        let mut k = key32(key, "dehydration key")?;
+        let res = acc.to_dehydrated_device(&k);
+        k.zeroize();
+        let res = res.or_else(|e| fail(MVZ_ERR_PICKLE, format!("{e}")))?;
+        out_string(ciphertext_out, res.ciphertext)?;
+        out_string(nonce_out, res.nonce)
+    })())
+}
+
+/// Decrypts an MSC3814 dehydrated device back into an account.  A wrong
+/// key, a tampered ciphertext or a bad nonce all fail with MVZ_ERR_PICKLE.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_account_from_dehydrated_device(
+    ciphertext: *const c_char,
+    nonce: *const c_char,
+    key: *const u8,
+) -> *mut Account {
+    let r: Result<_, i32> = (|| {
+        let ct = cstr(ciphertext, "ciphertext")?;
+        let n = cstr(nonce, "nonce")?;
+        let mut k = key32(key, "dehydration key")?;
+        let acc = Account::from_dehydrated_device(ct, n, &k);
+        k.zeroize();
+        acc.or_else(|e| fail(MVZ_ERR_PICKLE, format!("{e}")))
+    })();
+    r.map(boxed).unwrap_or(ptr::null_mut())
+}
+
+// ------------------------------------------------------------------ HPKE --
+//
+// The MSC4388 secure channel (sign in with QR): HPKE base mode with
+// DHKEM(X25519, HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, info
+// "MATRIX_QR_CODE_LOGIN", bidirectional per RFC 9458.  One opaque handle
+// walks through the states below; a transition consumes the old state, so
+// a failed transition leaves the handle Spent (every later call fails).
+//
+//   generator (QR shown):  Recipient --accept--> RecipientUni --respond--> Established
+//   scanner   (QR read):   Sender    --initiate--> SenderUni --finish--> Established
+
+const QR_LOGIN_INFO: &str = "MATRIX_QR_CODE_LOGIN";
+
+pub enum MvzHpke {
+    Recipient(HpkeRecipientChannel),
+    RecipientUni(UnidirectionalRecipientChannel),
+    Sender(HpkeSenderChannel),
+    SenderUni(UnidirectionalSenderChannel),
+    Established(EstablishedHpkeChannel),
+    Spent,
+}
+
+fn hpke_take<'a>(h: *mut MvzHpke) -> Result<(&'a mut MvzHpke, MvzHpke), i32> {
+    let slot: &'a mut MvzHpke = obj_mut(h, "hpke channel")?;
+    let state = std::mem::replace(slot, MvzHpke::Spent);
+    Ok((slot, state))
+}
+
+fn wrong_state<T>() -> Result<T, i32> {
+    fail(MVZ_ERR_INVALID_ARG, "the channel is not in the state this call needs")
+}
+
+/// A generator (recipient) channel with a fresh ephemeral key.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_new_recipient() -> *mut MvzHpke {
+    boxed(MvzHpke::Recipient(HpkeRecipientChannel::with_info(QR_LOGIN_INFO)))
+}
+
+/// A scanner (sender) channel; its ephemeral key is made by `initiate`.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_new_sender() -> *mut MvzHpke {
+    boxed(MvzHpke::Sender(HpkeSenderChannel::with_info(QR_LOGIN_INFO)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_free(h: *mut MvzHpke) {
+    free_box(h);
+}
+
+/// Our ephemeral public key (generator before and after establishment, or
+/// either side once established), unpadded base64.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_public_key(h: *const MvzHpke, key_out: *mut *mut c_char) -> i32 {
+    status((|| {
+        let key = match obj(h, "hpke channel")? {
+            MvzHpke::Recipient(r) => r.public_key(),
+            MvzHpke::Established(c) => c.public_key(),
+            _ => return wrong_state(),
+        };
+        out_string(key_out, key.to_base64())
+    })())
+}
+
+/// Scanner: encapsulates to the generator's key and seals `plaintext`;
+/// writes the initial message (base64 of enc || ciphertext).
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_sender_initiate(
+    h: *mut MvzHpke,
+    their_public_key: *const c_char,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    message_out: *mut *mut c_char,
+) -> i32 {
+    status((|| {
+        let (slot, state) = hpke_take(h)?;
+        let MvzHpke::Sender(sender) = state else { return wrong_state() };
+        let key = curve_key(their_public_key, "their public key")?;
+        let pt = bytes(plaintext, plaintext_len, "plaintext")?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        let res = sender
+            .establish_channel(key, pt, ad)
+            .or_else(|e| fail(MVZ_ERR_CRYPTO, format!("{e}")))?;
+        out_string(message_out, res.message.encode())?;
+        *slot = MvzHpke::SenderUni(res.channel);
+        Ok(())
+    })())
+}
+
+/// Generator: opens the scanner's initial message.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_recipient_accept(
+    h: *mut MvzHpke,
+    message_b64: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    plaintext_out: *mut *mut u8,
+    plaintext_len_out: *mut usize,
+) -> i32 {
+    status((|| {
+        let (slot, state) = hpke_take(h)?;
+        let MvzHpke::Recipient(recipient) = state else { return wrong_state() };
+        let msg = HpkeInitialMessage::decode(cstr(message_b64, "message")?)
+            .or_else(|e| fail(MVZ_ERR_DECODE, format!("initial message: {e}")))?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        let res = recipient
+            .establish_channel(&msg, ad)
+            .or_else(|e| fail(MVZ_ERR_CRYPTO, format!("{e}")))?;
+        out_bytes(plaintext_out, plaintext_len_out, res.message)?;
+        *slot = MvzHpke::RecipientUni(res.channel);
+        Ok(())
+    })())
+}
+
+/// Generator: seals the initial response, establishing the channel.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_recipient_respond(
+    h: *mut MvzHpke,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    message_out: *mut *mut c_char,
+) -> i32 {
+    status((|| {
+        let (slot, state) = hpke_take(h)?;
+        let MvzHpke::RecipientUni(uni) = state else { return wrong_state() };
+        let pt = bytes(plaintext, plaintext_len, "plaintext")?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        let res = uni.establish_bidirectional_channel(pt, ad);
+        out_string(message_out, res.message.encode())?;
+        *slot = MvzHpke::Established(res.channel);
+        Ok(())
+    })())
+}
+
+/// Scanner: opens the generator's initial response, establishing the channel.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_sender_finish(
+    h: *mut MvzHpke,
+    message_b64: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    plaintext_out: *mut *mut u8,
+    plaintext_len_out: *mut usize,
+) -> i32 {
+    status((|| {
+        let (slot, state) = hpke_take(h)?;
+        let MvzHpke::SenderUni(uni) = state else { return wrong_state() };
+        let msg = HpkeInitialResponse::decode(cstr(message_b64, "message")?)
+            .or_else(|e| fail(MVZ_ERR_DECODE, format!("initial response: {e}")))?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        let res = uni
+            .establish_bidirectional_channel(&msg, ad)
+            .or_else(|e| fail(MVZ_ERR_CRYPTO, format!("{e}")))?;
+        out_bytes(plaintext_out, plaintext_len_out, res.message)?;
+        *slot = MvzHpke::Established(res.channel);
+        Ok(())
+    })())
+}
+
+/// The two raw check-code bytes of an established channel.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_check_code(h: *const MvzHpke, out: *mut u8) -> i32 {
+    status((|| {
+        let MvzHpke::Established(c) = obj(h, "hpke channel")? else { return wrong_state() };
+        if out.is_null() {
+            return fail(MVZ_ERR_INVALID_ARG, "output pointer is NULL");
+        }
+        let b = c.check_code().as_bytes();
+        // SAFETY: caller provides 2 writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(b.as_ptr(), out, 2) };
+        Ok(())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_seal(
+    h: *mut MvzHpke,
+    plaintext: *const u8,
+    plaintext_len: usize,
+    aad: *const u8,
+    aad_len: usize,
+    message_out: *mut *mut c_char,
+) -> i32 {
+    status((|| {
+        let MvzHpke::Established(c) = obj_mut(h, "hpke channel")? else { return wrong_state() };
+        let pt = bytes(plaintext, plaintext_len, "plaintext")?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        out_string(message_out, c.seal(pt, ad).encode())
+    })())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_hpke_open(
+    h: *mut MvzHpke,
+    message_b64: *const c_char,
+    aad: *const u8,
+    aad_len: usize,
+    plaintext_out: *mut *mut u8,
+    plaintext_len_out: *mut usize,
+) -> i32 {
+    status((|| {
+        let MvzHpke::Established(c) = obj_mut(h, "hpke channel")? else { return wrong_state() };
+        let msg = HpkeMessage::decode(cstr(message_b64, "message")?)
+            .or_else(|e| fail(MVZ_ERR_DECODE, format!("message: {e}")))?;
+        let ad = bytes(aad, aad_len, "aad")?;
+        let pt = c.open(&msg, ad).or_else(|e| fail(MVZ_ERR_CRYPTO, format!("{e}")))?;
+        out_bytes(plaintext_out, plaintext_len_out, pt)
     })())
 }
