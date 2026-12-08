@@ -10,7 +10,8 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 - Crypto primitives are reached **only** through the `MatrixCryptoProvider` interface (`src/crypto/matrix-crypto-provider.h`) and the abstract classes it creates (`MatrixOlmAccount`, `MatrixOlmSession`, `MatrixMegolmSession`, `MatrixMegolmInboundSession`, `MatrixSas`, `MatrixPkDecryption`).
 - **Only** `src/crypto/vodozemac/matrix-crypto-vodozemac.c` may include `mvz.h` (the private C ABI of `crypto-shim/`). No other C file, test or tool includes it, links against `mvz_*` symbols directly, or reimplements an Olm/Megolm/SAS/PK primitive. This keeps the planned native-C provider a drop-in replacement.
-- Do not hand-roll crypto. Symmetric primitives the protocol needs outside vodozemac (AES-CTR, HMAC-SHA-256, HKDF, PBKDF2 for attachments, SSSS and key backup) come from OpenSSL `libcrypto`, wrapped behind the same provider pattern when they land.
+- Do not hand-roll crypto. Symmetric primitives the protocol needs outside vodozemac (AES-CTR, HMAC-SHA-256, HKDF, PBKDF2, SHA-256 for SSSS, key backup, SAS commitments) come from OpenSSL `libcrypto` through the internal helper `src/e2ee/matrix-crypto-symmetric-private.h` (`matrix_sym_*`); protocol code never calls `EVP_*` directly. Attachments and the media cache keep their own small OpenSSL wrappers in `src/media/`.
+- Cross-signing keys are 32-byte Ed25519 seeds used only through `matrix_crypto_provider_ed25519_public_key()` / `matrix_crypto_provider_ed25519_sign()`; seeds live in the secret store (and encrypted in SSSS), never in the local store.
 
 ### Secrets
 
@@ -31,15 +32,19 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 - TLS certificate verification is **never** disabled, not behind an option, an environment variable or a debug build.
 - Plain `http://` is accepted **only** for loopback homeservers (`localhost`, `127.0.0.0/8`, `::1`), for local development and tests.
 
-### E2EE invariants (enforce as the E2EE layer lands)
+### E2EE invariants (enforced by `src/e2ee/`)
 
-These are stricter than the spec allows and are not negotiable. See `docs/security/stricter-than-spec.org`.
+These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (37 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
 
 - Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
 - Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).
 - Forwarded room keys (`m.forwarded_room_key`) and imported/backup keys are unsigned; reject them by default unless they come from our own verified devices or a trusted, signed backup. `matrix_crypto_provider_import_megolm_inbound_session()` does no trust check; the caller must.
 - Verify that the Olm sender Curve25519 key of a to-device message matches the key of the device it claims to come from (and the `sender_key`/`keys.ed25519` inside the decrypted payload).
-- Share room keys only with verified or cross-signed devices by default; anything looser is an explicit, user-visible opt-in.
+- Share room keys only with verified devices by default (`MatrixCryptoPolicy`); anything looser is an explicit, user-visible opt-in. Excluded devices get `m.room_key.withheld`.
+- A Megolm plaintext must name the room it arrived in (checked before the replay record), and events are attributed to a device only when the session's keys belong to a device of the event's sender (else `MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE`).
+- Device keys must be self-signed and match the user/device id they are listed under; a known device id with new keys is a new, unverified device. A changed master key is an identity reset: flagged, verification lost.
+- Secret storage: a key without a passing key check is never used; MACs are verified (constant time) before anything is decrypted; imported secrets must match the public keys they belong to. Secrets travel only Olm-encrypted between our own verified devices, and only on request.
+- SAS: nothing is marked verified until both MACs verified; the other side's MAC is checked before ours is revealed; every unexpected message cancels the flow.
 
 ### Storage
 
@@ -108,17 +113,26 @@ src/crypto/                         MatrixCryptoProvider interface + abstract cl
                                     matrix-megolm-session, matrix-megolm-inbound-session,
                                     matrix-sas, matrix-pk-decryption
 src/crypto/vodozemac/               MatrixCryptoVodozemac: the default provider (only includer of mvz.h)
+src/e2ee/                           the E2EE protocol layer, provider-independent:
+                                    MatrixCryptoMachine (matrix-crypto-machine*.c, -devices, -olm, -megolm,
+                                    -cross-signing, -ssss, -backup; private state in
+                                    matrix-crypto-machine-private.h), MatrixCryptoPolicy, MatrixDevice /
+                                    MatrixUserIdentity, MatrixVerificationRequest (SAS), canonical JSON,
+                                    SSSS primitives (matrix-secret-storage), QR payloads (matrix-qr-code),
+                                    matrix-crypto-symmetric-private (OpenSSL AES-CTR/HMAC/HKDF/PBKDF2/SHA-256)
 crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
 deps/orm-glib/                      submodule, pinned to tag v0.2.1 (built with SQLCipher)
 tests/                              GTest suites (test-*.c are picked up automatically);
                                     mock-homeserver.{h,c}: in-process SoupServer, #included by suites;
+                                    mock-e2ee.c: stateful multi-device homeserver (keys, to-device, rooms,
+                                    account data, backup) for the test-e2ee*.c suites;
                                     fixtures/: canned JSON responses (MATRIX_TEST_FIXTURES)
 tools/install-deps.sh               distro package lists / installer
 docs/                               org-mode documentation
 ```
 
-- **Layering.** Consumers see `matrix_*` only. Everything above `MatrixCryptoProvider` (the future device tracking, key sharing, trust and verification flows) is provider-independent. Providers implement the interface and subclass the abstract classes privately (the vodozemac subclasses `MatrixVzOlmAccount` etc. are file-static).
+- **Layering.** Consumers see `matrix_*` only. Everything above `MatrixCryptoProvider` (device tracking, key sharing, trust and verification flows in `src/e2ee/`) is provider-independent. The machine plugs into the client as its `MatrixEncryptor` (encrypting sends, and `process_event` for decrypting timeline events and in-room verification) and into the sync provider's E2EE signals. Providers implement the interface and subclass the abstract classes privately (the vodozemac subclasses `MatrixVzOlmAccount` etc. are file-static).
 - **Why abstract classes plus an interface.** The interface is the factory (create/unpickle/import, plus stateless operations such as `ed25519_verify` and `pk_encrypt`); each stateful object is an abstract `GObject` class with vfuncs, so callers hold a typed, ref-counted object with a stable public wrapper API, GIR sees ordinary classes, and a provider adds an implementation without changing a single caller.
 - **Linking.** The shared library links orm-glib and the shim statically with `-Wl,--exclude-libs,ALL`, so only `matrix_*` symbols are exported and nothing can interpose on `mvz_*`.
 - **Dependency overrides.** `ORM_GLIB_DIR` (default `deps/orm-glib`) and `VODOZEMAC_DIR` (default `deps/vodozemac`) are overridable so a consumer that vendors the same libraries (lattice) points matrix-glib at its own copy: one orm-glib build per process, never two copies registering the same GTypes.
@@ -195,7 +209,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 ## Workflow
 
 - Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
-- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `core`, `build`, `deps`, `docs`, `tests`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `e2ee`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `core`, `build`, `deps`, `docs`, `tests`.
 - Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
 - Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
 - Never commit secrets, `crypto-shim/vendor/` or `build/`.

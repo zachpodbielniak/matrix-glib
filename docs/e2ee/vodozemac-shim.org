@@ -62,6 +62,8 @@ Opaque types: =MvzAccount=, =MvzSession=, =MvzGroupSession=, =MvzInboundGroupSes
 | =mvz_string_free(s)= | zero and free a returned string |
 | =mvz_bytes_free(p, len)= | zero and free a returned buffer |
 | =mvz_ed25519_verify(public_key_b64, message, message_len, signature_b64)= | strict Ed25519 verification; =MVZ_ERR_KEY= / =_DECODE= / =_SIGNATURE= |
+| =mvz_ed25519_public_key(seed, public_key_out)= | unpadded base64 public key of a 32-byte Ed25519 seed (cross-signing keys); the seed copy is zeroized |
+| =mvz_ed25519_sign(seed, message, message_len, signature_out)= | signs with the seed's key (vodozemac =Ed25519SecretKey=, zeroized on drop); unpadded base64 signature |
 
 ** Olm account
 

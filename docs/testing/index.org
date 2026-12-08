@@ -51,6 +51,19 @@ Rules that keep tests hermetic:
 
 Unscripted routes answer 404 =M_UNRECOGNIZED=, like a real homeserver.
 
+** The E2EE mock (tests/mock-e2ee.c)
+
+=tests/mock-e2ee.c= (=#include=d by the E2EE suites; it includes =mock-homeserver.c=) adds a *stateful* homeserver on top of the mock so several devices, told apart by access token, can talk to each other with real crypto: =/keys/upload=, =/keys/query= (user-signing keys only for the caller), =/keys/claim= (one-time keys, then the fallback key), =/sendToDevice= inboxes (including ="*"=), cross-signing upload behind a =m.login.dummy= UIA round, signature merging, account data, room =/send= and =/members=, and key backup (=/room_keys/version=, =/room_keys/keys= with version checking). Server state is plain =JsonObject=s, so tests can inspect and tamper with it (e.g. alter a MAC or a commitment in an inbox).
+
+| Helper | Purpose |
+|--------+---------|
+| =mock_e2ee_new()= / =_free()=, =mock_e2ee_create_room(server, room, members)= | server and an encrypted room (=m.room.create=, joins, =m.room.encryption=) |
+| =e2ee_device_new(server, user, device)= | a =MatrixClient= with memory store and secret store, plus a started =MatrixCryptoMachine= (counts =security-warning= emissions in =warnings=) |
+| =e2ee_device_stop()= / =e2ee_device_start()= | a restart on the same stores |
+| =e2ee_sync(device)= | builds a =/sync= batch for the device from server state and feeds it in the provider's order: E2EE sections, then rooms, then the after-sync step |
+| =e2ee_settle(device, ..., NULL)= | runs the main loop until no machine has a request in flight |
+| =e2ee_bootstrap()=, =e2ee_trust()= | cross-signing bootstrap; fetch another device and mark it verified |
+
 * What the suites cover
 
 ** test-error.c
@@ -141,6 +154,22 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 ** test-send.c
 
 12 tests under =/send/=: local and remote echo, retries and failures with ordering, cancel, the encrypted-room refusal without an encryptor (including entries queued before encryption), sending through an encryptor, message shapes (reply without fallback, threads, edits, polls, stickers, location), the request shape of every room and client action, login/restore/logout, homeserver mismatch, the media cache key. See [[file:../client/index.org][client]].
+
+** test-e2ee-primitives.c
+
+=/e2ee/canonical-json/*= (spec vectors, non-integers, range, invalid UTF-8, nesting, signable form), =/e2ee/symmetric/*= (RFC 5869 HKDF, PBKDF2-SHA-512, NIST AES-256-CTR vectors, strict base64), =/e2ee/recovery-key/*= (round trip, whitespace, typo/parity, bad characters), =/e2ee/ssss/*= (round trip, wrong key or name, tampered ciphertext never decrypted — the AES call counter does not move —, malformed members, key check, passphrase keys and bounds), =/e2ee/qr/payload=, =/e2ee/provider/ed25519-seed=, =/e2ee/sas/emoji-table=, =/e2ee/policy/defaults=.
+
+** test-e2ee.c
+
+The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to end (verified sender), withheld to unverified devices and the policy opt-ins, rotation, replay, room mismatch, unknown-device attribution, relations in the clear and encrypted attachments, device signature checks, every Olm payload binding broken in turn, unwedging (rate-limited), key request and forwarding between own devices (and refusal of unrequested or foreign forwarded keys), persistence across restarts (no session key in the store in clear; a wrong pickle key refused). See [[file:../e2ee/olm-megolm.org][olm-megolm.org]].
+
+** test-e2ee-trust.c
+
+=/e2ee/cross-signing/trust-matrix=, =/e2ee/cross-signing/identity-reset=, =/e2ee/ssss/machine=, =/e2ee/ssss/secret-sharing=, =/e2ee/backup/create-upload-restore-untrusted=.
+
+** test-e2ee-verification.c
+
+=/e2ee/verification/sas-full=, =mac-mismatch=, =commitment-mismatch=, =mismatched-sas=, =unexpected-message=, =timeout=, =in-room=. The test-only hook =matrix_verification_set_timeout_for_testing()= shortens the ten-minute timeout.
 
 * Adding tests
 

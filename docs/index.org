@@ -23,9 +23,16 @@ Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it h
 - [[file:rooms-timeline/index.org][Rooms and timelines]] — =MatrixRoom= (=matrix-room.h=: state, display name, members, power levels, sticky encryption, actions), =MatrixRoomMember= (=matrix-room-member.h=), =MatrixRoomList= (=matrix-room-list.h=), =MatrixTimeline= (=matrix-timeline.h=: gaps, pagination, relations, local echo, persistence).
 - [[file:events/index.org][Events]] — =MatrixEvent= (=matrix-event.h=) and its kinds (=matrix-message-event.h=, =matrix-room-events.h=, =matrix-poll-events.h=), =MatrixEventRegistry= (=matrix-event-registry.h=), =MatrixMediaInfo= (=matrix-media-info.h=), relations, reactions, receipts (=matrix-event-types.h=), the redaction algorithm; identifier validation (=matrix-ids.h=).
 - [[file:media/index.org][Media]] — =MatrixMediaManager= (=matrix-media-manager.h=): upload, authenticated download and thumbnails (v1.11), legacy fallback policy, URL previews (opt-in, never for encrypted rooms), encrypted on-disk cache; =MatrixEncryptedFile= (=matrix-encrypted-file.h=): encrypted attachments.
-- [[file:e2ee/index.org][E2EE]] — the crypto layer.
+- [[file:e2ee/index.org][E2EE]] — the crypto provider layer and the E2EE machine.
   - [[file:e2ee/crypto-provider.org][crypto-provider.org]] — =MatrixCryptoProvider= and every abstract class, with signatures and examples.
   - [[file:e2ee/vodozemac-shim.org][vodozemac-shim.org]] — the =mvz.h= C ABI and its conventions.
+  - [[file:e2ee/machine.org][machine.org]] — =MatrixCryptoMachine= (=matrix-crypto-machine.h=), =MatrixCryptoPolicy= (=matrix-crypto-policy.h=), canonical JSON (=matrix-canonical-json.h=), persistence, the decryption hook.
+  - [[file:e2ee/devices.org][devices.org]] — device tracking and trust, =MatrixDevice= / =MatrixUserIdentity= (=matrix-device.h=).
+  - [[file:e2ee/olm-megolm.org][olm-megolm.org]] — Olm to-device, Megolm, withheld, replay, key requests.
+  - [[file:e2ee/cross-signing.org][cross-signing.org]] — cross-signing.
+  - [[file:e2ee/secret-storage.org][secret-storage.org]] — SSSS (=matrix-secret-storage.h=) and secret sharing.
+  - [[file:e2ee/key-backup.org][key-backup.org]] — key backup.
+  - [[file:e2ee/verification.org][verification.org]] — SAS (=matrix-verification-request.h=), QR payloads (=matrix-qr-code.h=).
 - [[file:security/index.org][Security]]
   - [[file:security/threat-model.org][threat-model.org]] — assets, adversaries, trust boundaries.
   - [[file:security/secret-handling.org][secret-handling.org]] — the =matrix_secure_*= helpers and the rules around them.

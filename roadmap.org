@@ -128,31 +128,34 @@ Evaluation of the full push-rule set locally (needed for encrypted rooms), editi
 HTTP pushers (UnifiedPush-friendly).
 
 * Phase 7 — E2EE machine
-** TODO Device tracking
+Done in v0.3.0 (=MatrixCryptoMachine=, [[file:docs/e2ee/machine.org][docs/e2ee/machine.org]]).
+** DONE Device tracking
 =/keys/query=, device-list changes from sync, signature checks of device keys, outdated tracking.
-** TODO Olm to-device
+** DONE Olm to-device
 =/keys/claim=, one-time and fallback key upload and replenishment, session selection, sender-key verification against the claimed device, wedged-session recovery.
-** TODO Megolm with rotation
+** DONE Megolm with rotation
 Outbound session per room with =rotation_period_ms= / =rotation_period_msgs=, rotation on membership and device changes, room-key sharing, replay detection by (session, index) -> event id, refusal of =m.room.encryption= removal or downgrade.
-** TODO Key requests and forwarding policy
+** DONE Key requests and forwarding policy
 =m.room_key_request= handling restricted to our own verified devices; forwarded keys rejected unless trusted.
-** TODO Unable-to-decrypt (UTD) handling
+** DONE Unable-to-decrypt (UTD) handling
 Retry on new keys, withheld codes (=m.room_key.withheld=), reporting reasons to the client.
 
 * Phase 8 — Trust
-** TODO Cross-signing
+Done in v0.3.0 except QR reciprocation and dehydrated devices ([[file:docs/e2ee/index.org][docs/e2ee]]).
+** DONE Cross-signing
 Master, self-signing and user-signing keys; signing devices and users; trust propagation.
-** TODO Secret storage (SSSS)
+** DONE Secret storage (SSSS)
 =m.secret_storage= keys, passphrase (PBKDF2) and recovery key, AES-HMAC-SHA2 secrets.
-** TODO Server-side key backup
+** DONE Server-side key backup
 =m.megolm_backup.v1.curve25519-aes-sha2= on =MatrixPkDecryption= / =matrix_crypto_provider_pk_encrypt()=; backup trusted only via signed =auth_data=.
-** TODO Secret sharing
+** DONE Secret sharing
 =m.secret.request= / =m.secret.send= to verified own devices only.
-** TODO SAS verification
+** DONE SAS verification
 In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and decimals.
 ** TODO QR code verification
-Reciprocate and scan modes.
+Reciprocate and scan modes. Payload encoding and parsing are done (=matrix-qr-code.h=, v0.3.0); the =m.reciprocate.v1= flow is not.
 ** TODO Dehydrated devices (MSC3814)
+Deferred past v0.3.0.
 
 * Phase 9 — MatrixRTC calls
 Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.

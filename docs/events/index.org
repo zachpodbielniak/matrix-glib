@@ -119,7 +119,7 @@ A reaction must carry an =m.annotation= with a target and a key. A redaction mus
 
 ** MatrixEncryptedEvent
 
-Requires an =algorithm=. Getters for =sender_key=, =device_id=, =session_id= and the Megolm =ciphertext=. =matrix_encrypted_event_set_decrypted()= / =get_decrypted()= is the slot where the E2EE layer (milestone M2) attaches the verified plaintext event.
+Requires an =algorithm=. Getters for =sender_key=, =device_id=, =session_id= and the Megolm =ciphertext= (the content's =sender_key= and =device_id= are deprecated and unauthenticated). The E2EE machine attaches the plaintext event (=get_decrypted()=, property =decrypted=, notified also when a key arrives later) together with a =MatrixEventVerification= verdict (=get_verification()=, property =verification=: =PENDING=, =VERIFIED=, =UNVERIFIED_DEVICE=, =UNKNOWN_DEVICE=, =UNTRUSTED_FORWARDED=, =UNDECRYPTABLE=), the failure reason (=get_decryption_error()=) and the device it attributed the event to from the device list (=get_sender_device_id()=). =set_decrypted()= remains for custom encryptors. See [[file:../e2ee/machine.org][machine.org]].
 
 ** MatrixStateEvent and MatrixCallMemberEvent
 

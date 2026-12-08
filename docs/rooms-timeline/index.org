@@ -95,6 +95,8 @@ Asynchronous, each with its own =_finish()=: =redact= (=PUT /redact/{eventId}/{t
 
 A =GListModel= of the room's visible events, oldest first.
 
+Every event entering the timeline (live, restored or paginated) is first handed to the client's encryptor through =matrix_encryptor_process_event()=, so encrypted events are decrypted before frontends see them; the timeline re-announces an encrypted item with =items-changed= when its =decrypted= property changes later (a key arrived). See [[file:../e2ee/machine.org][machine.org]].
+
 ** Relations are aggregated, not listed
 
 Reactions, edits (=m.replace=) and redactions are indexed (=matrix_timeline_lookup_event()= finds them) but are not list items. They are applied to their targets, whose item is re-announced with =items-changed=:

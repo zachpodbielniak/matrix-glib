@@ -7,37 +7,37 @@
 
 The Matrix specification leaves several security decisions to clients, and some widely deployed clients choose availability over safety. matrix-glib chooses safety. Each invariant below is a hard rule for the code that implements it; weakening one requires an explicit, user-visible opt-in and a documented reason, never a default. =MatrixError= already carries the codes these invariants report: =MATRIX_ERROR_REPLAY= and =MATRIX_ERROR_UNTRUSTED= (see [[file:../api/errors.org][errors.org]]).
 
-Status: *enforced* means implemented and tested; *contract* means the primitive layer already guarantees what the invariant needs and a test pins it; *planned* means it must be enforced when the corresponding layer lands (see [[file:../../roadmap.org][roadmap.org]]).
+Status: *enforced* means implemented and tested; *contract* means the primitive layer guarantees what the invariant needs and a test pins it; *by design* marks a deliberate limitation. Since v0.3.0 the E2EE machine ([[file:../e2ee/machine.org][machine.org]]) enforces every E2EE invariant.
 
 * Invariants
 
-** 1. No encryption downgrade — enforced (room state, store, send API); rotation parameters planned (phase 7)
+** 1. No encryption downgrade — enforced (room state, store, send API, rotation parameters)
 
-Once a room has =m.room.encryption= with an algorithm, a later state event that removes it, empties it, mistypes it or changes the algorithm is not applied to the client's view of encryption: =MatrixRoom:encrypted= never returns to =FALSE= and the algorithm never changes. The refused event is not kept as the room's state, is not persisted, is logged and is reported through =MatrixRoom::security-warning= with =MATRIX_ERROR_UNTRUSTED=. Redacting the encryption event strips the event but not the flag. The persisted room summary carries the flag and is restored before any state, so a tampered or stale store row cannot undo it. =matrix_room_send_state_event_async()= refuses to send an encryption event that would disable or change encryption (no request is made), and =matrix_room_enable_encryption_async()= has no inverse. Rotation parameters may only become stricter (enforced with the Megolm layer, phase 7). Tests: =/room/encryption-sticky=, =/sync/full=.
+Once a room has =m.room.encryption= with an algorithm, a later state event that removes it, empties it, mistypes it or changes the algorithm is not applied to the client's view of encryption: =MatrixRoom:encrypted= never returns to =FALSE= and the algorithm never changes. The refused event is not kept as the room's state, is not persisted, is logged and is reported through =MatrixRoom::security-warning= with =MATRIX_ERROR_UNTRUSTED=. Redacting the encryption event strips the event but not the flag. The persisted room summary carries the flag and is restored before any state, so a tampered or stale store row cannot undo it. =matrix_room_send_state_event_async()= refuses to send an encryption event that would disable or change encryption (no request is made), and =matrix_room_enable_encryption_async()= has no inverse. Rotation parameters can only make sessions stricter: =rotation_period_ms= and =rotation_period_msgs= are honoured only up to one week and 100 messages (=MATRIX_MEGOLM_MAX_ROTATION_MS=, =MATRIX_MEGOLM_MAX_ROTATION_MSGS=); a larger, missing or non-positive value gives those limits. Tests: =/room/encryption-sticky=, =/sync/full=, =/e2ee/megolm/rotation=.
 
-** 2. Megolm replay detection — contract + planned (phase 7)
+** 2. Megolm replay detection — enforced
 
-Megolm does not prevent replay: decrypting the same ciphertext twice yields the same plaintext and index (=test-crypto-vodozemac.c=, =/crypto/megolm=, pins this). The E2EE layer records =(session_id, message_index) -> event_id= persistently and rejects a *different* event id at an already-seen pair with =MATRIX_ERROR_REPLAY=. Re-decrypting the same event id (e.g. after a restart or back-pagination) is allowed.
+Megolm does not prevent replay: decrypting the same ciphertext twice yields the same plaintext and index (=test-crypto-vodozemac.c=, =/crypto/megolm=, pins this). The machine records =(session_id, message_index) -> (event_id, origin_server_ts)= persistently (store kind =e2ee.megolm_index=) and rejects a different event id or timestamp at an already-seen pair with =MATRIX_ERROR_REPLAY= and a security warning. Re-decrypting the same event (restart, back-pagination) is allowed. Keys restored from backup are subject to it as well. Test: =/e2ee/megolm/replay=.
 
-** 3. Forwarded and imported keys are untrusted by default — contract + planned (phases 7–8)
+** 3. Forwarded and imported keys are untrusted — enforced
 
-=matrix_crypto_provider_import_megolm_inbound_session()= accepts *unsigned* exported keys and performs no trust check; its documentation says so. The E2EE layer accepts =m.forwarded_room_key= only from our own verified devices in response to a request we made, and accepts backup keys only from a backup whose =auth_data= is signed by a trusted device or our cross-signing master key. Everything else is rejected with =MATRIX_ERROR_UNTRUSTED=. Sessions obtained by forwarding or import are marked as such and never upgraded to "authenticated sender" status.
+=m.forwarded_room_key= is accepted only Olm-decrypted, only from one of our own verified devices, only for a session we requested, and only while the policy allows forwarded keys (=MATRIX_FORWARDED_KEYS_OWN_VERIFIED=, the default; =MATRIX_FORWARDED_KEYS_NONE= refuses all); everything else is refused with a security warning (=MATRIX_ERROR_UNTRUSTED=). Backup keys are accepted only from a trusted backup with the matching key (invariant 7). Sessions obtained by forwarding or from backup are stored with their source, decrypt as =MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED= and are never upgraded; the "trusted" flag is re-derived from the source when loaded, never read back. Tests: =/e2ee/keys/request-and-forward=, =/e2ee/backup/create-upload-restore-untrusted=.
 
-** 4. Olm sender key must match the claimed device — planned (phase 7)
+** 4. Olm payloads must match the sending device — enforced
 
-For every decrypted to-device message, the Curve25519 key the Olm session was established with must equal the =curve25519= key of the device listed for the claimed =sender= and device, and the decrypted payload's =sender=, =recipient=, =recipient_keys.ed25519= and =keys.ed25519= must match the envelope and our own device. A room key received over Olm is bound to the sender's verified identity keys. Mismatches are dropped with =MATRIX_ERROR_UNTRUSTED=. At the primitive level, =matrix_olm_account_create_inbound_session()= already refuses a pre-key message whose sender identity differs from the claimed key (=/crypto/olm/inbound-wrong-identity=).
+For every decrypted to-device message the payload's =sender= must equal the envelope sender, =recipient= must be us, =recipient_keys.ed25519= our Ed25519 key, and =keys.ed25519= the Ed25519 key of the device whose Curve25519 key established the session (constant-time compare); mismatches are dropped with a security warning. A room key received over Olm is bound to the sender's verified identity keys. A pre-key message matching an existing session never creates a second one. Tests: =/e2ee/olm/plaintext-checks=, =/crypto/olm/inbound-wrong-identity=.
 
-** 5. Key sharing only to verified devices by default — planned (phase 7)
+** 5. Key sharing only to verified devices by default — enforced
 
-Outbound Megolm keys are shared only with devices that are verified directly or via cross-signing. Unverified devices of room members are excluded by default and reported to the client, so it can show "unverified device" state. Sharing with unverified devices is an explicit per-account or per-room opt-in. Key requests (=m.room_key_request=) are answered only for our own verified devices.
+Outbound Megolm keys go only to devices that are verified locally or through cross-signing (=MATRIX_KEY_SHARE_VERIFIED=). Unverified devices get an =m.room_key.withheld= notice with =m.unverified=, blocked ones =m.blacklisted=, unreachable ones =m.no_olm=. Sharing more widely (=MATRIX_KEY_SHARE_CROSS_SIGNED=, =MATRIX_KEY_SHARE_ALL=) is an explicit policy opt-in; =blacklist_unverified= overrides any opt-in; changing the policy rotates every outbound session. Key requests are sent to, and answered for, our own verified devices only. Tests: =/e2ee/megolm/withheld-unverified=, =/e2ee/keys/request-from-unverified-ignored=.
 
-** 6. Signed one-time keys — planned (phase 7)
+** 6. Signed one-time keys and device keys — enforced
 
-Before =matrix_olm_account_create_outbound_session()= is called, the claimed one-time or fallback key's signature is verified against the target device's Ed25519 key (=matrix_crypto_provider_ed25519_verify()=), and the device keys themselves must be signed by the device and match the user/device ids they are listed under. The function's documentation requires this of its caller.
+A claimed one-time or fallback key is used only if its signature verifies against the target device's Ed25519 key. Device keys must be self-signed and name exactly the user and device id they are listed under; otherwise the device is ignored and reported. Tests: =/e2ee/devices/signature-checks=, =/e2ee/keys/upload-and-replenish=.
 
-** 7. Backup trust is never inferred from decryption — planned (phase 8)
+** 7. Backup trust is never inferred from decryption — enforced
 
-=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is used only if its =auth_data= signature verifies; a backup whose public key does not match the key in SSSS is ignored.
+=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is uploaded to only if its =auth_data= is signed by our trusted master key or one of our own verified devices, or its public key is the public half of the backup key we hold; any other backup is =MATRIX_KEY_BACKUP_STATE_UNTRUSTED= and never receives a key. A backup key (from secret storage, secret sharing or a recovery key) is accepted only if its public key equals the backup's. Restored sessions must decrypt to the session id they are listed under. Test: =/e2ee/backup/create-upload-restore-untrusted=.
 
 ** 8. Verification MACs in constant time — enforced
 
@@ -106,6 +106,58 @@ From room version 3 on, servers deliver redactions without checking the target, 
 ** 24. Untrusted display text is sanitised — enforced
 
 Room names, member display names and profile display names have controls and Unicode format characters (bidi overrides) removed and are length-capped before they reach a property; a member name that collides with another or looks like a user id is disambiguated with the user id. Avatars and media URLs are accepted only as valid =mxc://= URIs. Tests: =/room/names=, =/sync/full=, =/send/client-actions=.
+
+** 25. The room is checked before the replay record — enforced
+
+A decrypted Megolm plaintext must name the event's own room (=MATRIX_ERROR_PROTOCOL= otherwise), and this is checked before the replay table is written, so a copy of an event moved into another room can neither be shown there nor claim the message index. A known session id arriving with a different sender key is refused. Test: =/e2ee/megolm/room-mismatch=.
+
+** 26. Senders are attributed by key, not by claim — enforced
+
+A decrypted event is attributed to a device only if the Megolm session's Curve25519 key belongs to a device of the *event's sender* whose Ed25519 key equals the session's claimed key; otherwise it is =MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE=. The deprecated =sender_key= / =device_id= fields of the content are never trusted. Test: =/e2ee/megolm/unknown-device=.
+
+** 27. Keys and secrets only over Olm — enforced
+
+An unencrypted =m.room_key=, =m.forwarded_room_key= or =m.secret.send= to-device event is dropped with a security warning. Test: =/e2ee/olm/plaintext-checks=.
+
+** 28. Payloads from unknown devices are held, then dropped — enforced
+
+An Olm payload whose sender device is not yet known is held in memory until the sender's device list is fetched; if the device still is not listed, the payload is dropped and reported, never trusted. Implementation: =matrix-crypto-olm.c= (=hold_payload()=).
+
+** 29. Changed device keys make a new, untrusted device — enforced
+
+A known device id listed with different identity keys loses its local verification, outbound sessions shared with its owner rotate and a security warning is emitted; our own device listed with keys other than ours is ignored. Test: =/e2ee/devices/signature-checks=.
+
+** 30. Identity resets are surfaced and lose verification — enforced
+
+A changed master key flags the identity as changed (=matrix_user_identity_has_changed()=), drops its verification (also the verified master key record), rotates outbound sessions and emits =MatrixCryptoMachine::identity-changed= with whether it had been verified. Acknowledging the change clears the flag, not the loss of verification. Test: =/e2ee/cross-signing/identity-reset=.
+
+** 31. Secret storage keys are checked, MACs first, work is bounded — enforced
+
+A secret storage key without a key check is not used (=MATRIX_ERROR_UNTRUSTED=); a candidate key must pass the check (=MATRIX_ERROR_SIGNATURE=). Every secret's MAC is verified in constant time before any decryption (a test counts AES operations to prove nothing is decrypted on failure). PBKDF2 iteration counts from stored descriptions are capped at 10,000,000; new passphrase keys use 500,000. Recovery keys carry a parity byte that catches typos. Tests: =/e2ee/ssss/roundtrip-and-mac-first=, =/e2ee/ssss/key-check=, =/e2ee/ssss/machine=, =/e2ee/recovery-key/roundtrip=.
+
+** 32. Imported secrets must match published keys — enforced
+
+A cross-signing seed from secret storage or secret sharing is accepted only if its public key equals the key the server lists for us in that role; a backup key only if it matches the backup's public key. A tampered secret is skipped and reported. Tests: =/e2ee/ssss/machine=, =/e2ee/ssss/secret-sharing=.
+
+** 33. Secret sharing only between our own verified devices, only on request — enforced
+
+=m.secret.request= is answered only for our own user, from another of our devices that is verified, and the secret goes Olm-encrypted to that device only. An =m.secret.send= is accepted only Olm-decrypted, from our own verified device, for a request id we sent (each once). Test: =/e2ee/ssss/secret-sharing=.
+
+** 34. SAS: nothing is revealed or trusted early — enforced
+
+Only =curve25519-hkdf-sha256=, =sha256= and =hkdf-hmac-sha256.v2= are accepted. The commitment is checked in constant time. The other side's MAC is checked only after the local user confirmed and, if it already arrived, before our MAC is sent, so a mismatch never hands out a valid MAC. Unknown key ids are ignored but the other device's own key must verify. Devices and master keys are marked verified only after both MACs verified. Any unexpected message cancels the flow; third parties cannot affect it; flows time out after ten minutes and stale requests are ignored. Tests: =/e2ee/verification/*=.
+
+** 35. Withheld notices are informational only — enforced
+
+=m.room_key.withheld= is unauthenticated; it only changes the error shown for an undecryptable event (=MATRIX_ERROR_UNTRUSTED= naming the code, sanitised) and never affects keys or trust. Test: =/e2ee/megolm/withheld-unverified=.
+
+** 36. In-room verification needs an explicit share policy — by design
+
+In encrypted rooms, verification messages are Megolm messages, and under the default policy an unverified device never gets the key. matrix-glib does not weaken the policy for verification traffic: in-room verification of an unverified user requires both sides to opt in to a wider share policy; to-device verification is the recommended path. Test: =/e2ee/verification/in-room=.
+
+** 37. In-room verification messages must come from the sender's device — enforced
+
+An encrypted =m.key.verification.*= room event (or verification request message) is acted on only if it decrypted with a key directly from a device of its sender (=MATRIX_EVENT_VERIFICATION_VERIFIED= or =UNVERIFIED_DEVICE=); forwarded, backed-up or unattributable keys cannot drive a verification flow. Code: =matrix_crypto_machine_process_room_event_internal()=.
 
 * Adding an invariant
 

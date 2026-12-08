@@ -1,0 +1,38 @@
+#+title: Key backup
+#+description: Server-side key backup (m.megolm_backup.v1.curve25519-aes-sha2): trust, upload, restore
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Model
+
+Room keys are uploaded encrypted to a Curve25519 public key whose private half only the user holds (secret storage, or a recovery key in the same base58 format as secret storage keys). The scheme does not authenticate ciphertexts, so everything rests on using the right public key.
+
+=MatrixKeyBackupState= (property =key-backup-state=, =matrix_crypto_machine_get_key_backup_state()=):
+
+| State | Meaning |
+|-------+---------|
+| =UNKNOWN= | not checked (or an upload hit a version change) |
+| =NONE= | no backup on the server |
+| =UNTRUSTED= | a backup exists but is not trusted; nothing is ever uploaded to it |
+| =TRUSTED_NO_KEY= | trusted, but this device lacks the decryption key; keys are still uploaded |
+| =ENABLED= | trusted and this device holds the matching key |
+
+* Trust
+
+=matrix_crypto_machine_check_key_backup_async()= reads =/room_keys/version=. A backup with another algorithm or malformed =auth_data= is =UNTRUSTED=. Otherwise it is trusted if its =auth_data= is signed (canonical JSON) by our master key while this device trusts our identity, or by one of our own *verified* devices (this one included), or if its =public_key= is the public half of the backup key we hold. A server that substitutes its own public key gets nothing. A new version clears all "backed up" marks.
+
+* Creating
+
+=matrix_crypto_machine_create_key_backup_async()= generates a fresh key pair through the provider (=MatrixPkDecryption=), signs =auth_data= with this device and, when held, our master key, posts the version, keeps the key in the secret store (and in secret storage if it was created or unlocked this session) and becomes =ENABLED=. The finish function returns the version.
+
+* Uploading
+
+New inbound sessions are uploaded automatically (coalesced into one upload per main-loop iteration); =matrix_crypto_machine_upload_room_keys_async()= forces it and returns the count. Refused with =MATRIX_ERROR_UNTRUSTED= unless the backup is =ENABLED= or =TRUSTED_NO_KEY=. Each session is exported at its first known index; =session_data= (algorithm, sender key, claimed Ed25519 key, forwarding chain, session key) is encrypted with =matrix_crypto_provider_pk_encrypt()= and sent in batches of 100 with =first_message_index=, =forwarded_count= and =is_verified= (our "trusted" flag).
+
+* Restoring
+
+=matrix_crypto_machine_restore_key_backup_async(machine, recovery_key, ...)= (or =NULL= to use the key this device holds): the key must be the private half of the current backup's public key (=MATRIX_ERROR_KEY= otherwise). Every session is decrypted, must be a Megolm export whose session id equals the id it is listed under, in a valid room id, and is imported with source "backup": never trusted for sender authentication (events show =MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED=), still subject to replay protection, and already marked backed up. Remembered undecryptable events of those sessions are retried. A recovery key that opened the backup becomes this device's backup key. The finish function returns the number of sessions imported.
+
+* Tests
+
+=tests/test-e2ee-trust.c=: =/e2ee/backup/create-upload-restore-untrusted= (signed creation, automatic upload, wrong key refused, restore on a new device with UNTRUSTED_FORWARDED results, a server-substituted backup is untrusted and never uploaded to).

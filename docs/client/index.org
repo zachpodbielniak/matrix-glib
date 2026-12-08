@@ -80,7 +80,7 @@ Directory, hierarchy and user-search results are returned as the raw (untrusted)
 
 * MatrixEncryptor
 
-The hook through which outgoing events of encrypted rooms are encrypted: =encrypt_async(room, event_type, content)= / =encrypt_finish()= returning the =m.room.encrypted= content. The E2EE machine (milestone M2) implements it; =matrix_client_set_encryptor()= installs it.
+The hook through which outgoing events of encrypted rooms are encrypted: =encrypt_async(room, event_type, content)= / =encrypt_finish()= returning the =m.room.encrypted= content. The optional =process_event= vfunc (=matrix_encryptor_process_event(encryptor, room, event, live)=) sees every timeline event as it enters the timeline; the E2EE machine decrypts there and picks up in-room verification. =MatrixCryptoMachine= ([[file:../e2ee/machine.org][machine.org]]) implements both and installs itself with =matrix_client_set_encryptor()= when started.
 
 The invariant, stricter than the spec: *plaintext is never sent to an encrypted room.* Without an encryptor, room send helpers fail with =MATRIX_ERROR_UNTRUSTED= and queue nothing; an entry queued before the room became encrypted fails with =MATRIX_ERROR_UNTRUSTED= at send time instead of being sent. With an encryptor, the content is encrypted once and the ciphertext is cached for retries; =m.relates_to= is copied into the encrypted content in the clear, as the spec requires for relations. Encrypted rooms also refuse unencrypted attachments (=matrix_room_send_media()=).
 

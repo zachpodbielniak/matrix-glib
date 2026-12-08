@@ -11,7 +11,7 @@
 | Olm session state | =MatrixOlmSession=, pickled | decryption and forgery of to-device messages, including room keys |
 | Megolm session keys (outbound and inbound) | =MatrixMegolmSession=, =MatrixMegolmInboundSession=, pickled | decryption of room history from the exposed index onward |
 | Backup decryption key | =MatrixPkDecryption=, SSSS | decryption of the whole server-side key backup |
-| Cross-signing keys, SSSS key, recovery key (planned) | secret store / SSSS | full account trust takeover |
+| Cross-signing keys, SSSS key, recovery key | secret store / SSSS | full account trust takeover |
 | Access and refresh tokens (planned) | secret store | account takeover until revoked |
 | Pickle keys and the store key | secret store (libsecret) | offline decryption of everything above |
 | Decrypted message plaintexts | wipe-on-free =GBytes=, client memory | confidentiality of conversations |
@@ -31,7 +31,7 @@ Out of scope: an attacker with code execution as the user (they can read the key
 * Trust boundaries
 
 #+begin_example
-  [homeserver / federation]  -- TLS -->  transport (planned)  --> JSON parsers (planned)  -->  E2EE machine (planned)
+  [homeserver / federation]  -- TLS -->  transport (planned)  --> JSON parsers (planned)  -->  E2EE machine
         untrusted                          verify certs             validate everything          policy + replay checks
                                                                                                          |
                                                                                     MatrixCryptoProvider (abstract API)
@@ -58,13 +58,13 @@ Out of scope: an attacker with code execution as the user (they can read the key
 | Timing attacks on MAC/tag comparison | =matrix_secure_equal()=; vodozemac constant-time MAC verify | done |
 | Weak randomness | =matrix_secure_random()= only; no =g_random_*= | done |
 | Secrets in logs or error messages | rule + key-free =mvz_last_error()= | done (rule enforced in review) |
-| Encryption downgrade by removing =m.room.encryption= | never accepted | planned, see [[file:stricter-than-spec.org][stricter-than-spec.org]] |
-| Megolm replay under a new event id | (session, index) -> event id tracking, =MATRIX_ERROR_REPLAY= | planned |
-| Injected room keys via forwarding | forwarded/unsigned keys rejected by default, =MATRIX_ERROR_UNTRUSTED= | planned |
-| Sender-key spoofing in to-device messages | Olm sender key must match the claimed device | planned |
-| Homeserver-injected devices receiving room keys | share only with verified or cross-signed devices by default | planned |
-| Unauthenticated backup ciphertexts | backup trusted only via signed =auth_data= | planned |
-| MITM during SAS verification | emoji/decimal comparison; MAC over keys | primitive done; flow planned |
+| Encryption downgrade by removing =m.room.encryption= | never accepted | enforced, see [[file:stricter-than-spec.org][stricter-than-spec.org]] |
+| Megolm replay under a new event id | (session, index) -> event id tracking, =MATRIX_ERROR_REPLAY= | enforced (invariant 2) |
+| Injected room keys via forwarding | forwarded/unsigned keys rejected by default, =MATRIX_ERROR_UNTRUSTED= | enforced (invariant 3) |
+| Sender-key spoofing in to-device messages | Olm sender key must match the claimed device | enforced (invariant 4) |
+| Homeserver-injected devices receiving room keys | share only with verified or cross-signed devices by default | enforced (invariant 5) |
+| Unauthenticated backup ciphertexts | backup trusted only via signed =auth_data= | enforced (invariant 7) |
+| MITM during SAS verification | emoji/decimal comparison; MAC over keys | enforced (invariant 34) |
 | TLS stripping / interception | verification never disabled; =http://= only for loopback | planned with transport |
 | Offline theft of the store | SQLCipher, keys in libsecret | planned |
 | Dependency tampering | tag-pinned submodules, =Cargo.lock=, =--locked=, vendoring | done |

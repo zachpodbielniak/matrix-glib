@@ -1,0 +1,73 @@
+#+title: Olm and Megolm
+#+description: To-device Olm, Megolm room encryption, key sharing, withheld notices, decryption, replay protection, key requests
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Olm (to-device)
+
+** Outbound sessions
+
+A device without an Olm session gets one from =/keys/claim= (=signed_curve25519=). The claimed one-time or fallback key must carry a valid signature by the target device's Ed25519 key — which itself came from a signature-checked =/keys/query= — before =matrix_olm_account_create_outbound_session()= is called; a bad signature is refused and reported. Concurrent senders to a device whose key is being claimed wait for that claim instead of consuming a second one-time key. Sessions are persisted; at most ten are kept per sender key (least recently used evicted), and the most recently used one encrypts.
+
+Every Olm plaintext carries =type=, =content=, =sender=, =sender_device=, =keys.ed25519= (ours), =recipient= and =recipient_keys.ed25519= (theirs). The envelope is =m.room.encrypted= with =m.olm.v1.curve25519-aes-sha2=, our Curve25519 =sender_key= and a =ciphertext= keyed by the recipient's Curve25519 key.
+
+** Inbound
+
+1. The envelope must hold a ciphertext of type 0 or 1 for our Curve25519 key.
+2. A pre-key message (type 0) that matches an existing session is decrypted by that session only; one that matches none creates an inbound session, which consumes the one-time key (the account is persisted at once), so replaying the same pre-key message cannot mint a second session. A normal message (type 1) is tried against every session with that sender key.
+3. The payload must be a JSON object naming the envelope's sender as =sender=, us as =recipient=, our Ed25519 key as =recipient_keys.ed25519=, and an Ed25519 key in =keys.ed25519= that equals the Ed25519 key of the device whose Curve25519 key established the session (compared in constant time). Any mismatch drops the message with a security warning.
+4. If the sender's device is not known yet, the decrypted payload is held in memory (at most 500) and the sender is queried; when the list arrives the payload is checked and dispatched, and if the device still does not appear it is dropped and reported. Held payloads do not survive a restart.
+
+Dispatch: =m.room_key=, =m.forwarded_room_key=, =m.secret.send=, =m.key.verification.*=, =m.dummy= (ignored). The same key and secret types arriving *unencrypted* are refused with a warning.
+
+** Unwedging
+
+A normal message no session can decrypt means the session is wedged: the machine claims a new one-time key for the sender's device and sends =m.dummy= over the new session, at most once an hour per sender key.
+
+* Megolm (rooms)
+
+** Sending
+
+=MatrixEncryptor::encrypt_async= runs one job per room at a time (sessions and sharing are stateful):
+
+1. *Recipients.* The room's members (joined and invited) are fetched once per room with =/members= (so lazy loading cannot hide anyone), then followed live through the room's member list; our own user is always included. A =/members= failure fails the send rather than silently leaving members without the key. Their device lists are brought up to date.
+2. *Classification* by the policy ([[file:machine.org][machine.org]]): blocked devices get =m.blacklisted=, devices the policy excludes get =m.unverified=, others may receive the key. Our own device is skipped.
+3. *Rotation.* The outbound session is replaced when it was invalidated (policy change, a recipient blocked, deleted, or with changed keys or identity), when it encrypted =rotation_period_msgs= messages or is older than =rotation_period_ms= (both from =m.room.encryption=, clamped to at most =MATRIX_MEGOLM_MAX_ROTATION_MSGS= = 100 and =MATRIX_MEGOLM_MAX_ROTATION_MS= = one week), or when any device that holds it is no longer an allowed recipient with the same Curve25519 key. A new session's key is also stored as our own inbound session (source "own"), so we read our own messages.
+4. *Sharing.* Devices that do not hold the session yet receive =m.room_key= (algorithm, room, session id, current ratchet key) Olm-encrypted in one =sendToDevice= batch, after Olm sessions were ensured. A device we cannot reach over Olm gets =m.no_olm=. A device counts as holding the key only after the send succeeded.
+5. *Withheld notices.* Every excluded device gets one =m.room_key.withheld= per session (=code=, =reason=, =room_id=, =session_id=, =sender_key=, =from_device=), sent unencrypted as the spec defines.
+6. *Encryption.* ={type, content, room_id}= is Megolm-encrypted; the result carries =algorithm=, =ciphertext=, =session_id=, and the deprecated =sender_key= and =device_id= for older clients. =m.relates_to= is copied in the clear, as the spec requires. Encrypted attachments (=MatrixEncryptedFile=) travel as the =file= object inside the ciphertext; neither the URL nor the file name appears on the wire.
+
+** Receiving keys
+
+| Source | How | Trusted |
+|--------+-----+---------|
+| direct | =m.room_key= over Olm from the session's creator; the session id must match the key; bound to the Olm sender's Curve25519 and Ed25519 keys | yes |
+| forwarded | =m.forwarded_room_key= over Olm, only from our own verified device, only for a session we requested, only if the policy allows; forwarding chain extended | no |
+| backup | restored from key backup ([[file:key-backup.org][key-backup.org]]) | no |
+| own | our outbound session | yes |
+
+A key for a known session id with a *different* sender key is refused. An existing session is replaced only by a strictly better one: a lower first known index without losing trust, or more trust without losing history. Trust is never upgraded for forwarded or backup keys. New keys emit =room-key-received=, schedule a backup upload and retry remembered undecryptable events of that session.
+
+=m.room_key.withheld= notices are recorded (sanitised code) and reported on undecryptable events; they are unauthenticated and informational only.
+
+** Decrypting
+
+=matrix_crypto_machine_decrypt_room_event()=, called by the timeline hook:
+
+1. Shape: =m.megolm.v1.aes-sha2=, room, session id, ciphertext, event id, sender.
+2. Session lookup by (room, session id). Missing: the event is remembered (weakly, at most 2000) for a retry, a key request is sent (below), and the failure is =MATRIX_ERROR_KEY=, or =MATRIX_ERROR_UNTRUSTED= naming the withheld code.
+3. Megolm decryption (an unknown message index is remembered and requested too).
+4. The plaintext must be an object with a string =type= (not =m.room.encrypted=), an object =content=, and a =room_id= equal to the event's room (=MATRIX_ERROR_PROTOCOL= otherwise). This is checked *before* the replay record, so a copy moved to another room cannot claim the index.
+5. Replay: (session id, message index) → (event id, =origin_server_ts=) is looked up in memory and the store and recorded on first sight. The same event again is fine; another event id or timestamp at a used index is =MATRIX_ERROR_REPLAY= with a security warning.
+6. Attribution: forwarded or backup keys give =UNTRUSTED_FORWARDED=. Otherwise the session's Curve25519 key must belong to a device of the *event's sender* whose Ed25519 key equals the session's claimed key; if not, =UNKNOWN_DEVICE=; else =VERIFIED= or =UNVERIFIED_DEVICE= by the device's trust.
+7. The plaintext event is built from the outer metadata (event id, sender, room, timestamp, unsigned) and the inner type and content; the clear =m.relates_to= is added when the inner content has none.
+
+** Key requests and forwarding
+
+On a missing session the machine sends one =m.room_key_request= (=action: request=, our =requesting_device_id=, a fresh =request_id=, body with room, session and sender key) to our own *verified* devices only, unencrypted per spec, unless the policy refuses forwarded keys or no verified device exists. At most 500 requests are outstanding. A received forwarded key that matches a request completes it with a =request_cancellation=.
+
+Incoming requests are answered only when they come from our own user, from another of our devices that is verified, and we hold the session: the session is exported at its first known index and sent as =m.forwarded_room_key= over Olm to that device only.
+
+* Tests
+
+=tests/test-e2ee.c=: =/e2ee/megolm/end-to-end=, =/e2ee/megolm/withheld-unverified=, =/e2ee/megolm/rotation=, =/e2ee/megolm/replay=, =/e2ee/megolm/room-mismatch=, =/e2ee/megolm/unknown-device=, =/e2ee/megolm/relations-and-attachments=, =/e2ee/olm/plaintext-checks=, =/e2ee/olm/unwedge=, =/e2ee/keys/request-and-forward=, =/e2ee/keys/request-from-unverified-ignored=, =/e2ee/keys/upload-and-replenish=, =/e2ee/persistence/restart=.

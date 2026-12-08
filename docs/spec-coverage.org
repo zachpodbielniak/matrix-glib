@@ -11,7 +11,7 @@ Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has thr
 - *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
 - *Docs* — documented under =docs/=.
 
-Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media. The E2EE machine and trust are next. Update this file in the same commit as the feature.
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification). QR reciprocation, dehydrated devices and simplified sliding sync are next. Update this file in the same commit as the feature.
 
 * Foundation
 
@@ -117,26 +117,31 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Ed25519 signature verification | "Signing JSON" | 0 | DONE | DONE | DONE |
 | SAS primitives (key agreement, emoji, decimals, MAC) | =m.sas.v1=, =hkdf-hmac-sha256.v2= | 0 | DONE | DONE | DONE |
 | Backup PK primitives (encrypt, decrypt, key restore) | =m.megolm_backup.v1.curve25519-aes-sha2= | 0 | DONE | DONE | DONE |
-| Device keys upload and tracking | =/keys/upload=, =/keys/query=, =device_lists= | 7 | TODO | TODO | TODO |
-| One-time key claim and replenishment | =/keys/claim=, =device_one_time_keys_count=, fallback keys | 7 | TODO | TODO | TODO |
-| Olm to-device messaging | =m.room.encrypted= (to-device) | 7 | TODO | TODO | TODO |
-| Megolm room encryption with rotation | =m.room.encryption=, =m.room_key= | 7 | TODO | TODO | TODO |
-| Replay detection | stricter than spec | 7 | TODO | TODO | TODO |
+| Device keys upload and tracking | =/keys/upload=, =/keys/query=, =device_lists= | 7 | DONE | DONE | DONE |
+| One-time key claim and replenishment | =/keys/claim=, =device_one_time_keys_count=, fallback keys | 7 | DONE | DONE | DONE |
+| Olm to-device messaging | =m.room.encrypted= (to-device) | 7 | DONE | DONE | DONE |
+| Megolm room encryption with rotation | =m.room.encryption=, =m.room_key= | 7 | DONE | DONE | DONE |
+| Replay detection | stricter than spec | 7 | DONE | DONE | DONE |
 | Encryption downgrade refusal | stricter than spec | 7 | DONE | DONE | DONE |
-| Key requests and forwarding policy | =m.room_key_request=, =m.forwarded_room_key= | 7 | TODO | TODO | TODO |
-| Withheld keys and UTD reporting | =m.room_key.withheld= | 7 | TODO | TODO | TODO |
+| Key requests and forwarding policy | =m.room_key_request=, =m.forwarded_room_key= | 7 | DONE | DONE | DONE |
+| Withheld keys and UTD reporting | =m.room_key.withheld= | 7 | DONE | DONE | DONE |
+| Canonical JSON and JSON signing | appendix "Canonical JSON", "Signing JSON" | 7 | DONE | DONE | DONE |
+| Sender device attribution and room binding of Megolm plaintext | stricter than spec | 7 | DONE | DONE | DONE |
+| Encrypted attachments in encrypted rooms (via the encryptor) | =m.room.encrypted= with =file= | 7 | DONE | DONE | DONE |
 
 * Trust and verification
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| Cross-signing | =/keys/device_signing/upload=, =/keys/signatures/upload= | 8 | TODO | TODO | TODO |
-| Secret storage (SSSS) | =m.secret_storage.v1.aes-hmac-sha2= | 8 | TODO | TODO | TODO |
-| Server-side key backup | =/room_keys/*= | 8 | TODO | TODO | TODO |
-| Secret sharing | =m.secret.request=, =m.secret.send= | 8 | TODO | TODO | TODO |
-| SAS verification flow (to-device and in-room) | =m.key.verification.*= | 8 | TODO | TODO | TODO |
-| QR code verification | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | TODO | TODO | TODO |
-| Dehydrated devices | MSC3814 | 8 | TODO | TODO | TODO |
+| Cross-signing | =/keys/device_signing/upload=, =/keys/signatures/upload= | 8 | DONE | DONE | DONE |
+| Secret storage (SSSS) | =m.secret_storage.v1.aes-hmac-sha2= | 8 | DONE | DONE | DONE |
+| Server-side key backup | =/room_keys/*= | 8 | DONE | DONE | DONE |
+| Secret sharing | =m.secret.request=, =m.secret.send= | 8 | DONE | DONE | DONE |
+| Recovery keys and passphrase keys | base58 recovery key, =m.pbkdf2= | 8 | DONE | DONE | DONE |
+| Identity reset detection | master key changes | 8 | DONE | DONE | DONE |
+| SAS verification flow (to-device and in-room) | =m.key.verification.*= | 8 | DONE | DONE | DONE |
+| QR code verification (payload encode/parse done in =matrix-qr-code.h=; =m.reciprocate.v1= flow TODO) | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | TODO | TODO | DONE |
+| Dehydrated devices (deferred) | MSC3814 | 8 | TODO | TODO | TODO |
 
 * MatrixRTC (separate optional library)
 

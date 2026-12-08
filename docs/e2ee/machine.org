@@ -1,0 +1,150 @@
+#+title: The E2EE machine
+#+description: MatrixCryptoMachine: lifecycle, policy, persistence, sync integration, decryption hook, canonical JSON
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Overview
+
+=MatrixCryptoMachine= (=matrix-crypto-machine.h=) is the end-to-end encryption state machine of one =MatrixClient=. It is a final =GObject= that implements =MatrixEncryptor= (so the send queue encrypts through it) and the decryption hook of the timeline. One machine serves one client; the client holds the machine (as its encryptor), the machine holds the client only weakly and keeps its own reference to the client's =MatrixHttp=.
+
+Everything cryptographic goes through =MatrixCryptoProvider= ([[file:crypto-provider.org][crypto-provider.org]]). The few symmetric primitives the protocol needs outside vodozemac (AES-256-CTR, HMAC-SHA-256, HKDF-SHA-256, PBKDF2-SHA-512, SHA-256) come from OpenSSL through one internal helper, =src/e2ee/matrix-crypto-symmetric-private.h=, never directly from protocol code.
+
+The implementation is split by concern; the struct lives in the private header =src/e2ee/matrix-crypto-machine-private.h=:
+
+| Source | Concern | Page |
+|--------+---------+------|
+| =matrix-crypto-machine.c= | lifecycle, account, key upload, OTKs, sync hooks, to-device dispatch, persistence, HTTP helpers | this page |
+| =matrix-crypto-devices.c= | device tracking, =/keys/query=, signature checks, trust | [[file:devices.org][devices.org]] |
+| =matrix-crypto-olm.c= | Olm sessions, =/keys/claim=, to-device encryption/decryption, unwedging | [[file:olm-megolm.org][olm-megolm.org]] |
+| =matrix-crypto-megolm.c= | Megolm sending, sharing, withheld, decryption, replay, UTD, key requests | [[file:olm-megolm.org][olm-megolm.org]] |
+| =matrix-crypto-cross-signing.c= | cross-signing keys and signatures | [[file:cross-signing.org][cross-signing.org]] |
+| =matrix-crypto-ssss.c= | secret storage, secret sharing | [[file:secret-storage.org][secret-storage.org]] |
+| =matrix-crypto-backup.c= | server-side key backup | [[file:key-backup.org][key-backup.org]] |
+| =matrix-verification-request.c= | SAS verification | [[file:verification.org][verification.org]] |
+
+* Lifecycle
+
+1. =matrix_crypto_machine_new(client, provider)= — =provider= may be =NULL= for the default (vodozemac).
+2. =matrix_crypto_machine_start_async()= / =_finish()= once the client is logged in. It requires a user id, a device id, a =MatrixStore= and a =MatrixSecretStore= on the client (else =MATRIX_ERROR_INVALID_ARGUMENT=). Steps:
+   - The 32-byte *pickle key* is looked up in the secret store (account = user id, name =MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET= = =e2ee-pickle-key=). If it is missing and no account was stored for this device, a fresh one is generated with =matrix_secure_random()= and stored. If it is missing while an account record for this device exists, start fails with =MATRIX_ERROR_KEY= instead of silently creating a new identity; a stored key of the wrong length is =MATRIX_ERROR_KEY= too.
+   - The Olm account is unpickled only from a record written for the same user *and* device id. A pickle that does not decrypt (wrong pickle key, corruption) fails start with =MATRIX_ERROR_PICKLE=; the stored account is never replaced. A new device gets a new account, persisted at once.
+   - Devices, Olm sessions, Megolm sessions and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store.
+   - The machine installs itself with =matrix_client_set_encryptor()=, connects to the sync provider's =to-device-event=, =device-lists-changed=, =one-time-keys-count= and =synced= signals, starts tracking our own user and notifies =MatrixCryptoMachine:ready=.
+   - Device keys (once), one-time keys and a fallback key are uploaded; start completes when that upload finished (its error is start's error).
+3. Disposing the machine cancels in-flight requests, disconnects the sync handlers, detaches verification requests and wipes secrets (all key material is held in wipe-on-free =GBytes=).
+
+Accessors: =get_user_id()=, =get_device_id()=, =get_ed25519_key()=, =get_curve25519_key()=, =is_ready()=.
+
+* Keys
+
+- Device keys: =user_id=, =device_id=, algorithms =m.olm.v1.curve25519-aes-sha2= and =m.megolm.v1.aes-sha2=, =ed25519:<id>= and =curve25519:<id>=, signed over canonical JSON by the device's Ed25519 key.
+- One-time keys: kept at about half of =matrix_olm_account_get_max_one_time_keys()= (50 assumed if the provider reports 0). Each is uploaded as a signed =signed_curve25519= object. A sync batch's =device_one_time_keys_count= below the target (a missing or empty count counts as zero) triggers a top-up after the batch.
+- Fallback key: always published; when =device_unused_fallback_key_types= no longer lists =signed_curve25519= a new one is generated and uploaded (vodozemac keeps the previous one for late pre-key messages).
+- The account is pickled and stored *before* generated keys leave the device, so a crash cannot publish keys whose private halves were lost. Uploads are serialised; a request for more keys during an upload re-runs it afterwards.
+
+* Sync integration
+
+The machine handles the E2EE sections of every batch in this order: to-device events (Olm decryption, room keys, key requests, withheld notices, secret requests, verification), then =device_lists= (=changed= marks tracked users outdated, =left= stops tracking but keeps what is known), then key counts. After the batch (=synced=) outdated users are queried and keys topped up.
+
+=MatrixSyncV2= emits its E2EE signals *before* it applies the rooms of the same batch, so room keys that arrive with a batch are in place when that batch's timeline is decrypted. If the batch then fails to persist it is retried; to-device handling tolerates seeing an event twice (a duplicate room key is ignored, a replayed Olm message fails to decrypt).
+
+* Decryption hook and the timeline
+
+=MatrixEncryptorInterface= has an optional =process_event= vfunc, called through =matrix_encryptor_process_event(encryptor, room, event, live)=. =MatrixTimeline= calls it for every event as it enters the timeline: live from sync (=live= = TRUE), restored from the store or back-paginated (=live= = FALSE). The machine decrypts each =MatrixEncryptedEvent= that has no plaintext yet, starts tracking users who join or are invited to an encrypted room, and routes live in-room verification messages ([[file:verification.org][verification.org]]); an encrypted verification message is routed only if it decrypted as =VERIFIED= or =UNVERIFIED_DEVICE=, never when its key cannot be tied to the sender's own device. Encryptors without the vfunc (tests, third parties) ignore the call.
+
+The timeline also connects to =notify::decrypted= of every encrypted item and emits =items-changed= for its position, so a message decrypted later (its key arrived, a backup was restored) updates in place.
+
+=MatrixEncryptedEvent= carries the result:
+
+| Accessor | Meaning |
+|----------+---------|
+| =matrix_encrypted_event_get_decrypted()= | the plaintext =MatrixEvent= (property =decrypted=, notified) |
+| =matrix_encrypted_event_get_verification()= | =MatrixEventVerification= (property =verification=): =PENDING=, =VERIFIED=, =UNVERIFIED_DEVICE=, =UNKNOWN_DEVICE=, =UNTRUSTED_FORWARDED=, =UNDECRYPTABLE= |
+| =matrix_encrypted_event_get_decryption_error()= | why it failed: =MATRIX_ERROR_KEY= (no key yet), =MATRIX_ERROR_UNTRUSTED= (withheld), =MATRIX_ERROR_REPLAY=, =MATRIX_ERROR_PROTOCOL=, =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX=, =MATRIX_ERROR_NOT_SUPPORTED=, =MATRIX_ERROR_CRYPTO= |
+| =matrix_encrypted_event_get_sender_device_id()= | the device the machine attributed the event to from the device list, not the deprecated =device_id= of the content |
+
+Frontends should mark everything but =VERIFIED=. =matrix_crypto_machine_decrypt_room_event()= retries by hand.
+
+* Policy
+
+=MatrixCryptoPolicy= (=matrix-crypto-policy.h=, boxed) is the user-visible trust policy; =matrix_crypto_machine_get_policy()= returns a copy, =set_policy()= replaces it and rotates every outbound session.
+
+| Setting | Values | Default |
+|---------+--------+---------|
+| share keys with | =MATRIX_KEY_SHARE_VERIFIED= (locally or cross-signing verified), =MATRIX_KEY_SHARE_CROSS_SIGNED= (also devices their owner cross-signed), =MATRIX_KEY_SHARE_ALL= (every non-blocked device) | =VERIFIED= |
+| accept forwarded | =MATRIX_FORWARDED_KEYS_OWN_VERIFIED= (only from our own verified devices, only for sessions we requested), =MATRIX_FORWARDED_KEYS_NONE= | =OWN_VERIFIED= |
+| blacklist unverified | when TRUE, unverified devices never receive keys whatever the share mode says | FALSE |
+
+There is deliberately no setting that accepts forwarded keys from other users. Lattice's settings map onto these three values.
+
+* Persistence
+
+All records are JSON in the =MatrixStore= pickles table (kind, id); everything secret inside them is an encrypted pickle under the pickle key. An empty value means "deleted".
+
+| Kind | Id | Content |
+|------+----+---------|
+| =e2ee.account= | =account= | account pickle, user id, device id, whether device keys were uploaded |
+| =e2ee.olm= | =<their curve25519>¦<session id>= | session pickle, created/last-used times |
+| =e2ee.inbound= | =<session id>¦<room id>= | inbound session pickle, sender key, claimed Ed25519, forwarding chain, source (direct/forwarded/backup/own), trusted, backed up |
+| =e2ee.outbound= | =<room id>= | outbound session pickle, creation time, message count, rotation limits, devices shared with (and their Curve25519 key), withheld notices sent, invalidated |
+| =e2ee.megolm_index= | =<session id>¦<index>= | replay record: event id and =origin_server_ts= |
+| =e2ee.user= | =<user id>= | tracked flag, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
+
+(The separator is the ASCII =|=.) The backup state is the store value =e2ee.backup=. Trust is never read back as such: the "trusted" flag of an inbound session is re-derived from its source, stored device keys are re-verified on load. The secret store holds =e2ee-pickle-key=, =e2ee-cross-signing-master=, =e2ee-cross-signing-self-signing=, =e2ee-cross-signing-user-signing= and =e2ee-megolm-backup= (all 32 raw bytes).
+
+* Signals and properties
+
+| Signal | Emitted when |
+|--------+--------------|
+| =verification-request(MatrixVerificationRequest)= | another device asks us to verify |
+| =devices-changed(user_id)= | a device list, trust decision or identity of the user changed |
+| =identity-changed(user_id, was_verified)= | a user's master key changed (identity reset) |
+| =room-key-received(room_id, session_id)= | an inbound Megolm session was stored |
+| =security-warning(GError)= | something hostile or suspicious was refused (mismatched Olm payload, bad device signature, replay, untrusted forwarded key or secret) |
+
+Properties: =ready=, =key-backup-state= ([[file:key-backup.org][key-backup.org]]).
+
+* Canonical JSON
+
+=matrix-canonical-json.h= implements the spec's canonical JSON: =matrix_canonical_json_encode()= (any node), =matrix_canonical_json_encode_object()=, and =matrix_canonical_json_signable()= (the object without top-level =signatures= and =unsigned=, i.e. what a signature covers). Keys are sorted by code point, there is no insignificant whitespace, strings are UTF-8 with minimal escaping (=\b \f \n \r \t=, other controls as lowercase =\u00xx=), and numbers are integers in ±(2^53 − 1); an integral double such as =1e10= or =-0= is written as an integer, anything else is =MATRIX_ERROR_INVALID_ARGUMENT=. Invalid UTF-8 is =MATRIX_ERROR_DECODE=; nesting deeper than =MATRIX_CANONICAL_JSON_MAX_DEPTH= (64) is =MATRIX_ERROR_TOO_LARGE=. The spec appendix vectors are pinned in =/e2ee/canonical-json/vectors=.
+
+* SAS emoji table
+
+The spec's 64-entry SAS emoji table with English names is in =matrix-verification-request.c=; =matrix_sas_emoji_get_symbol(index)= and =matrix_sas_emoji_get_description(index)= expose it ([[file:verification.org][verification.org]]).
+
+* Example
+
+#+begin_src c
+static void
+on_started(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_start_finish(MATRIX_CRYPTO_MACHINE(source), result, &error))
+	{
+		/* MATRIX_ERROR_KEY / _PICKLE: the local crypto state is unusable */
+		g_printerr("E2EE unavailable: %s\n", error->message);
+		return;
+	}
+	/* The client now encrypts and decrypts; start syncing. */
+	matrix_client_start_sync(MATRIX_CLIENT(user_data));
+}
+
+static void
+enable_e2ee(
+	MatrixClient *client
+){
+	g_autoptr(MatrixCryptoPolicy) policy = NULL;
+	MatrixCryptoMachine *machine;
+
+	machine = matrix_crypto_machine_new(client, NULL);
+	policy = matrix_crypto_policy_new();   /* strict defaults */
+	matrix_crypto_machine_set_policy(machine, policy);
+	matrix_crypto_machine_start_async(machine, NULL, on_started, client);
+	/* After a successful start the client holds the machine. */
+	g_object_unref(machine);
+}
+#+end_src

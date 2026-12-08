@@ -1,0 +1,54 @@
+#+title: Devices and identities
+#+description: Device tracking, /keys/query checks, key changes, MatrixDevice, MatrixUserIdentity and trust computation
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Tracking
+
+The machine tracks our own user (always), every joined or invited member of every encrypted room the client knows at start, every user who later joins or is invited to an encrypted room (seen through =m.room.member= events in the timeline hook), and every member of a room it sends to (fetched once per room with =/members= so lazy loading cannot hide anyone); =matrix_crypto_machine_query_keys_async()= tracks and refreshes users on demand, and a verification request tracks its counterpart. A tracked user is *outdated* when first tracked, after a restart, after a =device_lists.changed= entry in sync, or after we uploaded a signature for them. Outdated users are queried with =/keys/query= after each sync batch and before a room key is shared. Each user carries a serial number bumped on every change notice, so a "changed" that arrives while a query is in flight keeps the user outdated. =device_lists.left= stops tracking a user (never ourselves) but keeps the stored devices and trust, so a re-join does not lose verification. At most =MATRIX_E2EE_MAX_QUERY_USERS= (1000) users are asked per request and at most 1000 devices per user are taken.
+
+* What a /keys/query response must prove
+
+Only users we track are taken from a response. For each device object:
+
+1. its =user_id= and =device_id= must equal the user and device id it is listed under (=MATRIX_ERROR_UNTRUSTED= otherwise);
+2. it must carry well-formed =ed25519:<device_id>= and =curve25519:<device_id>= keys (43-character unpadded base64);
+3. it must be signed by its own Ed25519 key over canonical JSON (=signatures[user][ed25519:<device_id>]=).
+
+A failing device is dropped and reported through =MatrixCryptoMachine::security-warning=. Our own device must carry exactly our keys; a server listing other keys for it is ignored and reported. A device id we already know that comes back with *different* identity keys is treated as a new device: its local trust is reset to =UNSET=, outbound sessions shared with the user are rotated and a warning is emitted, so the server cannot swap keys under a device the user verified. Devices that disappear from the list are marked deleted (and outbound sessions rotate). Display names come from =unsigned.device_display_name=, sanitised; they are not authenticated.
+
+Cross-signing keys (=master_keys=, =self_signing_keys=, =user_signing_keys= — the latter only for ourselves) must name the user, carry the right =usage= and exactly one Ed25519 key whose id is =ed25519:<the key>=; the self-signing and user-signing keys are kept only if the master key signed them. A master key different from the one seen before is an *identity reset*: the identity is flagged =changed=, loses its verification (=previously_verified= remembers it was verified), outbound sessions rotate, a warning and =MatrixCryptoMachine::identity-changed= are emitted. =matrix_crypto_machine_acknowledge_identity_change()= clears the flag; verification does not come back.
+
+Stored devices are re-verified on load, so a corrupt row never becomes a trusted key.
+
+* MatrixDevice
+
+=matrix-device.h=; read-only snapshots owned by the machine.
+
+| Accessor | Meaning |
+|----------+---------|
+| =get_user_id()=, =get_device_id()=, =get_display_name()= | identity and (unauthenticated) name |
+| =get_ed25519_key()=, =get_curve25519_key()=, =get_algorithms()= | verified keys |
+| =get_local_trust()= | =MatrixDeviceLocalTrust=: =UNSET=, =VERIFIED=, =BLOCKED= (property =local-trust=) |
+| =is_signed_by_owner()= | the owner's current self-signing key signed it |
+| =is_cross_signing_trusted()= | signed by the owner's self-signing key *and* the owner's identity is verified by us |
+| =is_verified()= | not blocked, not deleted, and locally verified or cross-signing trusted (property =verified=) |
+| =is_blocked()=, =is_deleted()= | |
+
+=matrix_crypto_machine_get_devices(user)= returns a =GListModel= snapshot of the non-deleted devices, =get_device(user, device)= one device. =matrix_crypto_machine_set_device_local_trust()= records a local decision (persisted, never uploaded); blocking rotates outbound sessions. This device is =VERIFIED= locally by definition.
+
+* MatrixUserIdentity
+
+=get_user_id()=, =get_master_key()=, =get_self_signing_key()=, =get_user_signing_key()= (ours only), =is_verified()= (property =verified=), =was_previously_verified()=, =has_changed()=. Returned by =matrix_crypto_machine_get_user_identity()=.
+
+* Trust computation
+
+- Our identity is trusted when this device holds the master private key and its public half is the listed master key, or when this device verified that master key interactively (self-verification).
+- Another user's identity is verified when we verified its current master key interactively (or by =matrix_crypto_machine_verify_user_async()=), or when our identity is trusted and our user-signing key's signature on their master key verifies.
+- A device is cross-signing trusted when its owner's identity is verified and the owner's self-signing key signed the device.
+
+Trust is recomputed after every query, signature upload, imported secret and verification.
+
+* Tests
+
+=tests/test-e2ee.c=: =/e2ee/devices/signature-checks= (tampered keys, wrong device id, wrong user id, missing signature, key change resets trust, deletion). =tests/test-e2ee-trust.c=: =/e2ee/cross-signing/trust-matrix=, =/e2ee/cross-signing/identity-reset=.

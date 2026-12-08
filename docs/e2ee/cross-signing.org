@@ -1,0 +1,43 @@
+#+title: Cross-signing
+#+description: Master, self-signing and user-signing keys: bootstrap, signing devices and users, imports
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* Keys
+
+Each user has three Ed25519 keys, generated here as 32-byte seeds with =matrix_secure_random()= and used only through the provider (=matrix_crypto_provider_ed25519_public_key()= / =ed25519_sign()=, added for this purpose; [[file:crypto-provider.org][crypto-provider.org]]):
+
+| Key | Signs | Stored as |
+|-----+-------+-----------|
+| master | the other two; it is the identity | =e2ee-cross-signing-master= |
+| self-signing | our own devices | =e2ee-cross-signing-self-signing= |
+| user-signing | other users' master keys ("I verified them") | =e2ee-cross-signing-user-signing= |
+
+Seeds live only in the secret store (and, encrypted, in secret storage — [[file:secret-storage.org][secret-storage.org]]), in memory as wipe-on-free =GBytes=. =matrix_crypto_machine_has_cross_signing_keys()= reports whether this device holds all three.
+
+* Bootstrap
+
+=matrix_crypto_machine_bootstrap_cross_signing_async(machine, stage_func, data, destroy, ...)=:
+
+1. three fresh seeds and their public keys;
+2. key objects (=user_id=, =usage=, =keys= with =ed25519:<pub>=); the self-signing and user-signing keys are signed by the master key, the master key by this device (so our other devices can link it);
+3. upload to =/keys/device_signing/upload= with user-interactive auth (=matrix_uia_request_async()=; =stage_func= supplies e.g. the password stage);
+4. on success the seeds are kept and stored, our keys re-queried and this device signed with the self-signing key (=/keys/signatures/upload=).
+
+Bootstrapping again creates a new identity: everyone who verified us sees an identity reset. Frontends must make that clear.
+
+* Verifying another user
+
+=matrix_crypto_machine_verify_user_async(machine, user_id, ...)= records the user's current master key as verified locally and, if we hold the user-signing key, signs a copy of their master key object and uploads the signature; without the user-signing key it completes with =MATRIX_ERROR_KEY= after recording the local decision. Interactive verification calls it when both MACs verified. Our other devices see the signature after their next query.
+
+* Imports
+
+A seed that arrives later — from secret storage or from another of our devices — is accepted only if its public key equals the key the server lists for us in that role; otherwise it is refused with =MATRIX_ERROR_UNTRUSTED=, so a wrong or hostile secret cannot replace our identity. A self-signing key received through secret sharing immediately signs this device.
+
+* Trust
+
+See [[file:devices.org][devices.org]] for how identities and devices become trusted, how a master-key change ("identity reset") is detected and surfaced (=MatrixUserIdentity:has_changed=, =MatrixCryptoMachine::identity-changed=), and =matrix_crypto_machine_acknowledge_identity_change()=.
+
+* Tests
+
+=tests/test-e2ee-trust.c=: =/e2ee/cross-signing/trust-matrix= (UIA round, own devices signed and unsigned, another user before and after verification, trust inherited through secret storage, a user who verified nobody), =/e2ee/cross-signing/identity-reset=.

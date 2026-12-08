@@ -1,0 +1,58 @@
+#+title: Verification
+#+description: Interactive SAS verification (to-device and in-room), cancellation codes, QR payloads, what is deferred
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* MatrixVerificationRequest
+
+=matrix-verification-request.h=. One object per flow; frontends drive their UI from =notify::state=.
+
+| State | Meaning |
+|-------+---------|
+| =REQUESTED= | a request was sent or received |
+| =READY= | both sides ready; either may start SAS |
+| =STARTED= | SAS started, keys being exchanged |
+| =KEYS_EXCHANGED= | show the SAS and ask the user to confirm or deny |
+| =CONFIRMED= | the user confirmed; waiting for the other MAC |
+| =DONE= | both MACs verified, both =done= messages exchanged (final) |
+| =CANCELLED= | see =get_cancel_code()= / =get_cancel_reason()= (final) |
+
+Starting: =matrix_crypto_machine_request_device_verification(machine, user, device)= (to-device; the flow id is a fresh transaction id; the device must be known, may be our own other device) or =matrix_crypto_machine_request_user_verification(machine, room, user)= (an =m.room.message= with =msgtype= =m.key.verification.request=; the flow id becomes the request event's id once sent). Incoming requests arrive through =MatrixCryptoMachine::verification-request=; =matrix_verification_request_accept()= sends =ready=.
+
+Then =start_sas()=, =get_sas_emoji()= / =get_sas_emoji_descriptions()= (seven emoji and their English names from the spec's 64-entry table; also =get_sas_emoji_indices()=, =matrix_sas_emoji_get_symbol()=, =matrix_sas_emoji_get_description()=), =get_sas_decimals()=, =confirm_sas()=, =mismatch_sas()= (=m.mismatched_sas=), =cancel()= (=m.user=).
+
+* SAS (m.sas.v1)
+
+Only =curve25519-hkdf-sha256= key agreement, =sha256= and the =hkdf-hmac-sha256.v2= MAC are offered or accepted (=m.unknown_method= otherwise); =decimal= is required, =emoji= used when both offer it.
+
+1. The starter sends =start=. If both sides start, the lexicographically smaller user id (then device id) wins.
+2. The accepter answers =accept= with =commitment= = unpadded base64(SHA-256(its public key ‖ canonical JSON of the start content as received)).
+3. The starter sends its =key=; the accepter replies with its own. The starter checks the accepter's key against the commitment in constant time (=m.mismatched_commitment=).
+4. Both derive the SAS from =MATRIX_KEY_VERIFICATION_SAS|<starter user>|<starter device>|<starter key>|<accepter user>|<accepter device>|<accepter key>|<flow id>=.
+5. On confirmation each side MACs its device key and, if it has one, its master key (info =MATRIX_KEY_VERIFICATION_MAC= + sender user/device + receiver user/device + flow id + key id) and the sorted key id list (=KEY_IDS=).
+6. The other side's MAC is held until the local user confirmed. If it already arrived when the user confirms, it is checked *before* our MAC is sent, so a mismatch never hands the other side a valid MAC. The key-list MAC is checked first, then every key we know for its id (unknown key ids are ignored as the spec allows, but the other device's own key must be among the verified ones); any mismatch is =m.key_mismatch=.
+7. Only when both MACs verified: the other device becomes locally =VERIFIED=; a MACed master key of another user is verified and signed with our user-signing key; our own master key (self-verification) becomes trusted on this device, which then signs the other device with the self-signing key if it holds it. =done= is sent; the flow is =DONE= once theirs arrived.
+
+* Cancellation and robustness
+
+- Any message out of order (a =key= before =start=, a second =accept=, a =mac= before keys are exchanged, an unknown type) cancels with =m.unexpected_message=; a malformed message with =m.invalid_message=.
+- A message from another device of the other user after the device was fixed cancels with =m.user_mismatch=; messages from third parties are ignored (nobody else can cancel the flow).
+- Ten minutes (=MATRIX_VERIFICATION_TIMEOUT_MS=) after the request the flow cancels with =m.timeout=. Requests whose timestamp is more than ten minutes old or more than five minutes in the future are ignored.
+- Cancel reasons and codes received are sanitised before they are exposed.
+
+* In-room verification
+
+In an encrypted room the request and every later message are Megolm messages. Under the default policy (=MATRIX_KEY_SHARE_VERIFIED=) an unverified device never receives the room key, so in-room verification of a not-yet-verified user needs both sides' policies to reach the other device (e.g. =MATRIX_KEY_SHARE_ALL= or =CROSS_SIGNED=). To-device verification has no such requirement and is the recommended path. In-room messages from ourselves (our own echo) are ignored; only live events start or advance a flow.
+
+* QR codes
+
+=matrix-qr-code.h= encodes and parses the payload of =m.qr_code.show.v1= / =m.qr_code.scan.v1= (="MATRIX"=, version 2, mode, flow id, two Ed25519 keys, shared secret of at least 8 bytes; strict parsing, =MATRIX_ERROR_DECODE= on anything malformed); rendering is left to the frontend. The reciprocate flow (=m.reciprocate.v1=) is *not* implemented yet: payloads can be produced and checked, but no request offers the QR methods.
+
+* Deferred
+
+- QR reciprocation (=m.reciprocate.v1=), see above.
+- Dehydrated devices (MSC3814).
+
+* Tests
+
+=tests/test-e2ee-verification.c=: =/e2ee/verification/sas-full= (matching emoji and decimals, nothing verified before both MACs, devices and master keys verified at the end), =/e2ee/verification/mac-mismatch=, =/e2ee/verification/commitment-mismatch=, =/e2ee/verification/mismatched-sas=, =/e2ee/verification/unexpected-message= (also a third party cannot interfere), =/e2ee/verification/timeout= (and a stale request ignored), =/e2ee/verification/in-room=. =tests/test-e2ee-primitives.c=: =/e2ee/qr/payload=, =/e2ee/sas/emoji-table=.

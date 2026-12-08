@@ -3,16 +3,26 @@
 #+authors: Zach Podbielniak
 #+created: 2026-12-07
 
-* Scope today
+* Scope
 
-At v0.0.1 matrix-glib provides the *primitive layer* of end-to-end encryption: Olm accounts and sessions, Megolm outbound and inbound sessions, SAS key agreement, PK decryption/encryption for key backup, and Ed25519 signature verification, all behind the =MatrixCryptoProvider= interface and implemented by =MatrixCryptoVodozemac= over vodozemac 0.12.0.
+matrix-glib has two E2EE layers:
 
-The *protocol layer* — device tracking, to-device Olm, Megolm sharing and rotation, key requests, cross-signing, SSSS, backup, verification flows — is planned (phases 7 and 8 of the [[file:../../roadmap.org][roadmap]]). It will be written once against the provider interface. The invariants it must enforce are fixed in advance in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]].
+- The *primitive layer*: Olm accounts and sessions, Megolm outbound and inbound sessions, SAS key agreement, PK decryption/encryption for key backup, and Ed25519 signing (cross-signing seeds) and verification, all behind the =MatrixCryptoProvider= interface and implemented by =MatrixCryptoVodozemac= over vodozemac 0.12.0.
+- The *protocol layer* (v0.3.0, =src/e2ee/=): =MatrixCryptoMachine= with device tracking, to-device Olm, Megolm sharing and rotation, withheld notices, replay protection, key requests and forwarding, cross-signing, secret storage and sharing, key backup and SAS verification. It is written once against the provider interface. The invariants it enforces are listed in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]].
+
+Deferred: QR reciprocation (payloads only, =matrix-qr-code.h=) and dehydrated devices (MSC3814).
 
 * Pages
 
 - [[file:crypto-provider.org][crypto-provider.org]] — reference for =MatrixCryptoProvider=, =MatrixOlmAccount=, =MatrixOlmSession=, =MatrixMegolmSession=, =MatrixMegolmInboundSession=, =MatrixSas=, =MatrixPkDecryption= and =MatrixCryptoVodozemac=, with worked examples.
 - [[file:vodozemac-shim.org][vodozemac-shim.org]] — the private =mvz.h= C ABI between the Rust shim and the vodozemac provider.
+- [[file:machine.org][machine.org]] — =MatrixCryptoMachine= (=matrix-crypto-machine.h=): lifecycle, keys, sync integration, the decryption hook, =MatrixCryptoPolicy= (=matrix-crypto-policy.h=), persistence, signals, canonical JSON (=matrix-canonical-json.h=).
+- [[file:devices.org][devices.org]] — device tracking, =/keys/query= checks, =MatrixDevice= and =MatrixUserIdentity= (=matrix-device.h=), trust.
+- [[file:olm-megolm.org][olm-megolm.org]] — Olm to-device, Megolm sending and decryption, withheld, replay, key requests.
+- [[file:cross-signing.org][cross-signing.org]] — master, self-signing and user-signing keys.
+- [[file:secret-storage.org][secret-storage.org]] — SSSS (=matrix-secret-storage.h=), recovery keys, passphrases, secret sharing.
+- [[file:key-backup.org][key-backup.org]] — server-side key backup.
+- [[file:verification.org][verification.org]] — SAS verification (=matrix-verification-request.h=), QR payloads (=matrix-qr-code.h=).
 
 * Data formats at the boundary
 

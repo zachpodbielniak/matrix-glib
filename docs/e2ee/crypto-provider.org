@@ -33,7 +33,7 @@ Ownership and threading rules are in [[file:../architecture/index.org][architect
 
 * MatrixCryptoProvider
 
-=G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO_PROVIDER, GObject)=, type macro =MATRIX_TYPE_CRYPTO_PROVIDER=. The interface struct =MatrixCryptoProviderInterface= has one vfunc per method below, in this order: =get_name=, =create_account=, =unpickle_account=, =unpickle_olm_session=, =create_megolm_session=, =unpickle_megolm_session=, =create_megolm_inbound_session=, =import_megolm_inbound_session=, =unpickle_megolm_inbound_session=, =create_sas=, =create_pk_decryption=, =pk_encrypt=, =ed25519_verify=.
+=G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO_PROVIDER, GObject)=, type macro =MATRIX_TYPE_CRYPTO_PROVIDER=. The interface struct =MatrixCryptoProviderInterface= has one vfunc per method below, in this order: =get_name=, =create_account=, =unpickle_account=, =unpickle_olm_session=, =create_megolm_session=, =unpickle_megolm_session=, =create_megolm_inbound_session=, =import_megolm_inbound_session=, =unpickle_megolm_inbound_session=, =create_sas=, =create_pk_decryption=, =pk_encrypt=, =ed25519_verify=, =ed25519_public_key=, =ed25519_sign=.
 
 Everything above this interface (device tracking, key sharing, trust, verification flows) is provider-independent.
 
@@ -63,6 +63,8 @@ Declared in =matrix-crypto-vodozemac.h=. Returns the process-wide default provid
 | =matrix_crypto_provider_create_pk_decryption(self, secret_key, error)= | =MatrixPkDecryption *= | =secret_key= =(nullable)=: 32 bytes to restore, NULL to generate |
 | =matrix_crypto_provider_pk_encrypt(self, public_key, plaintext, &ciphertext, &mac, &ephemeral, error)= | =gboolean= | encrypt a session for server-side backup; three =(out) (transfer full)= strings |
 | =matrix_crypto_provider_ed25519_verify(self, public_key, message, signature, error)= | =gboolean= | strict Ed25519 verification of =message= (=GBytes=, canonical JSON); a bad signature is =MATRIX_ERROR_SIGNATURE= |
+| =matrix_crypto_provider_ed25519_public_key(self, seed, error)= | =gchar *= | public key of an Ed25519 key given as its 32-byte seed (cross-signing keys); a seed of another length is =MATRIX_ERROR_INVALID_ARGUMENT= |
+| =matrix_crypto_provider_ed25519_sign(self, seed, message, error)= | =gchar *= | signs =message= with the seed's key; the seed is borrowed, never kept |
 
 Full prototypes:
 
@@ -80,6 +82,8 @@ MatrixSas *                 matrix_crypto_provider_create_sas(MatrixCryptoProvid
 MatrixPkDecryption *        matrix_crypto_provider_create_pk_decryption(MatrixCryptoProvider *self, GBytes *secret_key, GError **error);
 gboolean                    matrix_crypto_provider_pk_encrypt(MatrixCryptoProvider *self, const gchar *public_key, GBytes *plaintext, gchar **ciphertext, gchar **mac, gchar **ephemeral, GError **error);
 gboolean                    matrix_crypto_provider_ed25519_verify(MatrixCryptoProvider *self, const gchar *public_key, GBytes *message, const gchar *signature, GError **error);
+gchar                      *matrix_crypto_provider_ed25519_public_key(MatrixCryptoProvider *self, GBytes *seed, GError **error);
+gchar                      *matrix_crypto_provider_ed25519_sign(MatrixCryptoProvider *self, GBytes *seed, GBytes *message, GError **error);
 #+end_src
 
 Error behaviour of the vodozemac implementation: a pickle that fails to decrypt or parse (including a wrong pickle key) is =MATRIX_ERROR_PICKLE=; a malformed Megolm session or exported key is =MATRIX_ERROR_DECODE=; an invalid backup secret key is =MATRIX_ERROR_KEY=; for =ed25519_verify=, a malformed public key is =MATRIX_ERROR_KEY=, a malformed signature =MATRIX_ERROR_DECODE=, a non-verifying signature =MATRIX_ERROR_SIGNATURE=.

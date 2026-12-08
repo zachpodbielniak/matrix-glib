@@ -23,7 +23,7 @@ A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=); today 
 | =one-time-keys-count= (=JsonObject= counts, nullable =GStrv=) | =device_one_time_keys_count= (non-negative integers only) and =device_unused_fallback_key_types= (=NULL= when the server did not send it) |
 | =synced= (=gboolean= initial) | a batch was processed and its token committed |
 
-The E2EE signals are emitted *after* the batch was processed and *before* its token is committed. If the process dies in between, the batch (and its to-device messages) is delivered again; the E2EE layer (milestone M2) must therefore be idempotent, which Olm/Megolm processing with replay detection is.
+The E2EE signals are emitted *before* the batch's rooms are processed (since v0.3.0), so room keys arriving in a batch are in place when its timeline is decrypted, and before its token is committed. If processing fails or the process dies, the batch (and its to-device messages) is delivered again; the E2EE machine tolerates that (a duplicate room key is ignored, a replayed Olm message fails to decrypt, Megolm replay detection allows the same event again). See [[file:../e2ee/machine.org][machine.org]].
 
 * MatrixSyncV2
 
@@ -32,8 +32,8 @@ The E2EE signals are emitted *after* the batch was processed and *before* its to
 1. *Resume.* =start()= reads the stored token (=matrix_store_get_sync_token()=); none means an initial sync.
 2. *Filter.* A stored filter id is reused; otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=).
 3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync uses =timeout=0=, later ones long-poll with =timeout-ms= (30 s). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
-4. *Process.* The response must carry a valid =next_batch=. =matrix_client_process_sync_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections, persisting every change as it goes (see [[file:../rooms-timeline/index.org][rooms and timelines]]).
-5. *Signals.* to-device, device lists, key counts.
+4. *Signals.* The response must carry a valid =next_batch=. To-device, device lists, key counts are emitted first, for the E2EE machine.
+5. *Process.* =matrix_client_process_sync_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections, persisting every change as it goes (see [[file:../rooms-timeline/index.org][rooms and timelines]]).
 6. *Commit.* Only now is =next_batch= stored (=matrix_store_set_sync_token()=); then =synced= is emitted and the next request starts.
 
 ** Token persistence
