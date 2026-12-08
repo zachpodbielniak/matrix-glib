@@ -1092,6 +1092,81 @@ test_megolm_encrypted_relations_applied(void)
 	pair_teardown(&p);
 }
 
+/*
+ * Editing our own message after the server copy (an m.room.encrypted
+ * event) replaced the local echo.  Regression: the edit was validated
+ * against the outer wrapper (type m.room.encrypted, not a message) and
+ * refused with "Only your own messages can be edited".
+ */
+static void
+test_megolm_edit_own_after_remote_echo(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) own = NULL;
+	g_autoptr(MatrixEvent) edit = NULL;
+	g_autoptr(MatrixEvent) shown = NULL;
+	g_autoptr(MatrixEvent) bad = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *raw = NULL;
+	MatrixRoom *room;
+	MatrixEvent *inner;
+	JsonObject *sent;
+	MatrixEvent *decrypted;
+	MatrixEvent *replacement;
+	JsonObject *content;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "first draft");
+
+	/* Alice's own sync: the remote copy replaces the local echo. */
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	own = last_event(p.alice);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(own));
+	g_assert_false(matrix_event_is_local_echo(own));
+	g_assert_nonnull(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(own)));
+
+	/* The edit is accepted and goes out encrypted, m.new_content inside. */
+	room = matrix_client_get_room(p.alice->client, E2EE_ROOM);
+	edit = matrix_room_send_edit(room, matrix_event_get_event_id(own), "second draft", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(edit);
+	wait_sent(edit);
+	e2ee_settle(p.alice, p.bob, NULL);
+	sent = server_last_event(p.server);
+	raw = matrix_json_object_to_string(sent);
+	g_assert_cmpstr(json_object_get_string_member(sent, "type"), ==, "m.room.encrypted");
+	g_assert_null(strstr(raw, "second draft"));
+	g_assert_null(strstr(raw, "m.new_content"));
+
+	/* Bob decrypts it as an m.replace with m.new_content. */
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	shown = last_event(p.bob);
+	inner = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(shown));
+	g_assert_nonnull(inner);
+	g_assert_true(matrix_event_is_edited(inner));
+	g_assert_cmpstr(json_object_get_string_member(matrix_event_get_effective_content(inner), "body"), ==,
+	                "second draft");
+
+	/* The edit event itself carried m.new_content. */
+	replacement = matrix_event_get_replacement(inner);
+	g_assert_nonnull(replacement);
+	decrypted = MATRIX_IS_ENCRYPTED_EVENT(replacement) ?
+	            matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(replacement)) : replacement;
+	g_assert_nonnull(decrypted);
+	content = matrix_event_get_content(decrypted);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "m.new_content"), "body"),
+	                ==, "second draft");
+
+	/* Negative: bob still may not edit alice's (decrypted) message. */
+	bad = matrix_room_send_edit(matrix_client_get_room(p.bob->client, E2EE_ROOM), matrix_event_get_event_id(own),
+	                            "hijack", NULL, &error);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_assert_null(bad);
+	pair_teardown(&p);
+}
+
 /* ── Key requests and forwarding ─────────────────────────────────────── */
 
 static void
@@ -1361,6 +1436,7 @@ main(
 	g_test_add_func("/e2ee/megolm/unknown-device", test_megolm_unknown_device);
 	g_test_add_func("/e2ee/megolm/relations-and-attachments", test_megolm_relations_and_attachments);
 	g_test_add_func("/e2ee/megolm/encrypted-relations-applied", test_megolm_encrypted_relations_applied);
+	g_test_add_func("/e2ee/megolm/edit-own-after-remote-echo", test_megolm_edit_own_after_remote_echo);
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);

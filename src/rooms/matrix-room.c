@@ -3171,6 +3171,13 @@ matrix_room_send_thread_reply(
  * the original is loaded) fails with %MATRIX_ERROR_INVALID_ARGUMENT,
  * since receivers would ignore it.
  *
+ * In an encrypted room the original is judged by its decrypted event
+ * (once the server copy, an `m.room.encrypted` event, replaced the local
+ * echo): its sender, its type (`m.room.message`) and the msgtype of its
+ * effective (latest edited) content.  An original that is not decrypted
+ * yet is judged by its sender only.  The edit itself is sent like any
+ * message, so it goes out encrypted in an encrypted room.
+ *
  * Returns: (transfer full) (nullable): the local echo
  */
 MatrixEvent *
@@ -3184,6 +3191,7 @@ matrix_room_send_edit(
 	g_autofree gchar *fallback = NULL;
 	g_autofree gchar *fallback_html = NULL;
 	MatrixEvent *original;
+	MatrixEvent *subject;
 	JsonObject *content;
 	JsonObject *relates_to;
 	const gchar *msgtype;
@@ -3200,16 +3208,34 @@ matrix_room_send_edit(
 	{
 		const gchar *orig_type;
 
-		if (g_strcmp0(matrix_event_get_sender(original), matrix_room_get_own_user_id_internal(self)) != 0 ||
-		    !MATRIX_IS_MESSAGE_EVENT(original))
+		/* The sender is checked on the outer event: the homeserver
+		 * attests it, and the E2EE layer only attaches a plaintext whose
+		 * sender matches.  Everything else is read from the decrypted
+		 * event; an encrypted original not decrypted (yet) cannot be
+		 * inspected further and is judged by its sender alone. */
+		if (g_strcmp0(matrix_event_get_sender(original), matrix_room_get_own_user_id_internal(self)) != 0)
 		{
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
 			                    "Only your own messages can be edited");
 			return NULL;
 		}
-		orig_type = matrix_message_event_get_msgtype_string(MATRIX_MESSAGE_EVENT(original));
-		if (g_strcmp0(orig_type, "m.notice") == 0 || g_strcmp0(orig_type, "m.emote") == 0)
-			msgtype = orig_type;
+		subject = original;
+		if (MATRIX_IS_ENCRYPTED_EVENT(original))
+			subject = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(original));
+		if (subject != NULL)
+		{
+			if (!MATRIX_IS_MESSAGE_EVENT(subject) ||
+			    g_strcmp0(matrix_event_get_sender(subject), matrix_event_get_sender(original)) != 0)
+			{
+				g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+				                    "Only your own messages can be edited");
+				return NULL;
+			}
+			/* The effective content: an edited emote stays an emote. */
+			orig_type = matrix_json_object_get_string(matrix_event_get_effective_content(subject), "msgtype");
+			if (g_strcmp0(orig_type, "m.notice") == 0 || g_strcmp0(orig_type, "m.emote") == 0)
+				msgtype = orig_type;
+		}
 	}
 
 	fallback = g_strconcat("* ", body, NULL);
