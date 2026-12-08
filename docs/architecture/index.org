@@ -71,6 +71,7 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-ids.h= | =src/core/= | identifier and =mxc://= validation | [[file:../events/index.org][events]], [[file:../media/index.org][media]] |
 | =matrix-encrypted-file.h= | =src/media/= | =MatrixEncryptedFile= (encrypted attachments, v2) | [[file:../media/index.org][media]] |
 | =matrix-media-manager.h= | =src/media/= | =MatrixMediaManager=, =MatrixThumbnailMethod= | media |
+| =matrix-url-preview.h= | =src/media/= | =MatrixUrlPreview= (sanitised =/preview_url=), =matrix_media_manager_get_url_preview_async()= | media |
 | =matrix-event-types.h= | =src/events/= | enums, =MatrixRelation=, =MatrixReactionSummary=, =MatrixReceipt= | [[file:../events/index.org][events]] |
 | =matrix-event.h= | =src/events/= | =MatrixEvent= | events |
 | =matrix-event-registry.h= | =src/events/= | =MatrixEventRegistry= | events |
@@ -85,6 +86,7 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-encryptor.h= | =src/client/= | =MatrixEncryptor= | [[file:../client/index.org][client]] |
 | =matrix-send-queue.h= | =src/client/= | =MatrixSendQueue= | client |
 | =matrix-client.h= | =src/client/= | =MatrixClient=, =MatrixPresence=, =MatrixRoomPreset= | client |
+| =matrix-create-room-options.h= | =src/client/= | =MatrixCreateRoomOptions= (rooms and spaces), =matrix_client_create_room_with_options_async()= | client |
 | =matrix-sync-provider.h= | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncState= | [[file:../sync/index.org][sync]] |
 | =matrix-sync-v2.h= | =src/sync/= | =MatrixSyncV2= | sync |
 | =matrix-sliding-sync.h= | =src/sync/= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions= | sync |

@@ -11,6 +11,7 @@ The media layer talks to the homeserver's content repository. It has two public 
 |--------+----------|
 | =matrix-media-manager.h= (=src/media/=) | =MatrixMediaManager=, =MatrixThumbnailMethod=, =MATRIX_MEDIA_DEFAULT_MAX_SIZE=, =MATRIX_MEDIA_CACHE_KEY_LEN= |
 | =matrix-encrypted-file.h= (=src/media/=) | =MatrixEncryptedFile= (boxed, refcounted), =MATRIX_ENCRYPTED_FILE_MAX_SIZE= |
+| =matrix-url-preview.h= (=src/media/=) | =MatrixUrlPreview= (boxed, refcounted), =matrix_media_manager_get_url_preview_async()= / =_finish()=, =MATRIX_URL_PREVIEW_MAX_*= |
 
 A private helper, =src/media/matrix-media-cache.c= (=matrix-media-cache-private.h=, =G_GNUC_INTERNAL=), implements the encrypted on-disk cache. The transport is =MatrixHttp=; media requests use its internal raw-body entry point (=matrix_http_send_raw_internal()=), which returns the body as a wipe-on-free =GBytes= under a per-request size cap and still maps Matrix error bodies to =MATRIX_SERVER_ERROR=.
 
