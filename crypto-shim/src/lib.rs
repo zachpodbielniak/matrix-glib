@@ -33,7 +33,8 @@ use vodozemac::olm::{
 use vodozemac::pk_encryption::{Message as PkMessage, PkDecryption, PkEncryption};
 use vodozemac::sas::{EstablishedSas, Mac, Sas};
 use vodozemac::{
-    Curve25519PublicKey, Curve25519SecretKey, Ed25519PublicKey, Ed25519Signature, base64_decode,
+    Curve25519PublicKey, Curve25519SecretKey, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
+    base64_decode,
     base64_encode,
 };
 use zeroize::Zeroize;
@@ -207,6 +208,37 @@ pub extern "C" fn mvz_ed25519_verify(
             .or_else(|e| fail(MVZ_ERR_DECODE, format!("signature: {e}")))?;
         let msg = bytes(message, message_len, "message")?;
         key.verify(msg, &sig).or_else(|e| fail(MVZ_ERR_SIGNATURE, format!("{e}")))
+    })())
+}
+
+/// Derives the unpadded base64 Ed25519 public key of a 32-byte seed
+/// (cross-signing keys are stored and shared as seeds).
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_ed25519_public_key(seed: *const u8, public_key_out: *mut *mut c_char) -> i32 {
+    status((|| {
+        let mut k = key32(seed, "seed")?;
+        let secret = Ed25519SecretKey::from_slice(&k);
+        k.zeroize();
+        out_string(public_key_out, secret.public_key().to_base64())
+    })())
+}
+
+/// Signs `message` with the Ed25519 key whose 32-byte seed is `seed` and
+/// writes the unpadded base64 signature.  The secret key is dropped (and
+/// zeroized by vodozemac) before returning.
+#[unsafe(no_mangle)]
+pub extern "C" fn mvz_ed25519_sign(
+    seed: *const u8,
+    message: *const u8,
+    message_len: usize,
+    signature_out: *mut *mut c_char,
+) -> i32 {
+    status((|| {
+        let mut k = key32(seed, "seed")?;
+        let secret = Ed25519SecretKey::from_slice(&k);
+        k.zeroize();
+        let msg = bytes(message, message_len, "message")?;
+        out_string(signature_out, secret.sign(msg).to_base64())
     })())
 }
 

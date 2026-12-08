@@ -53,6 +53,10 @@ void        mvz_string_free (char *s);
 void        mvz_bytes_free (uint8_t *p, size_t len);
 int32_t     mvz_ed25519_verify (const char *public_key_b64, const uint8_t *message,
                                 size_t message_len, const char *signature_b64);
+/* Ed25519 from a 32-byte seed (cross-signing keys) */
+int32_t     mvz_ed25519_public_key (const uint8_t *seed, char **public_key_out);
+int32_t     mvz_ed25519_sign (const uint8_t *seed, const uint8_t *message, size_t message_len,
+                              char **signature_out);
 
 /* olm account */
 MvzAccount *mvz_account_new (void);

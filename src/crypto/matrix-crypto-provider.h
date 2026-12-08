@@ -35,6 +35,8 @@ G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO
  * @create_pk_decryption: implements matrix_crypto_provider_create_pk_decryption()
  * @pk_encrypt: implements matrix_crypto_provider_pk_encrypt()
  * @ed25519_verify: implements matrix_crypto_provider_ed25519_verify()
+ * @ed25519_public_key: implements matrix_crypto_provider_ed25519_public_key()
+ * @ed25519_sign: implements matrix_crypto_provider_ed25519_sign()
  *
  * Supplies the Olm/Megolm/SAS/PK primitives matrix-glib's E2EE layer is built on.  Everything above this interface (device tracking, key sharing, trust, verification flows) is provider-independent, so an audited implementation (vodozemac, #MatrixCryptoVodozemac) and a future native C one are interchangeable.
  */
@@ -55,6 +57,8 @@ struct _MatrixCryptoProviderInterface
 	MatrixPkDecryption *(*create_pk_decryption)(MatrixCryptoProvider *self, GBytes *secret_key, GError **error);
 	gboolean (*pk_encrypt)(MatrixCryptoProvider *self, const gchar *public_key, GBytes *plaintext, gchar **ciphertext, gchar **mac, gchar **ephemeral, GError **error);
 	gboolean (*ed25519_verify)(MatrixCryptoProvider *self, const gchar *public_key, GBytes *message, const gchar *signature, GError **error);
+	gchar *(*ed25519_public_key)(MatrixCryptoProvider *self, GBytes *seed, GError **error);
+	gchar *(*ed25519_sign)(MatrixCryptoProvider *self, GBytes *seed, GBytes *message, GError **error);
 };
 
 const gchar *
@@ -150,6 +154,21 @@ matrix_crypto_provider_ed25519_verify(
 	const gchar          *public_key,
 	GBytes               *message,
 	const gchar          *signature,
+	GError               **error
+);
+
+gchar *
+matrix_crypto_provider_ed25519_public_key(
+	MatrixCryptoProvider *self,
+	GBytes               *seed,
+	GError               **error
+);
+
+gchar *
+matrix_crypto_provider_ed25519_sign(
+	MatrixCryptoProvider *self,
+	GBytes               *seed,
+	GBytes               *message,
 	GError               **error
 );
 

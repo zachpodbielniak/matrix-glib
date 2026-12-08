@@ -1456,6 +1456,52 @@ vz_ed25519_verify(
 	return TRUE;
 }
 
+static gchar *
+vz_ed25519_public_key(
+	MatrixCryptoProvider  *provider,
+	GBytes                *seed,
+	GError               **error
+){
+	char *key;
+	gint32 rc;
+
+	(void)provider;
+	key = NULL;
+	rc = mvz_ed25519_public_key((const uint8_t *)g_bytes_get_data(seed, NULL), &key);
+	if (rc != MVZ_OK)
+	{
+		mvz_string_free(key);
+		set_mvz_error(error, rc, "Ed25519 public key");
+		return NULL;
+	}
+	return take_string(key);
+}
+
+static gchar *
+vz_ed25519_sign(
+	MatrixCryptoProvider  *provider,
+	GBytes                *seed,
+	GBytes                *message,
+	GError               **error
+){
+	gconstpointer data;
+	gsize len;
+	char *signature;
+	gint32 rc;
+
+	(void)provider;
+	data = g_bytes_get_data(message, &len);
+	signature = NULL;
+	rc = mvz_ed25519_sign((const uint8_t *)g_bytes_get_data(seed, NULL), (const uint8_t *)data, len, &signature);
+	if (rc != MVZ_OK)
+	{
+		mvz_string_free(signature);
+		set_mvz_error(error, rc, "Ed25519 sign");
+		return NULL;
+	}
+	return take_string(signature);
+}
+
 static void
 matrix_crypto_vodozemac_provider_init(
 	MatrixCryptoProviderInterface *iface
@@ -1473,6 +1519,8 @@ matrix_crypto_vodozemac_provider_init(
 	iface->create_pk_decryption = vz_create_pk_decryption;
 	iface->pk_encrypt = vz_pk_encrypt;
 	iface->ed25519_verify = vz_ed25519_verify;
+	iface->ed25519_public_key = vz_ed25519_public_key;
+	iface->ed25519_sign = vz_ed25519_sign;
 }
 
 static void

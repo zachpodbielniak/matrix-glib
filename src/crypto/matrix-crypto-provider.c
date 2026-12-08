@@ -529,3 +529,98 @@ matrix_crypto_provider_ed25519_verify(
 	}
 	return klass->ed25519_verify(self, public_key, message, signature, error);
 }
+
+/* Both seed-based Ed25519 operations take exactly a 32-byte seed. */
+static gboolean
+check_seed(
+	GBytes  *seed,
+	GError **error
+){
+	if (seed == NULL || g_bytes_get_size(seed) != MATRIX_PICKLE_KEY_LEN)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "An Ed25519 seed must be exactly 32 bytes");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+/**
+ * matrix_crypto_provider_ed25519_public_key:
+ * @self: a #MatrixCryptoProvider
+ * @seed: the 32-byte Ed25519 private key seed (a cross-signing key)
+ * @error: return location for a #GError
+ *
+ * Derives the public key of an Ed25519 key given as its 32-byte seed,
+ * the form in which cross-signing private keys are generated, stored and
+ * shared (secret storage, secret sharing).
+ *
+ * Returns: (transfer full) (nullable): the unpadded base64 public key,
+ *   or %NULL on error
+ */
+gchar *
+matrix_crypto_provider_ed25519_public_key(
+	MatrixCryptoProvider *self,
+	GBytes               *seed,
+	GError               **error
+){
+	MatrixCryptoProviderInterface *klass;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_PROVIDER(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	if (!check_seed(seed, error))
+		return NULL;
+
+	klass = MATRIX_CRYPTO_PROVIDER_GET_IFACE(self);
+	if (klass->ed25519_public_key == NULL)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		            "%s does not implement ed25519_public_key()", G_OBJECT_TYPE_NAME(self));
+		return NULL;
+	}
+	return klass->ed25519_public_key(self, seed, error);
+}
+
+/**
+ * matrix_crypto_provider_ed25519_sign:
+ * @self: a #MatrixCryptoProvider
+ * @seed: the 32-byte Ed25519 private key seed
+ * @message: the bytes to sign (canonical JSON)
+ * @error: return location for a #GError
+ *
+ * Signs @message with the Ed25519 key whose seed is @seed.  This is the
+ * cross-signing counterpart of matrix_olm_account_sign(); the seed is
+ * only borrowed and never kept by the provider.
+ *
+ * Returns: (transfer full) (nullable): the unpadded base64 signature, or
+ *   %NULL on error
+ */
+gchar *
+matrix_crypto_provider_ed25519_sign(
+	MatrixCryptoProvider *self,
+	GBytes               *seed,
+	GBytes               *message,
+	GError               **error
+){
+	MatrixCryptoProviderInterface *klass;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_PROVIDER(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	if (!check_seed(seed, error))
+		return NULL;
+	if (message == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "message must not be NULL");
+		return NULL;
+	}
+
+	klass = MATRIX_CRYPTO_PROVIDER_GET_IFACE(self);
+	if (klass->ed25519_sign == NULL)
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+		            "%s does not implement ed25519_sign()", G_OBJECT_TYPE_NAME(self));
+		return NULL;
+	}
+	return klass->ed25519_sign(self, seed, message, error);
+}
