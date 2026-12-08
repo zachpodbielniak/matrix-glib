@@ -146,6 +146,34 @@ dir_contains(
 	return FALSE;
 }
 
+/* Whether any file under @dir_path holds the @len bytes at @needle (binary
+ * safe: a ciphertext prefix may hold NUL bytes). */
+static gboolean
+dir_contains_bytes(
+	const gchar   *dir_path,
+	gconstpointer  needle,
+	gsize          len
+){
+	g_autoptr(GDir) dir = NULL;
+	const gchar *name;
+
+	g_assert_cmpuint(len, >, 0);
+	dir = g_dir_open(dir_path, 0, NULL);
+	g_assert_nonnull(dir);
+	while ((name = g_dir_read_name(dir)) != NULL)
+	{
+		g_autofree gchar *path = NULL;
+		g_autofree gchar *contents = NULL;
+		gsize n;
+
+		path = g_build_filename(dir_path, name, NULL);
+		g_assert_true(g_file_get_contents(path, &contents, &n, NULL));
+		if (memmem(contents, n, needle, len) != NULL)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static guint64
 dir_total_size(
 	const gchar *dir_path,
@@ -873,11 +901,11 @@ test_cache_hit_no_plaintext(void)
 	g_assert_cmpuint(n_files, ==, 2);
 	g_assert_false(dir_contains(dir, MARKER));
 	g_assert_false(dir_contains(dir, "example.org"));
-	{
-		g_autofree gchar *needle = g_strndup(g_bytes_get_data(cipher, NULL), 12);
-
-		g_assert_false(dir_contains(dir, needle));
-	}
+	/* the first 12 ciphertext bytes, compared as bytes: copied as a C
+	 * string they stopped at a NUL, and a ciphertext starting with 0x00
+	 * (1 in 256) gave an empty needle that every file "contains" */
+	g_assert_cmpuint(g_bytes_get_size(cipher), >=, 12);
+	g_assert_false(dir_contains_bytes(dir, g_bytes_get_data(cipher, NULL), 12));
 
 	/* A second manager with another key cannot read the entries. */
 	{

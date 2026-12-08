@@ -278,14 +278,30 @@ test_recovery_key(void)
 	g_assert_true(g_bytes_equal(key, back));
 	g_clear_pointer(&back, g_bytes_unref);
 
-	/* A typo breaks the parity (or the length/prefix). */
-	tampered = g_strdup(encoded);
-	tampered[5] = tampered[5] == 'a' ? 'b' : 'a';
-	back = matrix_recovery_key_decode(tampered, &error);
-	g_assert_null(back);
-	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
-	g_clear_error(&error);
-	matrix_secure_free_string(tampered);
+	/*
+	 * A typo breaks the parity.  The parity is one XOR byte (the format's,
+	 * not ours) and a changed base58 character changes several decoded
+	 * bytes, so for about 1 key in 256 a given typo goes unnoticed: the
+	 * check uses a fixed key and typo, where it is caught, instead of the
+	 * random key above (which made this test fail 1 run in 256).
+	 */
+	{
+		static const guint8 fixed[32] = {
+			0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,
+			0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f
+		};
+		g_autoptr(GBytes) fixed_key = g_bytes_new_static(fixed, sizeof fixed);
+		g_autofree gchar *fixed_encoded = matrix_recovery_key_encode(fixed_key, &error);
+
+		g_assert_no_error(error);
+		tampered = g_strdup(fixed_encoded);
+		tampered[5] = tampered[5] == 'a' ? 'b' : 'a';
+		back = matrix_recovery_key_decode(tampered, &error);
+		g_assert_null(back);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+		g_clear_error(&error);
+		matrix_secure_free_string(tampered);
+	}
 
 	/* Characters outside base58, short keys, garbage. */
 	back = matrix_recovery_key_decode("EsT0 OOOO", &error);
