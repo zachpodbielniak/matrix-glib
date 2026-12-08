@@ -5,6 +5,11 @@
  */
 
 #include "matrix-glib.h"
+#include "sync/matrix-sync-private.h"
+#include "events/matrix-event-private.h"
+#include "util/matrix-util-private.h"
+
+#include <string.h>
 
 /**
  * matrix_sync_state_get_type:
@@ -28,6 +33,29 @@ matrix_sync_state_get_type(void)
 
 	if (g_once_init_enter(&type_id))
 		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixSyncState"), values));
+	return (GType)type_id;
+}
+
+/**
+ * matrix_sync_mode_get_type:
+ *
+ * Registers #MatrixSyncMode.
+ *
+ * Returns: the #GType of #MatrixSyncMode
+ */
+GType
+matrix_sync_mode_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_SYNC_MODE_AUTO, "MATRIX_SYNC_MODE_AUTO", "auto" },
+		{ MATRIX_SYNC_MODE_SLIDING, "MATRIX_SYNC_MODE_SLIDING", "sliding" },
+		{ MATRIX_SYNC_MODE_V2, "MATRIX_SYNC_MODE_V2", "v2" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixSyncMode"), values));
 	return (GType)type_id;
 }
 
@@ -156,4 +184,108 @@ matrix_sync_provider_get_state(
 		return MATRIX_SYNC_STATE_STOPPED;
 	}
 	return iface->get_state(self);
+}
+
+/* ── Shared internals ────────────────────────────────────────────────── */
+
+/*
+ * matrix_sync_token_is_valid_internal:
+ * A sync token from the network: non-empty, bounded, no control bytes
+ * (it is echoed back in a query string and persisted).
+ */
+gboolean
+matrix_sync_token_is_valid_internal(
+	const gchar *token
+){
+	const gchar *p;
+
+	if (token == NULL || *token == '\0' || strlen(token) > MATRIX_SYNC_MAX_TOKEN_LEN)
+		return FALSE;
+	for (p = token; *p != '\0'; p++)
+		if ((guchar)*p < 0x20 || *p == 0x7f)
+			return FALSE;
+	return TRUE;
+}
+
+/*
+ * matrix_sync_emit_e2ee_internal:
+ * Hands a batch's end-to-end-encryption sections to the provider's
+ * signals, in the order the E2EE layer needs them: to-device events
+ * (room keys must be in place before the batch's timeline is decrypted),
+ * device-list changes, then one-time-key counts.  Every section is
+ * optional and untrusted: malformed to-device events are skipped, user
+ * ids are validated, counts must be non-negative integers.
+ */
+void
+matrix_sync_emit_e2ee_internal(
+	MatrixSyncProvider *provider,
+	JsonArray          *to_device,
+	JsonObject         *device_lists,
+	JsonObject         *otk_counts,
+	JsonNode           *fallback_types
+){
+	guint i;
+
+	/* to_device: each event checked for shape, then handed on. */
+	for (i = 0; to_device != NULL && i < json_array_get_length(to_device) && i < MATRIX_SYNC_MAX_TO_DEVICE; i++)
+	{
+		JsonNode *element;
+		JsonObject *event;
+		const gchar *type;
+
+		element = json_array_get_element(to_device, i);
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			continue;
+		event = json_node_get_object(element);
+		type = matrix_json_object_get_string(event, "type");
+		if (type == NULL || *type == '\0' || strlen(type) > 255 ||
+		    !matrix_id_is_valid_user_id(matrix_json_object_get_string(event, "sender")) ||
+		    matrix_json_get_object(event, "content") == NULL)
+		{
+			g_debug("Skipping a malformed to-device event");
+			continue;
+		}
+		g_signal_emit_by_name(provider, "to-device-event", event);
+	}
+
+	/* device_lists: changed / left user ids. */
+	if (device_lists != NULL)
+	{
+		g_auto(GStrv) changed = NULL;
+		g_auto(GStrv) left = NULL;
+
+		changed = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "changed"),
+		                                       matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
+		left = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "left"),
+		                                    matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
+		if (changed[0] != NULL || left[0] != NULL)
+			g_signal_emit_by_name(provider, "device-lists-changed", changed, left);
+	}
+
+	/* One-time key counts (non-negative integers only) and fallback keys. */
+	if (otk_counts != NULL || fallback_types != NULL)
+	{
+		g_autoptr(JsonObject) clean = NULL;
+		g_auto(GStrv) fallback = NULL;
+
+		clean = json_object_new();
+		if (otk_counts != NULL)
+		{
+			JsonObjectIter iter;
+			const gchar *algorithm;
+			JsonNode *value;
+
+			json_object_iter_init(&iter, otk_counts);
+			while (json_object_iter_next(&iter, &algorithm, &value))
+			{
+				gint64 n;
+
+				if (strlen(algorithm) <= 255 && matrix_json_object_get_int(otk_counts, algorithm, &n) && n >= 0)
+					json_object_set_int_member(clean, algorithm, n);
+			}
+		}
+		if (fallback_types != NULL && JSON_NODE_HOLDS_ARRAY(fallback_types))
+			fallback = matrix_json_array_to_id_strv(json_node_get_array(fallback_types), NULL, 100);
+		g_signal_emit_by_name(provider, "one-time-keys-count", clean, fallback);
+	}
 }

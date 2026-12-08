@@ -27,6 +27,21 @@ G_BEGIN_DECLS
 #define MATRIX_MEDIA_DEFAULT_MAX_SIZE (G_GUINT64_CONSTANT(100) * 1024 * 1024)
 
 /**
+ * MATRIX_MEDIA_PENDING_RETRIES:
+ *
+ * Default number of retries of a download answered with
+ * `M_NOT_YET_UPLOADED`.
+ */
+#define MATRIX_MEDIA_PENDING_RETRIES (5)
+
+/**
+ * MATRIX_MEDIA_PENDING_DELAY_MS:
+ *
+ * Default first wait before such a retry (doubled each time).
+ */
+#define MATRIX_MEDIA_PENDING_DELAY_MS (1000)
+
+/**
  * MATRIX_MEDIA_CACHE_KEY_LEN:
  *
  * Length in bytes of the key matrix_media_manager_set_cache() requires.
@@ -228,6 +243,68 @@ matrix_media_manager_preview_url_finish(
 	MatrixMediaManager *self,
 	GAsyncResult       *result,
 	GError            **error
+);
+
+void
+matrix_media_manager_create_content_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gchar *
+matrix_media_manager_create_content_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	gint64             *unused_expires_at,
+	GError            **error
+);
+
+void
+matrix_media_manager_upload_to_async(
+	MatrixMediaManager *self,
+	const gchar        *mxc_uri,
+	GBytes             *data,
+	const gchar        *content_type,
+	const gchar        *filename,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_media_manager_upload_to_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+void
+matrix_media_manager_get_config_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_media_manager_get_config_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+guint64
+matrix_media_manager_get_server_upload_limit(
+	MatrixMediaManager *self
+);
+
+void
+matrix_media_manager_set_pending_retry(
+	MatrixMediaManager *self,
+	guint               retries,
+	guint               delay_ms
 );
 
 G_END_DECLS

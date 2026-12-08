@@ -40,6 +40,30 @@ GType
 matrix_sync_state_get_type(void) G_GNUC_CONST;
 #define MATRIX_TYPE_SYNC_STATE (matrix_sync_state_get_type ())
 
+/**
+ * MatrixSyncMode:
+ * @MATRIX_SYNC_MODE_AUTO: simplified sliding sync (MSC4186) when the
+ *   homeserver advertises `org.matrix.simplified_msc3575` in
+ *   `/versions`, sync v2 otherwise (and while the server's features are
+ *   unknown)
+ * @MATRIX_SYNC_MODE_SLIDING: always simplified sliding sync
+ *   (#MatrixSlidingSync)
+ * @MATRIX_SYNC_MODE_V2: always sync v2 (#MatrixSyncV2)
+ *
+ * Which #MatrixSyncProvider a #MatrixClient uses; see
+ * matrix_client_set_sync_mode().
+ */
+typedef enum
+{
+	MATRIX_SYNC_MODE_AUTO,
+	MATRIX_SYNC_MODE_SLIDING,
+	MATRIX_SYNC_MODE_V2
+} MatrixSyncMode;
+
+GType
+matrix_sync_mode_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_SYNC_MODE (matrix_sync_mode_get_type ())
+
 #define MATRIX_TYPE_SYNC_PROVIDER (matrix_sync_provider_get_type ())
 
 G_DECLARE_INTERFACE(MatrixSyncProvider, matrix_sync_provider, MATRIX, SYNC_PROVIDER, GObject)
@@ -52,7 +76,7 @@ G_DECLARE_INTERFACE(MatrixSyncProvider, matrix_sync_provider, MATRIX, SYNC_PROVI
  * @get_state: implements matrix_sync_provider_get_state()
  *
  * A way of keeping the client in sync with the homeserver: sync v2
- * (#MatrixSyncV2) today, simplified sliding sync (MSC4186) next.  Every
+ * (#MatrixSyncV2) or simplified sliding sync (#MatrixSlidingSync, MSC4186).  Every
  * implementation feeds room data into the client and emits the
  * end-to-end-encryption signals (#MatrixSyncProvider::to-device-event,
  * #MatrixSyncProvider::device-lists-changed,

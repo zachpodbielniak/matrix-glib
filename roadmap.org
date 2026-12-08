@@ -41,6 +41,8 @@ Generic flow driver for =/delete_devices=, key uploads and other UIA-protected e
 Registration flows including tokens, terms and captcha stages surfaced to the client.
 ** DONE Soft logout and token refresh
 =soft_logout= handling (=MatrixHttp::token-invalid=), refresh tokens (=/refresh= and the OAuth 2.0 =refresh_token= grant), re-login as an existing device id without losing crypto state.
+** DONE Device and account management
+=/devices= list and rename, =/delete_devices=, 3PIDs, password change, deactivation (all with UIA where the spec requires it), SSO identity providers from =/login=.
 ** TODO Multi-account
 Several sessions per process, each with its own store and secret-store namespace.
 
@@ -48,12 +50,10 @@ Several sessions per process, each with its own store and secret-store namespace
 Milestone M1b (v0.2.0) landed sync v2, rooms and timelines, events, sending and media (phases 2–6 items marked DONE or WIP below). The encryption-downgrade refusal of phase 7 is already enforced by =MatrixRoom=.
 ** DONE Sync v2
 =/sync= with filters, lazy-loaded members, incremental tokens, gap detection, to-device and device-list sections.
-** TODO Simplified sliding sync (MSC4186)
-Next milestone. =MatrixSyncProvider= is the seam; see [[file:docs/sync/index.org][docs/sync]].
-Lists, room subscriptions, extensions (to-device, e2ee, account data, receipts, typing), =M_UNKNOWN_POS= recovery.
-** WIP Timeline and back-pagination
-=/messages=, =/context=, gap filling, event relations index.
-Done in v0.2.0: =/messages= back-pagination, gap handling, store-backed history, client-side relation aggregation. Pending: =/context=, the =/relations= endpoint.
+** DONE Simplified sliding sync (MSC4186)
+=MatrixSlidingSync= behind =MatrixSyncProvider= ([[file:docs/sync/index.org][docs/sync]]): lists, filters, room subscriptions, required state, extensions (to-device, e2ee, account data, receipts, typing, thread subscriptions), =M_UNKNOWN_POS= recovery, positions committed after processing; =MatrixSyncMode= picks it automatically when the server advertises it.
+** DONE Timeline and back-pagination
+=/messages=, =/context=, gap filling, event relations index, the =/relations= endpoint.
 ** DONE Account data
 Global and per-room account data, direct-message map, ignored users.
 
@@ -62,9 +62,8 @@ Global and per-room account data, direct-message map, ignored users.
 Transaction ids, persistent outgoing queue, retry with backoff, local echo reconciliation.
 ** DONE Replies
 =m.in_reply_to=, fallback stripping.
-** WIP Threads
-=m.thread= relations, thread roots, thread-aware receipts, threads list.
-Done in v0.2.0: =m.thread= relations, thread replies with fallback, threaded receipts. Pending: thread roots summary and the =/threads= list.
+** DONE Threads
+=m.thread= relations, =MatrixThread= per root with bundled summaries and pagination, thread-aware receipts and per-thread counts, the =/threads= list, reply fallback to the newest thread event.
 ** DONE Edits
 =m.replace=, edit history, latest-edit resolution with sender checks.
 ** DONE Reactions
@@ -85,9 +84,8 @@ Server-side =/search=; local search for encrypted rooms over the store.
 * Phase 4 — Media
 ** DONE Authenticated media (MSC3916)
 =/_matrix/client/v1/media/*= download, thumbnail and config with access tokens.
-** WIP Uploads
-Including async upload (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=), size limits from config.
-Done in v0.2.0: one-shot =/upload= with size caps. Pending: async =/create= upload (=M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA=).
+** DONE Uploads
+One-shot =/upload=, async =/create= + =PUT= upload (=M_NOT_YET_UPLOADED= retries, =M_CANNOT_OVERWRITE_MEDIA=), the server's =m.upload.size= enforced before upload.
 ** DONE Thumbnails
 ** DONE Blurhash
 ** DONE Encrypted attachments
@@ -106,26 +104,23 @@ Public rooms list and server-side filtering; room aliases.
 ** DONE Spaces
 =m.space.child= / =m.space.parent=, hierarchy API.
 ** DONE Moderation
-Kick, ban, unban, reporting events and rooms.
+Kick, ban, unban, reporting events, rooms (MSC4151) and users; server ACLs (own-server lockout refused); restricted join rules; room previews (MSC3266); ignored users filtered locally.
 ** DONE Power levels
 Reading, enforcing in the UI model, editing.
 ** DONE Room upgrades
-Tombstones, predecessor/successor linking.
+Tombstones, predecessor/successor linking verified in both directions.
 
 * Phase 6 — Rich content
-** WIP Stickers and emote packs (MSC2545)
-=m.sticker= and image packs from room and account data.
-Done in v0.2.0: =m.sticker= send and parse. Pending: MSC2545 image packs.
-** WIP Polls (MSC3381)
-Start, respond, end, tallies.
-Done in v0.2.0: start/response/end parsing (stable and unstable) and sending (unstable). Pending: tallies.
-** WIP Location sharing
-Static and live location (MSC3488 / MSC3489).
-Done in v0.2.0: static =m.location= with the MSC3488 block. Pending: live location (MSC3489).
-** TODO Push rules
-Evaluation of the full push-rule set locally (needed for encrypted rooms), editing.
-** TODO Pushers
-HTTP pushers (UnifiedPush-friendly).
+** DONE Stickers and emote packs (MSC2545)
+=m.sticker=; image packs from account data (user pack, enabled rooms) and room state, with publishing.
+** DONE Polls (MSC3381)
+Start, respond, end, tallies (=MatrixPollTally=).
+** DONE Location sharing
+Static location with MSC3488 asset and timestamp, strict geo URIs, live location (MSC3489 =beacon_info= / =beacon=).
+** DONE Push rules
+Local evaluation of the full rule set after decryption, unread counts for encrypted rooms, editing (keywords, mutes).
+** DONE Pushers
+HTTP pushers (UnifiedPush gateways), the =/notifications= list.
 
 * Phase 7 — E2EE machine
 Done in v0.3.0 (=MatrixCryptoMachine=, [[file:docs/e2ee/machine.org][docs/e2ee/machine.org]]).

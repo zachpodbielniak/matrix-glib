@@ -11,7 +11,7 @@ Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has thr
 - *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
 - *Docs* — documented under =docs/=.
 
-Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification); v0.3.1 adds QR code verification. Dehydrated devices and simplified sliding sync are next. Update this file in the same commit as the feature.
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification); v0.3.1 adds QR code verification. The protocol-completeness work after v0.3.4 adds simplified sliding sync, push rules and notifications, threads, rich content (poll tallies, live location, emote packs), async media, community features and account administration. Dehydrated devices are next. Update this file in the same commit as the feature.
 
 * Foundation
 
@@ -41,7 +41,9 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Registration (tokens, terms, captcha) | =/register=, =m.login.registration_token= | 1 | TODO | TODO | TODO |
 | Refresh tokens and soft logout | =refresh_token=, =soft_logout= | 1 | DONE | DONE | DONE |
 | Logout | =/logout= | 1 | DONE | DONE | DONE |
-| Device management | =/devices=, =/delete_devices= | 1 | TODO | TODO | TODO |
+| Device management | =/devices= (list, rename), =/delete_devices= (UIA) | 1 | DONE | DONE | DONE |
+| Account administration | =/account/3pid= (list, email token, add with UIA, delete), =/account/password= (UIA), =/account/deactivate= (UIA, explicit confirm) | 1 | DONE | DONE | DONE |
+| Login flows and SSO identity providers | =GET /login= (=m.login.sso= =identity_providers=) | 1 | DONE | DONE | DONE |
 | Multi-account | n/a | 1 | TODO | TODO | TODO |
 
 * Sync and rooms
@@ -51,9 +53,10 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Sync v2 | =/sync= | 2 | DONE | DONE | DONE |
 | Filters | =/user/{userId}/filter= | 2 | DONE | DONE | DONE |
 | Lazy-loading room members | =lazy_load_members= | 2 | DONE | DONE | DONE |
-| Simplified sliding sync | MSC4186 (=MatrixSyncProvider= is the seam; next milestone) | 2 | TODO | TODO | DONE |
-| Timeline, back-pagination, context | =/messages= (done), =/context= (TODO) | 2 | DONE | DONE | DONE |
-| Relations | client-side aggregation (done); =/relations= endpoint (TODO) | 2 | DONE | DONE | DONE |
+| Simplified sliding sync | MSC4186: lists, filters, subscriptions, required state (=$LAZY=, =$ME=), extensions (to-device, e2ee, account data, receipts, typing, MSC4308 thread subscriptions), =M_UNKNOWN_POS=; auto-selected from =/versions= | 2 | DONE | DONE | DONE |
+| Timeline, back-pagination, context | =/messages=, =/context= | 2 | DONE | DONE | DONE |
+| Relations | client-side aggregation; =/relations= with =recurse= | 2 | DONE | DONE | DONE |
+| Ignored users | =m.ignored_user_list= editing, local filtering of loaded and new events | 2 | DONE | DONE | DONE |
 | Account data (global, per room) | =m.direct=, =m.ignored_user_list=, =m.tag=, =m.fully_read= | 2 | DONE | DONE | DONE |
 
 * Messaging
@@ -63,7 +66,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Send queue, transaction ids, local echo | =/send/{eventType}/{txnId}= | 3 | DONE | DONE | DONE |
 | Encrypted-room send refusal without an encryptor | stricter than spec | 3 | DONE | DONE | DONE |
 | Rich replies (no fallback, v1.13+) | =m.in_reply_to= | 3 | DONE | DONE | DONE |
-| Threads | =m.thread= and threaded receipts (done), =/threads= (TODO) | 3 | DONE | DONE | DONE |
+| Threads | =m.thread=, =MatrixThread= with bundled summaries, =/threads=, threaded receipts, =unread_thread_notifications=, reply fallback to the newest thread event | 3 | DONE | DONE | DONE |
 | Edits | =m.replace= | 3 | DONE | DONE | DONE |
 | Reactions | =m.annotation= | 3 | DONE | DONE | DONE |
 | Redactions | =/redact=, redaction algorithm per room version | 3 | DONE | DONE | DONE |
@@ -79,7 +82,8 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
 | Authenticated media | MSC3916 (=/_matrix/client/v1/media=) | 4 | DONE | DONE | DONE |
-| Upload, async upload | =/upload= (done); =/create=, =M_NOT_YET_UPLOADED=, =M_CANNOT_OVERWRITE_MEDIA= (TODO) | 4 | DONE | DONE | DONE |
+| Upload, async upload | =/upload=, =/create= + =PUT /upload/{server}/{id}=, =M_NOT_YET_UPLOADED= retries, =M_CANNOT_OVERWRITE_MEDIA= | 4 | DONE | DONE | DONE |
+| Media configuration | =/v1/media/config= (=m.upload.size= enforced before upload) | 4 | DONE | DONE | DONE |
 | Thumbnails | =/thumbnail= | 4 | DONE | DONE | DONE |
 | Blurhash | MSC2448 (=xyz.amorgan.blurhash= parsed and sent; decoding is the UI's) | 4 | DONE | DONE | DONE |
 | Encrypted attachments | =EncryptedFile= (AES-256-CTR, SHA-256) | 4 | DONE | DONE | DONE |
@@ -95,20 +99,25 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Invite, join, knock, leave, forget | membership endpoints | 5 | DONE | DONE | DONE |
 | Room directory and aliases | =/publicRooms=, =/directory/room= (resolve) | 5 | DONE | DONE | DONE |
 | Spaces | =m.space.child=, =m.space.parent=, =/hierarchy= | 5 | DONE | DONE | DONE |
-| Moderation and reporting | kick, ban, unban, =/report= | 5 | DONE | DONE | DONE |
+| Moderation and reporting | kick, ban, unban, event =/report=, room report (MSC4151), user report | 5 | DONE | DONE | DONE |
+| Room previews | MSC3266 =/v1/room_summary= with unstable fallback | 5 | DONE | DONE | DONE |
+| Server ACLs | =m.room.server_acl= parse, match, set (own-server lockout refused) | 5 | DONE | DONE | DONE |
+| Restricted join rules | =restricted=, =knock_restricted= allow lists | 5 | DONE | DONE | DONE |
 | Power levels | =m.room.power_levels= (incl. room v12 creators) | 5 | DONE | DONE | DONE |
-| Room upgrades | =/upgrade=, =m.room.tombstone= | 5 | DONE | DONE | DONE |
+| Room upgrades | =/upgrade=, =m.room.tombstone=, predecessor/successor links verified both ways | 5 | DONE | DONE | DONE |
 
 * Rich content
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
 | Stickers | =m.sticker= | 6 | DONE | DONE | DONE |
-| Emote and sticker packs | MSC2545 | 6 | TODO | TODO | TODO |
-| Polls | MSC3381 (stable and unstable parsed; unstable sent); tallies TODO | 6 | DONE | DONE | DONE |
-| Static and live location | static =m.location= + MSC3488 (done), live MSC3489 (TODO) | 6 | DONE | DONE | DONE |
-| Push rules (evaluation and editing) | =/pushrules= | 6 | TODO | TODO | TODO |
-| Pushers | =/pushers= | 6 | TODO | TODO | TODO |
+| Emote and sticker packs | MSC2545 (user, room and enabled-room packs; publishing) | 6 | DONE | DONE | DONE |
+| Polls | MSC3381 (stable and unstable parsed; unstable sent); tallies with end validity and disclosure | 6 | DONE | DONE | DONE |
+| Static and live location | =m.location= + MSC3488 (asset, ts), strict geo URIs, live MSC3489 (=beacon_info=, =beacon=) | 6 | DONE | DONE | DONE |
+| Push rules (evaluation and editing) | push rules, all condition kinds, =/pushrules= editing, keywords, room and user mutes | 6 | DONE | DONE | DONE |
+| Local unread counts for encrypted rooms | "Receiving notifications" | 6 | DONE | DONE | DONE |
+| Pushers | =/pushers=, =/pushers/set= (HTTP, UnifiedPush gateways) | 6 | DONE | DONE | DONE |
+| Notifications list | =/notifications= | 6 | DONE | DONE | DONE |
 
 * End-to-end encryption
 

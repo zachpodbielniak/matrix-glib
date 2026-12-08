@@ -295,6 +295,21 @@ is_hidden(
 	return MATRIX_IS_REACTION_EVENT(eff) || MATRIX_IS_REDACTION_EVENT(eff) || is_edit(event);
 }
 
+/* Whether @event comes from a user in m.ignored_user_list.  State events
+ * are kept: they define the room. */
+static gboolean
+is_ignored(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	MatrixClient *client;
+
+	if (self->room == NULL || matrix_event_is_state(event))
+		return FALSE;
+	client = matrix_room_get_client_internal(self->room);
+	return client != NULL && matrix_client_is_user_ignored(client, matrix_event_get_sender(event));
+}
+
 /* The event a relation event modifies, or NULL. */
 static const gchar *
 relation_target(
@@ -897,7 +912,7 @@ matrix_timeline_append_live_internal(
 			g_ptr_array_add(added, event);
 			continue;
 		}
-		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
+		if (g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)) || is_ignored(self, event))
 			continue;
 		process_crypto(self, event, TRUE);
 		index_event(self, event);
@@ -929,6 +944,8 @@ matrix_timeline_append_live_internal(
 		event = g_ptr_array_index(added, i);
 		apply_pending_for(self, event);
 		apply_relation(self, event);
+		if (self->room != NULL)
+			matrix_room_note_thread_event_internal(self->room, event, TRUE);
 	}
 	return TRUE;
 }
@@ -950,7 +967,7 @@ prepend_batch(
 		MatrixEvent *event;
 
 		event = g_ptr_array_index(batch, i);
-		if (!is_hidden(event))
+		if (!is_hidden(event) && !is_ignored(self, event))
 			g_ptr_array_add(visible, event);
 	}
 	for (i = visible->len; i > 0; i--)
@@ -964,7 +981,35 @@ prepend_batch(
 
 		event = g_ptr_array_index(batch, i);
 		apply_pending_for(self, event);
+		if (is_ignored(self, event))
+			continue;
 		apply_relation(self, event);
+		if (self->room != NULL)
+			matrix_room_note_thread_event_internal(self->room, event, FALSE);
+	}
+}
+
+/*
+ * matrix_timeline_drop_ignored_internal:
+ * Removes the visible events of ignored users after m.ignored_user_list
+ * changed.  Reactions they already contributed stay until the timeline
+ * reloads.
+ */
+void
+matrix_timeline_drop_ignored_internal(
+	MatrixTimeline *self
+){
+	guint i;
+
+	for (i = self->items->len; i > 0; i--)
+	{
+		MatrixEvent *event;
+
+		event = g_ptr_array_index(self->items, i - 1);
+		if (matrix_event_is_local_echo(event) || !is_ignored(self, event))
+			continue;
+		g_ptr_array_remove_index(self->items, i - 1);
+		g_list_model_items_changed(G_LIST_MODEL(self), i - 1, 1, 0);
 	}
 }
 

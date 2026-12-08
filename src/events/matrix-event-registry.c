@@ -75,6 +75,10 @@ register_builtins(
 	matrix_event_registry_register(self, "org.matrix.msc3381.poll.end", MATRIX_TYPE_POLL_END_EVENT);
 	matrix_event_registry_register(self, "m.call.member", MATRIX_TYPE_CALL_MEMBER_EVENT);
 	matrix_event_registry_register(self, "org.matrix.msc3401.call.member", MATRIX_TYPE_CALL_MEMBER_EVENT);
+	matrix_event_registry_register(self, "m.beacon_info", MATRIX_TYPE_BEACON_INFO_EVENT);
+	matrix_event_registry_register(self, MATRIX_BEACON_INFO_TYPE, MATRIX_TYPE_BEACON_INFO_EVENT);
+	matrix_event_registry_register(self, "m.beacon", MATRIX_TYPE_BEACON_EVENT);
+	matrix_event_registry_register(self, MATRIX_BEACON_TYPE, MATRIX_TYPE_BEACON_EVENT);
 }
 
 /**

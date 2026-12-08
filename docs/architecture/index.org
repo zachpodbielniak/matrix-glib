@@ -16,10 +16,11 @@ matrix-glib is a stack of layers, each depending only on the layers below it.
 | shim | =crypto-shim/= | Rust staticlib =libmvz.a=, C ABI in =include/mvz.h= | vodozemac 0.12.0 |
 | media | =src/media/= | =MatrixMediaManager=, =MatrixEncryptedFile=, encrypted cache | core, http, util, OpenSSL |
 | events | =src/events/= | =MatrixEvent= and kinds, =MatrixEventRegistry=, =MatrixMediaInfo=, relations | core, media (attachment parsing) |
-| rooms | =src/rooms/= | =MatrixRoom=, =MatrixRoomMember=, =MatrixRoomList=, =MatrixTimeline= | events, store, http |
-| sync | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncV2= | client (internal entry point), store, http |
-| client | =src/client/= | =MatrixClient=, =MatrixSendQueue=, =MatrixEncryptor= | everything above |
-| (planned) E2EE machine, trust, sliding sync | =src/...= | see [[file:../../roadmap.org][roadmap.org]] | everything above, never the shim |
+| rooms | =src/rooms/= | =MatrixRoom=, =MatrixRoomMember=, =MatrixRoomList=, =MatrixTimeline=, =MatrixThread=, room settings | events, store, http |
+| sync | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncV2=, =MatrixSlidingSync= | client (internal entry point), store, http |
+| client | =src/client/= | =MatrixClient=, =MatrixSendQueue=, =MatrixEncryptor=, account management | everything above |
+| notifications | =src/notifications/= | =MatrixPushRules= (evaluation, editing), pushers, notifications list | client, rooms, events |
+| e2ee | =src/e2ee/= | =MatrixCryptoMachine= and trust | everything above, never the shim |
 
 Rules that keep the layering honest:
 
@@ -86,10 +87,19 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-client.h= | =src/client/= | =MatrixClient=, =MatrixPresence=, =MatrixRoomPreset= | client |
 | =matrix-sync-provider.h= | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncState= | [[file:../sync/index.org][sync]] |
 | =matrix-sync-v2.h= | =src/sync/= | =MatrixSyncV2= | sync |
+| =matrix-sliding-sync.h= | =src/sync/= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions= | sync |
+| =matrix-push-rules.h= | =src/notifications/= | =MatrixPushRules=, =MatrixPushRule=, =MatrixPushResult=, rule editing, local unread counts | [[file:../notifications/index.org][notifications]] |
+| =matrix-pushers.h= | =src/notifications/= | =MatrixPusher=, =MatrixNotification= | notifications |
+| =matrix-thread.h= | =src/rooms/= | =MatrixThread=, =MatrixThreadInclude=, =/threads=, =/relations=, =/context= | rooms-timeline |
+| =matrix-room-settings.h= | =src/rooms/= | =MatrixRoomPreview=, reports, server ACLs, restricted joins, upgrade links | rooms-timeline |
+| =matrix-poll-tally.h= | =src/events/= | =MatrixPollTally= | events |
+| =matrix-location.h= | =src/events/= | geo URIs, =MatrixLocationAsset=, =MatrixBeaconInfoEvent=, =MatrixBeaconEvent= | events |
+| =matrix-emote-pack.h= | =src/events/= | =MatrixEmotePack=, =MatrixEmote=, =MatrixEmoteUsage= | events |
+| =matrix-account.h= | =src/client/= | =MatrixDeviceInfo=, =MatrixThirdPartyId=, =MatrixIdentityProvider=, account management | client |
 
 =mvz.h= (=crypto-shim/include/=) is *not* a public header: it is neither installed nor introspected. See [[file:../e2ee/vodozemac-shim.org][vodozemac-shim.org]].
 
-Private helpers live in non-installed headers (=src/util/matrix-util-private.h=, =src/http/matrix-http-private.h=, =src/auth/matrix-auth-private.h=, =src/media/matrix-media-cache-private.h=, =src/events/matrix-event-private.h=, =src/rooms/matrix-room-private.h=, =src/rooms/matrix-room-list-private.h=); their functions are =G_GNUC_INTERNAL=, so they never reach the shared library's dynamic symbol table or the GIR.
+Private helpers live in non-installed headers (=src/util/matrix-util-private.h=, =src/http/matrix-http-private.h=, =src/auth/matrix-auth-private.h=, =src/media/matrix-media-cache-private.h=, =src/events/matrix-event-private.h=, =src/rooms/matrix-room-private.h=, =src/rooms/matrix-room-list-private.h=, =src/client/matrix-client-private.h= (the client's request helpers shared by the client API files), =src/sync/matrix-sync-private.h= (token validation and E2EE signal emission shared by both sync providers), =src/notifications/matrix-push-private.h=); their functions are =G_GNUC_INTERNAL=, so they never reach the shared library's dynamic symbol table or the GIR.
 
 Adding a public header means: add it to =matrix-glib.h=, to =PUBLIC_HEADERS= in the =Makefile= (which feeds install and =g-ir-scanner=), give it the inclusion guard, and mention it under =docs/= so =make docs-check= passes.
 

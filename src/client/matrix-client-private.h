@@ -1,0 +1,63 @@
+/* matrix-client-private.h - internal request helpers of MatrixClient
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Not installed; everything here is G_GNUC_INTERNAL.  The client API is
+ * spread over several source files (account management, push rules,
+ * threads, emote packs, ...); they share the client's task plumbing
+ * through these functions: a GTask on the client whose result is the
+ * response JsonNode (or an error).
+ */
+
+#ifndef MATRIX_CLIENT_PRIVATE_H
+#define MATRIX_CLIENT_PRIVATE_H
+
+#include "matrix-glib.h"
+
+G_BEGIN_DECLS
+
+/* Sends @method @path (+ @query, + @body, consumed) as the client and
+ * completes a task tagged @tag with the response node. */
+G_GNUC_INTERNAL void
+matrix_client_request_internal(
+	MatrixClient       *self,
+	gpointer            tag,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonObject         *body,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+/* The response node of a task started by matrix_client_request_internal(). */
+G_GNUC_INTERNAL JsonNode *
+matrix_client_finish_node_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
+/* TRUE when the request of matrix_client_request_internal() succeeded. */
+G_GNUC_INTERNAL gboolean
+matrix_client_finish_boolean_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
+/* FALSE (and the callback reported with an error) when not logged in. */
+G_GNUC_INTERNAL gboolean
+matrix_client_check_logged_in_internal(
+	MatrixClient       *self,
+	gpointer            tag,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+
+G_END_DECLS
+
+#endif /* MATRIX_CLIENT_PRIVATE_H */

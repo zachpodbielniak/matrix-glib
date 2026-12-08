@@ -217,6 +217,8 @@ struct _MatrixCryptoMachine
 	GCancellable         *cancellable;
 	gboolean              ready;
 	gulong                sync_handlers[4];
+	MatrixSyncProvider   *sync_connected;   /* the provider the handlers are on */
+	gulong                provider_changed_id;
 	guint                 pending_ops;   /* in-flight requests (tests wait on 0) */
 
 	/* Account. */

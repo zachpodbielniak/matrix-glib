@@ -129,11 +129,35 @@ Requires an =algorithm=. Getters for =sender_key=, =device_id=, =session_id= and
 
 Both shapes of MSC3381 are read: stable =m.poll= with extensible-event text blocks (=m.text=) and unstable =org.matrix.msc3381.poll.start= with =org.matrix.msc1767.text=. A poll needs a question and 1–20 answers with unique, non-empty ids. Responses (=m.selections= or =org.matrix.msc3381.poll.response.answers=) and ends point at the start with =m.reference=. Unknown kinds count as undisclosed. =max_selections= is clamped to 1..answers.
 
+** Poll results: MatrixPollTally (=matrix-poll-tally.h=)
+
+=matrix_room_get_poll_tally(room, poll_id)= builds a tally from the loaded timeline and follows new events (the timeline's =items-changed=); =matrix_poll_tally_new()= + =add_event()= builds one by hand, and =matrix_poll_tally_load_async()= pulls the poll's =m.reference= relations from the server (=/relations=, at most 50 pages of 100). Rules (MSC3381):
+
+- only each user's latest response counts (=origin_server_ts=, ties: the one seen last); selections are de-duplicated, unknown answer ids dropped and the list cut to =max_selections=; a response with no valid selection is a spoiled vote that replaces the earlier one;
+- the poll ends with the first valid end event: from the poll's creator or from someone allowed to redact other people's events (=MATRIX_ROOM_ACTION_REDACT_OTHERS=); other ends are ignored; responses sent after the end do not count;
+- undisclosed polls hide counts and voters until they end (=get_results_visible()=); =get_n_voters()= (non-spoiled votes) and the user's own =get_my_selections()= are always available;
+- encrypted responses count once decrypted (the tally waits for =notify::decrypted=); redacted responses do not count.
+
+Accessors: =is_ended()=, =get_end_event_id()=, =get_count(answer)=, =get_voters(answer)=, =get_winning_answers()=; signal =changed=. At most =MATRIX_POLL_TALLY_MAX_EVENTS= responses and ends are kept.
+
+** Location and live location (=matrix-location.h=)
+
+- =matrix_geo_uri_parse()= validates RFC 5870 URIs strictly: =geo:lat,lon[,alt]=, optional =;crs=wgs84= (any other CRS is refused), =;u=n= (non-negative), other parameters allowed; latitude -90..90, longitude -180..180; =matrix_geo_uri_build()= writes one. Every URI read from an event or given to a send function goes through it.
+- =matrix_event_get_location_uri()=, =get_location_asset()= (=MatrixLocationAsset=: =m.self= default, =m.pin=), =get_location_ts()= read the MSC3488 blocks (stable =m.location= / =m.asset= / =m.ts= and unstable =org.matrix.msc3488.*=), falling back to =geo_uri=; encrypted events are read once decrypted.
+- =matrix_room_send_location()= now validates the URI fully and adds the asset and timestamp blocks; =matrix_room_send_location_asset()= sends a pin.
+- Live location (MSC3489): =MatrixBeaconInfoEvent= (state, =beacon_info=, state key = the sharer: =description=, =live=, =timeout=, start =ts=, asset; =is_live_at()=) and =MatrixBeaconEvent= (=beacon=: =m.reference= to the share, validated position, =ts=), registered for both the unstable =org.matrix.msc3672.*= and stable =m.beacon_info= / =m.beacon= types. Malformed ones (no boolean =live=, no non-negative =timeout=, a state key that is not a user id; a beacon without reference or valid location) fail validation. =matrix_room_start_live_location_async(description, timeout_ms)= (1 ms..24 h) sends the share, =matrix_room_send_beacon(beacon_info_id, geo_uri)= each position, =matrix_room_stop_live_location_async()= re-sends the share with =live: false=; =matrix_room_get_live_locations()= lists the running shares.
+
+** Emote and sticker packs (=matrix-emote-pack.h=, MSC2545)
+
+=MatrixEmotePack= is a =GListModel= of =MatrixEmote= (shortcode, =mxc://= URL, body, =ImageInfo=, effective =MatrixEmoteUsage=: the image's own, else the pack's, else both). Sources: =matrix_client_get_user_emote_pack()= (=im.ponies.user_emotes=), =matrix_room_get_emote_packs()= (=im.ponies.room_emotes=, every state key; empty or deleted packs left out) and =matrix_client_get_emote_packs(room, usage)= for a picker (the user's pack, the room's packs, then the room packs enabled everywhere in =im.ponies.emote_rooms=, de-duplicated, filtered by usage). Pack content comes from other users: shortcodes must be 1-100 bytes without whitespace or =:=, URLs valid =mxc://= URIs, text bounded; at most =MATRIX_EMOTE_PACK_MAX_IMAGES= images; anything else is skipped. Editing: =matrix_emote_pack_new()=, =add_emote()= (replaces the same shortcode), =remove_emote()=, =set_display_name()=, =set_avatar_url()=, =set_usage()=, =to_json()=. Publishing: =matrix_client_set_user_emote_pack_async()= (account data), =matrix_client_set_emote_room_enabled_async(room, state_key, enabled)= (=im.ponies.emote_rooms=), =matrix_room_set_emote_pack_async(state_key, pack)= and =matrix_room_delete_emote_pack_async(state_key)= (room state; empty content deletes), which check the user's power level first and fail with =MATRIX_SERVER_ERROR_FORBIDDEN= without a request when it is too low.
+
 * Boxed values
 
 - =MatrixReactionSummary= (=matrix_event_get_reactions()=): keys in first-seen order, per-key counts and senders, =has_reacted()=, =get_reaction_event_id()= (to redact one's own reaction). A user's second annotation with the same key is ignored.
 - =MatrixReceipt=: user, event, =MatrixReceiptType= (=m.read= / =m.read.private=), timestamp, thread id.
 
 * Tests
+
+=tests/test-rich-content.c=: =/polls/tally= (latest vote, truncation, spoiled votes, duplicate selections, invalid and valid ends, votes after the end, live updates), =/polls/undisclosed-and-moderator=, =/polls/encrypted-and-load= (counted after decryption, relations loaded), =/location/geo-uri= (valid and 12 invalid URIs, builder), =/location/send-and-parse=, =/location/live= (start, beacons, stop, live/expired/malformed shares, invalid input refused), =/emotes/parse= (hostile shortcodes and URLs, usage inheritance, round trip), =/emotes/sources= (user, room, enabled rooms, usage filter), =/emotes/publish= (account data, room state, power check without a request).
 
 =tests/test-events.c=: =/events/ids=, =/events/message=, =/events/edit-shape=, =/events/other-kinds=, =/events/hostile= (30 malformed or hostile events: wrong types, missing fields, invalid ids, foreign room ids, oversized bodies and types, hostile relation and mention shapes), =/events/registry= (custom type with its own validation, state/non-state resolution), =/events/redaction-rules= (per room version), =/events/redact-in-place=.

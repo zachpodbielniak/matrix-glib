@@ -48,6 +48,9 @@ struct _MatrixMediaManager
 	guint64           max_download_size;
 	gboolean          allow_legacy_media;
 	gboolean          allow_url_previews;
+	guint64           server_upload_limit;  /* m.upload.size, 0 = unknown */
+	guint             pending_retries;      /* M_NOT_YET_UPLOADED retries */
+	guint             pending_delay_ms;     /* first retry delay, doubled */
 };
 
 enum
@@ -262,6 +265,8 @@ matrix_media_manager_init(
 	self->max_download_size = MATRIX_MEDIA_DEFAULT_MAX_SIZE;
 	self->allow_legacy_media = TRUE;
 	self->allow_url_previews = FALSE;
+	self->pending_retries = MATRIX_MEDIA_PENDING_RETRIES;
+	self->pending_delay_ms = MATRIX_MEDIA_PENDING_DELAY_MS;
 }
 
 /**
@@ -559,6 +564,9 @@ typedef struct
 {
 	MatrixEncryptedFile *file;      /* encrypted upload/download */
 	gchar               *cache_name;
+	gchar               *url;       /* download: for M_NOT_YET_UPLOADED retries */
+	MatrixHttpFlags      flags;
+	guint                attempts;
 } MediaTaskData;
 
 static void
@@ -570,6 +578,7 @@ media_task_data_free(
 	data = (MediaTaskData *)user_data;
 	g_clear_pointer(&data->file, matrix_encrypted_file_unref);
 	g_free(data->cache_name);
+	g_free(data->url);
 	g_free(data);
 }
 
@@ -629,6 +638,32 @@ on_uploaded(
 	g_task_return_pointer(task, g_strdup(uri), g_free);
 }
 
+/* The upload cap in force: ours, and the server's m.upload.size once
+ * known (matrix_media_manager_get_config_async()). */
+static guint64
+upload_limit(
+	MatrixMediaManager *self
+){
+	if (self->server_upload_limit > 0)
+		return MIN(self->max_upload_size, self->server_upload_limit);
+	return self->max_upload_size;
+}
+
+/* FALSE (and @task completed and dropped) when @body is too large. */
+static gboolean
+check_upload_size(
+	MatrixMediaManager *self,
+	GTask              *task,
+	GBytes             *body
+){
+	if ((guint64)g_bytes_get_size(body) <= upload_limit(self))
+		return TRUE;
+	g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+	                        "Upload exceeds the %" G_GUINT64_FORMAT "-byte limit", upload_limit(self));
+	g_object_unref(task);
+	return FALSE;
+}
+
 /* POST /_matrix/media/v3/upload?filename=... for @task. */
 static void
 upload_start(
@@ -642,14 +677,8 @@ upload_start(
 	g_autofree gchar *url = NULL;
 	GError *error;
 
-	if ((guint64)g_bytes_get_size(body) > self->max_upload_size)
-	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
-		                        "Upload exceeds the %" G_GUINT64_FORMAT "-byte limit",
-		                        self->max_upload_size);
-		g_object_unref(task);
+	if (!check_upload_size(self, task, body))
 		return;
-	}
 	if (content_type == NULL)
 		content_type = "application/octet-stream";
 	if (!check_text(content_type, MAX_CONTENT_TYPE_LEN) ||
@@ -793,6 +822,327 @@ matrix_media_manager_upload_encrypted_finish(
 	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
+/* ── asynchronous upload (spec v1.7+: /create, then PUT) ─────────────── */
+
+static void
+on_created(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *response;
+	const gchar *uri;
+	gint64 expires;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	response = json_node_get_object(root);
+	uri = matrix_json_object_get_string(response, "content_uri");
+	if (!matrix_mxc_uri_is_valid(uri))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Create response lacks a valid content_uri");
+		return;
+	}
+	if (!matrix_json_object_get_int(response, "unused_expires_at", &expires) || expires < 0)
+		expires = 0;
+	/* The task data now carries the expiry for the finish function. */
+	g_task_set_task_data(task, g_memdup2(&expires, sizeof(expires)), g_free);
+	g_task_return_pointer(task, g_strdup(uri), g_free);
+}
+
+/**
+ * matrix_media_manager_create_content_async:
+ * @self: a #MatrixMediaManager
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Reserves an `mxc://` URI before the data exists
+ * (`POST /_matrix/media/v1/create`), so an event can reference media
+ * that is still uploading.  Upload the bytes with
+ * matrix_media_manager_upload_to_async() before the reservation expires;
+ * until then downloads answer `M_NOT_YET_UPLOADED`, which
+ * matrix_media_manager_download_async() waits out.
+ */
+void
+matrix_media_manager_create_content_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	task = media_task_new(self, matrix_media_manager_create_content_async, cancellable, callback, user_data);
+	matrix_http_request_async(self->http, "POST", "/_matrix/media/v1/create", NULL, NULL, MATRIX_HTTP_FLAG_NONE,
+	                          cancellable, on_created, task);
+}
+
+/**
+ * matrix_media_manager_create_content_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @unused_expires_at: (out) (optional): when the reservation lapses if
+ *   nothing is uploaded (ms since the epoch; 0 if the server did not say)
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the validated `mxc://` URI
+ */
+gchar *
+matrix_media_manager_create_content_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	gint64             *unused_expires_at,
+	GError            **error
+){
+	gchar *uri;
+
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	if (unused_expires_at != NULL)
+		*unused_expires_at = 0;
+	uri = g_task_propagate_pointer(G_TASK(result), error);
+	if (uri != NULL && unused_expires_at != NULL && g_task_get_task_data(G_TASK(result)) != NULL)
+		*unused_expires_at = *(gint64 *)g_task_get_task_data(G_TASK(result));
+	return uri;
+}
+
+static void
+on_uploaded_to(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_media_manager_upload_to_async:
+ * @self: a #MatrixMediaManager
+ * @mxc_uri: a URI reserved with matrix_media_manager_create_content_async()
+ * @data: the bytes
+ * @content_type: (nullable): the MIME type (default
+ *   `application/octet-stream`)
+ * @filename: (nullable): the file name to record
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Uploads to a reserved URI with
+ * `PUT /_matrix/media/v3/upload/{serverName}/{mediaId}`.  The size limit
+ * (ours and the server's) is enforced first; a URI that already has
+ * content fails with %MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA.
+ */
+void
+matrix_media_manager_upload_to_async(
+	MatrixMediaManager *self,
+	const gchar        *mxc_uri,
+	GBytes             *data,
+	const gchar        *content_type,
+	const gchar        *filename,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *server = NULL;
+	g_autofree gchar *media_id = NULL;
+	g_autofree gchar *server_escaped = NULL;
+	g_autofree gchar *media_escaped = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *url = NULL;
+	g_autoptr(GHashTable) query = NULL;
+	GError *error;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(data != NULL);
+	task = media_task_new(self, matrix_media_manager_upload_to_async, cancellable, callback, user_data);
+	error = NULL;
+	if (!matrix_mxc_uri_parse(mxc_uri, &server, &media_id, &error))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	if (!check_upload_size(self, task, data))
+		return;
+	if (content_type == NULL)
+		content_type = "application/octet-stream";
+	if (!check_text(content_type, MAX_CONTENT_TYPE_LEN) || (filename != NULL && !check_text(filename, MAX_FILENAME_LEN)))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid content type or file name");
+		g_object_unref(task);
+		return;
+	}
+	server_escaped = matrix_http_escape_path_segment(server);
+	media_escaped = matrix_http_escape_path_segment(media_id);
+	path = g_strdup_printf("/_matrix/media/v3/upload/%s/%s", server_escaped, media_escaped);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (filename != NULL)
+		g_hash_table_insert(query, (gpointer)"filename", (gpointer)filename);
+	url = matrix_http_build_url(self->http, path, query, &error);
+	if (url == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	matrix_http_send_internal(self->http, "PUT", url, data, content_type, MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY, NULL,
+	                          cancellable, on_uploaded_to, task);
+}
+
+/**
+ * matrix_media_manager_upload_to_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_media_manager_upload_to_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* ── configuration ───────────────────────────────────────────────────── */
+
+static void
+on_config(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	MatrixMediaManager *self;
+	GError *error;
+	gint64 size;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	/* Absent or nonsensical: no server limit known. */
+	if (matrix_json_object_get_int(json_node_get_object(root), "m.upload.size", &size) && size > 0)
+		self->server_upload_limit = (guint64)size;
+	else
+		self->server_upload_limit = 0;
+	g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_media_manager_get_config_async:
+ * @self: a #MatrixMediaManager
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Fetches the content repository's configuration
+ * (`GET /_matrix/client/v1/media/config`, or the legacy endpoint per
+ * matrix_media_manager_uses_legacy_media()).  Its `m.upload.size` is
+ * then enforced on every upload before any request, in addition to
+ * #MatrixMediaManager:max-upload-size (the smaller wins).
+ */
+void
+matrix_media_manager_get_config_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	GTask *task;
+	gboolean legacy;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	task = media_task_new(self, matrix_media_manager_get_config_async, cancellable, callback, user_data);
+	legacy = matrix_media_manager_uses_legacy_media(self);
+	matrix_http_request_async(self->http, "GET", legacy ? "/_matrix/media/v3/config" : "/_matrix/client/v1/media/config",
+	                          NULL, NULL, MATRIX_HTTP_FLAG_NONE, cancellable, on_config, task);
+}
+
+/**
+ * matrix_media_manager_get_config_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the configuration was read
+ */
+gboolean
+matrix_media_manager_get_config_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
+ * matrix_media_manager_get_server_upload_limit:
+ * @self: a #MatrixMediaManager
+ *
+ * Returns: the server's `m.upload.size` in bytes, or 0 when unknown
+ */
+guint64
+matrix_media_manager_get_server_upload_limit(
+	MatrixMediaManager *self
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), 0);
+	return self->server_upload_limit;
+}
+
+/**
+ * matrix_media_manager_set_pending_retry:
+ * @self: a #MatrixMediaManager
+ * @retries: how often a download answered `M_NOT_YET_UPLOADED` is
+ *   retried (0 disables)
+ * @delay_ms: the first wait, doubled per retry (at least 1 ms)
+ *
+ * Tunes the wait for media that was reserved but not uploaded yet
+ * (default %MATRIX_MEDIA_PENDING_RETRIES retries from
+ * %MATRIX_MEDIA_PENDING_DELAY_MS).
+ */
+void
+matrix_media_manager_set_pending_retry(
+	MatrixMediaManager *self,
+	guint               retries,
+	guint               delay_ms
+){
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	self->pending_retries = MIN(retries, 20u);
+	self->pending_delay_ms = CLAMP(delay_ms, 1u, 60000u);
+}
+
 /* ── download ────────────────────────────────────────────────────────── */
 
 /* Completes @task with @bytes, decrypting first for encrypted files. */
@@ -820,6 +1170,29 @@ return_media(
 	g_task_return_pointer(task, g_bytes_ref(bytes), (GDestroyNotify)g_bytes_unref);
 }
 
+static void on_downloaded(GObject *source, GAsyncResult *result, gpointer user_data);
+
+/* Re-sends a pending download (owns @user_data, the task). */
+static void
+retry_download(
+	gpointer user_data
+){
+	GTask *task;
+	MatrixMediaManager *self;
+	MediaTaskData *data;
+
+	task = G_TASK(user_data);
+	self = g_task_get_source_object(task);
+	data = g_task_get_task_data(task);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	matrix_http_send_raw_internal(self->http, "GET", data->url, NULL, NULL, data->flags, self->max_download_size,
+	                              g_task_get_cancellable(task), on_downloaded, task);
+}
+
 static void
 on_downloaded(
 	GObject      *source,
@@ -839,6 +1212,20 @@ on_downloaded(
 	bytes = matrix_http_raw_finish(MATRIX_HTTP(source), result, NULL, NULL, &error);
 	if (bytes == NULL)
 	{
+		/* Created with /create but not uploaded yet: wait and retry
+		 * (bounded), as the spec suggests. */
+		if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_YET_UPLOADED) &&
+		    data->attempts < self->pending_retries && data->url != NULL)
+		{
+			guint delay;
+
+			delay = self->pending_delay_ms << MIN(data->attempts, 10u);
+			data->attempts++;
+			g_debug("Media not uploaded yet; retrying in %u ms", delay);
+			g_clear_error(&error);
+			g_timeout_add_once(delay, retry_download, g_steal_pointer(&task));
+			return;
+		}
 		g_task_return_error(task, error);
 		return;
 	}
@@ -937,6 +1324,8 @@ fetch_start(
 
 	/* Legacy media is unauthenticated by definition: no token, ever. */
 	flags = legacy ? MATRIX_HTTP_FLAG_NO_AUTH : MATRIX_HTTP_FLAG_NONE;
+	data->url = g_strdup(url);
+	data->flags = flags;
 	matrix_http_send_raw_internal(self->http, "GET", url, NULL, NULL, flags, self->max_download_size,
 	                              g_task_get_cancellable(task), on_downloaded, task);
 }

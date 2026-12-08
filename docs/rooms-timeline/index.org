@@ -11,6 +11,8 @@
 | =matrix-room-member.h= | =MatrixRoomMember=, =MatrixMembership= |
 | =matrix-room-list.h= | =MatrixRoomList= (a =GListModel= of =MatrixRoom=) |
 | =matrix-timeline.h= | =MatrixTimeline= (a =GListModel= of =MatrixEvent=) |
+| =matrix-thread.h= | =MatrixThread= (a =GListModel= of replies), =MatrixThreadInclude=, =/threads=, =/relations=, =/context= |
+| =matrix-room-settings.h= | =MatrixRoomPreview= (MSC3266), room reports, server ACLs, restricted join rules, upgrade links |
 
 Rooms are created and fed only by the =MatrixClient= (from =/sync= and from the store); applications read them and call their actions. Internal entry points are in =src/rooms/matrix-room-private.h= and =src/rooms/matrix-room-list-private.h=. Collections are =GListModel=s or zero-terminated arrays, never =GPtrArray= with element free functions.
 
@@ -122,6 +124,65 @@ Live events are written to the store *before* the model changes; a store failure
 
 The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place*; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it. A reaction echo is aggregated on its target under the placeholder id =$local.<txn>=; when the send response (or the remote echo) brings the real event id, the =MatrixReactionSummary= entry is renamed, so =matrix_reaction_summary_get_reaction_event_id()= — and an un-react that redacts it — uses the id the server knows (test =/send/reaction-real-id=).
 
+* Threads, relations and context (=matrix-thread.h=)
+
+** MatrixThread
+
+Each room keeps one =MatrixThread= per thread root it has seen: created when a reply (=rel_type= =m.thread=) arrives live, from history or the store, when a root arrives with a bundled summary (=unsigned.m.relations.m.thread=: =count=, =latest_event=, =current_user_participated=), or on demand with =matrix_room_get_thread(room, root_id)=. =matrix_room_get_threads()= lists them (a =GListModel=, discovery order). A thread is a =GListModel= of its loaded replies, oldest first; replies stay items of the main timeline too (a client showing threads separately filters them by relation). The relation is in the clear part of encrypted events, so encrypted replies are filed before they decrypt.
+
+| Accessor | Meaning |
+|----------+---------|
+| =get_root_id()=, =get_root_event()= | the root (event when loaded) |
+| =get_latest_event()= | the newest loaded reply, or the summary's =latest_event= when newer |
+| =get_count()= | the server's count, or the loaded replies when more |
+| =get_participated()= | the user started or replied (summary or own events) |
+| =get_unread_counts()= | local push-rule counts in encrypted rooms, the server's =unread_thread_notifications= otherwise |
+| =paginate_async(limit)= | older replies via =/relations/{root}/m.thread?dir=b=; =can_paginate()= turns false at the end |
+
+=matrix_room_send_thread_reply(root, in_reply_to, ...)=: with an explicit =in_reply_to= the reply is a real rich reply (=is_falling_back: false=); without one, the =m.in_reply_to= fallback for clients without thread support points at the thread's newest known event (falling back to the root), with =is_falling_back: true=, as the spec asks.
+
+Threaded receipts: =matrix_room_send_read_receipt_async(..., thread_id)= sends them; =matrix_room_get_user_thread_receipt(room, user, type, thread_id)= reads exactly one thread's receipt (=""= unthreaded, =main=, or a root id). Per-thread server counts (=unread_thread_notifications=, requested by the sync v2 filter) are read with =matrix_room_get_thread_notification_counts()=.
+
+** Lists and lookups
+
+| Function | Request | Result |
+|----------+---------+--------|
+| =matrix_room_list_threads_async(include, from, limit)= | =GET /_matrix/client/v1/rooms/{roomId}/threads?include== (=all= or =participated=) | the room's own =MatrixThread= objects updated with root and summary, newest activity first, plus =next_batch= |
+| =matrix_room_get_relations_async(event_id, rel_type, event_type, from, limit, recurse)= | =GET /_matrix/client/v1/rooms/{roomId}/relations/{eventId}[/{relType}[/{eventType}]]?dir=b[&recurse=true]= | events oldest first, =next_batch= |
+| =matrix_room_get_event_context_async(event_id, limit)= | =GET /rooms/{roomId}/context/{eventId}= | events before, the event, events after (chronological), its =position=, =start= / =end= tokens |
+
+Fetched events go through the encryptor like back-paginated ones. Relation and event types must be 1-255 bytes without =/=; an event type needs a relation type. Tokens with control characters are dropped. A context response without a valid =event= is =MATRIX_ERROR_PROTOCOL=.
+
+* Room settings and community (=matrix-room-settings.h=)
+
+** Previews before joining (MSC3266)
+
+=matrix_client_get_room_summary_async(room_id_or_alias, via)= asks =GET /_matrix/client/v1/room_summary/{roomIdOrAlias}?via=...= (v1.15) and falls back to the unstable =/_matrix/client/unstable/im.nheko.summary/summary/...= when the server does not know the stable path. The =MatrixRoomPreview= holds the room id (required), name and topic (sanitised: no bidi overrides or control characters), avatar (=mxc://= only), canonical alias, joined members, join rule (join or knock?), room type, version, encryption, world-readable, guest access and the user's membership. Knocking with a reason is =matrix_client_knock_room_async(target, reason, via)=.
+
+** Reporting
+
+=matrix_room_report_async(reason)= reports a whole room (=POST /rooms/{roomId}/report=, MSC4151, v1.13), =matrix_client_report_user_async(user_id, reason)= a user (=POST /users/{userId}/report=, v1.14); single events remain =matrix_room_report_event_async()=.
+
+** Server ACLs
+
+=matrix_room_get_server_acl()= returns the =allow= and =deny= globs and =allow_ip_literals= of =m.room.server_acl= (non-string or oversized entries dropped); =matrix_room_is_server_allowed(server)= applies them in the spec's order: IP literals (IPv4 or bracketed IPv6) when disallowed, then =deny=, then =allow=, unmatched is denied; the port is ignored and matching is case-insensitive. =matrix_room_set_server_acl_async(allow, deny, allow_ip_literals)= refuses (=MATRIX_ERROR_INVALID_ARGUMENT=, nothing sent) an ACL that would deny the user's own homeserver.
+
+** Restricted join rules
+
+=matrix_room_get_join_rule_allow_rooms()= lists the =m.room_membership= entries of a restricted rule's =allow= list (other types and invalid ids ignored). =matrix_room_set_restricted_join_rule_async(allow_rooms, allow_knock)= sends =restricted= (room v8+) or =knock_restricted= (v10+); a room version known to lack the rule is refused with =MATRIX_ERROR_NOT_SUPPORTED= before sending.
+
+** Upgrades: predecessor and successor
+
+=matrix_room_get_predecessor_id()= reads =m.room.create= =predecessor.room_id=. =matrix_room_get_successor_room()= returns the room named by the tombstone only if the client knows it and it names this room as its predecessor; =matrix_room_get_predecessor_room()= returns the predecessor only if its tombstone names this room. A room cannot claim to replace, or be replaced by, an unrelated room.
+
+** State by type
+
+=matrix_room_get_state_events(type)= lists every current state event of a type, whatever its state key (spaces, emote packs, live-location shares), ordered by state key.
+
+** Ignored users
+
+Events of users in =m.ignored_user_list= are dropped from loaded timelines when the list changes and filtered as they arrive; see [[file:../notifications/index.org][notifications]].
+
 * MatrixRoomList
 
 =matrix_client_get_rooms()= returns the client's =MatrixRoomList=: rooms in the order the client learned about them; =matrix_room_list_lookup()= finds one by id. Rooms appear on join, invite, knock and restore, and are removed on leave and forget (=MatrixClient::room-added= / =room-removed=).
@@ -139,6 +200,10 @@ Besides the =MatrixStore= interface's own tables (see [[file:../storage/index.or
 State events, room and global account data, timelines (with gap markers) and pagination tokens use the dedicated store calls.
 
 * Tests
+
+=tests/test-threads.c=: =/threads/model= (summary, participation, server counts, live replies), =/threads/send-fallback= (=is_falling_back= and the fallback target), =/threads/paginate= (order, foreign replies ignored, end of history), =/threads/list=, =/threads/relations= (path, =recurse=, order, hostile token, invalid arguments send nothing), =/threads/context= (order, position, tokens, missing event).
+
+=tests/test-account.c= (room part): =/rooms/summary= (stable path with =via=, sanitised name, non-mxc avatar dropped, unstable fallback, invalid input, missing room id), =/rooms/server-acl= (matching order, case, IP literals, own-server lockout refused, invalid entries), =/rooms/restricted-join= (allow list, version check), =/rooms/upgrade-links= (both directions, impostor predecessor refused).
 
 =tests/test-room.c=: =/room/names= (every display-name case, disambiguation, sanitised names), =/room/power-levels= (defaults, string levels, every action, room v12 creators), =/room/encryption-sticky= (removal, other algorithms, mistyped and empty algorithms, redaction of the event, persisted state, restore, API refusal without a request), =/room/relations= (valid, impostor and malformed edits, edit redaction fallback, reaction counts and redaction, unauthorised and moderator redactions, stripped store copy), =/room/misc-state= (spaces, tombstone, tags, receipts, hostile shapes), =/room/pagination= (request shape, ordering, parked redaction, lazy members, end of history), =/room/pagination-from-store=.
 

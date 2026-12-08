@@ -148,6 +148,17 @@ matrix_client_get_sync_provider(
 	MatrixClient *self
 );
 
+MatrixSyncMode
+matrix_client_get_sync_mode(
+	MatrixClient *self
+);
+
+void
+matrix_client_set_sync_mode(
+	MatrixClient  *self,
+	MatrixSyncMode mode
+);
+
 MatrixEncryptor *
 matrix_client_get_encryptor(
 	MatrixClient *self
@@ -307,9 +318,10 @@ matrix_client_get_ignored_users(
 	MatrixClient *self
 );
 
-JsonObject *
-matrix_client_get_push_rules(
-	MatrixClient *self
+gboolean
+matrix_client_is_user_ignored(
+	MatrixClient *self,
+	const gchar  *user_id
 );
 
 JsonObject *

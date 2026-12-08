@@ -103,7 +103,47 @@ matrix_timeline_detach_internal(
 	MatrixTimeline *self
 );
 
+/* Drops the loaded events of users in m.ignored_user_list (not state). */
+G_GNUC_INTERNAL void
+matrix_timeline_drop_ignored_internal(
+	MatrixTimeline *self
+);
+
 /* ── Room ────────────────────────────────────────────────────────────── */
+
+/* Thread bookkeeping of a room (fields owned by the room, logic in
+ * matrix-thread.c). */
+G_GNUC_INTERNAL GHashTable *
+matrix_room_get_thread_table_internal(
+	MatrixRoom *self
+);
+
+G_GNUC_INTERNAL GListStore *
+matrix_room_get_thread_store_internal(
+	MatrixRoom *self
+);
+
+G_GNUC_INTERNAL GHashTable *
+matrix_room_get_thread_counts_internal(
+	MatrixRoom *self
+);
+
+/* Files @event (live or from history) under its thread, if it is a
+ * thread reply or a thread root with a bundled summary. */
+G_GNUC_INTERNAL void
+matrix_room_note_thread_event_internal(
+	MatrixRoom  *self,
+	MatrixEvent *event,
+	gboolean     live
+);
+
+/* The newest known event of the thread at @root_id (the root itself
+ * when no reply is known). */
+G_GNUC_INTERNAL const gchar *
+matrix_room_thread_latest_internal(
+	MatrixRoom  *self,
+	const gchar *root_id
+);
 
 G_GNUC_INTERNAL MatrixRoom *
 matrix_room_new_internal(

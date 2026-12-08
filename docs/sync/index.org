@@ -1,5 +1,5 @@
 #+title: Sync
-#+description: MatrixSyncProvider and MatrixSyncV2: the /sync loop, filters, token persistence, back-off, E2EE signals; sliding sync as the next milestone
+#+description: MatrixSyncProvider, MatrixSyncV2 and MatrixSlidingSync (MSC4186): the sync loops, filters, positions, extensions, back-off, E2EE signals, provider selection
 #+authors: Zach Podbielniak
 #+created: 2026-12-07
 
@@ -9,8 +9,23 @@
 |--------+----------|
 | =matrix-sync-provider.h= (=src/sync/=) | =MatrixSyncProvider= (=GInterface=), =MatrixSyncState= |
 | =matrix-sync-v2.h= | =MatrixSyncV2=, =MATRIX_SYNC_V2_DEFAULT_TIMEOUT_MS=, =MATRIX_SYNC_V2_MAX_BACKOFF_MS= |
+| =matrix-sliding-sync.h= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions=, =MATRIX_SLIDING_SYNC_FEATURE=, store keys |
 
-A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=); today that is a =MatrixSyncV2=. Applications usually only call =matrix_client_start_sync()= / =matrix_client_stop_sync()= and watch =MatrixClient::sync-state-changed=.
+A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=): a =MatrixSyncV2= or a =MatrixSlidingSync=, chosen by =MatrixClient:sync-mode= (see [[*Choosing a provider][Choosing a provider]]). Applications usually only call =matrix_client_start_sync()= / =matrix_client_stop_sync()= and watch =MatrixClient::sync-state-changed=.
+
+* Choosing a provider
+
+=MatrixSyncMode= (in =matrix-sync-provider.h=) and =matrix_client_set_sync_mode()=:
+
+| Mode | Provider |
+|------+----------|
+| =MATRIX_SYNC_MODE_AUTO= (default) | =MatrixSlidingSync= when the =MatrixServerInfo= given to =matrix_client_set_server_info()= advertises =org.matrix.simplified_msc3575= in =unstable_features=; =MatrixSyncV2= otherwise, including while no server info is known |
+| =MATRIX_SYNC_MODE_SLIDING= | always =MatrixSlidingSync= |
+| =MATRIX_SYNC_MODE_V2= | always =MatrixSyncV2= |
+
+The provider is re-selected whenever the mode or the server info changes. When it changes, the old provider is stopped (if it was running, the new one is started), =MatrixClient:sync-provider= is notified, and whoever connected to the old provider's signals reconnects: the E2EE machine does this itself (=notify::sync-provider=), so encryption keeps working across a switch. Each provider keeps its own position in the store (=matrix.sync_token= for v2, =matrix.sliding_sync.pos= and =matrix.sliding_sync.to_device_since= for sliding sync), so switching back and forth never replays or skips a batch of the other.
+
+Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must check its type (=MATRIX_IS_SYNC_V2()= / =MATRIX_IS_SLIDING_SYNC()=) or pin the mode.
 
 * MatrixSyncProvider
 
@@ -30,7 +45,7 @@ The E2EE signals are emitted *before* the batch's rooms are processed (since v0.
 ** The loop
 
 1. *Resume.* =start()= reads the stored token (=matrix_store_get_sync_token()=); none means an initial sync.
-2. *Filter.* A stored filter id is reused; otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=).
+2. *Filter.* A stored filter id is reused if it was uploaded with the current filter shape (store key =matrix.filter_version=, now ="2"=); otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50,"unread_thread_notifications":true}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=) with the shape version. =unread_thread_notifications= makes the server send per-thread counts (=unread_thread_notifications= in each joined room), see [[file:../rooms-timeline/index.org][threads]].
 3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync uses =timeout=0=, later ones long-poll with =timeout-ms= (30 s). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
 4. *Signals.* The response must carry a valid =next_batch=. To-device, device lists, key counts are emitted first, for the E2EE machine.
 5. *Process.* =matrix_client_process_sync_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections, persisting every change as it goes (see [[file:../rooms-timeline/index.org][rooms and timelines]]).
@@ -64,17 +79,72 @@ The token of a batch is committed *only after the whole batch was processed and 
 
 Hostile entries are skipped: a key that is not a valid room id, a value that is not an object, events that fail validation.
 
-* Next milestone: simplified sliding sync (MSC4186)
+* MatrixSlidingSync: simplified sliding sync (MSC4186)
 
-=MatrixSyncProvider= is the seam for it. A =MatrixSlidingSync= will implement the same interface (=start=, =stop=, =state= and the four signals) on =POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync=: list ranges and room subscriptions feeding the same internal room entry point (=matrix_room_process_sync_internal()=), the =to_device=, =e2ee=, =account_data=, =receipts= and =typing= extensions feeding the same signals, the =pos= token committed under the same after-processing rule, and =M_UNKNOWN_POS= resetting the position. The client will choose it when =MatrixServerInfo= advertises support. It is roadmap phase 2's remaining item.
+** Request
+
+=POST /_matrix/client/unstable/org.matrix.simplified_msc3575/sync?pos=...&timeout=...= with a JSON body built by =matrix_sliding_sync_build_request()=:
+
+| Member | Content |
+|--------+---------|
+| =lists= | every =MatrixSlidingSyncList=: =ranges= (windows of the server's recency-sorted room list), =timeline_limit= (1..1000), =required_state= (pairs; =$ME=, =$LAZY= and =*= understood by the server), =filters= (=is_dm=, =is_invite=, =is_encrypted= as =MatrixTristate=, =spaces=, =room_types= / =not_room_types= with =""= meaning untyped rooms, sent as =null=) |
+| =room_subscriptions= | rooms subscribed with =matrix_sliding_sync_subscribe_room()= (e.g. the open room), with the default required state |
+| =extensions= | =to_device= (with =since=), =e2ee=, =account_data=, =receipts=, =typing= enabled by default (=matrix_sliding_sync_set_extensions()=); =io.element.msc4308.thread_subscriptions= only when the server advertises =org.matrix.msc4306= |
+
+The provider starts with one list, =all=: range 0-499, 20 timeline events per room, and the default required state: create, name, topic, avatar, canonical alias, join rules, history visibility, guest access, power levels, encryption, tombstone, pinned events, server ACL, space children and parents (=*=), our own member event (=$ME=), the members of the timeline's senders (=$LAZY=), emote packs (=im.ponies.room_emotes= =*=) and live-location shares (both =beacon_info= types =*=). Encryption and =$ME= must stay: they keep the encryption downgrade refusal and membership detection working. The first request (no =pos=) returns at once (=timeout=0=); later ones long-poll with =timeout-ms= (30 s) and get the transport timeout plus a margin.
+
+** Processing: the same machinery as sync v2
+
+1. *Validate.* The response must carry a valid =pos=; the to-device =next_batch=, if present, must be a valid token. Otherwise the batch fails (back-off, nothing committed).
+2. *E2EE first.* =extensions.to_device.events=, =extensions.e2ee.device_lists=, =device_one_time_keys_count= and =device_unused_fallback_key_types= go through the same validation and signals as sync v2 (=matrix_sync_emit_e2ee_internal()=, shared), before any room is touched: room keys are in place before the batch's timelines are decrypted.
+3. *Rooms.* Each room entry is rewritten into a v2 room entry and the whole batch goes through =matrix_client_process_sync_internal()=:
+
+   | Sliding sync | v2 shape |
+   |--------------+----------|
+   | =required_state= | =state.events= |
+   | =timeline=, =limited=, =prev_batch= | =timeline.events=, =limited=, =prev_batch= (validated token) |
+   | =heroes= (=user_id= validated), =joined_count=, =invited_count= | =summary= (=m.heroes=, =m.joined_member_count=, =m.invited_member_count=) |
+   | =notification_count=, =highlight_count= | =unread_notifications= |
+   | =invite_state= | =invite_state= (or =knock_state= when our own stripped member event says =knock=) |
+   | =extensions.account_data.global= | top-level =account_data= |
+   | =extensions.account_data.rooms[id]= | the room's =account_data= |
+   | =extensions.receipts.rooms[id]=, =extensions.typing.rooms[id]= | the room's =ephemeral= events |
+
+   Membership: a room with =invite_state= is an invite (or knock); otherwise our own =m.room.member= event (newest in the timeline, else in the required state) decides: =leave= / =ban= put the room in the leave section (it leaves the room list; a never-seen left room is ignored), anything else is a join. Extension data for a room not in =rooms= is applied only to a room we have already joined; unknown rooms are never created from extension data. Hostile entries (invalid room ids, non-objects) are skipped.
+4. *Lists.* Each list takes its =count= and its =SYNC= / =INVALIDATE= =ops= (ranges bounded); =matrix_sliding_sync_list_get_rooms()= is a =GListModel= of the window's =MatrixRoom= objects in server order, without unknown rooms, and without tombstoned rooms when =matrix_sliding_sync_list_set_filter_not_tombstoned()= is set (MSC4186 has no server-side tombstone filter, so this one is client-side). =MatrixSlidingSync::lists-updated= is emitted; =MatrixSlidingSync::thread-subscriptions= carries the MSC4308 extension when present.
+5. *Commit.* Only now are the to-device token and =pos= stored (=MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE=, =MATRIX_STORE_KEY_SLIDING_SYNC_POS=); then =synced= is emitted and the next request starts.
+
+** Positions and failures
+
+| Failure | Behaviour |
+|---------+-----------|
+| =M_UNKNOWN_POS= (the server expired the connection) | =pos= is dropped (memory and store) and the next request starts over at once (state =INITIAL=); the to-device =since= token is kept: to-device messages are a separate stream that must neither be replayed nor skipped. Repeated =M_UNKNOWN_POS= falls back to back-off |
+| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client handles the session as for sync v2 |
+| HTTP errors, transport errors, malformed responses, store failures | =BACKOFF= with the same exponential schedule as v2 (=backoff-ms=, capped at 60 s), retry from the same position |
+| =stop()= | cancels the request in flight; nothing is committed |
+
+=matrix_sliding_sync_get_pos()=, =get_last_error()=, =timeout-ms= and =backoff-ms= mirror the v2 accessors.
 
 * Tests
+
+=tests/test-sliding-sync.c= covers simplified sliding sync:
+
+| Test path | Checks |
+|-----------+--------|
+| =/sliding-sync/request-body= | default list, =$LAZY= / =$ME=, filters (tristates, validated spaces, =null= room type), clamped timeline limit, valid subscriptions only, extensions (thread subscriptions only when advertised) |
+| =/sliding-sync/process-and-positions= | rooms (join, invite; never-seen left room and junk skipped), state, summary, counts, gap, account data (global and room), receipts and typing routed, to-device before rooms, device lists and key counts validated, list count and window, =pos= and to-device =since= sent back and committed after processing |
+| =/sliding-sync/leave-and-tombstone-filter= | a rejected invite leaves the room list; tombstoned rooms hidden from the list model |
+| =/sliding-sync/unknown-pos-resets= | =M_UNKNOWN_POS=: the next request has no =pos= and keeps the to-device token |
+| =/sliding-sync/malformed-not-committed= | missing =pos=, hostile to-device token: back-off, nothing committed, recovery |
+| =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |
+| =/sliding-sync/mode-selection= | auto mode follows =/versions=, forced modes, =notify::sync-provider= |
+| =/sliding-sync/e2ee= | two devices on the stateful E2EE mock; bob switches to sliding sync after his machine started and decrypts alice's Megolm message delivered over sliding sync (room key via the to-device extension), verified |
 
 =tests/test-sync.c= drives a real =MatrixClient= against the mock homeserver with the fixtures =tests/fixtures/sync-initial.json= (two joined rooms, an invite, a left room never seen, hostile room keys and events, a limited timeline with reactions, an edit and a redaction, ephemeral events, room and global account data, presence, to-device, device lists, key counts) and =tests/fixtures/sync-incremental.json= (a gap, an encryption downgrade attempt, a knock, a rejected invite):
 
 | Test path | Checks |
 |-----------+--------|
-| =/sync/full= | filter upload and request shapes (=timeout=0=, =since=), every processed field, E2EE signal payloads, token commits, gap reset, sticky encryption with =security-warning=, knock and leave, and a second client restoring everything from the store with no network request |
+| =/sync/full= | filter upload (with =unread_thread_notifications=, re-uploaded when the stored filter predates the shape version) and request shapes (=timeout=0=, =since=), every processed field, E2EE signal payloads, token commits, gap reset, sticky encryption with =security-warning=, knock and leave, and a second client restoring everything from the store with no network request |
 | =/sync/commit-after-processing= | a store that fails mid-batch: back-off, no token committed, every retry from scratch, commit once the store heals |
 | =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
 | =/sync/stop-cancels= | stop during the initial request commits nothing |

@@ -24,6 +24,8 @@
 #include "events/matrix-event-private.h"
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
+#include "client/matrix-client-private.h"
+#include "notifications/matrix-push-private.h"
 
 #include <string.h>
 
@@ -41,6 +43,10 @@ struct _MatrixClient
 	MatrixSyncProvider *sync;
 	MatrixMediaManager *media;
 	MatrixEncryptor    *encryptor;
+	MatrixSyncMode      sync_mode;
+	gboolean            disposed;       /* no new provider after dispose */
+	MatrixPushRules    *push_rules;     /* from m.push_rules */
+	GHashTable         *ignored;        /* set of ignored user ids */
 	GHashTable         *account_data;   /* type -> JsonObject* */
 	GHashTable         *presence;       /* user id -> JsonObject* */
 	gboolean            loaded;
@@ -56,6 +62,8 @@ enum
 	PROP_DEVICE_ID,
 	PROP_SYNC_STATE,
 	PROP_ENCRYPTOR,
+	PROP_SYNC_MODE,
+	PROP_SYNC_PROVIDER,
 	N_PROPS
 };
 
@@ -68,6 +76,7 @@ enum
 	SIGNAL_ROOM_REMOVED,
 	SIGNAL_ACCOUNT_DATA_CHANGED,
 	SIGNAL_PRESENCE_CHANGED,
+	SIGNAL_IGNORED_USERS_CHANGED,
 	N_SIGNALS
 };
 
@@ -132,6 +141,7 @@ matrix_client_dispose(
 	guint i;
 
 	self = MATRIX_CLIENT(object);
+	self->disposed = TRUE;
 	if (self->sync != NULL)
 	{
 		matrix_sync_provider_stop(self->sync);
@@ -179,6 +189,8 @@ matrix_client_finalize(
 	g_clear_object(&self->rooms);
 	g_hash_table_unref(self->account_data);
 	g_hash_table_unref(self->presence);
+	g_hash_table_unref(self->ignored);
+	g_clear_object(&self->push_rules);
 	G_OBJECT_CLASS(matrix_client_parent_class)->finalize(object);
 }
 
@@ -206,6 +218,12 @@ matrix_client_get_property(
 	case PROP_ENCRYPTOR:
 		g_value_set_object(value, self->encryptor);
 		break;
+	case PROP_SYNC_MODE:
+		g_value_set_enum(value, self->sync_mode);
+		break;
+	case PROP_SYNC_PROVIDER:
+		g_value_set_object(value, self->sync);
+		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 	}
@@ -222,6 +240,9 @@ matrix_client_set_property(
 	{
 	case PROP_ENCRYPTOR:
 		matrix_client_set_encryptor(MATRIX_CLIENT(object), g_value_get_object(value));
+		break;
+	case PROP_SYNC_MODE:
+		matrix_client_set_sync_mode(MATRIX_CLIENT(object), g_value_get_enum(value));
 		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -269,6 +290,23 @@ matrix_client_class_init(
 	 */
 	properties[PROP_ENCRYPTOR] = g_param_spec_object("encryptor", NULL, NULL, MATRIX_TYPE_ENCRYPTOR,
 		G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixClient:sync-mode:
+	 *
+	 * Which sync provider to use (see matrix_client_set_sync_mode()).
+	 */
+	properties[PROP_SYNC_MODE] = g_param_spec_enum("sync-mode", NULL, NULL, MATRIX_TYPE_SYNC_MODE,
+		MATRIX_SYNC_MODE_AUTO, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixClient:sync-provider:
+	 *
+	 * The sync provider in use (a #MatrixSyncV2 or a #MatrixSlidingSync).
+	 * It changes when the sync mode or the server's advertised features
+	 * change; whoever connects to its signals listens to
+	 * `notify::sync-provider` and reconnects.
+	 */
+	properties[PROP_SYNC_PROVIDER] = g_param_spec_object("sync-provider", NULL, NULL, MATRIX_TYPE_SYNC_PROVIDER,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 
 	/**
@@ -335,6 +373,16 @@ matrix_client_class_init(
 	 */
 	signals[SIGNAL_PRESENCE_CHANGED] = g_signal_new("presence-changed", G_TYPE_FROM_CLASS(klass),
 		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_STRING);
+	/**
+	 * MatrixClient::ignored-users-changed:
+	 * @self: the client
+	 *
+	 * `m.ignored_user_list` changed.  Events of newly ignored users have
+	 * already been dropped from every loaded timeline; history of users
+	 * no longer ignored comes back with back-pagination.
+	 */
+	signals[SIGNAL_IGNORED_USERS_CHANGED] = g_signal_new("ignored-users-changed", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 static void
@@ -343,10 +391,14 @@ matrix_client_init(
 ){
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+	self->ignored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->rooms = matrix_room_list_new_internal();
+	self->push_rules = matrix_push_rules_new();
+	self->sync_mode = MATRIX_SYNC_MODE_AUTO;
 }
 
 static void on_token_invalid(MatrixHttp *http, gboolean soft_logout, gpointer user_data);
+static void select_sync_provider(MatrixClient *self);
 
 static void
 on_sync_state(
@@ -390,8 +442,7 @@ matrix_client_new(
 	self->secrets = secrets != NULL ? g_object_ref(secrets) : NULL;
 	self->store = store != NULL ? g_object_ref(store) : MATRIX_STORE(matrix_store_memory_new());
 	self->send_queue = matrix_send_queue_new_internal(self);
-	self->sync = MATRIX_SYNC_PROVIDER(matrix_sync_v2_new(self));
-	g_signal_connect(self->sync, "notify::state", G_CALLBACK(on_sync_state), self);
+	select_sync_provider(self);
 	self->token_invalid_id = g_signal_connect(http, "token-invalid", G_CALLBACK(on_token_invalid), self);
 
 	/* Sync responses are large; give them room (still bounded). */
@@ -675,7 +726,12 @@ matrix_client_enable_media_cache_finish(
  * matrix_client_get_sync_provider:
  * @self: a #MatrixClient
  *
- * Returns: (transfer none): the sync provider (a #MatrixSyncV2)
+ * The provider follows #MatrixClient:sync-mode and, in
+ * %MATRIX_SYNC_MODE_AUTO, the server's advertised features; it can
+ * change (#MatrixClient:sync-provider is notified).
+ *
+ * Returns: (transfer none): the sync provider (a #MatrixSyncV2 or a
+ *   #MatrixSlidingSync)
  */
 MatrixSyncProvider *
 matrix_client_get_sync_provider(
@@ -683,6 +739,104 @@ matrix_client_get_sync_provider(
 ){
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	return self->sync;
+}
+
+/* Whether the current mode (and the server's features) call for
+ * simplified sliding sync. */
+static gboolean
+wants_sliding_sync(
+	MatrixClient *self
+){
+	switch (self->sync_mode)
+	{
+	case MATRIX_SYNC_MODE_SLIDING:
+		return TRUE;
+	case MATRIX_SYNC_MODE_V2:
+		return FALSE;
+	case MATRIX_SYNC_MODE_AUTO:
+	default:
+		return self->server_info != NULL &&
+		       matrix_server_info_has_feature(self->server_info, MATRIX_SLIDING_SYNC_FEATURE);
+	}
+}
+
+/*
+ * select_sync_provider:
+ * Makes self->sync the provider the mode asks for.  A running provider
+ * is stopped and its successor started, so switching is seamless for the
+ * application (each provider keeps its own position in the store).
+ */
+static void
+select_sync_provider(
+	MatrixClient *self
+){
+	g_autoptr(MatrixSyncProvider) old = NULL;
+	gboolean sliding;
+	gboolean was_running;
+
+	if (self->disposed)
+		return;
+	sliding = wants_sliding_sync(self);
+	if (self->sync != NULL && sliding == MATRIX_IS_SLIDING_SYNC(self->sync))
+		return;
+
+	was_running = FALSE;
+	if (self->sync != NULL)
+	{
+		MatrixSyncState state;
+
+		state = matrix_sync_provider_get_state(self->sync);
+		was_running = state != MATRIX_SYNC_STATE_STOPPED && state != MATRIX_SYNC_STATE_ERROR;
+		old = g_steal_pointer(&self->sync);
+		g_signal_handlers_disconnect_by_data(old, self);
+		matrix_sync_provider_stop(old);
+	}
+	self->sync = sliding ? MATRIX_SYNC_PROVIDER(matrix_sliding_sync_new(self))
+	                     : MATRIX_SYNC_PROVIDER(matrix_sync_v2_new(self));
+	g_signal_connect(self->sync, "notify::state", G_CALLBACK(on_sync_state), self);
+	if (old != NULL)
+		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SYNC_PROVIDER]);
+	if (was_running)
+		matrix_sync_provider_start(self->sync);
+}
+
+/**
+ * matrix_client_get_sync_mode:
+ * @self: a #MatrixClient
+ *
+ * Returns: the #MatrixClient:sync-mode
+ */
+MatrixSyncMode
+matrix_client_get_sync_mode(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), MATRIX_SYNC_MODE_AUTO);
+	return self->sync_mode;
+}
+
+/**
+ * matrix_client_set_sync_mode:
+ * @self: a #MatrixClient
+ * @mode: the #MatrixSyncMode
+ *
+ * Chooses the sync provider: %MATRIX_SYNC_MODE_AUTO (the default) uses
+ * simplified sliding sync when the homeserver advertises
+ * `org.matrix.simplified_msc3575` (from matrix_client_set_server_info())
+ * and sync v2 otherwise.  If the provider changes while syncing, the old
+ * one is stopped and the new one started.
+ */
+void
+matrix_client_set_sync_mode(
+	MatrixClient  *self,
+	MatrixSyncMode mode
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(mode <= MATRIX_SYNC_MODE_V2);
+	if (self->sync_mode == mode)
+		return;
+	self->sync_mode = mode;
+	select_sync_provider(self);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SYNC_MODE]);
 }
 
 /**
@@ -793,6 +947,7 @@ matrix_client_set_server_info(
 		matrix_server_info_ref(server_info);
 	g_clear_pointer(&self->server_info, matrix_server_info_unref);
 	self->server_info = server_info;
+	select_sync_provider(self);
 }
 
 /* ── Session ─────────────────────────────────────────────────────────── */
@@ -1374,6 +1529,76 @@ save_account_data_types(
 	return matrix_store_set_value(self->store, MATRIX_STORE_KEY_ACCOUNT_TYPES, json, error);
 }
 
+/* Rebuilds the ignored-user set from m.ignored_user_list; TRUE if it
+ * changed. */
+static gboolean
+rebuild_ignored(
+	MatrixClient *self
+){
+	g_autoptr(GHashTable) fresh = NULL;
+	JsonObject *users;
+	GHashTableIter iter;
+	gpointer key;
+	gboolean changed;
+
+	fresh = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	users = matrix_json_get_object(g_hash_table_lookup(self->account_data, "m.ignored_user_list"), "ignored_users");
+	if (users != NULL)
+	{
+		JsonObjectIter jiter;
+		const gchar *user_id;
+		JsonNode *value;
+
+		json_object_iter_init(&jiter, users);
+		while (json_object_iter_next(&jiter, &user_id, &value) && g_hash_table_size(fresh) < 10000)
+			if (matrix_id_is_valid_user_id(user_id))
+				g_hash_table_add(fresh, g_strdup(user_id));
+	}
+	changed = g_hash_table_size(fresh) != g_hash_table_size(self->ignored);
+	g_hash_table_iter_init(&iter, fresh);
+	while (!changed && g_hash_table_iter_next(&iter, &key, NULL))
+		changed = !g_hash_table_contains(self->ignored, key);
+	g_hash_table_unref(self->ignored);
+	self->ignored = g_steal_pointer(&fresh);
+	return changed;
+}
+
+/*
+ * apply_derived_account_data:
+ * Updates what the client derives from global account data: the push
+ * rule set (m.push_rules) and the ignored users (m.ignored_user_list),
+ * whose events are then dropped from every loaded timeline.
+ */
+static void
+apply_derived_account_data(
+	MatrixClient *self,
+	const gchar  *type,
+	gboolean      emit
+){
+	if (strcmp(type, "m.push_rules") == 0)
+	{
+		g_autoptr(GError) error = NULL;
+
+		if (!matrix_push_rules_load_internal(self->push_rules,
+		                                     g_hash_table_lookup(self->account_data, "m.push_rules"), &error))
+			g_debug("Ignoring malformed m.push_rules: %s", error->message);
+	}
+	else if (strcmp(type, "m.ignored_user_list") == 0 && rebuild_ignored(self))
+	{
+		guint i;
+
+		for (i = 0; i < g_list_model_get_n_items(G_LIST_MODEL(self->rooms)); i++)
+		{
+			g_autoptr(MatrixRoom) room = NULL;
+
+			room = g_list_model_get_item(G_LIST_MODEL(self->rooms), i);
+			matrix_timeline_drop_ignored_internal(matrix_room_get_timeline(room));
+		}
+		if (emit)
+			g_signal_emit(self, signals[SIGNAL_IGNORED_USERS_CHANGED], 0);
+	}
+}
+
 /* Applies global account data events (persisted first). */
 static gboolean
 process_account_data(
@@ -1416,6 +1641,8 @@ process_account_data(
 		return FALSE;
 	if (direct_changed)
 		apply_direct(self);
+	for (i = 0; i < changed->len; i++)
+		apply_derived_account_data(self, g_ptr_array_index(changed, i), TRUE);
 	for (i = 0; i < changed->len; i++)
 		g_signal_emit(self, signals[SIGNAL_ACCOUNT_DATA_CHANGED], 0, g_ptr_array_index(changed, i));
 	return TRUE;
@@ -1610,6 +1837,8 @@ matrix_client_load_from_store(
 				                     json_object_ref(json_node_get_object(node)));
 		}
 	}
+	apply_derived_account_data(self, "m.push_rules", FALSE);
+	apply_derived_account_data(self, "m.ignored_user_list", FALSE);
 
 	/* Rooms. */
 	rooms_json = matrix_store_get_value(self->store, MATRIX_STORE_KEY_ROOMS, error);
@@ -1795,17 +2024,37 @@ matrix_client_get_ignored_users(
 }
 
 /**
+ * matrix_client_is_user_ignored:
+ * @self: a #MatrixClient
+ * @user_id: a user id
+ *
+ * Returns: whether @user_id is in `m.ignored_user_list`
+ */
+gboolean
+matrix_client_is_user_ignored(
+	MatrixClient *self,
+	const gchar  *user_id
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	return user_id != NULL && g_hash_table_contains(self->ignored, user_id);
+}
+
+/**
  * matrix_client_get_push_rules:
  * @self: a #MatrixClient
  *
- * Returns: (transfer none) (nullable): the raw `m.push_rules` content
- *   (rule evaluation lands with the push-rules milestone)
+ * The account's push rules, parsed from `m.push_rules` and kept current
+ * by sync (the raw content is matrix_client_get_account_data()).  Until
+ * the server's rules arrive, this holds the spec's server-default rules.
+ *
+ * Returns: (transfer none): the push rules
  */
-JsonObject *
+MatrixPushRules *
 matrix_client_get_push_rules(
 	MatrixClient *self
 ){
-	return matrix_client_get_account_data(self, "m.push_rules");
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->push_rules;
 }
 
 /**
@@ -1912,6 +2161,51 @@ finish_node(
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
 	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* ── Internal request helpers (matrix-client-private.h) ───────────────── */
+
+void
+matrix_client_request_internal(
+	MatrixClient       *self,
+	gpointer            tag,
+	const gchar        *method,
+	const gchar        *path,
+	GHashTable         *query,
+	JsonObject         *body,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	client_request(self, tag, method, path, query, body, cancellable, callback, user_data);
+}
+
+JsonNode *
+matrix_client_finish_node_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_node(self, result, error);
+}
+
+gboolean
+matrix_client_finish_boolean_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+gboolean
+matrix_client_check_logged_in_internal(
+	MatrixClient       *self,
+	gpointer            tag,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	return check_logged_in(self, tag, callback, user_data);
 }
 
 /* A validated id member of the response, or NULL with an error. */
