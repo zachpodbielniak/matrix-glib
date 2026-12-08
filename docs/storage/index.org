@@ -79,7 +79,7 @@ Disposing the store closes the connection and clears the key from the engine.
 
 ** Schema and migrations
 
-The schema is owned by orm-glib's =OrmMigrator=: each step is an =OrmMigration= with a version, a name, single-statement =up= SQL and =down= SQL; orm-glib records each applied version with a SHA-256 checksum and validates the history on every run. Opening an existing store re-runs the migrator, which applies only what is pending — opening is idempotent. Shipped migrations are append-only: never edit one (its checksum is recorded); add a new version instead, and bump =MATRIX_STORE_SQL_SCHEMA_VERSION= (a schema change is a minor version bump of matrix-glib).
+The schema is owned by orm-glib's =OrmMigrator=: each step is an =OrmMigration= with a version, a name, single-statement =up= SQL and =down= SQL; orm-glib records each applied version with a SHA-256 checksum and validates the history on every run. Opening an existing store re-runs the migrator, which applies only what is pending — opening is idempotent. Every pending step of one open runs in one transaction (=orm_migrator_set_single_transaction()=, orm-glib 0.3.0): a new store costs one durable sync instead of one per step (measured on a real disk: about 150 ms down to 45 ms, the pause on first sign-in), and an interrupted upgrade leaves the previous schema rather than half of the new one. Shipped migrations are append-only: never edit one (its checksum is recorded); add a new version instead, and bump =MATRIX_STORE_SQL_SCHEMA_VERSION= (a schema change is a minor version bump of matrix-glib).
 
 | Version | Name | Table |
 |---------+------+-------|

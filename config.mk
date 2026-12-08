@@ -11,7 +11,7 @@
 PROJECT_NAME  = matrix-glib
 VERSION_MAJOR = 0
 VERSION_MINOR = 10
-VERSION_MICRO = 0
+VERSION_MICRO = 1
 VERSION       = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # API generation: the soname, pkg-config name and GIR namespace version.
@@ -106,7 +106,10 @@ PKG_LIBS   := $(shell pkg-config --libs $(PKG_DEPS) 2>/dev/null)
 # (lattice) can point us at its copies: one orm-glib build per process,
 # never two copies registering the same GTypes.
 ORM_GLIB_DIR  ?= deps/orm-glib
-ORM_GLIB_LIB   = $(ORM_GLIB_DIR)/build/release/liborm-glib-0.2.a
+# orm-glib names its archive after its API version (major.minor): read
+# it from orm-glib's own config.mk, so a minor bump there needs no edit here
+ORM_GLIB_API   = $(shell sed -n 's/^VERSION_MAJOR *:= *//p' $(ORM_GLIB_DIR)/config.mk).$(shell sed -n 's/^VERSION_MINOR *:= *//p' $(ORM_GLIB_DIR)/config.mk)
+ORM_GLIB_LIB   = $(ORM_GLIB_DIR)/build/release/liborm-glib-$(ORM_GLIB_API).a
 ORM_GLIB_FLAGS = ENABLE_SQLITE=1 ENABLE_SQLCIPHER=1 ENABLE_POSTGRES=0 ENABLE_MYSQL=0 \
                  BUILD_GIR=0 BUILD_TESTS=0 BUILD_EXAMPLES=0 DEBUG=0 ASAN=0 UBSAN=0
 
