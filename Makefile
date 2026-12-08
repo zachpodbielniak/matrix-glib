@@ -57,6 +57,7 @@ LIB_SOURCES = \
 	src/sync/matrix-sync-v2.c \
 	src/sync/matrix-sliding-sync.c \
 	src/client/matrix-client.c \
+	src/client/matrix-create-room-options.c \
 	src/notifications/matrix-push-rules.c \
 	src/notifications/matrix-pushers.c \
 	src/util/matrix-secure.c \
@@ -138,6 +139,7 @@ PUBLIC_HEADERS = \
 	src/sync/matrix-sync-v2.h \
 	src/sync/matrix-sliding-sync.h \
 	src/client/matrix-client.h \
+	src/client/matrix-create-room-options.h \
 	src/notifications/matrix-push-rules.h \
 	src/notifications/matrix-pushers.h \
 	src/util/matrix-secure.h \

@@ -856,6 +856,167 @@ test_room_actions(void)
 	teardown(&f);
 }
 
+/*
+ * Creating a space: creation_content.type m.space, Element's power-level
+ * defaults (caller overrides win), initial m.space.child state, plus the
+ * builder's negative checks.
+ */
+static void
+test_create_space(void)
+{
+	SendFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixCreateRoomOptions) options = NULL;
+	g_autoptr(MatrixCreateRoomOptions) room_options = NULL;
+	g_autoptr(JsonNode) keep = NULL;
+	g_autoptr(JsonObject) plain = NULL;
+	g_autoptr(JsonObject) override = NULL;
+	g_autoptr(JsonObject) creation = NULL;
+	g_autofree gchar *room_id = NULL;
+	g_autofree gchar *long_alias = NULL;
+	const gchar *via[] = { "a.example", "b.example", NULL };
+	const gchar *bad_via[] = { "bad server", NULL };
+	const gchar *invite[] = { "@bob:example.org", NULL };
+	const gchar *bad_invite[] = { "bob", NULL };
+	JsonObject *body;
+	JsonObject *levels;
+	JsonArray *initial;
+	JsonObject *child;
+	guint i;
+
+	setup(&f);
+
+	/* Builder negatives: nothing changes on failure. */
+	options = matrix_create_room_options_new_space();
+	g_assert_cmpstr(matrix_create_room_options_get_room_type(options), ==, MATRIX_ROOM_TYPE_SPACE);
+	g_assert_false(matrix_create_room_options_set_room_type(options, "", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_create_room_options_set_room_type(options, "m.sp\nace", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_cmpstr(matrix_create_room_options_get_room_type(options), ==, MATRIX_ROOM_TYPE_SPACE);
+	g_assert_false(matrix_create_room_options_set_invite(options, bad_invite, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_create_room_options_set_room_alias_name(options, "a:b", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	long_alias = g_strnfill(256, 'a');
+	g_assert_false(matrix_create_room_options_set_room_alias_name(options, long_alias, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_create_room_options_add_space_child(options, "not-a-room", NULL, FALSE, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_false(matrix_create_room_options_add_space_child(options, "!a:example.org", bad_via, FALSE, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	/* A room version 12 id names no server: via is required. */
+	g_assert_false(matrix_create_room_options_add_space_child(options,
+	                                                          "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM",
+	                                                          NULL, FALSE, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	/* The space. */
+	matrix_create_room_options_set_name(options, "Carnivores");
+	matrix_create_room_options_set_topic(options, "meat");
+	g_assert_true(matrix_create_room_options_set_invite(options, invite, &error));
+	g_assert_true(matrix_create_room_options_set_room_alias_name(options, "carnivores", &error));
+	g_assert_true(matrix_create_room_options_add_space_child(options, "!a:example.org", NULL, TRUE, &error));
+	g_assert_true(matrix_create_room_options_add_space_child(options, "!b:example.org", via, FALSE, &error));
+	g_assert_no_error(error);
+	g_assert_false(matrix_create_room_options_add_space_child(options, "!a:example.org", NULL, FALSE, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	override = json_object_new();
+	json_object_set_int_member(override, "invite", 0);
+	matrix_create_room_options_set_power_level_content_override(options, override);
+	creation = json_object_new();
+	json_object_set_boolean_member(creation, "m.federate", FALSE);
+	json_object_set_string_member(creation, "type", "org.example.overridden");
+	matrix_create_room_options_set_creation_content(options, creation);
+
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/createRoom", 200,
+	                             "{\"room_id\":\"!space:example.org\"}", NULL, NULL);
+	matrix_client_create_room_with_options_async(f.client, options, NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_create_room_with_options_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(room_id, ==, "!space:example.org");
+	g_clear_object(&result);
+
+	body = body_of(mock_homeserver_last(f.mock, "/_matrix/client/v3/createRoom"), &keep);
+	g_assert_cmpstr(json_object_get_string_member(body, "name"), ==, "Carnivores");
+	g_assert_cmpstr(json_object_get_string_member(body, "preset"), ==, "private_chat");
+	g_assert_cmpstr(json_object_get_string_member(body, "visibility"), ==, "private");
+	g_assert_cmpstr(json_object_get_string_member(body, "room_alias_name"), ==, "carnivores");
+	g_assert_cmpstr(json_array_get_string_element(json_object_get_array_member(body, "invite"), 0), ==,
+	                "@bob:example.org");
+	/* The room type wins over a caller's creation_content.type. */
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(body, "creation_content"), "type"),
+	                ==, "m.space");
+	g_assert_false(json_object_get_boolean_member(json_object_get_object_member(body, "creation_content"),
+	                                              "m.federate"));
+	levels = json_object_get_object_member(body, "power_level_content_override");
+	g_assert_cmpint(json_object_get_int_member(levels, "events_default"), ==, 100);
+	g_assert_cmpint(json_object_get_int_member(levels, "invite"), ==, 0);
+	initial = json_object_get_array_member(body, "initial_state");
+	g_assert_cmpuint(json_array_get_length(initial), ==, 2);
+	for (i = 0; i < 2; i++)
+		g_assert_cmpstr(json_object_get_string_member(json_array_get_object_element(initial, i), "type"), ==,
+		                "m.space.child");
+	child = json_array_get_object_element(initial, 0);
+	g_assert_cmpstr(json_object_get_string_member(child, "state_key"), ==, "!a:example.org");
+	g_assert_cmpstr(json_array_get_string_element(json_object_get_array_member(
+	                json_object_get_object_member(child, "content"), "via"), 0), ==, "example.org");
+	g_assert_true(json_object_get_boolean_member(json_object_get_object_member(child, "content"), "suggested"));
+	child = json_array_get_object_element(initial, 1);
+	g_assert_cmpstr(json_object_get_string_member(child, "state_key"), ==, "!b:example.org");
+	g_assert_cmpuint(json_array_get_length(json_object_get_array_member(json_object_get_object_member(child,
+	                 "content"), "via")), ==, 2);
+	g_assert_false(json_object_has_member(json_object_get_object_member(child, "content"), "suggested"));
+
+	/* Without an override, a private space needs power 50 to invite. */
+	matrix_create_room_options_set_power_level_content_override(options, NULL);
+	plain = matrix_create_room_options_to_json(options);
+	g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(plain, "power_level_content_override"),
+	                                           "invite"), ==, 50);
+	g_clear_pointer(&plain, json_object_unref);
+	matrix_create_room_options_set_preset(options, MATRIX_ROOM_PRESET_PUBLIC_CHAT);
+	matrix_create_room_options_set_published(options, TRUE);
+	plain = matrix_create_room_options_to_json(options);
+	g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(plain, "power_level_content_override"),
+	                                           "invite"), ==, 0);
+	g_assert_cmpstr(json_object_get_string_member(plain, "visibility"), ==, "public");
+	g_clear_pointer(&plain, json_object_unref);
+
+	/* An ordinary room: no type, no space defaults, children ignored. */
+	room_options = matrix_create_room_options_new();
+	matrix_create_room_options_set_encrypted(room_options, TRUE);
+	g_assert_true(matrix_create_room_options_add_space_child(room_options, "!a:example.org", NULL, FALSE, &error));
+	plain = matrix_create_room_options_to_json(room_options);
+	g_assert_false(json_object_has_member(plain, "creation_content"));
+	g_assert_false(json_object_has_member(plain, "power_level_content_override"));
+	initial = json_object_get_array_member(plain, "initial_state");
+	g_assert_cmpuint(json_array_get_length(initial), ==, 1);
+	g_assert_cmpstr(json_object_get_string_member(json_array_get_object_element(initial, 0), "type"), ==,
+	                "m.room.encryption");
+
+	/* A response without a valid room id is a protocol error. */
+	g_clear_pointer(&room_id, g_free);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/createRoom", 200, "{\"room_id\":\"nope\"}",
+	                             NULL, NULL);
+	matrix_client_create_room_with_options_async(f.client, room_options, NULL, mock_store_result, &result);
+	mock_await(&result);
+	room_id = matrix_client_create_room_with_options_finish(f.client, result, &error);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_assert_null(room_id);
+	teardown(&f);
+}
+
 static void
 test_client_actions(void)
 {
@@ -1199,6 +1360,7 @@ main(
 	g_test_add_func("/send/message-shapes", test_message_shapes);
 	g_test_add_func("/send/room-actions", test_room_actions);
 	g_test_add_func("/send/client-actions", test_client_actions);
+	g_test_add_func("/send/create-space", test_create_space);
 	g_test_add_func("/send/login-and-restore", test_login_and_restore);
 	g_test_add_func("/send/session-homeserver-mismatch", test_session_homeserver_mismatch);
 	g_test_add_func("/send/media-cache-key", test_media_cache_key);

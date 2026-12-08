@@ -56,6 +56,7 @@
 #include "client/matrix-send-queue.h"
 #include "sync/matrix-sync-provider.h"
 #include "client/matrix-client.h"
+#include "client/matrix-create-room-options.h"
 #include "sync/matrix-sync-v2.h"
 #include "sync/matrix-sliding-sync.h"
 #include "notifications/matrix-push-rules.h"

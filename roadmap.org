@@ -104,7 +104,7 @@ Presets, initial state, encryption on by default for DMs and private rooms.
 ** DONE Room directory
 Public rooms list and server-side filtering; room aliases.
 ** DONE Spaces
-=m.space.child= / =m.space.parent=, hierarchy API.
+=m.space.child= / =m.space.parent=, hierarchy API; creating spaces with =MatrixCreateRoomOptions= (room type, Element's space power levels, initial children).
 ** DONE Moderation
 Kick, ban, unban, reporting events, rooms (MSC4151) and users; server ACLs (own-server lockout refused); restricted join rules; room previews (MSC3266); ignored users filtered locally.
 ** DONE Power levels

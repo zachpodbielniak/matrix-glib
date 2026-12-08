@@ -54,6 +54,7 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 | Call | Endpoint |
 |------+----------|
 | =create_room_async(name, topic, preset, encrypted, invite, is_direct)= | =POST /createRoom=; encryption goes in =initial_state= |
+| =create_room_with_options_async(options)= | =POST /createRoom= from a =MatrixCreateRoomOptions= (=matrix-create-room-options.h=): everything above plus =creation_content= (room =type=, =m.space= for a space), =power_level_content_override=, =room_alias_name=, =visibility= and initial =m.space.child= state; see below |
 | =create_dm_async(user_id, encrypted)= | =createRoom= (=trusted_private_chat=, =is_direct=, invite), then adds the room to =m.direct= |
 | =join_room_async(id_or_alias, via)= | =POST /join/{roomIdOrAlias}?via=a&via=b= (repeated =via=, validated server names) |
 | =knock_room_async(id_or_alias, reason, via)= | =POST /knock/{roomIdOrAlias}= |
@@ -63,6 +64,18 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 | =search_user_directory_async(term, limit)= | =POST /user_directory/search= |
 
 Directory, hierarchy and user-search results are returned as the raw (untrusted) =JsonNode=.
+
+*** Creating spaces (=MatrixCreateRoomOptions=)
+
+=MatrixCreateRoomOptions= is a ref-counted boxed builder for the =/createRoom= body; =matrix_client_create_room_with_options_async()= / =_finish()= send it and return the new room id (a response without a valid one is =MATRIX_ERROR_PROTOCOL=). It is a separate entry point, so =create_room_async()= keeps its signature and ABI.
+
+- =matrix_create_room_options_new()= (preset =private_chat=, =visibility= =private=) and =matrix_create_room_options_new_space()= (the same with room type =MATRIX_ROOM_TYPE_SPACE=, ="m.space"=).
+- Setters: =set_name=, =set_topic=, =set_preset=, =set_encrypted= (=m.room.encryption= in =initial_state=), =set_is_direct=, =set_published= (=visibility= =public=), =set_invite= (valid user ids, at most =MATRIX_CREATE_ROOM_MAX_INVITES=), =set_room_alias_name= (a localpart: 1..255 bytes, no whitespace, control characters, =:= or =#=), =set_room_type= (1..255 bytes, no whitespace or control characters; it replaces any =type= in the creation content), =set_creation_content= (copied, e.g. =m.federate=), =set_power_level_content_override= (copied).
+- =add_space_child(room_id, via, suggested)= adds an initial =m.space.child= (state key = child id, content ={"via": [...], "suggested": true}=). Without =via= the server name in the room id is used; a room version 12 id names none, so then =via= is required. At most =MATRIX_CREATE_ROOM_MAX_CHILDREN= children with =MATRIX_CREATE_ROOM_MAX_VIA= servers each; a repeated child is refused. Children are only sent for a space.
+- *Space power levels*: a space gets Element's defaults in =power_level_content_override=: =events_default= 100 (only admins post into a space's own timeline; it is a container, not a chat) and =invite= 50, or 0 with the =public_chat= preset. Members of an explicit override win.
+- Every setter that takes an identifier validates it at once (=MATRIX_ERROR_INVALID_ARGUMENT=, nothing changes), so =matrix_create_room_options_to_json()= (the body, also useful for inspection) cannot fail.
+
+Test: =/send/create-space= (request shape, defaults and overrides, children, negatives).
 
 ** Account management (=matrix-account.h=)
 

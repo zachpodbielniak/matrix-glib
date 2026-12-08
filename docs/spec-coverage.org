@@ -100,7 +100,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Create rooms and DMs | =/createRoom=, =m.direct= | 5 | DONE | DONE | DONE |
 | Invite, join, knock, leave, forget | membership endpoints | 5 | DONE | DONE | DONE |
 | Room directory and aliases | =/publicRooms=, =/directory/room= (resolve) | 5 | DONE | DONE | DONE |
-| Spaces | =m.space.child=, =m.space.parent=, =/hierarchy= | 5 | DONE | DONE | DONE |
+| Spaces | =m.space.child=, =m.space.parent=, =/hierarchy=, creating spaces (=creation_content.type= =m.space=, space power levels, initial children) | 5 | DONE | DONE | DONE |
 | Moderation and reporting | kick, ban, unban, event =/report=, room report (MSC4151), user report | 5 | DONE | DONE | DONE |
 | Room previews | MSC3266 =/v1/room_summary= with unstable fallback | 5 | DONE | DONE | DONE |
 | Server ACLs | =m.room.server_acl= parse, match, set (own-server lockout refused) | 5 | DONE | DONE | DONE |
