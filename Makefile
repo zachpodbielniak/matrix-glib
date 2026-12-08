@@ -75,6 +75,11 @@ LIB_SOURCES = \
 	src/crypto/matrix-pk-decryption.c \
 	src/crypto/matrix-secure-channel.c \
 	src/crypto/vodozemac/matrix-crypto-vodozemac.c \
+	src/crypto/native/matrix-native-primitives.c \
+	src/crypto/native/matrix-native-olm.c \
+	src/crypto/native/matrix-native-megolm.c \
+	src/crypto/native/matrix-native-sas-pk.c \
+	src/crypto/native/matrix-crypto-native.c \
 	src/e2ee/matrix-crypto-symmetric.c \
 	src/e2ee/matrix-canonical-json.c \
 	src/e2ee/matrix-crypto-policy.c \
@@ -141,6 +146,7 @@ PUBLIC_HEADERS = \
 	src/crypto/matrix-pk-decryption.h \
 	src/crypto/matrix-secure-channel.h \
 	src/crypto/vodozemac/matrix-crypto-vodozemac.h \
+	src/crypto/native/matrix-crypto-native.h \
 	src/e2ee/matrix-canonical-json.h \
 	src/e2ee/matrix-crypto-policy.h \
 	src/e2ee/matrix-device.h \

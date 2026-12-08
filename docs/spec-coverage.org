@@ -163,4 +163,4 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 |---------+------------+-------+------+-------+------|
 | =MatrixCryptoProvider= interface + abstract classes | n/a | 0 | DONE | DONE | DONE |
 | vodozemac provider (=MatrixCryptoVodozemac=, vodozemac 0.12.0) | n/a | 0 | DONE | DONE | DONE |
-| Native C provider | n/a | 10 | TODO | TODO | TODO |
+| Native C provider (=MatrixCryptoNative=, opt-in, unaudited; no dehydration or secure channel) | n/a | 10 | DONE | DONE | DONE |

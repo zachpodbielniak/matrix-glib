@@ -60,6 +60,7 @@
 #include "crypto/matrix-pk-decryption.h"
 #include "crypto/matrix-secure-channel.h"
 #include "crypto/vodozemac/matrix-crypto-vodozemac.h"
+#include "crypto/native/matrix-crypto-native.h"
 #include "e2ee/matrix-canonical-json.h"
 #include "e2ee/matrix-crypto-policy.h"
 #include "e2ee/matrix-device.h"

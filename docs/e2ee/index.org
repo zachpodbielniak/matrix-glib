@@ -15,6 +15,7 @@ Dehydrated devices (MSC3814) are in [[file:dehydrated-devices.org][dehydrated-de
 * Pages
 
 - [[file:crypto-provider.org][crypto-provider.org]] — reference for =MatrixCryptoProvider=, =MatrixOlmAccount=, =MatrixOlmSession=, =MatrixMegolmSession=, =MatrixMegolmInboundSession=, =MatrixSas=, =MatrixPkDecryption= and =MatrixCryptoVodozemac=, with worked examples.
+- [[file:native-provider.org][native-provider.org]] — =MatrixCryptoNative= (=matrix-crypto-native.h=), the opt-in, unaudited native C provider, its wire formats and interop tests.
 - [[file:vodozemac-shim.org][vodozemac-shim.org]] — the private =mvz.h= C ABI between the Rust shim and the vodozemac provider.
 - [[file:machine.org][machine.org]] — =MatrixCryptoMachine= (=matrix-crypto-machine.h=): lifecycle, keys, sync integration, the decryption hook, =MatrixCryptoPolicy= (=matrix-crypto-policy.h=), persistence, signals, canonical JSON (=matrix-canonical-json.h=).
 - [[file:devices.org][devices.org]] — device tracking, =/keys/query= checks, =MatrixDevice= and =MatrixUserIdentity= (=matrix-device.h=), trust.

@@ -244,6 +244,10 @@ MatrixCryptoProvider * matrix_crypto_provider_get_default(void);
 - Shim status codes map to =MatrixError= one to one (=MVZ_ERR_INVALID_ARG= → =INVALID_ARGUMENT=, =DECODE= → =DECODE=, =CRYPTO= → =CRYPTO=, =PICKLE= → =PICKLE=, =KEY= → =KEY=, =UNKNOWN_INDEX= → =UNKNOWN_MESSAGE_INDEX=, =SIGNATURE= → =SIGNATURE=, anything else → =FAILED=); the message is ="<operation>: <shim reason>"=, and the shim reason never contains key material.
 - It is the only translation unit that includes =mvz.h=. See [[file:vodozemac-shim.org][vodozemac-shim.org]].
 
+* MatrixCryptoNative
+
+=G_DECLARE_FINAL_TYPE(MatrixCryptoNative, matrix_crypto_native, MATRIX, CRYPTO_NATIVE, GObject)=, implementing =MatrixCryptoProvider=, declared in =matrix-crypto-native.h=. =matrix_crypto_native_new()= returns a new instance; =get_name= returns ="native"=. Opt-in and unaudited, wire-compatible with vodozemac, its own pickle format, no dehydrated devices or secure channel. See [[file:native-provider.org][native-provider.org]].
+
 * Worked examples
 
 All examples assume =#include <matrix-glib.h>=, =<string.h>=, and elide error reporting after the first check for brevity; real code checks every =GError=.

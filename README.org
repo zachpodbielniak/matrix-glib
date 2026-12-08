@@ -10,7 +10,7 @@ matrix-glib is a Matrix client-server API library for the GLib/GObject ecosystem
 The design goals, in order:
 
 1. *Security.* The library parses untrusted homeserver and federation input on every sync and holds end-to-end encryption keys. Secrets are wiped, never logged, compared in constant time and generated only from a CSPRNG; network input is validated and fails with typed errors; E2EE trust rules are stricter than the spec requires. See [[file:docs/security/index.org][docs/security]].
-2. *Audited crypto, replaceable.* Olm, Megolm, SAS and backup encryption come from [[https://github.com/matrix-org/vodozemac][vodozemac]] 0.12.0 (the audited Rust implementation used by Element) through a small private C shim. Every caller goes through the =MatrixCryptoProvider= interface, so a native C provider can replace it later without touching the rest of the library.
+2. *Audited crypto, replaceable.* Olm, Megolm, SAS and backup encryption come from [[https://github.com/matrix-org/vodozemac][vodozemac]] 0.12.0 (the audited Rust implementation used by Element) through a small private C shim. Every caller goes through the =MatrixCryptoProvider= interface, so a provider can be swapped without touching the rest of the library: an opt-in, not yet audited native C provider (=MatrixCryptoNative=, OpenSSL only, wire-compatible with vodozemac) ships alongside it; the default stays vodozemac.
 3. *A good GObject citizen.* Typed, ref-counted objects, =GError= everywhere, full GIR annotations (the scanner runs with =--warn-error=), =g_autoptr()= support.
 
 * Status
@@ -44,7 +44,7 @@ Simplified sliding sync is next on the [[file:roadmap.org][roadmap]]; [[file:doc
 - Messaging: the threads list, =/context=, =/relations=, server-side and local search.
 - Media: async uploads (=/create=), voice messages.
 - Rich content: MSC2545 emote packs, poll tallies, live location, push-rule evaluation, pushers.
-- MatrixRTC calls as a separate optional library, and eventually a native C crypto provider.
+- MatrixRTC calls as a separate optional library; an independent audit of the opt-in native C crypto provider.
 
 * Build dependencies
 

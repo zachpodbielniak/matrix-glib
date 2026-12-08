@@ -10,6 +10,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 - Crypto primitives are reached **only** through the `MatrixCryptoProvider` interface (`src/crypto/matrix-crypto-provider.h`) and the abstract classes it creates (`MatrixOlmAccount`, `MatrixOlmSession`, `MatrixMegolmSession`, `MatrixMegolmInboundSession`, `MatrixSas`, `MatrixPkDecryption`).
 - **Only** `src/crypto/vodozemac/matrix-crypto-vodozemac.c` may include `mvz.h` (the private C ABI of `crypto-shim/`). No other C file, test or tool includes it, links against `mvz_*` symbols directly, or reimplements an Olm/Megolm/SAS/PK primitive. This keeps the planned native-C provider a drop-in replacement.
+- The one exception to "no reimplemented primitive" is the opt-in native provider in `src/crypto/native/` (`MatrixCryptoNative`): it implements the same abstract classes over OpenSSL, must stay wire-compatible with vodozemac (`tests/test-crypto-native.c` checks every primitive both ways), may call `EVP_*` directly, never includes `mvz.h`, and is never selected implicitly (no environment variable, no build option): the default provider stays vodozemac. Read `docs/e2ee/native-provider.org` before touching it.
 - Do not hand-roll crypto. Symmetric primitives the protocol needs outside vodozemac (AES-CTR, HMAC-SHA-256, HKDF, PBKDF2, SHA-256 for SSSS, key backup, SAS commitments) come from OpenSSL `libcrypto` through the internal helper `src/e2ee/matrix-crypto-symmetric-private.h` (`matrix_sym_*`); protocol code never calls `EVP_*` directly. Attachments and the media cache keep their own small OpenSSL wrappers in `src/media/`.
 - Cross-signing keys are 32-byte Ed25519 seeds used only through `matrix_crypto_provider_ed25519_public_key()` / `matrix_crypto_provider_ed25519_sign()`; seeds live in the secret store (and encrypted in SSSS), never in the local store.
 
@@ -34,7 +35,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 ### E2EE invariants (enforced by `src/e2ee/`)
 
-These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (41 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
+These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (42 invariants, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
 
 - Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
 - Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).
@@ -111,14 +112,15 @@ src/client/                         MatrixClient (composition root), MatrixSendQ
 src/crypto/                         MatrixCryptoProvider interface + abstract classes:
                                     matrix-crypto-provider, matrix-olm-account, matrix-olm-session,
                                     matrix-megolm-session, matrix-megolm-inbound-session,
-                                    matrix-sas, matrix-pk-decryption
+                                    matrix-sas, matrix-pk-decryption, matrix-secure-channel
 src/crypto/vodozemac/               MatrixCryptoVodozemac: the default provider (only includer of mvz.h)
+src/crypto/native/                  MatrixCryptoNative: opt-in, unaudited native C provider over OpenSSL
 src/e2ee/                           the E2EE protocol layer, provider-independent:
                                     MatrixCryptoMachine (matrix-crypto-machine*.c, -devices, -olm, -megolm,
-                                    -cross-signing, -ssss, -backup; private state in
+                                    -cross-signing, -ssss, -backup, -dehydrated; private state in
                                     matrix-crypto-machine-private.h), MatrixCryptoPolicy, MatrixDevice /
                                     MatrixUserIdentity, MatrixVerificationRequest (SAS), canonical JSON,
-                                    SSSS primitives (matrix-secret-storage), QR payloads (matrix-qr-code),
+                                    SSSS primitives (matrix-secret-storage), QR payloads (matrix-qr-code), MatrixQrLogin (matrix-qr-login, sign in with QR),
                                     matrix-crypto-symmetric-private (OpenSSL AES-CTR/HMAC/HKDF/PBKDF2/SHA-256)
 crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
@@ -126,7 +128,7 @@ deps/orm-glib/                      submodule, pinned to tag v0.2.2 (built with 
 tests/                              GTest suites (test-*.c are picked up automatically);
                                     mock-homeserver.{h,c}: in-process SoupServer, #included by suites;
                                     mock-e2ee.c: stateful multi-device homeserver (keys, to-device, rooms,
-                                    account data, backup) for the test-e2ee*.c suites;
+                                    account data, backup, dehydrated devices) for the test-e2ee*.c suites;
                                     fixtures/: canned JSON responses (MATRIX_TEST_FIXTURES)
 tools/install-deps.sh               distro package lists / installer
 docs/                               org-mode documentation

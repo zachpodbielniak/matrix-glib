@@ -63,6 +63,9 @@ typedef struct
 	guint                warnings;
 } E2eeDevice;
 
+/* Provider for the next e2ee_device_start() (NULL = the default). */
+static MatrixCryptoProvider *e2ee_next_provider = NULL;
+
 /* ── Server helpers ──────────────────────────────────────────────────── */
 
 G_GNUC_UNUSED static gchar *
@@ -1043,7 +1046,7 @@ e2ee_device_start(
 	g_assert_true(matrix_client_set_session(device->client, session, &error));
 	g_assert_no_error(error);
 	matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(device->client), 1);
-	device->machine = matrix_crypto_machine_new(device->client, NULL);
+	device->machine = matrix_crypto_machine_new(device->client, e2ee_next_provider);
 	g_signal_connect(device->machine, "security-warning", G_CALLBACK(e2ee_on_warning), device);
 	matrix_crypto_machine_start_async(device->machine, NULL, mock_store_result, &result);
 	mock_await(&result);

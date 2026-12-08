@@ -1,0 +1,107 @@
+#+title: Native C crypto provider
+#+description: MatrixCryptoNative: the opt-in, unaudited second MatrixCryptoProvider in C over OpenSSL, wire-compatible with vodozemac
+#+authors: Zach Podbielniak
+#+created: 2026-12-07
+
+* What it is
+
+=MatrixCryptoNative= (=crypto/native/matrix-crypto-native.h=) is a second implementation of =MatrixCryptoProvider=: Olm, Megolm, SAS, PK (key backup) and Ed25519 written in gnu89 C over OpenSSL =libcrypto=, with no new dependency. It is always built and linked, and it is *opt-in*: the default provider remains vodozemac (=matrix_crypto_provider_get_default()=, =MatrixCryptoVodozemac=), and nothing in matrix-glib ever switches to the native provider by itself.
+
+#+begin_src c
+g_autoptr(MatrixCryptoNative) native = matrix_crypto_native_new();
+MatrixCryptoMachine *machine = matrix_crypto_machine_new(client, MATRIX_CRYPTO_PROVIDER(native));
+#+end_src
+
+* Why it is opt-in
+
+- *Unaudited.* vodozemac was audited by Least Authority and is used by Element; this code has been reviewed only by its authors and by its tests. A subtle mistake in a double ratchet or in key handling is a permanent confidentiality loss, so it must not be anyone's default until it has had an independent audit.
+- *No side-channel review.* Secret-dependent comparisons use =CRYPTO_memcmp()= and the arithmetic is OpenSSL's, but the code around it (parsing, skipped-key search, pickle handling) has not been examined for timing leaks the way vodozemac's has.
+- *Ed25519 verification semantics differ at the edges.* vodozemac verifies strictly (=verify_strict=: small-order and non-canonical points rejected). OpenSSL rejects non-canonical =S= but its treatment of small-order public keys and =R= is not the same rule set. Valid signatures verify identically (tested both ways); maliciously crafted edge cases may not be rejected identically.
+- *Not all of the interface.* MSC3814 dehydrated-device pickles (vodozemac's own format) and the MSC4388 secure channel are not implemented: =matrix_olm_account_to_dehydrated_device()=, =matrix_crypto_provider_account_from_dehydrated_device()= and =matrix_crypto_provider_create_secure_channel()= fail with =MATRIX_ERROR_NOT_SUPPORTED=. A machine on the native provider therefore cannot create or rehydrate dehydrated devices and cannot run sign in with QR.
+- *Its own pickles.* Interoperability is required on the wire, not in storage. A store written with one provider cannot be read with the other (=MATRIX_ERROR_PICKLE=): switching an existing account between providers means a new device.
+
+* How to select it (and why there is no environment switch)
+
+Only explicitly, in code: =matrix_crypto_native_new()= passed to =matrix_crypto_machine_new()= or used directly. There is no =MATRIX_CRYPTO_PROVIDER= environment variable, not even in =DEBUG= builds. A crypto implementation chosen by the environment would be a silent switch (an inherited variable, a wrapper script, a debug build that reaches users) between an audited and an unaudited implementation, and the two providers' pickles are incompatible, so a flip would also make every stored session unreadable. Tests that want the native provider construct it; =/crypto-native/provider= checks the default stays vodozemac.
+
+* Wire formats implemented
+
+All formats are taken from the Olm/Megolm specifications and checked byte-for-byte against vodozemac 0.12.0 (=deps/vodozemac/src=), which is the reference for every detail below.
+
+** Olm (=m.olm.v1.curve25519-aes-sha2=, vodozemac =SessionConfig::version_1=)
+
+| Part | Rule |
+|------+------|
+| 3DH | Alice: =DH(IA, OB) \vert{}\vert{} DH(EA, IB) \vert{}\vert{} DH(EA, OB)=; Bob mirrors. HKDF-SHA-256(salt =0x00=, info =OLM_ROOT=, 64) gives root key and first chain key |
+| session id | unpadded base64 of SHA-256(creator identity key, base key, one-time key) |
+| sending | Alice starts with a fresh ratchet key; Bob's first reply makes one. Root advance: HKDF(salt = root key, ikm = DH(our ratchet, their ratchet), info =OLM_RATCHET=, 64) -> new root, chain |
+| chain | message key = HMAC-SHA-256(chain, =0x01=); next chain = HMAC-SHA-256(chain, =0x02=) |
+| message keys | HKDF(salt =0x00=, message key, info =OLM_KEYS=, 80) -> AES-256 key, HMAC key, IV |
+| cipher | AES-256-CBC with PKCS#7; MAC = HMAC-SHA-256 over the encoded message, first 8 bytes |
+| normal message | =0x03=, protobuf ={1: ratchet key (32 bytes), 2: chain index (varint), 4: ciphertext}=, MAC (8) |
+| pre-key message | =0x03=, ={1: one-time key, 2: base key, 3: identity key, 4: normal message}=; sent until the first reply arrives |
+| limits | 5 receiver chains; 40 skipped message keys per chain (oldest evicted); a gap over 2000 is refused; non-contributory DH (all-zero) refused |
+| one-time keys | at most 50 generated per call (=get_max_one_time_keys()=), 5000 stored; a used one-time key is removed, a fallback key (current and previous) stays |
+
+The MAC is computed over the re-encoded message, as vodozemac does, so a peer cannot vary the encoding of an authenticated message.
+
+** Megolm (=m.megolm.v1.aes-sha2=)
+
+| Part | Rule |
+|------+------|
+| ratchet | R0..R3 of 32 bytes and a 32-bit counter; =R_i = HMAC-SHA-256(R_j, [i])= per the Megolm spec; =advance_to()= reproduces vodozemac's arithmetic exactly (including its wrap-around behaviour) |
+| message keys | HKDF(salt =0x00=, R0..R3, info =MEGOLM_KEYS=, 80) |
+| message | =0x03=, ={1: message index (varint), 2: ciphertext}=, HMAC truncated to 8, Ed25519 signature (64) over everything before it |
+| session key | =0x02 \vert{}\vert{} index (BE32) \vert{}\vert{} R \vert{}\vert{} Ed25519 public key \vert{}\vert{} signature=, verified on import |
+| exported key | =0x01 \vert{}\vert{} index \vert{}\vert{} R \vert{}\vert{} public key= (unsigned) |
+| order | signature checked first, then the ratchet is found (an index before the first known one is =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX=), then the MAC, then decryption |
+
+As with vodozemac, Megolm itself accepts replays; the E2EE layer rejects them.
+
+** SAS, PK, Ed25519
+
+- SAS: X25519, then HKDF-SHA-256 without salt over the shared secret with the caller's info: 6 bytes for emoji (7 x 6 bits) and decimals (3 x 13 bits + 1000), 32 bytes as the =hkdf-hmac-sha256.v2= MAC key; MACs are unpadded base64 and compared in constant time.
+- PK (=m.megolm_backup.v1.curve25519-aes-sha2=): ephemeral X25519, HKDF(salt =0x00=, info empty, 80), AES-256-CBC; the "MAC" is HMAC-SHA-256 of the *empty string*, truncated to 8 bytes (libolm's behaviour, kept by the backup format). It authenticates nothing; backup trust comes from signatures.
+- Ed25519: OpenSSL =EVP_PKEY_ED25519= with raw 32-byte seeds; deterministic, so native and vodozemac signatures of the same message are identical.
+
+* Pickles
+
+=base64("MN" || version 0x01 || type || 12-byte nonce || AES-256-GCM ciphertext || 16-byte tag)=, with the four header bytes as AAD and the caller's 32-byte pickle key as the GCM key. Types: account, Olm session, outbound and inbound Megolm session; a pickle of one type is refused as another. The plaintext is a versioned, length-checked binary record; a wrong key, tampering, truncation, trailing bytes or an inconsistent record fail with =MATRIX_ERROR_PICKLE=.
+
+* Secret handling
+
+Every buffer that held key material is wiped with =OPENSSL_cleanse()= before it is freed (sessions, ratchets, chains, skipped keys, derived message keys, shared secrets, pickles' plaintext); plaintexts are returned as wipe-on-free =GBytes=; MACs and SAS MACs are compared with =CRYPTO_memcmp()=; randomness comes from =matrix_secure_random()=. No error message contains key material.
+
+* Layout
+
+| File | Content |
+|------+---------|
+| =src/crypto/native/matrix-crypto-native.{h,c}= | the provider (public type, factory functions) |
+| =src/crypto/native/matrix-crypto-native-private.h= | internal API between the files |
+| =src/crypto/native/matrix-native-primitives.c= | OpenSSL wrappers, strict base64, protobuf subset, pickle envelope |
+| =src/crypto/native/matrix-native-olm.c= | =MatrixOlmAccount= and =MatrixOlmSession= |
+| =src/crypto/native/matrix-native-megolm.c= | outbound and inbound Megolm |
+| =src/crypto/native/matrix-native-sas-pk.c= | =MatrixSas=, =MatrixPkDecryption=, PK encryption |
+
+It never includes =mvz.h=; protocol code above the provider interface stays unaware of which provider runs.
+
+* Tests
+
+=tests/test-crypto-native.c= (each case against vodozemac, in both directions where it applies):
+
+| Test | What |
+|------+------|
+| =/crypto-native/olm/vodozemac-to-native=, =/native-to-vodozemac=, =/native-to-native= | pre-key messages until the first reply, 12 rounds of alternating ratchet steps, ten messages delivered out of order, a replay refused, both sides pickled and restored mid-conversation |
+| =/crypto-native/olm/limits= | 45 messages with the last one first: the 40 kept skipped keys decrypt, older ones do not; a gap over 2000 is refused while 1999 still decrypts |
+| =/crypto-native/olm/negative= | tampered MAC, claimed identity mismatch, a consumed one-time key replayed, garbage, malformed keys |
+| =/crypto-native/olm/fallback= | sessions through a fallback key, which stays usable; publishing hides it |
+| =/crypto-native/megolm/vodozemac-to-native=, =/native-to-vodozemac= | 300 messages across ratchet-part boundaries, forward and backward jumps, export at 200 into the other provider (later indices decrypt, earlier ones are =UNKNOWN_MESSAGE_INDEX=), tampered ciphertext and signature, a session key with a broken signature |
+| =/crypto-native/megolm/ratchet-jumps= | the same crafted exported key imported into both providers and exported far ahead: identical results for starts and jumps across every part boundary (=0xFF=, =0xFFFF=, =0xFFFFFF=, wrap-around) |
+| =/crypto-native/sas= | identical emoji, decimals and MACs; cross-verification; wrong input, info, tampered and garbage MACs |
+| =/crypto-native/pk= | encrypt with one, decrypt with the other, both ways; the same secret gives the same public key; a wrong MAC is refused |
+| =/crypto-native/ed25519= | same public key and identical signatures from the same seed; cross-verification; wrong message, flipped signature, bad key and signature lengths |
+| =/crypto-native/pickles= | account round trip; wrong key, tampering, type confusion, a vodozemac pickle and garbage refused |
+| =/crypto-native/provider= | name, the default stays vodozemac, the 50-key limit, unsupported operations report =NOT_SUPPORTED= |
+| =/crypto-native/machine/mixed-providers= | the full =MatrixCryptoMachine=: Alice on the native provider, Bob on vodozemac, verified Megolm messages both ways, then a restart from native pickles |
+
+Mutating a KDF label, the ratchet arithmetic or the decimal derivation makes these tests fail, which is how their sensitivity was checked.

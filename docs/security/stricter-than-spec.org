@@ -175,6 +175,10 @@ A dehydrated device is used only if its pickle decrypts under our key and its id
 
 The device that showed the QR code neither sends nor acts on an MSC4108 message until the user confirmed the check code; a wrong code closes the rendezvous session for good. A tampered handshake or message aborts without retry. The scanning existing device joins only sessions on its own homeserver, and each side checks the other's announced =base_url=. The existing device runs only with the cross-signing keys, sends secrets only after the new device exists under the approved id, and the new device imports each cross-signing seed only if it matches the published public key and the backup key only for the current backup and its public key. Tests: =/qr-login/wrong-check-code=, =/qr-login/unconfirmed-refused=, =/qr-login/tampered-message=, =/qr-login/tampered-handshake=, =/qr-login/qr-payload=, =/qr-login/happy/*=.
 
+** 42. The crypto provider is never switched implicitly — enforced
+
+The default provider is vodozemac and stays so: the unaudited native provider is used only where code passes =matrix_crypto_native_new()= explicitly. There is no environment variable or build option that selects it, in any build type. Test: =/crypto-native/provider=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].
