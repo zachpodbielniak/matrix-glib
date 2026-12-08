@@ -12,7 +12,20 @@
 | =MatrixStoreSql= | =matrix-store-sql.h= | the real store: SQLCipher through orm-glib |
 | =MatrixStoreMemory= | =matrix-store-memory.h= | tests and throwaway sessions, same semantics |
 
-Calls are *synchronous* (a local, encrypted database). Run them on a worker thread if latency matters.
+Calls are *synchronous* (a local, encrypted database). Run them on a worker thread if latency matters, and group many writes into one batch (below): on a real disk each commit costs a few milliseconds of fsync.
+
+* Batches
+
+=matrix_store_begin_batch()=, =matrix_store_commit_batch()= and =matrix_store_rollback_batch()= group writes: everything written while a batch is open becomes durable together at the commit, or not at all after a rollback (or a failed commit, which rolls back). On =MatrixStoreSql= a batch is one SQLite transaction, so a sync batch of thousands of rows costs one commit instead of one per row; =add_timeline_event= runs inside the open batch instead of opening a transaction of its own.
+
+Rules:
+
+- A batch is for *synchronous* work: open, write, commit or roll back without returning to the main loop. Anything else that runs while a batch is open shares it, and a rollback would undo that unrelated write too. matrix-glib's sync processing opens and closes one batch per chunk inside one dispatch (see [[file:../sync/index.org][sync]]).
+- Batches do not nest: a second =begin_batch= fails with =MATRIX_ERROR_INVALID_ARGUMENT=, as does a commit with no batch open; a rollback with no batch open does nothing.
+- A batch still open when the store is disposed is rolled back.
+- The vfuncs are optional and appended to =MatrixStoreInterface=. A store without =begin_batch= (=MatrixStoreMemory=, which has no transactions) fails it with =MATRIX_ERROR_NOT_SUPPORTED=; callers then write without one.
+
+The journal mode stays SQLite's default (rollback journal) with =synchronous= =FULL=: write-ahead logging with =synchronous=NORMAL= would make commits cheaper still, but a power loss could then drop committed crypto state (an Olm account pickle whose one-time keys the server already has), which the sync position cannot repair. Batching alone removes the per-row fsyncs.
 
 * What it holds
 
@@ -81,7 +94,7 @@ The schema is owned by orm-glib's =OrmMigrator=: each step is an =OrmMigration= 
 
 ** Queries
 
-Every statement that carries data uses =?= placeholders through =orm_connection_execute_with_params()= / =orm_connection_query_prepared()=; no value is ever formatted into SQL text. Upserts use =INSERT ... ON CONFLICT ... DO UPDATE=. Adding a timeline event reads the edge position and inserts inside one transaction (=orm_connection_begin_transaction()=). orm-glib errors are reported as =MATRIX_ERROR_STORE=.
+Every statement that carries data uses =?= placeholders through =orm_connection_execute_with_params()= / =orm_connection_query_prepared()=; no value is ever formatted into SQL text. Upserts use =INSERT ... ON CONFLICT ... DO UPDATE=. Adding a timeline event reads the edge position and inserts inside one transaction (=orm_connection_begin_transaction()=), or inside the open batch when there is one. orm-glib errors are reported as =MATRIX_ERROR_STORE=.
 
 * MatrixStoreMemory
 
@@ -89,7 +102,7 @@ Every statement that carries data uses =?= placeholders through =orm_connection_
 
 * Tests
 
-=tests/test-store.c= runs one contract against both backends (key/value, sync token and filter id, global vs per-room account data, state replace/list/delete with an empty state key, timeline append/prepend/page-back/in-place update/room isolation, pagination token, pickles with sorted listing, invalid arguments, oversized values), using SQL-injection-shaped room ids, types, state keys and pickle ids throughout. SQL only: directory 0700, file 0600, no SQLite plaintext header and no stored strings on disk; three reopen cycles with the same key keep the data and the schema version (idempotent migrations); missing and short keys refused; the wrong key and a non-database file give =MATRIX_ERROR_KEY=.
+=tests/test-store.c= runs one contract against both backends (key/value, sync token and filter id, global vs per-room account data, state replace/list/delete with an empty state key, timeline append/prepend/page-back/in-place update/room isolation, pagination token, pickles with sorted listing, invalid arguments, oversized values), using SQL-injection-shaped room ids, types, state keys and pickle ids throughout. =/store/sql/batch= pins batches: a rollback leaves neither a value nor a timeline event behind, a commit persists both across a reopen, nesting and an empty commit are refused, a batch left open at close is rolled back, and the memory store answers =NOT_SUPPORTED=. SQL only: directory 0700, file 0600, no SQLite plaintext header and no stored strings on disk; three reopen cycles with the same key keep the data and the schema version (idempotent migrations); missing and short keys refused; the wrong key and a non-database file give =MATRIX_ERROR_KEY=.
 
 * SQLCipher and plain SQLite in one process
 

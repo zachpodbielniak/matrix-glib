@@ -588,3 +588,82 @@ matrix_store_list_pickle_ids(
 	GET_IFACE_OR_FAIL(self, list_pickle_ids, error, NULL);
 	return MATRIX_STORE_GET_IFACE(self)->list_pickle_ids(self, kind, error);
 }
+
+/* ── Batches ─────────────────────────────────────────────────────────── */
+
+/**
+ * matrix_store_begin_batch:
+ * @self: a #MatrixStore
+ * @error: return location for a #GError
+ *
+ * Opens a batch: every write until matrix_store_commit_batch() or
+ * matrix_store_rollback_batch() becomes durable together, or not at all.
+ * On #MatrixStoreSql a batch is one database transaction, so a sync batch
+ * that writes thousands of rows costs one commit (one fsync) instead of
+ * one per row.
+ *
+ * A batch is for synchronous work only: open it, write, commit or roll
+ * back, all without returning to the main loop.  Anything else that runs
+ * while a batch is open shares it, and a rollback would undo that
+ * unrelated write too.  Batches do not nest: opening a second one fails
+ * with %MATRIX_ERROR_INVALID_ARGUMENT.  A store without batches fails
+ * with %MATRIX_ERROR_NOT_SUPPORTED; the caller then writes without one.
+ *
+ * Returns: %TRUE if the batch is open
+ */
+gboolean
+matrix_store_begin_batch(
+	MatrixStore *self,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	GET_IFACE_OR_FAIL(self, begin_batch, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->begin_batch(self, error);
+}
+
+/**
+ * matrix_store_commit_batch:
+ * @self: a #MatrixStore
+ * @error: return location for a #GError
+ *
+ * Makes every write of the open batch durable.  If the commit fails, the
+ * batch is rolled back (none of its writes persist) and the batch is
+ * closed either way.  Committing without an open batch fails with
+ * %MATRIX_ERROR_INVALID_ARGUMENT.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_store_commit_batch(
+	MatrixStore *self,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	GET_IFACE_OR_FAIL(self, commit_batch, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->commit_batch(self, error);
+}
+
+/**
+ * matrix_store_rollback_batch:
+ * @self: a #MatrixStore
+ *
+ * Discards every write of the open batch and closes it.  Does nothing
+ * without an open batch.
+ */
+void
+matrix_store_rollback_batch(
+	MatrixStore *self
+){
+	g_return_if_fail(MATRIX_IS_STORE(self));
+
+	if (MATRIX_STORE_GET_IFACE(self)->rollback_batch == NULL)
+	{
+		g_critical("%s implements no rollback_batch", G_OBJECT_TYPE_NAME(self));
+		return;
+	}
+	MATRIX_STORE_GET_IFACE(self)->rollback_batch(self);
+}
