@@ -271,7 +271,11 @@ The frame encryptor drops frames while no key is selected and the decryptor drop
 
 =matrix_crypto_machine_delete_dehydrated_device_async()= with =clear_secret= drops the key from memory, overwrites the =org.matrix.msc3814= secret-storage account data with ={}= and clears the local secret store, after stopping the rotation timer and deleting the device; a later login unlocking secret storage cannot rehydrate with it. Test: =/e2ee/dehydrated/delete=.
 
-** 66. A screen share is the caller's choice and is encrypted like the camera — enforced
+** 66. A key backup restore is bounded, and a broken entry never stops it or imports — enforced
+
+=matrix_crypto_machine_restore_key_backup_with_progress_async()= (and the older =_restore_key_backup_async()=) refuses, before anything is imported, a =GET /room_keys/keys= reply whose =rooms= is present but not an object (=MATRIX_ERROR_PROTOCOL=) or that lists more than =MATRIX_BACKUP_RESTORE_MAX_SESSIONS= entries (=MATRIX_ERROR_TOO_LARGE=); the download is capped by the HTTP response limit. Each entry that is not an object, lacks =session_data=, does not decrypt, is not a Megolm export, names another session id or an invalid room is counted as failed and skipped; it never aborts the restore or the main loop. Tests: =/e2ee/backup/restore-malformed=, =/e2ee/backup/restore-oversized=.
+
+** 67. A screen share is the caller's choice and is encrypted like the camera — enforced
 
 The library never opens a screen, window or capture portal: =matrix_rtc_call_start_screen_share()= publishes only the element the application hands it (and refuses before connecting, while already sharing, or without media). The share goes through the same send bin as the camera, so invariant 61 covers it unchanged: =matrixrtcencrypt= with our media key in an encrypted call, frames dropped while no key is selected. Stopping sets the source to =NULL= and releases it at once, and a share never outlives the call (leaving or failing drops it). Received screen shares never reach the camera's sink factory or =::remote-track-added=, so an application that does not know about screen sharing cannot mistake a stranger's shared screen for their camera. Tests: =/rtc/pipeline/screen-share-encrypted= (a wrong key yields nothing), =/rtc/call/screen-share-refused=, =/rtc/call/screen-share-publish=, =/rtc/call/screen-share-remote=.
 

@@ -76,6 +76,103 @@ matrix_key_backup_state_get_type(void) G_GNUC_CONST;
 #define MATRIX_TYPE_KEY_BACKUP_STATE (matrix_key_backup_state_get_type ())
 
 /**
+ * MATRIX_BACKUP_RESTORE_MAX_SESSIONS:
+ *
+ * The most entries (backed-up sessions, plus one per unreadable room) a
+ * key backup restore accepts from one download.  A larger reply is
+ * refused with %MATRIX_ERROR_TOO_LARGE before anything is imported.  The
+ * HTTP response cap (#MatrixHttp:max-response-size) bounds the download
+ * itself.
+ */
+#define MATRIX_BACKUP_RESTORE_MAX_SESSIONS (500000)
+
+/**
+ * MatrixBackupRestoreStage:
+ * @MATRIX_BACKUP_RESTORE_STAGE_CHECKING: reading the backup version and
+ *   checking that the key opens it
+ * @MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING: downloading the backed-up
+ *   keys; the total is not known yet
+ * @MATRIX_BACKUP_RESTORE_STAGE_IMPORTING: decrypting and importing; the
+ *   total is known and the counts grow
+ * @MATRIX_BACKUP_RESTORE_STAGE_DONE: every entry was handled (reported
+ *   once, only on success)
+ *
+ * Where a key backup restore is (#MatrixBackupRestoreProgress).
+ */
+typedef enum
+{
+	MATRIX_BACKUP_RESTORE_STAGE_CHECKING,
+	MATRIX_BACKUP_RESTORE_STAGE_DOWNLOADING,
+	MATRIX_BACKUP_RESTORE_STAGE_IMPORTING,
+	MATRIX_BACKUP_RESTORE_STAGE_DONE
+} MatrixBackupRestoreStage;
+
+GType
+matrix_backup_restore_stage_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_BACKUP_RESTORE_STAGE (matrix_backup_restore_stage_get_type ())
+
+/**
+ * MatrixBackupRestoreProgress:
+ *
+ * An opaque, copyable snapshot of a key backup restore: the stage, how
+ * many entries the backup listed, how many were imported and how many
+ * could not be (malformed, undecryptable, or not matching their session
+ * id).  imported + failed never exceeds the total.
+ */
+typedef struct _MatrixBackupRestoreProgress MatrixBackupRestoreProgress;
+
+GType
+matrix_backup_restore_progress_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_BACKUP_RESTORE_PROGRESS (matrix_backup_restore_progress_get_type ())
+
+MatrixBackupRestoreProgress *
+matrix_backup_restore_progress_copy(
+	const MatrixBackupRestoreProgress *self
+);
+
+void
+matrix_backup_restore_progress_free(
+	MatrixBackupRestoreProgress *self
+);
+
+MatrixBackupRestoreStage
+matrix_backup_restore_progress_get_stage(
+	const MatrixBackupRestoreProgress *self
+);
+
+guint
+matrix_backup_restore_progress_get_total(
+	const MatrixBackupRestoreProgress *self
+);
+
+guint
+matrix_backup_restore_progress_get_imported(
+	const MatrixBackupRestoreProgress *self
+);
+
+guint
+matrix_backup_restore_progress_get_failed(
+	const MatrixBackupRestoreProgress *self
+);
+
+gdouble
+matrix_backup_restore_progress_get_fraction(
+	const MatrixBackupRestoreProgress *self
+);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixBackupRestoreProgress, matrix_backup_restore_progress_free)
+
+/**
+ * MatrixBackupRestoreProgressFunc:
+ * @progress: (transfer none): the restore so far; copy it to keep it
+ * @user_data: (closure): the data given with the function
+ *
+ * Called on the restore's main context as a key backup restore moves:
+ * once per stage change and after every batch of imported entries.
+ */
+typedef void (*MatrixBackupRestoreProgressFunc)(MatrixBackupRestoreProgress *progress, gpointer user_data);
+
+/**
  * MATRIX_DEHYDRATED_DEVICE_ROTATION_S:
  *
  * Default interval, in seconds, after which a dehydrated device this machine created is replaced by a fresh one (one week), so its one-time keys are not exhausted and old keys do not linger on the server.
@@ -405,6 +502,25 @@ matrix_crypto_machine_restore_key_backup_async(
 
 guint
 matrix_crypto_machine_restore_key_backup_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_restore_key_backup_with_progress_async(
+	MatrixCryptoMachine             *self,
+	const gchar                     *recovery_key,
+	MatrixBackupRestoreProgressFunc  progress_func,
+	gpointer                         progress_data,
+	GDestroyNotify                   progress_destroy,
+	GCancellable                    *cancellable,
+	GAsyncReadyCallback              callback,
+	gpointer                         user_data
+);
+
+MatrixBackupRestoreProgress *
+matrix_crypto_machine_restore_key_backup_with_progress_finish(
 	MatrixCryptoMachine *self,
 	GAsyncResult        *result,
 	GError             **error
