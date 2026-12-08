@@ -46,6 +46,16 @@ account_data_path(
 	return g_strconcat("/_matrix/client/v3/user/", user, "/account_data/", escaped, NULL);
 }
 
+/* The account data path of @type for the dehydration code, which
+ * clears its secret from secret storage on request. */
+gchar *
+matrix_crypto_machine_account_data_path_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *type
+){
+	return account_data_path(self, type);
+}
+
 /* Imports a decoded secret by its spec name. */
 static gboolean
 import_secret(

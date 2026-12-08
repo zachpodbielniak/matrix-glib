@@ -442,6 +442,22 @@ matrix_crypto_machine_rehydrate_finish(
 	GError             **error
 );
 
+void
+matrix_crypto_machine_delete_dehydrated_device_async(
+	MatrixCryptoMachine *self,
+	gboolean             clear_secret,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_delete_dehydrated_device_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
 MatrixDehydratedDeviceState
 matrix_crypto_machine_get_dehydrated_device_state(
 	MatrixCryptoMachine *self

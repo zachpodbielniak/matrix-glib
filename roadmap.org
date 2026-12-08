@@ -152,7 +152,7 @@ In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and d
 ** DONE QR code verification
 Show and scan, modes 0x00/0x01/0x02, =m.reciprocate.v1= with a constant-time secret check (v0.3.1).
 ** DONE Dehydrated devices (MSC3814)
-Create (cross-signed, key in secret storage), weekly rotation, rehydration on login with direct-delivery trust ([[file:docs/e2ee/dehydrated-devices.org][dehydrated-devices.org]]).
+Create (cross-signed, key in secret storage), weekly rotation, rehydration on login with direct-delivery trust, deletion (optionally clearing the key from secret storage) ([[file:docs/e2ee/dehydrated-devices.org][dehydrated-devices.org]]).
 
 * Phase 9 — MatrixRTC calls
 Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.

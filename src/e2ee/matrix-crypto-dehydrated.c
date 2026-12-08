@@ -1061,6 +1061,182 @@ matrix_crypto_machine_rehydrate_finish(
 	return n > 0 ? (guint)n : 0;
 }
 
+/* ── Deleting ────────────────────────────────────────────────────────── */
+
+/* The last step: the local copy of the dehydration key is gone. */
+static void
+on_local_secret_cleared(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	GError *error;
+
+	task = user_data;
+	error = NULL;
+	if (!matrix_secret_store_clear_finish(MATRIX_SECRET_STORE(source), result, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
+}
+
+/* The SSSS copy is overwritten; now forget the key locally. */
+static void
+on_ssss_secret_cleared(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	MatrixSecretStore *secrets;
+	g_autoptr(JsonNode) root = NULL;
+	GTask *task;
+	GError *error;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	secrets = self->client != NULL ? matrix_client_get_secret_store(self->client) : NULL;
+	if (secrets == NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	matrix_secret_store_clear_async(secrets, self->user_id, MATRIX_E2EE_SECRET_DEHYDRATED,
+	                                g_task_get_cancellable(task), on_local_secret_cleared, task);
+}
+
+static void
+on_dehydrated_deleted(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(JsonNode) empty = NULL;
+	g_autofree gchar *path = NULL;
+	GTask *task;
+	GError *error;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+
+	/* 1. No dehydrated device on the server is what we wanted anyway. */
+	if (root == NULL && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	g_clear_error(&error);
+	self->dehydrated_state = MATRIX_DEHYDRATED_DEVICE_STATE_NONE;
+	g_clear_pointer(&self->dehydrated_device_id, g_free);
+
+	if (!GPOINTER_TO_INT(g_task_get_task_data(task)))
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+
+	/* 2. Clear the secret: drop the key in memory, then overwrite the
+	 * SSSS account data with an empty object (account data cannot be
+	 * deleted; a content without "encrypted" holds no secret), then the
+	 * local secret store copy. */
+	g_clear_pointer(&self->dehydration_key, g_bytes_unref);
+	path = matrix_crypto_machine_account_data_path_internal(self, MATRIX_SECRET_DEHYDRATED_DEVICE);
+	empty = json_node_new(JSON_NODE_OBJECT);
+	json_node_take_object(empty, json_object_new());
+	matrix_crypto_machine_request_internal(self, "PUT", path, NULL, empty, on_ssss_secret_cleared, task);
+}
+
+/**
+ * matrix_crypto_machine_delete_dehydrated_device_async:
+ * @self: a started #MatrixCryptoMachine
+ * @clear_secret: also forget the dehydration key: in memory, in secret
+ *   storage (its `org.matrix.msc3814` account data is overwritten with
+ *   an empty object) and in the local secret store
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Deletes the user's MSC3814 dehydrated device (`DELETE
+ * /_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device`) and
+ * stops rotating it, e.g. when the user turns offline message delivery
+ * off.  A server without a dehydrated device counts as success.  The
+ * state becomes %MATRIX_DEHYDRATED_DEVICE_STATE_NONE.  Without
+ * @clear_secret the key is kept, so a later
+ * matrix_crypto_machine_create_dehydrated_device_async() reuses it.
+ * Fails with %MATRIX_ERROR_INVALID_ARGUMENT while the machine is not
+ * started or a dehydrated device is being created.
+ */
+void
+matrix_crypto_machine_delete_dehydrated_device_async(
+	MatrixCryptoMachine *self,
+	gboolean             clear_secret,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_delete_dehydrated_device_async);
+	g_task_set_task_data(task, GINT_TO_POINTER(clear_secret ? 1 : 0), NULL);
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The machine is not started");
+		g_object_unref(task);
+		return;
+	}
+	if (self->dehydrating)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "A dehydrated device is being created");
+		g_object_unref(task);
+		return;
+	}
+
+	/* No rotation may bring it back. */
+	matrix_crypto_machine_stop_dehydration_internal(self);
+	matrix_crypto_machine_request_internal(self, "DELETE", DEHYDRATED_PATH, NULL, NULL, on_dehydrated_deleted, task);
+}
+
+/**
+ * matrix_crypto_machine_delete_dehydrated_device_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the dehydrated device is gone (and, if asked, the
+ *   secret cleared)
+ */
+gboolean
+matrix_crypto_machine_delete_dehydrated_device_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 /**
  * matrix_crypto_machine_get_dehydrated_device_state:
  * @self: a #MatrixCryptoMachine

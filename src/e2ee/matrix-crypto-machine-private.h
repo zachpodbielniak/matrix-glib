@@ -843,6 +843,13 @@ matrix_crypto_machine_store_in_ssss_internal(
 	const gchar         *name
 );
 
+/* /_matrix/client/v3/user/{our id}/account_data/{type}, escaped. */
+G_GNUC_INTERNAL gchar *
+matrix_crypto_machine_account_data_path_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *type
+);
+
 G_GNUC_INTERNAL GBytes *
 matrix_crypto_machine_get_local_secret_internal(
 	MatrixCryptoMachine *self,

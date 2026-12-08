@@ -154,7 +154,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Identity reset detection | master key changes | 8 | DONE | DONE | DONE |
 | SAS verification flow (to-device and in-room) | =m.key.verification.*= | 8 | DONE | DONE | DONE |
 | QR code verification (modes 0x00, 0x01, 0x02; show and scan) | =m.qr_code.show.v1=, =m.qr_code.scan.v1=, =m.reciprocate.v1= | 8 | DONE | DONE | DONE |
-| Dehydrated devices (create, rotate, rehydrate; unstable =org.matrix.msc3814.v1=) | MSC3814 | 8 | DONE | DONE | DONE |
+| Dehydrated devices (create, rotate, rehydrate, delete with optional secret clearing; unstable =org.matrix.msc3814.v1=) | MSC3814 | 8 | DONE | DONE | DONE |
 
 * MatrixRTC (separate optional library)
 

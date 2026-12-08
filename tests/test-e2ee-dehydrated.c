@@ -433,6 +433,114 @@ test_rotation(void)
 	mock_e2ee_free(server);
 }
 
+static gboolean
+delete_dehydrated(
+	E2eeDevice *device,
+	gboolean    clear_secret,
+	GError    **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	gboolean ok;
+
+	matrix_crypto_machine_delete_dehydrated_device_async(device->machine, clear_secret, NULL, mock_store_result,
+	                                                     &result);
+	mock_await(&result);
+	ok = matrix_crypto_machine_delete_dehydrated_device_finish(device->machine, result, error);
+	e2ee_settle_one(device);
+	return ok;
+}
+
+/* The local secret store's copy of the dehydration key, or NULL. */
+static GBytes *
+local_dehydration_key(
+	E2eeDevice *device
+){
+	g_autoptr(GAsyncResult) result = NULL;
+
+	matrix_secret_store_lookup_async(device->secrets, device->user_id, MATRIX_E2EE_SECRET_DEHYDRATED, NULL,
+	                                 mock_store_result, &result);
+	mock_await(&result);
+	return matrix_secret_store_lookup_finish(device->secrets, result, NULL);
+}
+
+/*
+ * Deleting the dehydrated device: DELETE on the server, rotation stopped,
+ * state NONE; the key kept unless asked, then cleared in memory, in
+ * secret storage and locally, so a new login cannot rehydrate any more.
+ */
+static void
+test_delete(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *second = NULL;
+	g_autoptr(GBytes) kept = NULL;
+	g_autoptr(GBytes) gone = NULL;
+	const MockRequest *request;
+	JsonObject *ssss;
+	gint64 until;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 50);
+	first = dehydrate(alice, &error);
+	g_assert_no_error(error);
+
+	/* 1. Delete, keeping the key: gone from the server, rotation stopped. */
+	g_assert_true(delete_dehydrated(alice, FALSE, &error));
+	g_assert_no_error(error);
+	request = mock_homeserver_last(server->mock, E2EE_DEHYDRATED_PATH);
+	g_assert_cmpstr(request->method, ==, "DELETE");
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+	g_assert_false(json_object_has_member(json_object_get_object_member(server->device_keys, E2EE_USER_A), first));
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_NONE);
+	g_assert_null(matrix_crypto_machine_get_dehydrated_device_id(alice->machine));
+	until = g_get_monotonic_time() + 300 * 1000;
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, FALSE);
+	e2ee_settle_one(alice);
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+	kept = local_dehydration_key(alice);
+	g_assert_nonnull(kept);
+
+	/* 2. Deleting when there is none succeeds (404 is the goal). */
+	g_assert_true(delete_dehydrated(alice, FALSE, &error));
+	g_assert_no_error(error);
+
+	/* 3. Re-create (the kept key is reused), then delete and clear. */
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 0);
+	second = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(second);
+	g_assert_true(delete_dehydrated(alice, TRUE, &error));
+	g_assert_no_error(error);
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+	ssss = json_object_get_object_member(json_object_get_object_member(server->account_data, E2EE_USER_A),
+	                                     MATRIX_SECRET_DEHYDRATED_DEVICE);
+	g_assert_nonnull(ssss);
+	g_assert_false(json_object_has_member(ssss, "encrypted"));
+	gone = local_dehydration_key(alice);
+	g_assert_null(gone);
+
+	/* A new login unlocking secret storage finds no dehydration key in
+	 * it any more, so it cannot rehydrate. */
+	e2ee_device_free(alice);
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	unlock_ssss(alice2, recovery);
+	g_assert_cmpuint(rehydrate(alice2, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+	e2ee_device_free(alice2);
+	mock_e2ee_free(server);
+}
+
 static void
 on_olm_sent(
 	GObject      *source,
@@ -510,6 +618,7 @@ main(
 	g_test_add_func("/e2ee/dehydrated/rehydrate-tampered", test_rehydrate_tampered);
 	g_test_add_func("/e2ee/dehydrated/uncross-signed-never-shared", test_uncross_signed_never_shared);
 	g_test_add_func("/e2ee/dehydrated/rotation", test_rotation);
+	g_test_add_func("/e2ee/dehydrated/delete", test_delete);
 	g_test_add_func("/e2ee/dehydrated/rehydrate-only-room-keys", test_rehydrate_only_room_keys);
 
 	return g_test_run();
