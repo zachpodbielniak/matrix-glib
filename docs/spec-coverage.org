@@ -11,7 +11,7 @@ Target: Matrix client-server API *v1.17*, plus the listed MSCs. Each row has thr
 - *Tests* — negative and positive tests exist (see [[file:testing/index.org][testing]]).
 - *Docs* — documented under =docs/=.
 
-Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification); v0.3.1 adds QR code verification. Dehydrated devices and simplified sliding sync are next. Update this file in the same commit as the feature.
+Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DONE=. The phase column refers to [[file:../roadmap.org][roadmap.org]]. At v0.1.0 the crypto primitives, the transport, discovery, authentication and storage foundations were done; v0.2.0 adds events, rooms and timelines, sync v2, sending and media; v0.3.0 adds the E2EE machine and trust (cross-signing, secret storage and sharing, key backup, SAS verification); v0.3.1 adds QR code verification; after v0.3.4 come dehydrated devices, sign in with QR and the opt-in native crypto provider. Simplified sliding sync is next. Update this file in the same commit as the feature.
 
 * Foundation
 
@@ -37,6 +37,8 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | SSO login | =m.login.sso=, =m.login.token= | 1 | DONE | DONE | DONE |
 | OIDC-native auth with PKCE | MSC2965, MSC3861 (OAuth 2.0 API in v1.15+), RFC 7591, RFC 7636, RFC 7009 | 1 | DONE | DONE | DONE |
 | OAuth loopback redirect without port, client registration reuse | RFC 8252 section 7.3 | 1 | DONE | DONE | DONE |
+| OAuth 2.0 device authorization grant | RFC 8628 | 1 | DONE | DONE | DONE |
+| Sign in with QR (rendezvous, HPKE secure channel, device grant, secret sharing; unstable =io.element.msc4388=) | MSC4108, MSC4388 | 1 | DONE | DONE | DONE |
 | User-interactive auth | CS API "User-Interactive Authentication API" | 1 | DONE | DONE | DONE |
 | Registration (tokens, terms, captcha) | =/register=, =m.login.registration_token= | 1 | TODO | TODO | TODO |
 | Refresh tokens and soft logout | =refresh_token=, =soft_logout= | 1 | DONE | DONE | DONE |

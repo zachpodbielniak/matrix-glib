@@ -67,6 +67,7 @@
 #include "e2ee/matrix-qr-code.h"
 #include "e2ee/matrix-verification-request.h"
 #include "e2ee/matrix-crypto-machine.h"
+#include "e2ee/matrix-qr-login.h"
 
 #undef MATRIX_INSIDE
 

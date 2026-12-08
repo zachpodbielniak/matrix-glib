@@ -89,7 +89,8 @@ LIB_SOURCES = \
 	src/e2ee/matrix-crypto-cross-signing.c \
 	src/e2ee/matrix-crypto-ssss.c \
 	src/e2ee/matrix-crypto-backup.c \
-	src/e2ee/matrix-crypto-dehydrated.c
+	src/e2ee/matrix-crypto-dehydrated.c \
+	src/e2ee/matrix-qr-login.c
 
 PUBLIC_HEADERS = \
 	src/matrix-glib.h \
@@ -146,7 +147,8 @@ PUBLIC_HEADERS = \
 	src/e2ee/matrix-secret-storage.h \
 	src/e2ee/matrix-qr-code.h \
 	src/e2ee/matrix-verification-request.h \
-	src/e2ee/matrix-crypto-machine.h
+	src/e2ee/matrix-crypto-machine.h \
+	src/e2ee/matrix-qr-login.h
 
 GENERATED_HEADERS = $(OUTDIR)/matrix-version-generated.h
 

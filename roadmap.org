@@ -35,6 +35,8 @@ orm-glib with =ENABLE_SQLCIPHER=1=: accounts, sync tokens, rooms, events, crypto
 =m.login.sso= with identity-provider list and the loopback redirect flow; =m.login.token=.
 ** DONE OIDC / next-gen auth
 MSC2965 (auth issuer discovery) and MSC3861 (delegated OIDC) with authorization code + PKCE, dynamic client registration (loopback redirect registered without a port per RFC 8252, registration reuse and renewal, v0.3.2), token refresh, account management URL.
+** DONE Sign in with QR (MSC4108 over MSC4388)
+Both roles (show or scan), HPKE secure channel with check code, RFC 8628 device authorization grant, cross-signing and backup keys shared and imported with public-key checks ([[file:docs/e2ee/qr-login.org][qr-login.org]]). Requires next-generation (OAuth 2.0) auth.
 ** DONE User-interactive authentication (UIA)
 Generic flow driver for =/delete_devices=, key uploads and other UIA-protected endpoints.
 ** TODO Registration

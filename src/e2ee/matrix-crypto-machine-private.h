@@ -858,6 +858,14 @@ matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(
 	guint                ms
 );
 
+/* ── Sign in with QR (matrix-qr-login.c) ─────────────────────────────── */
+
+G_GNUC_INTERNAL void
+matrix_qr_login_set_poll_interval_for_testing(
+	MatrixQrLogin *self,
+	guint          ms
+);
+
 /* ── Key backup (matrix-crypto-backup.c) ─────────────────────────────── */
 
 G_GNUC_INTERNAL void

@@ -22,6 +22,7 @@ Dehydrated devices (MSC3814) are in [[file:dehydrated-devices.org][dehydrated-de
 - [[file:cross-signing.org][cross-signing.org]] — master, self-signing and user-signing keys.
 - [[file:secret-storage.org][secret-storage.org]] — SSSS (=matrix-secret-storage.h=), recovery keys, passphrases, secret sharing.
 - [[file:key-backup.org][key-backup.org]] — server-side key backup.
+- [[file:qr-login.org][qr-login.org]] — sign in with QR (MSC4108 over MSC4388), =MatrixQrLogin= (=matrix-qr-login.h=) and the OAuth 2.0 device authorization grant.
 - [[file:dehydrated-devices.org][dehydrated-devices.org]] — MSC3814 dehydrated devices: create, rotate, rehydrate.
 - [[file:verification.org][verification.org]] — SAS and QR verification (=matrix-verification-request.h=, payloads in =matrix-qr-code.h=).
 
