@@ -1,0 +1,125 @@
+/* matrix-rtc-media-private.h - the GStreamer webrtcbin media engine of a call
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+
+#ifndef MATRIX_RTC_MEDIA_PRIVATE_H
+#define MATRIX_RTC_MEDIA_PRIVATE_H
+
+#include <gst/gst.h>
+#include "rtc/matrix-rtc-types.h"
+#include "rtc/matrix-rtc-keyring.h"
+#include "rtc/matrix-rtc-proto-private.h"
+
+G_BEGIN_DECLS
+
+#define MATRIX_RTC_TYPE_MEDIA (matrix_rtc_media_get_type ())
+
+G_DECLARE_FINAL_TYPE(MatrixRtcMedia, matrix_rtc_media, MATRIX_RTC, MEDIA, GObject)
+
+/* Maps a remote track (by its SDP msid) to the sender's identity. */
+typedef gchar *(*MatrixRtcMediaIdentityFunc)(const gchar *track_sid,
+                                              const gchar *stream_id,
+                                              gpointer     user_data);
+
+/* Creates the sink for a remote track (NULL: the default sink). */
+typedef GstElement *(*MatrixRtcMediaSinkFunc)(const gchar        *identity,
+                                               MatrixRtcMediaKind  kind,
+                                               gpointer            user_data);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_is_available(
+	GError **error
+);
+
+G_GNUC_INTERNAL MatrixRtcMedia *
+matrix_rtc_media_new(
+	MatrixRtcKeyring *keyring,
+	const gchar      *identity,
+	gboolean          encrypted,
+	GError          **error
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_set_identity_func(
+	MatrixRtcMedia             *self,
+	MatrixRtcMediaIdentityFunc  func,
+	gpointer                    user_data
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_set_sink_func(
+	MatrixRtcMedia         *self,
+	MatrixRtcMediaSinkFunc  func,
+	gpointer                user_data
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_set_ice_servers(
+	MatrixRtcMedia *self,
+	GPtrArray      *servers
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_add_local_track(
+	MatrixRtcMedia     *self,
+	MatrixRtcMediaKind  kind,
+	const gchar        *cid,
+	GstElement         *source,
+	GError            **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_start(
+	MatrixRtcMedia *self,
+	GError        **error
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_stop(
+	MatrixRtcMedia *self
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_create_offer(
+	MatrixRtcMedia *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_set_publisher_answer(
+	MatrixRtcMedia *self,
+	const gchar    *sdp,
+	GError        **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_set_subscriber_offer(
+	MatrixRtcMedia *self,
+	const gchar    *sdp,
+	GError        **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_add_ice_candidate(
+	MatrixRtcMedia *self,
+	guint           target,
+	const gchar    *candidate_init,
+	GError        **error
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_media_set_muted(
+	MatrixRtcMedia     *self,
+	MatrixRtcMediaKind  kind,
+	gboolean            muted
+);
+
+G_GNUC_INTERNAL GstElement *
+matrix_rtc_media_get_pipeline(
+	MatrixRtcMedia *self
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_RTC_MEDIA_PRIVATE_H */

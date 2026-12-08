@@ -1,0 +1,536 @@
+/* matrix-rtc-participant.c - one participant of a MatrixRTC call
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * A read-only view for frontends: identity (and, for `user:device`
+ * identities, the Matrix user and device), what the participant publishes,
+ * mute and speaking state from the SFU, and whether we hold a media key
+ * for them.  Every property notifies on change.  The SFU's names are
+ * untrusted display data.
+ */
+
+#include "rtc/matrix-rtc-participant-private.h"
+#include "rtc/matrix-rtc-private.h"
+
+#include <string.h>
+
+struct _MatrixRtcParticipant
+{
+	GObject    parent_instance;
+
+	gchar     *identity;
+	gchar     *sid;
+	gchar     *user_id;
+	gchar     *device_id;
+	gchar     *name;
+	gboolean   local;
+	gboolean   has_audio;
+	gboolean   has_video;
+	gboolean   audio_muted;
+	gboolean   video_muted;
+	gboolean   speaking;
+	gdouble    level;
+	gboolean   encrypted;
+	GPtrArray *tracks;   /* MatrixRtcLkTrack */
+};
+
+enum
+{
+	PROP_0,
+	PROP_IDENTITY,
+	PROP_SID,
+	PROP_NAME,
+	PROP_HAS_AUDIO,
+	PROP_HAS_VIDEO,
+	PROP_AUDIO_MUTED,
+	PROP_VIDEO_MUTED,
+	PROP_SPEAKING,
+	PROP_AUDIO_LEVEL,
+	PROP_ENCRYPTED,
+	N_PROPS
+};
+
+static GParamSpec *properties[N_PROPS];
+
+G_DEFINE_FINAL_TYPE(MatrixRtcParticipant, matrix_rtc_participant, G_TYPE_OBJECT)
+
+static void
+matrix_rtc_participant_finalize(
+	GObject *object
+){
+	MatrixRtcParticipant *self;
+
+	self = MATRIX_RTC_PARTICIPANT(object);
+	g_free(self->identity);
+	g_free(self->sid);
+	g_free(self->user_id);
+	g_free(self->device_id);
+	g_free(self->name);
+	g_ptr_array_unref(self->tracks);
+	G_OBJECT_CLASS(matrix_rtc_participant_parent_class)->finalize(object);
+}
+
+static void
+matrix_rtc_participant_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixRtcParticipant *self;
+
+	self = MATRIX_RTC_PARTICIPANT(object);
+	switch (prop_id)
+	{
+	case PROP_IDENTITY: g_value_set_string(value, self->identity); break;
+	case PROP_SID: g_value_set_string(value, self->sid); break;
+	case PROP_NAME: g_value_set_string(value, self->name); break;
+	case PROP_HAS_AUDIO: g_value_set_boolean(value, self->has_audio); break;
+	case PROP_HAS_VIDEO: g_value_set_boolean(value, self->has_video); break;
+	case PROP_AUDIO_MUTED: g_value_set_boolean(value, self->audio_muted); break;
+	case PROP_VIDEO_MUTED: g_value_set_boolean(value, self->video_muted); break;
+	case PROP_SPEAKING: g_value_set_boolean(value, self->speaking); break;
+	case PROP_AUDIO_LEVEL: g_value_set_double(value, self->level); break;
+	case PROP_ENCRYPTED: g_value_set_boolean(value, self->encrypted); break;
+	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_rtc_participant_class_init(
+	MatrixRtcParticipantClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->finalize = matrix_rtc_participant_finalize;
+	object_class->get_property = matrix_rtc_participant_get_property;
+
+#define RO (G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY)
+	/**
+	 * MatrixRtcParticipant:identity:
+	 *
+	 * The LiveKit participant identity.
+	 */
+	properties[PROP_IDENTITY] = g_param_spec_string("identity", NULL, NULL, NULL, RO);
+	/**
+	 * MatrixRtcParticipant:sid:
+	 *
+	 * The SFU's participant sid, once known.
+	 */
+	properties[PROP_SID] = g_param_spec_string("sid", NULL, NULL, NULL, RO);
+	/**
+	 * MatrixRtcParticipant:name:
+	 *
+	 * The SFU's display name (untrusted).
+	 */
+	properties[PROP_NAME] = g_param_spec_string("name", NULL, NULL, NULL, RO);
+	/**
+	 * MatrixRtcParticipant:has-audio:
+	 *
+	 * Whether a microphone track is published.
+	 */
+	properties[PROP_HAS_AUDIO] = g_param_spec_boolean("has-audio", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:has-video:
+	 *
+	 * Whether a camera track is published.
+	 */
+	properties[PROP_HAS_VIDEO] = g_param_spec_boolean("has-video", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:audio-muted:
+	 *
+	 * Whether the microphone track is muted.
+	 */
+	properties[PROP_AUDIO_MUTED] = g_param_spec_boolean("audio-muted", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:video-muted:
+	 *
+	 * Whether the camera track is muted.
+	 */
+	properties[PROP_VIDEO_MUTED] = g_param_spec_boolean("video-muted", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:speaking:
+	 *
+	 * Whether the SFU reports the participant as speaking.
+	 */
+	properties[PROP_SPEAKING] = g_param_spec_boolean("speaking", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:audio-level:
+	 *
+	 * The SFU's audio level, 0 to 1.
+	 */
+	properties[PROP_AUDIO_LEVEL] = g_param_spec_double("audio-level", NULL, NULL, 0.0, 1.0, 0.0, RO);
+	/**
+	 * MatrixRtcParticipant:encrypted:
+	 *
+	 * Whether we hold a media key for the participant (their media can
+	 * be decrypted); always %TRUE for ourselves in an encrypted call.
+	 */
+	properties[PROP_ENCRYPTED] = g_param_spec_boolean("encrypted", NULL, NULL, FALSE, RO);
+#undef RO
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+}
+
+static void
+matrix_rtc_participant_init(
+	MatrixRtcParticipant *self
+){
+	self->tracks = g_ptr_array_new_with_free_func(matrix_rtc_lk_track_free);
+}
+
+/* Splits a `@user:server:DEVICE` identity (the last ':' separates). */
+MatrixRtcParticipant *
+matrix_rtc_participant_new_internal(
+	const gchar *identity,
+	gboolean     local
+){
+	MatrixRtcParticipant *self;
+	const gchar *colon;
+
+	self = g_object_new(MATRIX_RTC_TYPE_PARTICIPANT, NULL);
+	self->identity = g_strdup(identity);
+	self->local = local;
+	colon = identity != NULL ? strrchr(identity, ':') : NULL;
+	if (colon != NULL && identity[0] == '@')
+	{
+		g_autofree gchar *user = NULL;
+
+		user = g_strndup(identity, (gsize)(colon - identity));
+		if (matrix_id_is_valid_user_id(user) && colon[1] != '\0')
+		{
+			self->user_id = g_steal_pointer(&user);
+			self->device_id = g_strdup(colon + 1);
+		}
+	}
+	return self;
+}
+
+static void
+set_bool(
+	MatrixRtcParticipant *self,
+	gboolean             *field,
+	gboolean              value,
+	guint                 prop
+){
+	if (*field == value)
+		return;
+	*field = value;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[prop]);
+}
+
+static void
+recompute_tracks(
+	MatrixRtcParticipant *self
+){
+	gboolean audio;
+	gboolean video;
+	gboolean audio_muted;
+	gboolean video_muted;
+	guint i;
+
+	audio = video = FALSE;
+	audio_muted = video_muted = FALSE;
+	for (i = 0; i < self->tracks->len; i++)
+	{
+		MatrixRtcLkTrack *t;
+
+		t = g_ptr_array_index(self->tracks, i);
+		if (t->type == MATRIX_RTC_LK_TRACK_AUDIO)
+		{
+			audio = TRUE;
+			audio_muted = t->muted;
+		}
+		else if (t->type == MATRIX_RTC_LK_TRACK_VIDEO)
+		{
+			video = TRUE;
+			video_muted = t->muted;
+		}
+	}
+	set_bool(self, &self->has_audio, audio, PROP_HAS_AUDIO);
+	set_bool(self, &self->has_video, video, PROP_HAS_VIDEO);
+	set_bool(self, &self->audio_muted, audio_muted, PROP_AUDIO_MUTED);
+	set_bool(self, &self->video_muted, video_muted, PROP_VIDEO_MUTED);
+}
+
+void
+matrix_rtc_participant_update_internal(
+	MatrixRtcParticipant         *self,
+	const MatrixRtcLkParticipant *info
+){
+	guint i;
+
+	g_object_freeze_notify(G_OBJECT(self));
+	if (g_strcmp0(self->sid, info->sid) != 0)
+	{
+		g_free(self->sid);
+		self->sid = g_strdup(info->sid);
+		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_SID]);
+	}
+	if (g_strcmp0(self->name, info->name) != 0)
+	{
+		g_free(self->name);
+		self->name = g_strdup(info->name);
+		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_NAME]);
+	}
+	g_ptr_array_set_size(self->tracks, 0);
+	for (i = 0; i < info->tracks->len; i++)
+		g_ptr_array_add(self->tracks, matrix_rtc_lk_track_copy(g_ptr_array_index(info->tracks, i)));
+	if (!self->local)
+		recompute_tracks(self);
+	g_object_thaw_notify(G_OBJECT(self));
+}
+
+gboolean
+matrix_rtc_participant_owns_track_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *track_sid
+){
+	guint i;
+
+	for (i = 0; i < self->tracks->len; i++)
+		if (g_strcmp0(((MatrixRtcLkTrack *)g_ptr_array_index(self->tracks, i))->sid, track_sid) == 0)
+			return TRUE;
+	return FALSE;
+}
+
+void
+matrix_rtc_participant_set_track_muted_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *track_sid,
+	gboolean              muted
+){
+	guint i;
+
+	for (i = 0; i < self->tracks->len; i++)
+	{
+		MatrixRtcLkTrack *t;
+
+		t = g_ptr_array_index(self->tracks, i);
+		if (g_strcmp0(t->sid, track_sid) == 0)
+			t->muted = muted;
+	}
+	recompute_tracks(self);
+}
+
+void
+matrix_rtc_participant_set_local_media_internal(
+	MatrixRtcParticipant *self,
+	gboolean              has_audio,
+	gboolean              audio_muted,
+	gboolean              has_video,
+	gboolean              video_muted
+){
+	set_bool(self, &self->has_audio, has_audio, PROP_HAS_AUDIO);
+	set_bool(self, &self->audio_muted, audio_muted, PROP_AUDIO_MUTED);
+	set_bool(self, &self->has_video, has_video, PROP_HAS_VIDEO);
+	set_bool(self, &self->video_muted, video_muted, PROP_VIDEO_MUTED);
+}
+
+void
+matrix_rtc_participant_set_speaking_internal(
+	MatrixRtcParticipant *self,
+	gboolean              speaking,
+	gdouble               level
+){
+	set_bool(self, &self->speaking, speaking, PROP_SPEAKING);
+	level = CLAMP(level, 0.0, 1.0);
+	if (self->level != level)
+	{
+		self->level = level;
+		g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_AUDIO_LEVEL]);
+	}
+}
+
+void
+matrix_rtc_participant_set_encrypted_internal(
+	MatrixRtcParticipant *self,
+	gboolean              encrypted
+){
+	set_bool(self, &self->encrypted, encrypted, PROP_ENCRYPTED);
+}
+
+/**
+ * matrix_rtc_participant_get_identity:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: (transfer none): the LiveKit identity
+ */
+const gchar *
+matrix_rtc_participant_get_identity(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
+	return self->identity;
+}
+
+/**
+ * matrix_rtc_participant_get_sid:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: (transfer none) (nullable): the SFU participant sid
+ */
+const gchar *
+matrix_rtc_participant_get_sid(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
+	return self->sid;
+}
+
+/**
+ * matrix_rtc_participant_get_user_id:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: (transfer none) (nullable): the Matrix user, for `user:device`
+ *   identities
+ */
+const gchar *
+matrix_rtc_participant_get_user_id(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
+	return self->user_id;
+}
+
+/**
+ * matrix_rtc_participant_get_device_id:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: (transfer none) (nullable): the Matrix device, for
+ *   `user:device` identities
+ */
+const gchar *
+matrix_rtc_participant_get_device_id(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
+	return self->device_id;
+}
+
+/**
+ * matrix_rtc_participant_get_name:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: (transfer none) (nullable): the SFU display name (untrusted)
+ */
+const gchar *
+matrix_rtc_participant_get_name(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
+	return self->name;
+}
+
+/**
+ * matrix_rtc_participant_is_local:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: %TRUE for ourselves
+ */
+gboolean
+matrix_rtc_participant_is_local(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->local;
+}
+
+/**
+ * matrix_rtc_participant_has_audio:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether a microphone track is published
+ */
+gboolean
+matrix_rtc_participant_has_audio(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->has_audio;
+}
+
+/**
+ * matrix_rtc_participant_has_video:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether a camera track is published
+ */
+gboolean
+matrix_rtc_participant_has_video(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->has_video;
+}
+
+/**
+ * matrix_rtc_participant_is_audio_muted:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether the microphone is muted
+ */
+gboolean
+matrix_rtc_participant_is_audio_muted(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->audio_muted;
+}
+
+/**
+ * matrix_rtc_participant_is_video_muted:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether the camera is muted
+ */
+gboolean
+matrix_rtc_participant_is_video_muted(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->video_muted;
+}
+
+/**
+ * matrix_rtc_participant_is_speaking:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether the participant is speaking
+ */
+gboolean
+matrix_rtc_participant_is_speaking(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->speaking;
+}
+
+/**
+ * matrix_rtc_participant_get_audio_level:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: the audio level, 0 to 1
+ */
+gdouble
+matrix_rtc_participant_get_audio_level(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), 0.0);
+	return self->level;
+}
+
+/**
+ * matrix_rtc_participant_is_encrypted:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Returns: whether we hold a media key for the participant
+ */
+gboolean
+matrix_rtc_participant_is_encrypted(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->encrypted;
+}

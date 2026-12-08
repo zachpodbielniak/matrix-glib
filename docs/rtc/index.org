@@ -1,0 +1,284 @@
+#+title: MatrixRTC calls (libmatrix-glib-rtc)
+#+description: Architecture, wire formats, security rules and interoperability status of the optional MatrixRTC library
+#+authors: Zach Podbielniak
+#+categories: rtc calls livekit gstreamer e2ee
+#+created: 2026-12-07T00:00:00+00:00
+#+updated: 2026-12-07T00:00:00+00:00
+#+version: 0.1
+
+* Overview
+
+MatrixRTC group calls (Element Call compatible) live in a *separate, optional library* built from this repository: =libmatrix-glib-rtc-1.0= (pkg-config =matrix-glib-rtc-1.0=, GIR namespace =MatrixRtc-1.0=, umbrella header =matrix-glib-rtc.h=, sources in =src/rtc/=). It links the core =libmatrix-glib-1.0= through its *public* API only and is the only part of the tree that depends on GStreamer; the core library never does.
+
+The library is built when =RTC=1=, which is auto-detected from pkg-config (=gstreamer-1.0=, =gstreamer-base-1.0=, =gstreamer-app-1.0=, =gstreamer-rtp-1.0=, =gstreamer-sdp-1.0=, =gstreamer-webrtc-1.0=, =libsoup-3.0=, =json-glib-1.0=, =libcrypto=). =RTC=0= skips the library, its pkg-config file, GIR and the =tests/test-rtc-*.c= suites (=make tests= says so). =make rtc= builds only the RTC library and fails with a list of missing packages when =RTC=0=.
+
+Two additions to the core library support it (both general-purpose and documented with the core):
+
+- =matrix_crypto_machine_send_encrypted_to_device_async()= and the =MatrixCryptoMachine::to-device-decrypted= signal ([[file:../e2ee/machine.org][machine.org]]): Olm-encrypted application to-device messages, with the authenticated sender device.
+- =matrix_room_get_state_events()=, =matrix_room_get_sticky_events()= and =MatrixRoom::sticky-event= ([[file:../rooms-timeline/index.org][rooms-timeline]]): every state event of a type, and MSC4354 sticky events from sync.
+
+* Layers
+
+| Layer | Header | Media needed | Purpose |
+|-------+--------+--------------+---------|
+| Types | =matrix-rtc-types.h= | no | enums, wire type constants, =matrix_rtc_init()=, =matrix_rtc_hash_identity()= |
+| Transports | =matrix-rtc-transport.h= | no | =MatrixRtcTransport= (=livekit= / =m.livekit=), discovery |
+| Memberships | =matrix-rtc-membership.h= | no | =MatrixRtcMembership=: legacy state and sticky parsing |
+| Ringing | =matrix-rtc-notification.h= | no | =MatrixRtcNotification=, MSC4075 content, MSC4310 decline |
+| Session | =matrix-rtc-session.h= | no | =MatrixRtcSession=: memberships model, join/refresh/leave, delayed leave, ringing |
+| SFU tokens | =matrix-rtc-sfu.h= | no | OpenID, =/sfu/get=, MSC4195 =get_token=, =MatrixRtcSfuCredentials= |
+| Keyring | =matrix-rtc-keyring.h= | no | =MatrixRtcKeyring=: per-participant derived frame keys (thread-safe) |
+| Key exchange | =matrix-rtc-key-exchange.h= | no | =MatrixRtcKeyExchange=: Olm media key distribution and rotation |
+| Frame crypto | =matrix-rtc-frame-crypto.h= | no | LiveKit AES-GCM frame encryption on byte buffers |
+| Participants | =matrix-rtc-participant.h= | no | =MatrixRtcParticipant=: read-only call participant |
+| Call | =matrix-rtc-call.h= | yes (optional) | =MatrixRtcCall=: ties everything together |
+
+Private (not installed): =matrix-rtc-private.h= (JSON, strict base64, OpenSSL AES-GCM/HKDF/SHA-256 wrapper), =matrix-rtc-proto-private.h= (protobuf), =matrix-rtc-livekit-private.h= (WebSocket signalling client), =matrix-rtc-media-private.h= (webrtcbin engine), =matrix-rtc-frame-element-private.h= (GStreamer elements), =matrix-rtc-keyring-private.h=, =matrix-rtc-participant-private.h=.
+
+* Quick start
+
+#+begin_src c
+#include <matrix-glib-rtc.h>
+
+static void
+on_track(
+	MatrixRtcCall        *call,
+	MatrixRtcParticipant *participant,
+	MatrixRtcMediaKind    kind,
+	GstElement           *sink,
+	gpointer              user_data
+){
+	/* video: sink is an RGBA appsink unless a sink factory was set */
+}
+
+static void
+on_joined(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_rtc_call_join_finish(MATRIX_RTC_CALL(source), result, &error))
+		g_printerr("call failed: %s\n", error->message);
+}
+
+void
+start_call(
+	MatrixClient        *client,
+	MatrixRoom          *room,
+	MatrixCryptoMachine *machine
+){
+	MatrixRtcCall *call;
+
+	call = matrix_rtc_call_new(client, room, machine);
+	g_signal_connect(call, "remote-track-added", G_CALLBACK(on_track), NULL);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_VIDEO, NULL, on_joined, NULL);
+}
+#+end_src
+
+Useful knobs: =matrix_rtc_call_set_microphone_muted()=, =matrix_rtc_call_set_camera_enabled()=, =matrix_rtc_call_set_audio_device()= / =set_video_device()= (a =GstDevice= from a =GstDeviceMonitor=), =matrix_rtc_call_set_audio_source()= / =set_video_source()= (any element producing raw media, e.g. =audiotestsrc=), =matrix_rtc_call_set_sink_factory()= (render remote tracks into toolkit sinks), =matrix_rtc_call_set_media_enabled(FALSE)= (membership, keys and signalling only), =matrix_rtc_session_set_membership_kind()= on =matrix_rtc_call_get_session()= (state or sticky memberships), =matrix_rtc_key_exchange_set_device_trust()= on =matrix_rtc_call_get_key_exchange()=.
+
+* MatrixRtcCall
+
+** States
+
+=IDLE= → =CONNECTING= (membership, token, signalling) → =CONNECTED= ↔ =RECONNECTING= → =ENDED= (left) or =FAILED= (=matrix_rtc_call_get_error()=). The =state= property notifies; the join completes when the SFU's JoinResponse arrives.
+
+** Join sequence
+
+1. Encryption decision. A call in an encrypted room is end-to-end encrypted, which needs the client's =MatrixCryptoMachine=. Without one the join fails with =MATRIX_ERROR_UNTRUSTED= unless =matrix_rtc_call_set_allow_unencrypted(TRUE)= was called (an explicit, user-visible opt-out). Calls in unencrypted rooms are unencrypted, as with Element Call.
+2. Media check. With media enabled, the webrtcbin, libnice (=nicesrc=, =nicesink=), Opus and VPX elements must exist; otherwise =MATRIX_ERROR_NOT_SUPPORTED=.
+3. =MatrixRtcSession= join: transport discovery, MSC4140 delayed leave, membership.
+4. SFU credentials for =matrix_rtc_session_get_active_transport()=.
+5. Media key exchange start (encrypted calls).
+6. LiveKit signalling; on the JoinResponse: participants, ICE servers, local tracks (=AddTrackRequest= with =encryption = GCM=), pings; the publisher offer follows the last =TrackPublishedResponse=.
+
+** Participants
+
+=matrix_rtc_call_get_participants()= is a =GListModel= of =MatrixRtcParticipant=, ourselves first: identity (and Matrix user/device for =user:device= identities), SFU sid and name (untrusted), =has-audio=, =has-video=, =audio-muted=, =video-muted=, =speaking=, =audio-level= (from SpeakersChanged), =encrypted= (we hold a media key for them). Participants whose LiveKit state becomes DISCONNECTED are removed.
+
+** Reconnection
+
+A closed signalling socket, a missed pong (=ping_timeout= of the JoinResponse), or a LeaveRequest with =can_reconnect= or a RESUME/RECONNECT action moves to =RECONNECTING=; the call reconnects with the same credentials after =reconnect-delay-ms= (doubling, at most 60 s) and rebuilds the media pipeline; after =max-reconnect-attempts= (5) it fails and leaves the session. A LeaveRequest with DISCONNECT and no reconnect ends the call as =FAILED=.
+
+** Leaving
+
+=matrix_rtc_call_leave_async()= sends a LeaveRequest, closes the socket, stops media, stops the key exchange (wiping every key) and leaves the session (cancel delayed leave, publish the leave).
+
+* Transports and discovery
+
+=matrix_rtc_discover_transports_async()= tries, in order, until one yields a usable entry:
+
+1. =GET /_matrix/client/v1/rtc/transports= → ={"transports": [...]}=.
+2. =GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports= → ={"rtc_transports": [...]}= (Synapse's unstable field name).
+3. =GET /.well-known/matrix/client= (no access token) → =org.matrix.msc4143.rtc_foci= (a list, or a single object as some deployments publish).
+
+Entries: ={"type":"livekit","livekit_service_url":"https://..."}= (legacy JWT service) or ={"type":"m.livekit","url":"wss://..."}= (MSC4143; the homeserver mints tokens). Unknown types and URLs that are not https (wss for an SFU), or http/ws on a non-loopback host, or carry credentials, are skipped; at most 16 entries are kept.
+
+* Memberships
+
+** Legacy state (Element Call "compatibility")
+
+Type =org.matrix.msc3401.call.member=, state key =_@user:server_DEVICE_m.call= (the leading underscore keeps Synapse's state key ownership check from applying). Published content:
+
+#+begin_src json
+{"application":"m.call","call_id":"","scope":"m.room","device_id":"DEV",
+ "membershipID":"@user:server:DEV","created_ts":1749000000000,"expires":14400000,
+ "m.call.intent":"video",
+ "focus_active":{"type":"livekit","focus_selection":"oldest_membership"},
+ "foci_preferred":[{"type":"livekit","livekit_service_url":"https://...","livekit_alias":"!room:server"}]}
+#+end_src
+
+Leave: ={}=. On receipt the state key is not parsed (two spellings exist); the sender and the content's =device_id= are used. A membership lacks validity without =application= and =device_id=. =joined_at = min(created_ts, origin_server_ts)=; it expires at =joined_at + expires= (default 4 h; values above 7 days are clamped). Refreshes keep =created_ts= pinned (the =oldest_membership= order) and grow =expires= to =(now - created_ts) + lifetime=, at three quarters of the lifetime. The LiveKit identity is =@user:server:DEV=.
+
+** Sticky (MSC4143 + MSC4354, Element Call "matrix_2_0")
+
+Type =org.matrix.msc4143.rtc.member= on the wire (=m.rtc.member= accepted). Sent with =PUT /rooms/{id}/send/{type}/{txn}?org.matrix.msc4354.sticky_duration_ms=3600000= (Megolm-encrypted first in encrypted rooms). Content:
+
+#+begin_src json
+{"slot_id":"m.call#room","application":{"type":"m.call","m.call.intent":"video"},
+ "member":{"id":"<32 hex chars, fresh per join>","membership":"join"},
+ "msc4354_sticky_key":"<member id>",
+ "transports":{"published":[{"type":"m.livekit","url":"wss://..."}],"can_subscribe":["m.livekit","livekit"]}}
+#+end_src
+
+Leave: =member.membership = "leave"= with =leave_reason.code= (="leave"=, ="delayed_leave"=). On receipt =msc4354_sticky_key= and =sticky_key= must agree, =member.id= must equal the sticky key; =m.call#ROOM= is normalised to =m.call#room=; Element Call's 2025 shape (=rtc_transports=, =member.device_id=) is read. Stickiness runs from =min(origin_server_ts, now)= for =msc4354_sticky.duration_ms= (capped at 1 h). Sticky events reach the room through the =msc4354_sticky= sync section or the timeline; the room keeps at most 512 in memory. Refresh is at a third of the duration. The device of a sticky membership is the *decryption-established* sending device of the Megolm event; a cleartext sticky membership has no attributable device. The LiveKit identity is the MSC4195 hash for an =m.livekit= transport, =user:device= for a legacy JWT service.
+
+** The session's view
+
+=matrix_rtc_session_get_memberships()= is a =GListModel= of active =MatrixRtcMembership= objects (joined, not expired, application =m.call=, slot =m.call#room=), newest event per participation, oldest first; a timer removes memberships at their expiry; =memberships-changed= fires on every change. =matrix_rtc_session_get_active_transport()= implements =oldest_membership= focus selection for legacy memberships (the first legacy transport of the oldest member that does not use =multi_sfu=, else ours).
+
+* MSC4140 delayed leave
+
+Joining first schedules our leave on the server, then publishes the join:
+
+- legacy: =PUT /rooms/{id}/state/org.matrix.msc3401.call.member/{key}?org.matrix.msc4140.delay=18000= with ={}= → ={"delay_id": ...}=;
+- sticky: =PUT /_matrix/client/unstable/org.matrix.msc4140/rooms/{id}/delayed_event/{type}/{txn}= with ={"delay_ms":18000,"content":<leave>,"org.matrix.msc4354.sticky_duration_ms":3600000}= (the only way to send a delayed sticky event).
+
+While joined, =POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}= with ={"action":"restart"}= runs every =delayed-leave-restart-ms= (4 s); if the server answers 404 the leave already fired, so a new delayed leave is scheduled and the join published again. A clean leave posts ={"action":"cancel"}= and publishes the leave. If the server does not support delayed events the join proceeds without one (the membership's expiry is then the only cleanup). Timings follow Element Call's defaults (18 s delay, 4 s restart); =delayed-leave-ms=, =delayed-leave-restart-ms= and =membership-lifetime-ms= are properties.
+
+* SFU tokens
+
+| Transport | Flow | LiveKit identity | Room |
+|-----------+------+------------------+------|
+| =livekit= | =POST /_matrix/client/v3/user/{user}/openid/request_token=, then =POST {livekit_service_url}/sfu/get= with ={"room": room_id, "openid_token": {...}, "device_id": DEV}= → ={"url","jwt"}= | =@user:server:DEV= | derived from =room_id= by the service |
+| =m.livekit= | =POST /_matrix/client/v1/rtc/livekit/get_token= (only when =/versions= announces =org.matrix.msc4195.stable=, else =/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token=) with ={"url","room_id","slot_id","member_id"}= → ={"jwt"}= | =base64(SHA-256(["@user", member_id]))= | hash of =[room_id, slot_id]= |
+
+The MSC4195 hash is unpadded standard base64 of SHA-256 over the canonical JSON of the two-string array (=matrix_rtc_hash_identity()=; the MSC's vectors are pinned in =/rtc/identity/msc4195-vectors=). The JWT service gets the OpenID token and never the homeserver access token (=MATRIX_HTTP_FLAG_NO_AUTH=). Answers are untrusted: the SFU URL must be =wss://= (=ws://= only on loopback), the JWT at most 16 KiB; for =get_token= the URL is always the one we asked for. Tokens are wiped when =MatrixRtcSfuCredentials= is freed and never logged.
+
+* Ringing (MSC4075, MSC4310)
+
+=matrix_rtc_session_send_notification()= sends =org.matrix.msc4075.rtc.notification= (through the send queue, so encrypted in encrypted rooms) after joining:
+
+#+begin_src json
+{"notification_type":"ring","sender_ts":1749000000000,"lifetime":90000,"m.call.intent":"video",
+ "m.mentions":{"user_ids":["@bob:server"],"room":false},
+ "m.relates_to":{"rel_type":"m.reference","event_id":"<our membership event>"}}
+#+end_src
+
+A =NULL= mention list mentions the room. =matrix_rtc_session_send_decline()= sends =org.matrix.msc4310.rtc.decline= referencing the ring. Incoming rings from others become =notification-received= (only while live: from =min(sender_ts, origin_server_ts)= for at most 120 s) and declines =declined=; both are read from the room timeline (decrypted where possible).
+
+* Media key exchange (security-critical)
+
+Every participant encrypts its media with its own key and hands that key to the other participants over Olm. =MatrixRtcKeyExchange= implements the rules below; each has a test in =tests/test-rtc-keys.c= (real vodozemac Olm through =mock-e2ee.c=).
+
+** Wire format
+
+To-device type =io.element.call.encryption_keys= (=m.rtc.encryption_key= accepted), always inside =m.room.encrypted= (Olm). The content shape follows *our* membership kind:
+
+- legacy: ={"keys":{"index":N,"key":"<padded base64>"},"member":{"id":"@u:s:DEV","claimed_device_id":"DEV"},"device_id":"DEV","room_id":"!r","call_id":"","sent_ts":ms,"session":{"application":"m.call","call_id":"","scope":"m.room"}}=, 16-byte keys (as Element Call's legacy path and FluffyChat);
+- MSC4143: ={"room_id":"!r","member_id":"<member id>","media_key":{"index":N,"key":"<unpadded base64>"}}=, 32-byte keys.
+
+On receipt the legacy =keys= may also be an array (the highest index is used).
+
+** Rules
+
+1. *Only Olm.* Keys are sent only through =matrix_crypto_machine_send_encrypted_to_device_async()= and accepted only from =MatrixCryptoMachine::to-device-decrypted= (Olm-decrypted, sender device checked by the machine). A plaintext key message seen by the sync provider is refused and reported (=security-warning=). Test: =/rtc/keys/cleartext-rejected=.
+2. *Only call members.* Keys go only to devices with an active membership, never to our own device; a key is accepted only if the Olm sender's user and device match an active membership — the claimed =device_id= of a state membership (whose sender the server authenticates), or the decryption-established device of a sticky one — and, for MSC4143, the content's =member_id= matches the membership. Test: =/rtc/keys/only-members=.
+3. *Deferred, not skipped.* A key from a device without a membership (yet) is held with its authenticated origin (at most 64, for 60 s) and re-checked when memberships change; it is never accepted on the user match alone. Test: =/rtc/keys/only-members=.
+4. *Right room, right device, right call.* The content must name our room; a legacy =member.claimed_device_id= or =device_id= that differs from the Olm device, or a =call_id= other than the room call, is refused. Test: =/rtc/keys/only-members=.
+5. *Well-formed keys.* Strict standard base64 (padding optional, canonical), 16 or 32 bytes (exactly 32 for MSC4143), index 0–255. Test: =/rtc/keys/only-members=.
+6. *Trust policy.* =MatrixRtcKeyExchange:device-trust= defaults to =MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED= (signed by the owner's self-signing key, or verified; MSC4153's "exclude insecure devices"), for sending and receiving; =VERIFIED= is stricter; =ANY= (any non-blocked device) is an explicit downgrade. Blocked and deleted devices never receive keys. Test: =/rtc/keys/trust-policy=.
+7. *Rotation* (matrix-rust-rtc's KEY_ROTATION.md model). A key is minted with an expiry at =max-key-lifetime-ms= (90 min). A departure pulls the expiry in to =creation + grace-period-ms= (10 s): immediate when the key is stable, coalesced when fresh. An arrival when the key is fresh just receives it; when stable, rotates at once, so a newcomer never receives a key that protected the past. A rotation mints index =(i + 1) mod 256=, sends it to everyone present and switches our encryption to it after =delay-before-use-ms= (5 s); the leaver's keys are dropped from the keyring. Tests: =/rtc/keys/rotate-on-leave=, =/rtc/keys/rotate-on-join=, =/rtc/keys/fresh-key-shared=, =/rtc/keys/index-wraparound=.
+8. *Secrets handling.* Media keys come from =matrix_secure_random()=, are held in wipe-on-free =GBytes= or wiped buffers, are never logged, and are run through the frame key derivation at once (the keyring keeps only derived keys, wiped on replacement, participant removal, =stop()= and finalisation). JSON carrying keys is wiped after use (=matrix_rtc_json_wipe()=; the held-key copy is a real deep copy, not json-glib's shared =json_node_copy()=).
+
+* LiveKit frame encryption
+
+Implemented from livekit-client's =FrameCryptor= ("GCM" scheme) as described below; see "Interoperability" for what was verified.
+
+- Key derivation: =frame_key = HKDF-SHA-256(ikm = media key, salt = "LKFrameEncryptionKey", info = 128 zero bytes, L = 16)= → AES-128-GCM (=createKeyMaterialFromBuffer= + =deriveKeys=, ratchet window 0 as Element Call and matrix-rust-rtc configure it; the keyring holds 256 indices per participant).
+- Frame: =header || AES-GCM(key, iv, aad = header, payload) || tag (16) || iv (12) || 0x0c || key_index=.
+- Clear header: 1 byte of an Opus frame (TOC), 10 bytes of a VP8 key frame, 3 of a VP8 delta frame (key frame: bit 0 of byte 0 clear). Frames shorter than their header are all header (still authenticated).
+- IV: SSRC (4 bytes, big endian) || RTP timestamp (4) || a per-participant counter with a random start (4). LiveKit writes =timestamp - sendCount= in the last word; the receiver reads the IV from the trailer, so both interoperate, and the counter guarantees uniqueness under one key.
+- Decryption refuses anything short, with a trailer IV length other than 12, naming an index without a key, or failing the tag; nothing of a failed frame is passed on.
+
+GStreamer elements, registered by =matrix_rtc_init()=:
+
+| Element | Place | Properties |
+|---------+-------+------------|
+| =matrixrtcencrypt= | encoder → *here* → payloader | =keyring=, =identity= (ours; its send index picks the key), =media-kind=, =ssrc=, read-only =processed=, =dropped= |
+| =matrixrtcdecrypt= | depayloader → *here* → decoder | =keyring=, =identity= (the sender's), =media-kind=, =processed=, =dropped= |
+| =matrixrtcvp8pay= | encrypted VP8 payloader | standard =GstRTPBasePayload= properties (=mtu=, =pt=, ...) |
+
+The encryptor drops frames while no send key is selected (never clear media); the decryptor drops frames that do not authenticate. =matrixrtcvp8pay= exists because GStreamer's =rtpvp8pay= parses the VP8 bitstream to find partitions and refuses an encrypted frame; it writes a one-byte RFC 7741 descriptor (S bit on the first packet, partition 0, no picture id) and MTU-sized fragments, like libwebrtc's packetiser under insertable streams; =rtpvp8depay= reassembles them. The pure functions =matrix_rtc_frame_encrypt()= / =matrix_rtc_frame_decrypt()= expose the same scheme on byte buffers.
+
+* LiveKit signalling
+
+=wss://<sfu>/rtc?access_token=<JWT>&auto_subscribe=1&adaptive_stream=0&protocol=15&sdk=matrix-glib&version=<v>= over libsoup's WebSocket client (TLS verified; =ws://= only on loopback; the token is never logged). Binary protobuf =SignalRequest= / =SignalResponse= frames, encoded and decoded by hand (=matrix-rtc-proto.c=) for exactly:
+
+| Direction | Message (oneof field) |
+|-----------+-----------------------|
+| request | =offer= (1), =answer= (2), =trickle= (3), =add_track= (4), =mute= (5), =subscription= (6), =leave= (8), =ping= (14), =ping_req= (16) |
+| response | =join= (1), =answer= (2), =offer= (3), =trickle= (4), =update= (5), =track_published= (6), =leave= (8), =mute= (9), =speakers_changed= (10), =pong= (18), =pong_resp= (20) |
+
+Nested: =JoinResponse= (room sid/name, participant, other_participants, server_version, ice_servers, subscriber_primary, ping_timeout, ping_interval), =ParticipantInfo= (sid, identity, state, tracks, metadata, name, is_publisher), =TrackInfo= (sid, type, name, muted, width, height, source, mime_type, mid, encryption), =SessionDescription= (type, sdp, id), =TrickleRequest= (candidateInit JSON, target, final), =AddTrackRequest= (cid, name, type, width, height, muted, disable_dtx, source, encryption), =TrackPublishedResponse=, =SpeakerInfo= (sid, level as float, active), =LeaveRequest= (can_reconnect, reason, action), =MuteTrackRequest=, =UpdateSubscription=, =Ping=/=Pong=, =ICEServer=.
+
+Decoding treats every frame as hostile: frames over 1 MiB are refused before parsing; varints over 10 bytes, lengths past the end, group wire types (3, 4) and wire types 6/7, field number 0, strings that are not UTF-8 or contain NUL, strings over their bound (64 KiB; 512 KiB for SDP; 256 bytes for sids), more than 1024 participants, 64 tracks, 32 ICE servers or 16 URLs are errors; unknown fields of every wire type and unknown top-level messages are skipped. The client drops a malformed frame and counts it; 16 malformed frames close the connection as lost. Text frames are ignored.
+
+Pings: after the JoinResponse the client sends =ping= and =ping_req= every =ping_interval= seconds and declares the connection lost when no pong arrives within =ping_timeout=.
+
+* Media engine (webrtcbin)
+
+Two =webrtcbin= elements in one pipeline, both =max-bundle=:
+
+- publisher (we offer): =source ! convert ! resample/scale ! valve ! opusenc|vp8enc ! matrixrtcencrypt ! rtpopuspay|matrixrtcvp8pay ! queue ! webrtcbin= (=rtpvp8pay= and no encryptor in unencrypted calls). The valve implements mute without renegotiation. Each published m-line's =a=msid= is rewritten to =<cid> <cid>= so the SFU matches it to our =AddTrackRequest=.
+- subscriber (the SFU offers): every new pad becomes =rtpopusdepay|rtpvp8depay ! matrixrtcdecrypt ! opusdec|vp8dec ! convert ! sink=. The sender is found from the offer's =a=msid= (LiveKit: =<participant sid>|<track sid> <track sid>=) and the participants' track lists; a track from no known participant is not played. Only Opus and VP8 are accepted.
+
+Default sinks are =autoaudiosink= and an RGBA =appsink= (=drop=, =max-buffers= 2) handed out with =remote-track-added=, so a frontend can render into any toolkit without this library linking GTK; a =MatrixRtcSinkFactory= replaces them. ICE servers from the JoinResponse become =stun-server= and =add-turn-server= (credentials URI-escaped and wiped). Candidates trickle both ways as =RTCIceCandidateInit= JSON.
+
+webrtcbin needs libnice's GStreamer elements for ICE (=libnice-gstreamer1= on Fedora); without them =matrix_rtc_call_join_async()= with media fails with =MATRIX_ERROR_NOT_SUPPORTED= rather than half-working.
+
+* Interoperability: what is and is not verified
+
+Verified locally:
+
+- MSC4195 identity and alias hashes against the MSC's vectors.
+- Membership, delayed event, transport, OpenID/=sfu/get= and =get_token= wire shapes against matrix-rust-rtc (which Element Call now embeds as =@element-hq/matrixrtc-sdk=), FluffyChat and Synapse's =matrixrtc.py=, =delayed_events.py= and MSC4354 code (field names, paths, query parameters).
+- The frame layout and key derivation against an independent implementation of the documented scheme (Python =cryptography= AES-GCM and an HMAC-based HKDF): =/rtc/frame/independent-vector=.
+- Real media through the encryptor, payloaders, depayloaders and decryptor (Opus and VP8): =/rtc/pipeline/*=.
+
+Not verified locally (no copy of livekit-client, the LiveKit protocol =.proto= files, a LiveKit server or Element Call was available):
+
+- The LiveKit protobuf field numbers were written from the published protocol definitions (livekit/protocol v1.x), not generated from a local =.proto=; the codec is self-consistent (round trips, pinned bytes) but has not been exchanged with a real SFU. Protocol version 15 is announced.
+- The frame cryptor details that come from livekit-client source (salt, 128-byte zero info, AES-128, trailer, unencrypted header sizes) match its documented behaviour and matrix-rust-rtc's configuration but were not run against livekit-client or libwebrtc's =FrameCryptor=. LiveKit's server-injected-frame (SIF) trailer is not recognised: such frames are dropped by the decryptor.
+- The publisher msid rewrite (=cid=) is how LiveKit matches tracks for browser clients; whether the server accepts it from a non-browser client was not tested. No data channels are opened.
+- Multi-SFU (=multi_sfu= focus selection, MSC4143 sticky memberships each on their own transport): this library connects to one SFU (the =oldest_membership= focus for legacy calls, our own transport for sticky ones) and does not subscribe across SFUs.
+- The webrtcbin loopback test (=/rtc/pipeline/webrtcbin-loopback=) runs only where libnice's GStreamer plugin is installed; it was skipped on the development host.
+- Encrypted sticky memberships require the sender's Megolm key; until it arrives the membership is not visible.
+
+* Tests
+
+All hermetic (no network beyond 127.0.0.1, no devices, no display):
+
+| Suite | What |
+|-------+------|
+| =test-rtc-proto= | every request/response round trip, pinned wire bytes, unknown fields, malformed frames (truncation, overlong varints, groups, bad UTF-8, oversize, too many repeated entries), 20 000 random/mutated frames |
+| =test-rtc-frame= | keyring bounds and HKDF vector, round trips, the independent vector, tamper rejection at every byte, IV uniqueness, Opus and VP8 pipelines (and a wrong key yielding nothing), webrtcbin loopback (skipped without libnice's plugin) |
+| =test-rtc-signalling= | MSC4195 vectors, transport discovery and parsing, legacy/sticky/Element Call 2025 memberships, session join/restart/404-republish/leave (legacy and sticky), servers without delayed events, the memberships model and expiry, OpenID + =/sfu/get= (and hostile answers), MSC4195 =get_token=, ringing content and session signals |
+| =test-rtc-keys= | key exchange between real clients over Olm, non-member and buffered keys, wrong room/device/call/encoding/length/index, plaintext keys, trust policy, rotation on leave and join, fresh-key sharing, index wraparound, requirements |
+| =test-rtc-livekit= | signalling URL, join, trickle, malformed-frame tolerance and limit, ping timeout, a full =MatrixRtcCall= (media off) with participants, speakers, mute, reconnection, leave, giving up, the encrypted-room refusal and the missing-libnice refusal |
+
+* Packages
+
+Build (Fedora): =gstreamer1-devel=, =gstreamer1-plugins-base-devel=, =gstreamer1-plugins-bad-free-devel= (webrtcbin, =gstreamer-webrtc-1.0=, =gstreamer-sdp-1.0=), plus the core packages. Runtime: =gstreamer1-plugins-base= (Opus, =audiotestsrc=), =gstreamer1-plugins-good= (VPX, RTP payloaders), =gstreamer1-plugins-bad-free= (webrtcbin, DTLS/SRTP), =libnice-gstreamer1= (=nicesrc=/=nicesink= for webrtcbin's ICE). =make list-deps= prints them per distribution.

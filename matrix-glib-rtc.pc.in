@@ -1,0 +1,11 @@
+prefix=@PREFIX@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@/matrix-glib-@API_VERSION@
+
+Name: matrix-glib-rtc
+Description: MatrixRTC group calls (LiveKit, GStreamer webrtcbin) for matrix-glib
+Version: @VERSION@
+Requires: matrix-glib-@API_VERSION@ gstreamer-1.0 gstreamer-webrtc-1.0
+Requires.private: gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0 libsoup-3.0 json-glib-1.0 libcrypto
+Libs: -L${libdir} -lmatrix-glib-rtc-@API_VERSION@
+Cflags: -I${includedir}

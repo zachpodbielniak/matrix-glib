@@ -149,11 +149,17 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 
 | Feature | Spec / MSC | Phase | Impl | Tests | Docs |
 |---------+------------+-------+------+-------+------|
-| MatrixRTC sessions | MSC4143 (=m.call.member= parsing done in matrix-glib) | 9 | TODO | TODO | TODO |
-| Call membership and signalling | MSC4195 | 9 | TODO | TODO | TODO |
-| Delayed events | MSC4140 | 9 | TODO | TODO | TODO |
-| Call notifications | MSC4075 | 9 | TODO | TODO | TODO |
-| LiveKit SFU focus and media E2EE | MSC4143 (LiveKit focus) | 9 | TODO | TODO | TODO |
+| Transport discovery (=/v1/rtc/transports=, unstable MSC4143, =.well-known= =rtc_foci=) | MSC4143 | 9 | DONE | DONE | DONE |
+| Legacy call memberships (=org.matrix.msc3401.call.member= state, publish/refresh/leave) | MSC3401 / Element Call | 9 | DONE | DONE | DONE |
+| Sticky call memberships (=m.rtc.member=, =msc4354_sticky= sync section) | MSC4143, MSC4354 | 9 | DONE | DONE | DONE |
+| Delayed leave (schedule, restart, cancel, re-publish when fired) | MSC4140 | 9 | DONE | DONE | DONE |
+| SFU tokens: OpenID + =/sfu/get=, homeserver =get_token= with hashed identities | MSC4195 | 9 | DONE | DONE | DONE |
+| Call notifications (ring/notify) and declines | MSC4075, MSC4310 | 9 | DONE | DONE | DONE |
+| Media key exchange over Olm (members only, rotation) | MSC4143 | 9 | DONE | DONE | DONE |
+| LiveKit frame encryption (AES-GCM, GStreamer elements) | LiveKit E2EE | 9 | DONE | DONE | DONE |
+| LiveKit signalling (WebSocket + protobuf), webrtcbin publisher/subscriber | LiveKit | 9 | DONE | DONE (loopback needs libnice's plugin) | DONE |
+| Multi-SFU subscription (=multi_sfu=) | MSC4143 | 9 | TODO | TODO | DONE |
+| Interop run against a real LiveKit SFU / Element Call | n/a | 9 | TODO | TODO | DONE |
 
 * Crypto providers
 

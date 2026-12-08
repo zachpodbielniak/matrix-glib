@@ -156,6 +156,31 @@ GIR_NAMESPACE = Matrix
 GIR_FILE      = $(OUTDIR)/$(GIR_NAMESPACE)-$(API_VERSION).gir
 TYPELIB_FILE  = $(OUTDIR)/$(GIR_NAMESPACE)-$(API_VERSION).typelib
 
+# ── MatrixRTC (optional library) ──────────────────────────────────────
+#
+# libmatrix-glib-rtc-1.0 (GIR namespace MatrixRtc-1.0) adds MatrixRTC
+# group calls on top of the core library.  It is the only part of the
+# tree that depends on GStreamer; the core library never does.  RTC is
+# auto-detected from pkg-config; RTC=0 skips it (and its tests), RTC=1
+# insists on it.
+RTC_PKG_DEPS = gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-rtp-1.0 gstreamer-sdp-1.0 \
+               gstreamer-webrtc-1.0 libsoup-3.0 json-glib-1.0 libcrypto
+ifeq ($(origin RTC),undefined)
+    RTC := $(shell pkg-config --exists $(RTC_PKG_DEPS) 2>/dev/null && echo 1 || echo 0)
+endif
+ifeq ($(RTC),1)
+    RTC_PKG_CFLAGS := $(patsubst -I/%,-isystem /%,$(shell pkg-config --cflags $(RTC_PKG_DEPS) 2>/dev/null))
+    RTC_PKG_LIBS   := $(shell pkg-config --libs $(RTC_PKG_DEPS) 2>/dev/null)
+endif
+RTC_LIB_BASENAME = libmatrix-glib-rtc-$(API_VERSION)
+RTC_LIB_STATIC   = $(OUTDIR)/$(RTC_LIB_BASENAME).a
+RTC_LIB_SONAME   = $(RTC_LIB_BASENAME).so.$(VERSION_MAJOR)
+RTC_LIB_SHARED   = $(OUTDIR)/$(RTC_LIB_BASENAME).so.$(VERSION)
+RTC_PC_FILE      = $(OUTDIR)/matrix-glib-rtc-$(API_VERSION).pc
+RTC_GIR_NAMESPACE = MatrixRtc
+RTC_GIR_FILE     = $(OUTDIR)/$(RTC_GIR_NAMESPACE)-$(API_VERSION).gir
+RTC_TYPELIB_FILE = $(OUTDIR)/$(RTC_GIR_NAMESPACE)-$(API_VERSION).typelib
+
 # ── Combined flags ─────────────────────────────────────────────────────
 GIT_SHA ?= unknown
 
@@ -166,4 +191,7 @@ CFLAGS = $(CFLAGS_BASE) $(CFLAGS_OPT) $(CFLAGS_SAN) $(PKG_CFLAGS) \
          -Isrc -I$(OUTDIR)
 
 DEP_LIBS = $(ORM_GLIB_LIB) $(MVZ_LIB)
+
+# The MatrixRTC objects add GStreamer/WebRTC flags and their own log domain.
+RTC_CFLAGS = $(CFLAGS) $(RTC_PKG_CFLAGS) -DMATRIX_RTC_COMPILATION -UG_LOG_DOMAIN -DG_LOG_DOMAIN=\"MatrixRtc\"
 LDFLAGS  = $(LDFLAGS_SAN) $(HARDEN_LDFLAGS) $(PKG_LIBS) $(MVZ_NATIVE_LIBS)
