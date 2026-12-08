@@ -1093,6 +1093,80 @@ test_megolm_encrypted_relations_applied(void)
 }
 
 /*
+ * A voice message in an encrypted room: the attachment is encrypted, the
+ * whole content (waveform, duration, voice marker) travels inside the
+ * Megolm ciphertext, and the receiver parses it after decryption.  An
+ * unencrypted attachment is refused before anything is queued.
+ */
+static void
+test_megolm_voice_message(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(MatrixEvent) received = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(GBytes) ciphertext = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(MatrixMediaInfo) info = NULL;
+	g_autoptr(MatrixMediaInfo) plain_info = NULL;
+	g_autoptr(MatrixMediaInfo) received_info = NULL;
+	g_autoptr(JsonObject) file_json = NULL;
+	g_autofree gchar *raw = NULL;
+	g_autofree guint16 *read = NULL;
+	guint16 waveform[] = { 10, 300, 1000 };
+	MatrixEvent *decrypted;
+	MatrixRoom *room;
+	JsonObject *sent;
+	gsize n;
+
+	pair_setup(&p, TRUE);
+	room = matrix_client_get_room(p.alice->client, E2EE_ROOM);
+
+	/* Unencrypted attachment: refused. */
+	plain_info = matrix_media_info_new("mxc://example.org/clear", "audio/ogg", &error);
+	g_assert_no_error(error);
+	g_assert_null(matrix_room_send_voice_message(room, plain_info, 1000, waveform, 3, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+
+	plaintext = g_bytes_new_static("OggS-opus", 9);
+	file = matrix_encrypted_file_encrypt(plaintext, &ciphertext, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/voice", &error));
+	file_json = matrix_encrypted_file_to_json(file);
+	info = matrix_media_info_new_encrypted(file_json, "audio/ogg", &error);
+	g_assert_no_error(error);
+	echo = matrix_room_send_voice_message(room, info, 2500, waveform, G_N_ELEMENTS(waveform), "voice", &error);
+	g_assert_no_error(error);
+	wait_sent(echo);
+	e2ee_settle(p.alice, p.bob, NULL);
+	sent = server_last_event(p.server);
+	raw = matrix_json_object_to_string(sent);
+	g_assert_cmpstr(json_object_get_string_member(sent, "type"), ==, "m.room.encrypted");
+	g_assert_null(strstr(raw, "msc3245"));
+	g_assert_null(strstr(raw, "waveform"));
+	g_assert_null(strstr(raw, "mxc://example.org/voice"));
+
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	received = last_event(p.bob);
+	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(received));
+	g_assert_nonnull(decrypted);
+	g_assert_true(MATRIX_IS_MESSAGE_EVENT(decrypted));
+	g_assert_true(matrix_message_event_is_voice(MATRIX_MESSAGE_EVENT(decrypted)));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(MATRIX_MESSAGE_EVENT(decrypted)), ==, 2500);
+	read = matrix_message_event_get_audio_waveform(MATRIX_MESSAGE_EVENT(decrypted), &n);
+	g_assert_cmpuint(n, ==, 3);
+	g_assert_cmpuint(read[1], ==, 300);
+	received_info = matrix_message_event_get_media_info(MATRIX_MESSAGE_EVENT(decrypted));
+	g_assert_nonnull(received_info);
+	g_assert_true(matrix_media_info_is_encrypted(received_info));
+	g_assert_cmpstr(matrix_media_info_get_url(received_info), ==, "mxc://example.org/voice");
+	pair_teardown(&p);
+}
+
+/*
  * Editing our own message after the server copy (an m.room.encrypted
  * event) replaced the local echo.  Regression: the edit was validated
  * against the outer wrapper (type m.room.encrypted, not a message) and
@@ -1437,6 +1511,7 @@ main(
 	g_test_add_func("/e2ee/megolm/relations-and-attachments", test_megolm_relations_and_attachments);
 	g_test_add_func("/e2ee/megolm/encrypted-relations-applied", test_megolm_encrypted_relations_applied);
 	g_test_add_func("/e2ee/megolm/edit-own-after-remote-echo", test_megolm_edit_own_after_remote_echo);
+	g_test_add_func("/e2ee/megolm/voice-message", test_megolm_voice_message);
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);

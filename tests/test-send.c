@@ -856,6 +856,157 @@ test_room_actions(void)
 	teardown(&f);
 }
 
+/* Parses an m.audio message whose content is @content_json. */
+static MatrixMessageEvent *
+audio_event(
+	const gchar *content_json
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixEvent *event;
+
+	json = g_strdup_printf("{\"type\":\"m.room.message\",\"event_id\":\"$v\",\"sender\":\"@bob:example.org\","
+	                       "\"origin_server_ts\":3,\"content\":%s}", content_json);
+	event = matrix_event_new_from_string(json, ROOM, &error);
+	g_assert_no_error(error);
+	g_assert_true(MATRIX_IS_MESSAGE_EVENT(event));
+	return MATRIX_MESSAGE_EVENT(event);
+}
+
+/*
+ * Voice messages (MSC3245 + MSC1767 audio): the sent shape, the
+ * validation of the caller's data, and the parsing of untrusted
+ * received waveforms and durations.
+ */
+static void
+test_voice_message(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(JsonNode) keep = NULL;
+	g_autoptr(MatrixMediaInfo) info = NULL;
+	g_autoptr(MatrixMediaInfo) image = NULL;
+	g_autoptr(MatrixMessageEvent) parsed = NULL;
+	g_autofree guint16 *read = NULL;
+	g_autofree guint16 *big = NULL;
+	guint16 waveform[] = { 0, 512, 1024, 7 };
+	guint16 bad_waveform[] = { 0, 1025 };
+	JsonObject *content;
+	JsonObject *audio;
+	JsonArray *samples;
+	gsize n;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/*", 200, "{\"event_id\":\"$ok\"}", NULL, NULL);
+	info = matrix_media_info_new("mxc://example.org/voice", "audio/ogg", &error);
+	g_assert_no_error(error);
+	matrix_media_info_set_size(info, 4096);
+
+	/* 1. Negatives: nothing is queued. */
+	image = matrix_media_info_new("mxc://example.org/pic", "image/png", &error);
+	g_assert_null(matrix_room_send_voice_message(f.room, image, 1000, waveform, 4, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_room_send_voice_message(f.room, info, -1, waveform, 4, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_room_send_voice_message(f.room, info, MATRIX_VOICE_MAX_DURATION_MS + 1, waveform, 4, NULL,
+	                                             &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_room_send_voice_message(f.room, info, 1000, bad_waveform, 2, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	big = g_new0(guint16, MATRIX_VOICE_WAVEFORM_MAX_SAMPLES + 1);
+	g_assert_null(matrix_room_send_voice_message(f.room, info, 1000, big, MATRIX_VOICE_WAVEFORM_MAX_SAMPLES + 1, NULL,
+	                                             &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	{
+		g_autoptr(GPtrArray) none = requests_with_prefix(&f, SEND_MSG);
+
+		g_assert_cmpuint(none->len, ==, 0);
+	}
+
+	/* 2. The sent shape. */
+	echo = matrix_room_send_voice_message(f.room, info, 4321, waveform, G_N_ELEMENTS(waveform), NULL, &error);
+	g_assert_no_error(error);
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	content = last_content(&f, SEND_MSG, &keep);
+	g_assert_cmpstr(json_object_get_string_member(content, "msgtype"), ==, "m.audio");
+	g_assert_cmpstr(json_object_get_string_member(content, "body"), ==, "Voice message");
+	g_assert_cmpstr(json_object_get_string_member(content, "url"), ==, "mxc://example.org/voice");
+	g_assert_cmpstr(json_object_get_string_member(content, "org.matrix.msc1767.text"), ==, "Voice message");
+	g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(content, "info"), "duration"), ==,
+	                4321);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "info"), "mimetype"), ==,
+	                "audio/ogg");
+	audio = json_object_get_object_member(content, "org.matrix.msc1767.audio");
+	g_assert_cmpint(json_object_get_int_member(audio, "duration"), ==, 4321);
+	samples = json_object_get_array_member(audio, "waveform");
+	g_assert_cmpuint(json_array_get_length(samples), ==, 4);
+	g_assert_cmpint(json_array_get_int_element(samples, 2), ==, 1024);
+	g_assert_cmpuint(json_object_get_size(json_object_get_object_member(content, "org.matrix.msc3245.voice")), ==,
+	                 0);
+
+	/* The local echo parses back. */
+	g_assert_true(matrix_message_event_is_voice(MATRIX_MESSAGE_EVENT(echo)));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(MATRIX_MESSAGE_EVENT(echo)), ==, 4321);
+	read = matrix_message_event_get_audio_waveform(MATRIX_MESSAGE_EVENT(echo), &n);
+	g_assert_cmpuint(n, ==, 4);
+	g_assert_cmpmem(read, n * sizeof(guint16), waveform, sizeof(waveform));
+	g_clear_pointer(&read, g_free);
+
+	/* 3. Received: plain audio is not voice; info.duration is the fallback. */
+	parsed = audio_event("{\"msgtype\":\"m.audio\",\"body\":\"song\",\"url\":\"mxc://x.org/a\","
+	                     "\"info\":{\"duration\":99}}");
+	g_assert_false(matrix_message_event_is_voice(parsed));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(parsed), ==, 99);
+	g_assert_null(matrix_message_event_get_audio_waveform(parsed, &n));
+	g_assert_cmpuint(n, ==, 0);
+	g_clear_object(&parsed);
+
+	/* Untrusted waveforms: out of range, wrong type, too long -> none;
+	 * a garbage duration -> unknown; a non-object marker -> not voice. */
+	parsed = audio_event("{\"msgtype\":\"m.audio\",\"body\":\"v\",\"url\":\"mxc://x.org/a\","
+	                     "\"org.matrix.msc3245.voice\":{},\"org.matrix.msc1767.audio\":{\"duration\":-5,"
+	                     "\"waveform\":[1,2,1025]}}");
+	g_assert_true(matrix_message_event_is_voice(parsed));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(parsed), ==, -1);
+	g_assert_null(matrix_message_event_get_audio_waveform(parsed, &n));
+	g_assert_cmpuint(n, ==, 0);
+	g_clear_object(&parsed);
+	parsed = audio_event("{\"msgtype\":\"m.audio\",\"body\":\"v\",\"url\":\"mxc://x.org/a\","
+	                     "\"org.matrix.msc3245.voice\":true,\"org.matrix.msc1767.audio\":{\"duration\":\"12\","
+	                     "\"waveform\":[1,\"2\",3]}}");
+	g_assert_false(matrix_message_event_is_voice(parsed));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(parsed), ==, -1);
+	g_assert_null(matrix_message_event_get_audio_waveform(parsed, &n));
+	g_clear_object(&parsed);
+	{
+		GString *json;
+		guint i;
+
+		json = g_string_new("{\"msgtype\":\"m.audio\",\"body\":\"v\",\"url\":\"mxc://x.org/a\","
+		                    "\"org.matrix.msc3245.voice\":{},\"org.matrix.msc1767.audio\":{\"waveform\":[");
+		for (i = 0; i <= MATRIX_VOICE_WAVEFORM_MAX_SAMPLES; i++)
+			g_string_append(json, i == 0 ? "1" : ",1");
+		g_string_append(json, "]}}");
+		parsed = audio_event(json->str);
+		g_string_free(json, TRUE);
+		g_assert_null(matrix_message_event_get_audio_waveform(parsed, &n));
+		g_clear_object(&parsed);
+	}
+	/* A non-audio message never reads as voice. */
+	parsed = audio_event("{\"msgtype\":\"m.text\",\"body\":\"v\",\"org.matrix.msc3245.voice\":{},"
+	                     "\"org.matrix.msc1767.audio\":{\"duration\":5,\"waveform\":[1]}}");
+	g_assert_false(matrix_message_event_is_voice(parsed));
+	g_assert_cmpint(matrix_message_event_get_audio_duration(parsed), ==, -1);
+	g_assert_null(matrix_message_event_get_audio_waveform(parsed, &n));
+	teardown(&f);
+}
+
 /*
  * Creating a space: creation_content.type m.space, Element's power-level
  * defaults (caller overrides win), initial m.space.child state, plus the
@@ -1361,6 +1512,7 @@ main(
 	g_test_add_func("/send/room-actions", test_room_actions);
 	g_test_add_func("/send/client-actions", test_client_actions);
 	g_test_add_func("/send/create-space", test_create_space);
+	g_test_add_func("/send/voice-message", test_voice_message);
 	g_test_add_func("/send/login-and-restore", test_login_and_restore);
 	g_test_add_func("/send/session-homeserver-mismatch", test_session_homeserver_mismatch);
 	g_test_add_func("/send/media-cache-key", test_media_cache_key);

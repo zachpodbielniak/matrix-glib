@@ -3336,6 +3336,111 @@ matrix_room_send_media(
 }
 
 /**
+ * matrix_room_send_voice_message:
+ * @self: a #MatrixRoom
+ * @info: the uploaded recording (plain or encrypted); its mimetype must
+ *   be `audio/...` (`audio/ogg` with Opus, as Element records)
+ * @duration_ms: the duration in milliseconds, 0..%MATRIX_VOICE_MAX_DURATION_MS
+ * @waveform: (array length=n_samples) (nullable): the waveform, samples
+ *   in 0..%MATRIX_VOICE_WAVEFORM_MAX_VALUE
+ * @n_samples: the number of samples (0..%MATRIX_VOICE_WAVEFORM_MAX_SAMPLES)
+ * @body: (nullable): the fallback text (default "Voice message")
+ * @error: return location for a #GError
+ *
+ * Sends a voice message (MSC3245): an `m.audio` message (so clients
+ * without voice support play it as audio) with the media fields of
+ * @info, `info.duration`, the MSC1767 extensible-event blocks
+ * `org.matrix.msc1767.text` and `org.matrix.msc1767.audio` (`duration`,
+ * `waveform`) and the marker `org.matrix.msc3245.voice` (`{}`).  In an
+ * encrypted room, @info must describe an encrypted attachment
+ * (%MATRIX_ERROR_UNTRUSTED otherwise), exactly as for
+ * matrix_room_send_media(); the whole content, waveform included, is
+ * then encrypted.  An out-of-range duration or sample, too many
+ * samples, or a non-audio mimetype is %MATRIX_ERROR_INVALID_ARGUMENT.
+ *
+ * Returns: (transfer full) (nullable): the local echo
+ */
+MatrixEvent *
+matrix_room_send_voice_message(
+	MatrixRoom      *self,
+	MatrixMediaInfo *info,
+	gint64           duration_ms,
+	const guint16   *waveform,
+	gsize            n_samples,
+	const gchar     *body,
+	GError         **error
+){
+	JsonObject *content;
+	JsonObject *media;
+	JsonObject *audio;
+	JsonArray *samples;
+	const gchar *mimetype;
+	gsize i;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	g_return_val_if_fail(info != NULL, NULL);
+	g_return_val_if_fail(waveform != NULL || n_samples == 0, NULL);
+
+	/* 1. Validate the caller's data before anything is queued. */
+	mimetype = matrix_media_info_get_mimetype(info);
+	if (mimetype == NULL || !g_str_has_prefix(mimetype, "audio/"))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "A voice message needs an audio/* mimetype");
+		return NULL;
+	}
+	if (duration_ms < 0 || duration_ms > MATRIX_VOICE_MAX_DURATION_MS)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Voice message duration out of range");
+		return NULL;
+	}
+	if (n_samples > MATRIX_VOICE_WAVEFORM_MAX_SAMPLES)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Voice message waveform too long");
+		return NULL;
+	}
+	for (i = 0; i < n_samples; i++)
+	{
+		if (waveform[i] > MATRIX_VOICE_WAVEFORM_MAX_VALUE)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+			                    "Voice message waveform sample out of range");
+			return NULL;
+		}
+	}
+	if (self->encrypted && !matrix_media_info_is_encrypted(info))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                    "Refusing to send an unencrypted attachment to an encrypted room");
+		return NULL;
+	}
+	if (body == NULL)
+		body = "Voice message";
+
+	/* 2. The m.audio message, with info.duration set. */
+	content = json_object_new();
+	json_object_set_string_member(content, "msgtype", matrix_msg_type_to_string(MATRIX_MSG_TYPE_AUDIO));
+	json_object_set_string_member(content, "body", body);
+	matrix_media_info_write_to_content(info, content);
+	media = matrix_json_get_object(content, "info");
+	if (media != NULL)
+		json_object_set_int_member(media, "duration", duration_ms);
+
+	/* 3. MSC1767 extensible blocks and the MSC3245 voice marker. */
+	json_object_set_string_member(content, "org.matrix.msc1767.text", body);
+	audio = json_object_new();
+	json_object_set_int_member(audio, "duration", duration_ms);
+	samples = json_array_new();
+	for (i = 0; i < n_samples; i++)
+		json_array_add_int_element(samples, waveform[i]);
+	json_object_set_array_member(audio, "waveform", samples);
+	json_object_set_object_member(content, "org.matrix.msc1767.audio", audio);
+	json_object_set_object_member(content, "org.matrix.msc3245.voice", json_object_new());
+	json_object_set_object_member(content, "m.mentions", json_object_new());
+	return send_content(self, "m.room.message", content, error);
+}
+
+/**
  * matrix_room_send_sticker:
  * @self: a #MatrixRoom
  * @body: the sticker's description

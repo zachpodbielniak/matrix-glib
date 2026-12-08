@@ -444,6 +444,17 @@ matrix_room_send_media(
 );
 
 MatrixEvent *
+matrix_room_send_voice_message(
+	MatrixRoom       *self,
+	MatrixMediaInfo  *info,
+	gint64            duration_ms,
+	const guint16    *waveform,
+	gsize             n_samples,
+	const gchar      *body,
+	GError          **error
+);
+
+MatrixEvent *
 matrix_room_send_sticker(
 	MatrixRoom       *self,
 	const gchar      *body,

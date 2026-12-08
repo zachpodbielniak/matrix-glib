@@ -351,3 +351,118 @@ matrix_message_event_get_new_content(
 		return NULL;
 	return matrix_json_get_object(matrix_event_get_content(MATRIX_EVENT(self)), "m.new_content");
 }
+
+/* ── Voice messages (MSC3245) and extensible audio (MSC1767) ─────────── */
+
+/**
+ * matrix_message_event_is_voice:
+ * @self: a #MatrixMessageEvent
+ *
+ * Whether this is a voice message: an `m.audio` message carrying the
+ * MSC3245 marker `org.matrix.msc3245.voice` (an object).  Clients that
+ * do not know voice messages show it as ordinary audio.
+ *
+ * Returns: %TRUE for a voice message
+ */
+gboolean
+matrix_message_event_is_voice(
+	MatrixMessageEvent *self
+){
+	JsonObject *content;
+	JsonNode *marker;
+
+	g_return_val_if_fail(MATRIX_IS_MESSAGE_EVENT(self), FALSE);
+	content = effective(self);
+	if (content == NULL || g_strcmp0(matrix_json_object_get_string(content, "msgtype"), "m.audio") != 0)
+		return FALSE;
+	marker = json_object_get_member(content, "org.matrix.msc3245.voice");
+	return marker != NULL && JSON_NODE_HOLDS_OBJECT(marker);
+}
+
+/**
+ * matrix_message_event_get_audio_duration:
+ * @self: a #MatrixMessageEvent
+ *
+ * The duration of an `m.audio` message, in milliseconds: the MSC1767
+ * `org.matrix.msc1767.audio.duration`, else `info.duration`.  Values
+ * that are not integers in 0..%MATRIX_VOICE_MAX_DURATION_MS are
+ * untrusted garbage and read as unknown.
+ *
+ * Returns: the duration in milliseconds, or -1 when unknown (or not an
+ *   audio message)
+ */
+gint64
+matrix_message_event_get_audio_duration(
+	MatrixMessageEvent *self
+){
+	JsonObject *content;
+	gint64 value;
+
+	g_return_val_if_fail(MATRIX_IS_MESSAGE_EVENT(self), -1);
+	content = effective(self);
+	if (content == NULL || g_strcmp0(matrix_json_object_get_string(content, "msgtype"), "m.audio") != 0)
+		return -1;
+	if (matrix_json_object_get_int(matrix_json_get_object(content, "org.matrix.msc1767.audio"), "duration", &value) &&
+	    value >= 0 && value <= MATRIX_VOICE_MAX_DURATION_MS)
+		return value;
+	if (matrix_json_object_get_int(matrix_json_get_object(content, "info"), "duration", &value) &&
+	    value >= 0 && value <= MATRIX_VOICE_MAX_DURATION_MS)
+		return value;
+	return -1;
+}
+
+/**
+ * matrix_message_event_get_audio_waveform:
+ * @self: a #MatrixMessageEvent
+ * @n_samples: (out): the number of samples returned
+ *
+ * The MSC1767 waveform of an `m.audio` message
+ * (`org.matrix.msc1767.audio.waveform`): integers in
+ * 0..%MATRIX_VOICE_WAVEFORM_MAX_VALUE, at most
+ * %MATRIX_VOICE_WAVEFORM_MAX_SAMPLES.  The waveform is untrusted: if it
+ * is too long, or any sample is not an integer in range, none is
+ * returned (rather than a partly invented one).
+ *
+ * Returns: (transfer full) (array length=n_samples) (nullable): the
+ *   samples, or %NULL (with @n_samples 0) when absent or invalid
+ */
+guint16 *
+matrix_message_event_get_audio_waveform(
+	MatrixMessageEvent *self,
+	gsize              *n_samples
+){
+	JsonObject *content;
+	JsonArray *array;
+	g_autofree guint16 *samples = NULL;
+	guint n;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_MESSAGE_EVENT(self), NULL);
+	g_return_val_if_fail(n_samples != NULL, NULL);
+	*n_samples = 0;
+	content = effective(self);
+	if (content == NULL || g_strcmp0(matrix_json_object_get_string(content, "msgtype"), "m.audio") != 0)
+		return NULL;
+	array = matrix_json_get_array(matrix_json_get_object(content, "org.matrix.msc1767.audio"), "waveform");
+	if (array == NULL)
+		return NULL;
+	n = json_array_get_length(array);
+	if (n == 0 || n > MATRIX_VOICE_WAVEFORM_MAX_SAMPLES)
+		return NULL;
+	samples = g_new(guint16, n);
+	for (i = 0; i < n; i++)
+	{
+		JsonNode *node;
+		gint64 value;
+
+		node = json_array_get_element(array, i);
+		if (!JSON_NODE_HOLDS_VALUE(node) || json_node_get_value_type(node) != G_TYPE_INT64)
+			return NULL;
+		value = json_node_get_int(node);
+		if (value < 0 || value > MATRIX_VOICE_WAVEFORM_MAX_VALUE)
+			return NULL;
+		samples[i] = (guint16)value;
+	}
+	*n_samples = n;
+	return g_steal_pointer(&samples);
+}

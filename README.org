@@ -26,7 +26,7 @@ The design goals, in order:
 - Authentication: =MatrixSession= (wiped on free, JSON for a secret store), the =MatrixAuthFlow= interface with password, login-token/SSO and OAuth 2.0 (MSC3861: discovery, dynamic registration, PKCE S256, refresh, revocation) flows, user-interactive auth, login flow listing, logout, soft-logout signalling and token refresh.
 - Secret stores: libsecret (schema =org.lattice.Matrix=), a passphrase-encrypted file store (scrypt N=2^17 + AES-256-GCM) and an in-memory store.
 - The local store: =MatrixStore= with an SQLCipher backend through orm-glib (mandatory 32-byte key, versioned migrations, parameterised queries, 0600/0700 permissions) and an in-memory backend.
-- Events: =MatrixEvent= with a pluggable =MatrixEventRegistry= and typed kinds (messages and stickers, reactions, redactions, encrypted events with a decrypted-event slot, state, polls stable and unstable, MatrixRTC call membership), media info with blurhash, relations, reactions, receipts, and the redaction algorithm per room version; every event size-capped and validated, hostile ones skipped.
+- Events: =MatrixEvent= with a pluggable =MatrixEventRegistry= and typed kinds (messages and stickers, reactions, redactions, encrypted events with a decrypted-event slot, state, polls stable and unstable, MatrixRTC call membership), media info with blurhash, voice messages (MSC3245 with MSC1767 duration and a validated waveform, sending and parsing), relations, reactions, receipts, and the redaction algorithm per room version; every event size-capped and validated, hostile ones skipped.
 - Rooms: =MatrixRoom= (display-name algorithm, members with disambiguation, power levels including room v12 creators, *encryption that can never be turned off*, tags, direct chats, spaces, tombstones, pins, typing, receipts, read markers) with every room action, =MatrixRoomList=, and =MatrixTimeline= (a =GListModel= with gap handling, back-pagination from the store and the server, aggregated edits/reactions/redactions, local echo, persistence).
 - Sync v2 (=MatrixSyncV2= behind the =MatrixSyncProvider= interface): filters with lazy-loaded members, long-polling, the token committed only after a batch is fully persisted, exponential back-off, restore from the store before the network, and to-device / device-list / key-count signals for the E2EE layer.
 - =MatrixClient=: login, session restore and refresh on soft logout, account data, profile, presence, room creation (=MatrixCreateRoomOptions=: room types and spaces with initial children) and DMs, join/knock by id or alias, directory, space hierarchy, user search; =MatrixSendQueue= (ordered, retrying, local echo) and =MatrixEncryptor=, without which nothing is ever sent to an encrypted room.
@@ -43,7 +43,6 @@ MatrixRTC calls are next on the [[file:roadmap.org][roadmap]]; [[file:docs/spec-
 
 - Authentication: registration, multiple accounts.
 - Messaging: server-side and local search.
-- Media: voice messages.
 - MatrixRTC: multi-SFU calls and an interop run against a live LiveKit/Element Call deployment; an independent audit of the opt-in native C crypto provider.
 
 * Build dependencies

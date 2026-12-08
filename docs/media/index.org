@@ -145,6 +145,10 @@ The base64 decoder checks the alphabet itself (=g_base64_decode()= silently skip
 
 What the format cannot detect: the hash covers the ciphertext, not the key. A well-formed but *wrong* key decrypts to unrelated bytes without an error. The key's authenticity comes from the Megolm-encrypted event that carries the JWK; =test-media.c= pins this behaviour (=/media/encrypted-file/wrong-key=).
 
+* Voice messages
+
+A voice message is an ordinary upload (=matrix_media_manager_upload_async()=, or =matrix_encrypted_file_encrypt()= plus upload for an encrypted room) described by a =MatrixMediaInfo= with an =audio/*= mimetype, then sent with =matrix_room_send_voice_message(room, info, duration_ms, waveform, n_samples, body)=. The helper writes the media fields exactly like =matrix_room_send_media()= (so =file= for an encrypted attachment, =url= otherwise) and refuses an unencrypted attachment in an encrypted room (=MATRIX_ERROR_UNTRUSTED=); in an encrypted room the waveform and duration travel inside the Megolm ciphertext with the rest of the content. Recording and encoding (Ogg Opus) and computing the waveform are the application's job. Receiving: =matrix_message_event_is_voice()=, =get_audio_duration()=, =get_audio_waveform()= (see [[file:../events/index.org][events]]). Tests: =/send/voice-message=, =/e2ee/megolm/voice-message=.
+
 * Encrypted on-disk cache
 
 #+begin_src c

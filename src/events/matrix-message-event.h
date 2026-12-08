@@ -23,6 +23,30 @@ G_BEGIN_DECLS
  */
 #define MATRIX_MESSAGE_MAX_MENTIONS (100)
 
+/**
+ * MATRIX_VOICE_WAVEFORM_MAX_SAMPLES:
+ *
+ * Most waveform samples a voice message may carry (MSC1767 audio
+ * `waveform`); a longer waveform is refused when sending and ignored
+ * when received.
+ */
+#define MATRIX_VOICE_WAVEFORM_MAX_SAMPLES (1024)
+
+/**
+ * MATRIX_VOICE_WAVEFORM_MAX_VALUE:
+ *
+ * Largest waveform sample value (MSC1767: integers 0..1024).
+ */
+#define MATRIX_VOICE_WAVEFORM_MAX_VALUE (1024)
+
+/**
+ * MATRIX_VOICE_MAX_DURATION_MS:
+ *
+ * Longest audio duration accepted, in milliseconds (24 hours); larger
+ * values are refused when sending and read as unknown when received.
+ */
+#define MATRIX_VOICE_MAX_DURATION_MS (G_GINT64_CONSTANT(86400000))
+
 #define MATRIX_TYPE_MESSAGE_EVENT (matrix_message_event_get_type ())
 
 G_DECLARE_FINAL_TYPE(MatrixMessageEvent, matrix_message_event, MATRIX, MESSAGE_EVENT, MatrixEvent)
@@ -100,6 +124,22 @@ matrix_message_event_get_replaces(
 JsonObject *
 matrix_message_event_get_new_content(
 	MatrixMessageEvent *self
+);
+
+gboolean
+matrix_message_event_is_voice(
+	MatrixMessageEvent *self
+);
+
+gint64
+matrix_message_event_get_audio_duration(
+	MatrixMessageEvent *self
+);
+
+guint16 *
+matrix_message_event_get_audio_waveform(
+	MatrixMessageEvent *self,
+	gsize              *n_samples
 );
 
 G_END_DECLS
