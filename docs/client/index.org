@@ -49,6 +49,10 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 
 =get_account_data(type)= (global, raw), =get_direct_rooms(user_id)= (=m.direct=), =get_ignored_users()= and =is_user_ignored()= (=m.ignored_user_list=; signal =ignored-users-changed=), =get_push_rules()= (the parsed =MatrixPushRules=, see [[file:../notifications/index.org][notifications]]; the raw content is =get_account_data("m.push_rules")=), =get_presence(user_id)=; =set_account_data_async=, =ignore_user_async=, =get_profile_async= (display name sanitised, avatar validated), =set_display_name_async=, =set_avatar_url_async=, =set_presence_async=. Signals: =account-data-changed=, =presence-changed=. =MatrixRoom:is-direct= follows =m.direct=.
 
+** Push: pushers, notifications, push rules
+
+Public on =MatrixClient= since v0.5.0 (declared in =matrix-pushers.h= and =matrix-push-rules.h=, documented in [[file:../notifications/index.org][notifications]]): =matrix_client_get_pushers_async()= / =_finish()= (=GET /pushers=, a =GListModel= of =MatrixPusher=), =matrix_client_set_pusher_async(pusher, append)= / =_finish()= (=POST /pushers/set=; the gateway URL is re-checked), =matrix_client_remove_pusher_async(app_id, pushkey)= / =_finish()= (=POST /pushers/set= with =kind: null=), =matrix_client_get_notifications_async()= / =_finish()=, and the push-rule editors (=set_push_rule_enabled=, =set_push_rule_actions=, =add_push_rule=, =delete_push_rule=, keywords, =set_room_muted=, =set_user_muted=). Test: =/push-rules/pushers=.
+
 ** Creating, joining, discovering
 
 | Call | Endpoint |
