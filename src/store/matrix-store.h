@@ -66,12 +66,20 @@ G_DECLARE_INTERFACE(MatrixStore, matrix_store, MATRIX, STORE, GObject)
  * @get_pickle: implements matrix_store_get_pickle()
  * @set_pickle: implements matrix_store_set_pickle()
  * @list_pickle_ids: implements matrix_store_list_pickle_ids()
+ * @begin_batch: implements matrix_store_begin_batch() (optional)
+ * @commit_batch: implements matrix_store_commit_batch() (optional)
+ * @rollback_batch: implements matrix_store_rollback_batch() (optional)
  *
  * Persistent client state.  Calls are synchronous (a local, encrypted
  * database); run them on a worker thread if latency matters.  The
  * wrappers validate every argument before an implementation sees it, so
  * implementations may assume non-NULL, bounded, valid UTF-8 input.  A
  * missing entry is %NULL without an error.
+ *
+ * Batches are optional: an implementation without @begin_batch fails
+ * matrix_store_begin_batch() with %MATRIX_ERROR_NOT_SUPPORTED, and its
+ * callers then write without one (every write applies at once).  New
+ * virtual functions are only ever appended to this structure.
  */
 struct _MatrixStoreInterface
 {
@@ -98,6 +106,9 @@ struct _MatrixStoreInterface
 	gboolean (*set_pickle)(MatrixStore *self, const gchar *kind, const gchar *id, const gchar *pickle,
 	                       GError **error);
 	gchar **(*list_pickle_ids)(MatrixStore *self, const gchar *kind, GError **error);
+	gboolean (*begin_batch)(MatrixStore *self, GError **error);
+	gboolean (*commit_batch)(MatrixStore *self, GError **error);
+	void (*rollback_batch)(MatrixStore *self);
 };
 
 gchar *
@@ -243,6 +254,23 @@ matrix_store_list_pickle_ids(
 	MatrixStore *self,
 	const gchar *kind,
 	GError     **error
+);
+
+gboolean
+matrix_store_begin_batch(
+	MatrixStore *self,
+	GError     **error
+);
+
+gboolean
+matrix_store_commit_batch(
+	MatrixStore *self,
+	GError     **error
+);
+
+void
+matrix_store_rollback_batch(
+	MatrixStore *self
 );
 
 G_END_DECLS

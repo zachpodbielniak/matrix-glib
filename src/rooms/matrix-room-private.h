@@ -207,6 +207,33 @@ matrix_client_process_sync_internal(
 	GError      **error
 );
 
+/* How long one chunk of matrix_client_process_sync_async_internal() may
+ * apply rooms before it commits and yields to the main loop (µs). */
+#define MATRIX_CLIENT_SYNC_CHUNK_US (20 * 1000)
+
+G_GNUC_INTERNAL void
+matrix_client_process_sync_async_internal(
+	MatrixClient        *self,
+	JsonObject          *response,
+	const gchar * const *commit_kv,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL void
+matrix_client_set_sync_chunk_us_internal(
+	MatrixClient *self,
+	guint         chunk_us
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_client_process_sync_finish_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
 G_GNUC_INTERNAL void
 matrix_client_room_left_internal(
 	MatrixClient *self,

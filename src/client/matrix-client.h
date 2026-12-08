@@ -24,6 +24,7 @@
 #include "client/matrix-encryptor.h"
 #include "client/matrix-send-queue.h"
 #include "sync/matrix-sync-provider.h"
+#include "sync/matrix-sync-progress.h"
 
 G_BEGIN_DECLS
 
@@ -145,6 +146,11 @@ matrix_client_enable_media_cache_finish(
 
 MatrixSyncProvider *
 matrix_client_get_sync_provider(
+	MatrixClient *self
+);
+
+MatrixSyncProgress *
+matrix_client_get_sync_progress(
 	MatrixClient *self
 );
 

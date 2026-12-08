@@ -489,6 +489,71 @@ test_body_cap(void)
 	mock_homeserver_free(mock);
 }
 
+/*
+ * Bodies of 256 KiB and more are parsed on a worker thread; the result
+ * (and every failure) must be exactly what the inline parser gives.
+ */
+static void
+test_threaded_parse(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pad = NULL;
+	g_autofree gchar *good = NULL;
+	g_autofree gchar *truncated = NULL;
+	g_autofree gchar *binary = NULL;
+	g_autofree gchar *array = NULL;
+	g_autofree gchar *forbidden = NULL;
+	JsonNode *node;
+
+	mock = mock_homeserver_new();
+	http = mock_http_new(mock);
+	pad = g_strnfill(512 * 1024, 'p');
+
+	/* a large, valid object */
+	good = g_strdup_printf("{\"pad\":\"%s\",\"n\":7}", pad);
+	mock_homeserver_add_response(mock, "GET", "/good", 200, good, NULL, NULL);
+	node = do_request(http, "GET", "/good", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(node);
+	g_assert_cmpint(json_object_get_int_member(json_node_get_object(node), "n"), ==, 7);
+	g_assert_cmpuint(strlen(json_object_get_string_member(json_node_get_object(node), "pad")), ==, 512 * 1024);
+	json_node_unref(node);
+
+	/* truncated JSON, invalid UTF-8, a top-level array: all PROTOCOL */
+	truncated = g_strdup_printf("{\"pad\":\"%s", pad);
+	mock_homeserver_add_response(mock, "GET", "/truncated", 200, truncated, NULL, NULL);
+	node = do_request(http, "GET", "/truncated", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	binary = g_strdup_printf("{\"pad\":\"%s\xff\xfe\"}", pad);
+	mock_homeserver_add_response(mock, "GET", "/binary", 200, binary, NULL, NULL);
+	node = do_request(http, "GET", "/binary", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	array = g_strdup_printf("[\"%s\"]", pad);
+	mock_homeserver_add_response(mock, "GET", "/array", 200, array, NULL, NULL);
+	node = do_request(http, "GET", "/array", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	/* a large error body still maps to its errcode */
+	forbidden = g_strdup_printf("{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\",\"pad\":\"%s\"}", pad);
+	mock_homeserver_add_response(mock, "GET", "/forbidden", 403, forbidden, NULL, NULL);
+	node = do_request(http, "GET", "/forbidden", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_FORBIDDEN);
+	g_clear_error(&error);
+
+	mock_homeserver_free(mock);
+}
+
 /* The token never reaches another origin: not via redirects, not via
  * absolute URLs, not via a followed redirect. */
 static void
@@ -788,6 +853,7 @@ main(
 	g_test_add_func("/http/rate-limit", test_rate_limit);
 	g_test_add_func("/http/rate-limit-cancel", test_rate_limit_cancel);
 	g_test_add_func("/http/body-cap", test_body_cap);
+	g_test_add_func("/http/threaded-parse", test_threaded_parse);
 	g_test_add_func("/http/token-not-cross-origin", test_token_not_cross_origin);
 	g_test_add_func("/http/http-refused-non-loopback", test_http_refused_non_loopback);
 	g_test_add_func("/http/transaction-ids", test_transaction_ids);

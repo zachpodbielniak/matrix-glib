@@ -9,8 +9,11 @@
  *   loading) -> GET /sync (since, timeout, filter) -> process -> emit
  *   E2EE signals -> commit next_batch -> GET /sync ...
  *
- * The token is committed to the store only after the whole batch was
- * processed and persisted; if anything fails (a store error, a malformed
+ * The rooms of a batch are applied in chunks that yield to the main
+ * loop (matrix_client_process_sync_async_internal()), each chunk one
+ * store batch; the token is written with the last chunk, in the same
+ * store batch, so it is durable exactly when everything it covers is.
+ * If anything fails (a store error, a malformed
  * response), the batch is retried from the previous token after a
  * back-off, so nothing is ever skipped.  Failures back off exponentially
  * (backoff-ms doubled per failure, capped at 60 s); an invalid access
@@ -112,6 +115,8 @@ matrix_sync_v2_start(
 	/* Resume from the stored token, if any. */
 	g_free(self->since);
 	self->since = matrix_store_get_sync_token(matrix_client_get_store(self->client), &error);
+	if (self->since == NULL)
+		matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, self->since != NULL ? MATRIX_SYNC_STATE_SYNCING : MATRIX_SYNC_STATE_INITIAL);
 	ensure_filter(self);
 }
@@ -127,6 +132,8 @@ matrix_sync_v2_stop(
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
 	clear_backoff(self);
+	if (self->client != NULL)
+		matrix_sync_progress_stop_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, MATRIX_SYNC_STATE_STOPPED);
 }
 
@@ -338,6 +345,8 @@ fail(
 	delay = MIN(delay, (guint64)MATRIX_SYNC_V2_MAX_BACKOFF_MS);
 	self->failures++;
 	g_debug("Sync failed (%s); retrying in %u ms", error->message, (guint)delay);
+	if (self->client != NULL)
+		matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client), MATRIX_SYNC_STAGE_IDLE);
 	set_state(self, MATRIX_SYNC_STATE_BACKOFF);
 	clear_backoff(self);
 	self->backoff_source = g_timeout_source_new((guint)delay);
@@ -449,6 +458,96 @@ emit_e2ee_signals(
 
 /* ── /sync ───────────────────────────────────────────────────────────── */
 
+/* How many rooms a /sync response carries, over all four sections. */
+static guint
+count_rooms(
+	JsonObject *response
+){
+	static const gchar * const sections[] = { "join", "invite", "knock", "leave" };
+	JsonObject *rooms;
+	guint total;
+	guint i;
+
+	rooms = matrix_json_get_object(response, "rooms");
+	total = 0;
+	for (i = 0; i < G_N_ELEMENTS(sections); i++)
+	{
+		JsonObject *list;
+
+		list = matrix_json_get_object(rooms, sections[i]);
+		if (list != NULL)
+			total += json_object_get_size(list);
+	}
+	return total;
+}
+
+/*
+ * SyncBatch:
+ * One /sync answer while its rooms are applied in chunks.
+ */
+typedef struct
+{
+	MatrixSyncV2 *self;
+	JsonNode     *root;
+	gchar        *next_batch;
+} SyncBatch;
+
+static void
+sync_batch_free(
+	SyncBatch *batch
+){
+	g_object_unref(batch->self);
+	json_node_unref(batch->root);
+	g_free(batch->next_batch);
+	g_free(batch);
+}
+
+static void
+on_processed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	SyncBatch *batch;
+	MatrixSyncV2 *self;
+	MatrixSyncProgress *progress;
+	GError *error;
+	gboolean initial;
+
+	batch = user_data;
+	self = batch->self;
+	error = NULL;
+	if (!matrix_client_process_sync_finish_internal(MATRIX_CLIENT(source), result, &error))
+	{
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED) && self->running && self->client != NULL)
+			fail(self, error);
+		else
+			g_clear_error(&error);
+		sync_batch_free(batch);
+		return;
+	}
+	if (!self->running || self->client == NULL)
+	{
+		sync_batch_free(batch);
+		return;
+	}
+
+	/* 3. The token was committed with the batch's last rooms. */
+	initial = self->since == NULL;
+	g_free(self->since);
+	self->since = g_steal_pointer(&batch->next_batch);
+	self->failures = 0;
+	g_clear_error(&self->last_error);
+	progress = matrix_client_get_sync_progress(self->client);
+	matrix_sync_progress_finish_load_internal(progress);
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_IDLE);
+	set_state(self, MATRIX_SYNC_STATE_SYNCING);
+	g_signal_emit_by_name(self, "synced", initial);
+	if (self->running)
+		request_sync(self);
+	sync_batch_free(batch);
+}
+
 static void
 on_sync(
 	GObject      *source,
@@ -457,9 +556,11 @@ on_sync(
 ){
 	g_autoptr(MatrixSyncV2) self = NULL;
 	g_autoptr(JsonNode) root = NULL;
+	MatrixSyncProgress *progress;
 	JsonObject *response;
 	const gchar *next_batch;
-	gboolean initial;
+	const gchar *commit_kv[3];
+	SyncBatch *batch;
 	GError *error;
 
 	self = MATRIX_SYNC_V2(user_data);
@@ -482,38 +583,31 @@ on_sync(
 		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Sync response has no valid next_batch"));
 		return;
 	}
+	progress = matrix_client_get_sync_progress(self->client);
 
 	/* 1. Hand the E2EE sections to their consumer first: room keys that
 	 *    arrive in this batch must be in place before its timeline is
 	 *    decrypted.  (If the batch then fails, it is retried; to-device
 	 *    handling tolerates seeing an event twice.) */
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_ENCRYPTION);
 	emit_e2ee_signals(self, response);
 	if (!self->running || self->client == NULL)
 		return;
 
-	/* 2. Rooms, presence, account data: all persisted, or nothing is
-	 *    committed. */
-	if (!matrix_client_process_sync_internal(self->client, response, &error))
-	{
-		fail(self, error);
-		return;
-	}
-
-	/* 3. Only now commit the token. */
-	if (!matrix_store_set_sync_token(matrix_client_get_store(self->client), next_batch, &error))
-	{
-		fail(self, error);
-		return;
-	}
-	initial = self->since == NULL;
-	g_free(self->since);
-	self->since = g_strdup(next_batch);
-	self->failures = 0;
-	g_clear_error(&self->last_error);
-	set_state(self, MATRIX_SYNC_STATE_SYNCING);
-	g_signal_emit_by_name(self, "synced", initial);
-	if (self->running)
-		request_sync(self);
+	/* 2. Rooms, presence, account data, in chunks that yield to the main
+	 *    loop; the token is written with the last chunk, in its store
+	 *    batch: all persisted, or the token is not committed. */
+	matrix_sync_progress_set_total_internal(progress, count_rooms(response));
+	matrix_sync_progress_set_stage_internal(progress, MATRIX_SYNC_STAGE_ROOMS);
+	commit_kv[0] = MATRIX_STORE_KEY_SYNC_TOKEN;
+	commit_kv[1] = next_batch;
+	commit_kv[2] = NULL;
+	batch = g_new0(SyncBatch, 1);
+	batch->self = g_object_ref(self);
+	batch->root = json_node_ref(root);
+	batch->next_batch = g_strdup(next_batch);
+	matrix_client_process_sync_async_internal(self->client, response, commit_kv, self->cancellable, on_processed,
+	                                          batch);
 }
 
 static void
@@ -549,6 +643,8 @@ request_sync(
 		http = matrix_client_get_http(self->client);
 		margin_ms = MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, matrix_http_get_timeout(http) * 1000);
 		limit_ms = self->since != NULL ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+		matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client),
+		                                        MATRIX_SYNC_STAGE_WAITING);
 		matrix_http_request_with_timeout_internal(http, "GET", "/_matrix/client/v3/sync", query, NULL,
 		                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
 		                                          g_object_ref(self));

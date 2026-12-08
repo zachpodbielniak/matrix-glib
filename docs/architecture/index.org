@@ -89,6 +89,7 @@ Consumers include only the umbrella header. Every other header refuses direct in
 | =matrix-create-room-options.h= | =src/client/= | =MatrixCreateRoomOptions= (rooms and spaces), =matrix_client_create_room_with_options_async()= | client |
 | =matrix-sync-provider.h= | =src/sync/= | =MatrixSyncProvider=, =MatrixSyncState= | [[file:../sync/index.org][sync]] |
 | =matrix-sync-v2.h= | =src/sync/= | =MatrixSyncV2= | sync |
+| =matrix-sync-progress.h= | =src/sync/= | =MatrixSyncProgress=, =MatrixSyncStage= (first-sync progress) | sync |
 | =matrix-sliding-sync.h= | =src/sync/= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions= | sync |
 | =matrix-push-rules.h= | =src/notifications/= | =MatrixPushRules=, =MatrixPushRule=, =MatrixPushResult=, rule editing, local unread counts | [[file:../notifications/index.org][notifications]] |
 | =matrix-pushers.h= | =src/notifications/= | =MatrixPusher=, =MatrixNotification= | notifications |

@@ -9,7 +9,8 @@
 |--------+----------|
 | =matrix-sync-provider.h= (=src/sync/=) | =MatrixSyncProvider= (=GInterface=), =MatrixSyncState= |
 | =matrix-sync-v2.h= | =MatrixSyncV2=, =MATRIX_SYNC_V2_DEFAULT_TIMEOUT_MS=, =MATRIX_SYNC_V2_MAX_BACKOFF_MS= |
-| =matrix-sliding-sync.h= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions=, =MATRIX_SLIDING_SYNC_FEATURE=, store keys |
+| =matrix-sliding-sync.h= | =MatrixSlidingSync=, =MatrixSlidingSyncList=, =MatrixTristate=, =MatrixSlidingSyncExtensions=, =MATRIX_SLIDING_SYNC_FEATURE=, =MATRIX_SLIDING_SYNC_DEFAULT_LIST=, store keys |
+| =matrix-sync-progress.h= | =MatrixSyncProgress=, =MatrixSyncStage= (see [[*Progress][Progress]]) |
 
 A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=): a =MatrixSyncV2= or a =MatrixSlidingSync=, chosen by =MatrixClient:sync-mode= (see [[*Choosing a provider][Choosing a provider]]). Applications usually only call =matrix_client_start_sync()= / =matrix_client_stop_sync()= and watch =MatrixClient::sync-state-changed=.
 
@@ -48,12 +49,12 @@ The E2EE signals are emitted *before* the batch's rooms are processed (since v0.
 2. *Filter.* A stored filter id is reused if it was uploaded with the current filter shape (store key =matrix.filter_version=, now ="2"=); otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50,"unread_thread_notifications":true}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=) with the shape version. =unread_thread_notifications= makes the server send per-thread counts (=unread_thread_notifications= in each joined room), see [[file:../rooms-timeline/index.org][threads]].
 3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync uses =timeout=0=, later ones long-poll with =timeout-ms= (30 s). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
 4. *Signals.* The response must carry a valid =next_batch=. To-device, device lists, key counts are emitted first, for the E2EE machine.
-5. *Process.* =matrix_client_process_sync_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections, persisting every change as it goes (see [[file:../rooms-timeline/index.org][rooms and timelines]]).
-6. *Commit.* Only now is =next_batch= stored (=matrix_store_set_sync_token()=); then =synced= is emitted and the next request starts.
+5. *Process.* =matrix_client_process_sync_async_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections (see [[file:../rooms-timeline/index.org][rooms and timelines]]) in chunks that yield to the main loop (see [[*Chunked processing][Chunked processing]]).
+6. *Commit.* =next_batch= is written with the last chunk, in the same store batch as the last rooms (=MATRIX_STORE_KEY_SYNC_TOKEN=); then =synced= is emitted and the next request starts.
 
 ** Token persistence
 
-The token of a batch is committed *only after the whole batch was processed and persisted*. A store failure anywhere (state, timeline, account data, room summary), a malformed response, or a failure to store the token itself sends the loop into back-off and the batch is fetched again from the previous token. Re-processing is safe: duplicate timeline events are skipped by event id, state and account data are replaced, and the store's =add_timeline_event= keeps an existing event's position.
+The token of a batch is committed *only together with the last of the data it covers*: it is written inside the last chunk's store batch, so it becomes durable in the same database commit. A store failure anywhere (state, timeline, account data, room summary), a malformed response, or a failure to store the token itself rolls the failing chunk back, sends the loop into back-off, and the batch is fetched again from the previous token. Chunks committed before the failure stay; re-processing them is safe: duplicate timeline events are skipped by event id, state and account data are replaced, and the store's =add_timeline_event= keeps an existing event's position.
 
 ** Failures and back-off
 
@@ -79,6 +80,44 @@ The token of a batch is committed *only after the whole batch was processed and 
 
 Hostile entries are skipped: a key that is not a valid room id, a value that is not an object, events that fail validation.
 
+* Chunked processing
+
+The first sync of an account can carry thousands of events (a few hundred encrypted rooms with 20 events each is 6000 timeline rows, plus their state). Applying all of that in one main-loop dispatch froze applications for seconds on a fast disk and for minutes on a real one: every row used to be its own SQLite commit, i.e. its own fsync. Both providers now apply a batch like this:
+
+1. *Parse off the main thread.* =MatrixHttp= parses a JSON body of =MATRIX_HTTP_THREADED_PARSE_MIN= (256 KiB) or more on a worker thread (=g_task_run_in_thread()=); the body buffer is moved to the worker, parsed there, wiped and freed there, and the tree comes back to the request's main context. Smaller bodies are parsed inline (a thread hop costs more than they do). Failures are the same =MATRIX_ERROR_PROTOCOL= errors either way.
+2. *E2EE first, synchronously* (to-device, device lists, key counts), exactly as before: room keys are in place before any timeline is decrypted. This runs outside any store batch; the E2EE machine persists its own state as it always did.
+3. *Rooms in chunks.* =matrix_client_process_sync_async_internal()= applies rooms from an idle source at =G_PRIORITY_DEFAULT_IDLE= (below GTK's redraw priority, so the window repaints between chunks). Each chunk applies rooms for about =MATRIX_CLIENT_SYNC_CHUNK_US= (20 ms; always at least one room), inside one store batch (=matrix_store_begin_batch()=), commits it, and yields. The last chunk also saves the room index and the provider's positions in the same batch. A batch is opened and committed (or rolled back) inside one dispatch, so nothing that runs between chunks (a send completing, a key query answer, a verification step) ever writes into a batch or is undone by a rollback.
+4. *Failure.* A chunk that fails is rolled back (=matrix_store_rollback_batch()=) and the run fails; the provider backs off and fetches the batch again from the previous position. A provider stopped mid-batch cancels the run before its next chunk; nothing more is written and the position is not advanced.
+
+=matrix_client_process_sync_internal()= (the synchronous form, used by tests and tools) applies a whole response inside one store batch: all of it, or (on failure) none of it.
+
+A store without batches (=MatrixStoreMemory=, or a third-party =MatrixStore= without =begin_batch=) answers =MATRIX_ERROR_NOT_SUPPORTED=; the client then writes without one, as before.
+
+** Measurements
+
+A real Synapse (1.166, rootless podman, loopback), a fresh sign-in, the store on btrfs over LUKS (as a user's =~/.local/share= is), lattice on top:
+
+| Account | Before: first room listed / all rooms / longest main-loop stall | After |
+|---------+-----------------------------------------------------------------+-------|
+| 150 unencrypted rooms × 25 messages | 2.5 s / 109 s / 108 s | 0.56 s / 1.4 s / 0.15 s |
+| 300 encrypted rooms × 25 messages, 40 other members | 3.1 s / 221 s / 219 s | 0.54 s / 2.6 s / 0.15 s |
+
+Before, 22 519 store statements of the encrypted first sync each committed on their own (about 10 ms each on that disk); after, a batch of 100 rooms costs six commits. The remaining 150 ms stall is opening a new store (orm-glib's migrator commits each migration on its own), once per sign-in. With =G_MESSAGES_DEBUG=Matrix= each batch logs its stages: server wait, parse time (and whether it ran on a worker), E2EE, conversion, chunks and their main-loop time.
+
+* Progress
+
+=matrix_client_get_sync_progress()= returns the client's =MatrixSyncProgress= (=src/sync/matrix-sync-progress.h=), one object for the life of the client whichever provider runs. Read-only to consumers; follow it with =GObject::notify=.
+
+| Property | Meaning |
+|----------+---------|
+| =stage= (=MatrixSyncStage=) | =IDLE= (stopped, between batches, in back-off), =WAITING= (a request is out), =ENCRYPTION= (to-device, device lists, key counts), =ROOMS= (applying and saving rooms) |
+| =loading= | the first sync of the session is still loading rooms |
+| =rooms-loaded= | distinct rooms applied (and saved) during the load; counted per room, so it moves within a batch |
+| =rooms-total= | rooms the load fetches, as far as the server said: the sliding sync list's =count= capped by its ranges (the largest list), or the rooms of the first /sync v2 response; 0 while unknown |
+| =fraction= | =rooms-loaded= / =rooms-total=, 0.0 to 1.0 (0.0 while the total is unknown) |
+
+A load begins when a provider starts without a position (a first sign-in, or after =M_UNKNOWN_POS=), and ends when every room it meant to fetch is in: after the first /sync v2 batch, or once every growing sliding sync list covers what it wants. Resuming from a stored position is not a load. Stopping the provider abandons a load (=loading= false, =stage= =IDLE=). At most =MATRIX_SYNC_PROGRESS_MAX_ROOMS= (10 000) room ids are remembered per load. The counters are mutated only on the client's main context.
+
 * MatrixSlidingSync: simplified sliding sync (MSC4186)
 
 ** Request
@@ -91,13 +130,17 @@ Hostile entries are skipped: a key that is not a valid room id, a value that is 
 | =room_subscriptions= | rooms subscribed with =matrix_sliding_sync_subscribe_room()= (e.g. the open room), with the default required state |
 | =extensions= | =to_device= (with =since=), =e2ee=, =account_data=, =receipts=, =typing= enabled by default (=matrix_sliding_sync_set_extensions()=); =io.element.msc4308.thread_subscriptions= only when the server advertises =org.matrix.msc4306= |
 
-The provider starts with one list, =all=: range 0-499, 20 timeline events per room, and the default required state: create, name, topic, avatar, canonical alias, join rules, history visibility, guest access, power levels, encryption, tombstone, pinned events, server ACL, space children and parents (=*=), our own member event (=$ME=), the members of the timeline's senders (=$LAZY=), emote packs (=im.ponies.room_emotes= =*=) and live-location shares (both =beacon_info= types =*=). Encryption and =$ME= must stay: they keep the encryption downgrade refusal and membership detection working. The first request (no =pos=) returns at once (=timeout=0=); later ones long-poll with =timeout-ms= (30 s) and get the transport timeout plus a margin.
+The provider starts with one list, =all= (=MATRIX_SLIDING_SYNC_DEFAULT_LIST=): range 0-499, 20 timeline events per room, and the default required state: create, name, topic, avatar, canonical alias, join rules, history visibility, guest access, power levels, encryption, tombstone, pinned events, server ACL, space children and parents (=*=), our own member event (=$ME=), the members of the timeline's senders (=$LAZY=), emote packs (=im.ponies.room_emotes= =*=) and live-location shares (both =beacon_info= types =*=). Encryption and =$ME= must stay: they keep the encryption downgrade refusal and membership detection working. The first request (no =pos=) returns at once (=timeout=0=); later ones long-poll with =timeout-ms= (30 s) and get the transport timeout plus a margin.
+
+** Growing lists
+
+=matrix_sliding_sync_list_set_growing(list, first, batch)= makes a list load in steps, as Element X's room list does: the first request of a load asks for =[start, start + first - 1]= only (a small, fast answer, so a room list paints at once), and every answer widens the window by =batch= rooms until it covers =min(count, the ranges)= rooms. While any list is still growing, every request returns at once (=timeout=0=, no request deadline) instead of long-polling. Once a list is fully loaded (=matrix_sliding_sync_list_get_fully_loaded()=), its own ranges are requested and the loop long-polls as usual. A sync that resumes from a stored position starts with every list fully loaded; =M_UNKNOWN_POS= starts the windows over. The window starts at the first range's start and ends at the last index any range asks for. =set_growing(list, 0, 0)= turns it off (static, the default: every request carries the ranges as added). lattice grows =all= by 20, then 100 rooms per request.
 
 ** Processing: the same machinery as sync v2
 
 1. *Validate.* The response must carry a valid =pos=; the to-device =next_batch=, if present, must be a valid token. Otherwise the batch fails (back-off, nothing committed).
 2. *E2EE first.* =extensions.to_device.events=, =extensions.e2ee.device_lists=, =device_one_time_keys_count= and =device_unused_fallback_key_types= go through the same validation and signals as sync v2 (=matrix_sync_emit_e2ee_internal()=, shared), before any room is touched: room keys are in place before the batch's timelines are decrypted.
-3. *Rooms.* Each room entry is rewritten into a v2 room entry and the whole batch goes through =matrix_client_process_sync_internal()=:
+3. *Rooms.* Each room entry is rewritten into a v2 room entry and the whole batch goes through =matrix_client_process_sync_async_internal()= (chunked, see [[*Chunked processing][Chunked processing]]):
 
    | Sliding sync | v2 shape |
    |--------------+----------|
@@ -111,8 +154,8 @@ The provider starts with one list, =all=: range 0-499, 20 timeline events per ro
    | =extensions.receipts.rooms[id]=, =extensions.typing.rooms[id]= | the room's =ephemeral= events |
 
    Membership: a room with =invite_state= is an invite (or knock); otherwise our own =m.room.member= event (newest in the timeline, else in the required state) decides: =leave= / =ban= put the room in the leave section (it leaves the room list; a never-seen left room is ignored), anything else is a join. Extension data for a room not in =rooms= is applied only to a room we have already joined; unknown rooms are never created from extension data. Hostile entries (invalid room ids, non-objects) are skipped.
-4. *Lists.* Each list takes its =count= and its =SYNC= / =INVALIDATE= =ops= (ranges bounded); =matrix_sliding_sync_list_get_rooms()= is a =GListModel= of the window's =MatrixRoom= objects in server order, without unknown rooms, and without tombstoned rooms when =matrix_sliding_sync_list_set_filter_not_tombstoned()= is set (MSC4186 has no server-side tombstone filter, so this one is client-side). =MatrixSlidingSync::lists-updated= is emitted; =MatrixSlidingSync::thread-subscriptions= carries the MSC4308 extension when present.
-5. *Commit.* Only now are the to-device token and =pos= stored (=MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE=, =MATRIX_STORE_KEY_SLIDING_SYNC_POS=); then =synced= is emitted and the next request starts.
+4. *Lists.* Each list takes its =count= and its =SYNC= / =INVALIDATE= =ops= (ranges bounded), and a growing list widens its window; =matrix_sliding_sync_list_get_rooms()= is a =GListModel= of the window's =MatrixRoom= objects in server order, without unknown rooms, and without tombstoned rooms when =matrix_sliding_sync_list_set_filter_not_tombstoned()= is set (MSC4186 has no server-side tombstone filter, so this one is client-side). =MatrixSlidingSync::lists-updated= is emitted; =MatrixSlidingSync::thread-subscriptions= carries the MSC4308 extension when present.
+5. *Commit.* The to-device token and =pos= (=MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE=, =MATRIX_STORE_KEY_SLIDING_SYNC_POS=) were written with the last chunk of rooms, in its store batch; the provider adopts them in memory, then =synced= is emitted and the next request starts.
 
 ** Positions and failures
 
@@ -139,6 +182,22 @@ The provider starts with one list, =all=: range 0-499, 20 timeline events per ro
 | =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |
 | =/sliding-sync/mode-selection= | auto mode follows =/versions=, forced modes, =notify::sync-provider= |
 | =/sliding-sync/e2ee= | two devices on the stateful E2EE mock; bob switches to sliding sync after his machine started and decrypts alice's Megolm message delivered over sliding sync (room key via the to-device extension), verified |
+
+=tests/test-sync-batch.c= covers chunked processing, store batches, progress and growing lists, against a SQLCipher store wrapped by one that fails a chosen state write:
+
+| Test path | Checks |
+|-----------+--------|
+| =/sync-batch/rollback= | a failure in the third room of =matrix_client_process_sync_internal()= rolls the whole batch back: none of the three rooms persists; the healthy retry commits once |
+| =/sync-batch/v2/position-not-committed= | one room per chunk, the fourth fails: earlier chunks are committed, the failing one is rolled back, the token is not stored; the retry commits the token with the last rooms |
+| =/sync-batch/sliding/position-not-committed= | the same for =pos= and the to-device token |
+| =/sync-batch/main-loop-responsive= | 200 rooms × 20 events: a 1 ms timeout runs between chunks while the batch is half applied; every chunk is its own store batch |
+| =/sync-batch/progress/v2= | loading, per-room counting, 7 of 7 at the end, never backwards, stage back to idle |
+| =/sync-batch/progress/sliding-growing= | windows =[0,1]=, =[0,3]=, =[0,5]=, then the ranges; =timeout=0= while growing, a long-poll after; a total from the first answer on; 5 of 5 |
+| =/sync-batch/growing/resume= | a stored position: no load, the full ranges and a long-poll at once |
+| =/sync-batch/growing/empty= | a count of 0 completes the load with the first answer |
+| =/sync-batch/growing/api= | the window starts at the range start; turning growing off; a half-set pair is a programmer error |
+
+=tests/test-store.c= =/store/sql/batch= (rollback, commit across a reopen, nesting and empty commits refused, a batch open at close is rolled back, the memory store answers =NOT_SUPPORTED=) and =tests/test-http.c= =/http/threaded-parse= (a 512 KiB body parsed on the worker; truncated JSON, invalid UTF-8 and a top-level array rejected; a large error body still maps its errcode) cover the pieces.
 
 =tests/test-sync.c= drives a real =MatrixClient= against the mock homeserver with the fixtures =tests/fixtures/sync-initial.json= (two joined rooms, an invite, a left room never seen, hostile room keys and events, a limited timeline with reactions, an edit and a redaction, ephemeral events, room and global account data, presence, to-device, device lists, key counts) and =tests/fixtures/sync-incremental.json= (a gap, an encryption downgrade attempt, a knock, a rejected invite):
 

@@ -25,6 +25,7 @@
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
 #include "client/matrix-client-private.h"
+#include "sync/matrix-sync-private.h"
 #include "notifications/matrix-push-private.h"
 
 #include <string.h>
@@ -41,6 +42,8 @@ struct _MatrixClient
 	MatrixRoomList     *rooms;
 	MatrixSendQueue    *send_queue;
 	MatrixSyncProvider *sync;
+	MatrixSyncProgress *sync_progress;  /* shared by every provider */
+	guint               sync_chunk_us;  /* budget of one processing chunk */
 	MatrixMediaManager *media;
 	MatrixEncryptor    *encryptor;
 	MatrixSyncMode      sync_mode;
@@ -191,6 +194,7 @@ matrix_client_finalize(
 	g_hash_table_unref(self->presence);
 	g_hash_table_unref(self->ignored);
 	g_clear_object(&self->push_rules);
+	g_clear_object(&self->sync_progress);
 	G_OBJECT_CLASS(matrix_client_parent_class)->finalize(object);
 }
 
@@ -393,6 +397,8 @@ matrix_client_init(
 	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->ignored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->rooms = matrix_room_list_new_internal();
+	self->sync_progress = matrix_sync_progress_new_internal();
+	self->sync_chunk_us = MATRIX_CLIENT_SYNC_CHUNK_US;
 	self->push_rules = matrix_push_rules_new();
 	self->sync_mode = MATRIX_SYNC_MODE_AUTO;
 }
@@ -739,6 +745,24 @@ matrix_client_get_sync_provider(
 ){
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	return self->sync;
+}
+
+/**
+ * matrix_client_get_sync_progress:
+ * @self: a #MatrixClient
+ *
+ * How far the sync has come: the current stage and, during the first
+ * sync of a session, rooms loaded out of rooms expected.  The object is
+ * the same for the life of the client, whichever provider runs.
+ *
+ * Returns: (transfer none): the client's #MatrixSyncProgress
+ */
+MatrixSyncProgress *
+matrix_client_get_sync_progress(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return self->sync_progress;
 }
 
 /* Whether the current mode (and the server's features) call for
@@ -1677,76 +1701,210 @@ process_presence(
 }
 
 /* Processes one of rooms.join / invite / leave / knock. */
+/*
+ * process_room_entry:
+ * Applies one room of rooms.<section>: creates the room on first sight
+ * (restoring whatever the store still holds), applies the entry, and
+ * emits room-added / room-removed.  *@index_changed is set when the room
+ * index (rooms or memberships) must be saved.  FALSE only when the store
+ * failed.
+ */
 static gboolean
-process_room_section(
+process_room_entry(
 	MatrixClient    *self,
-	JsonObject      *rooms,
-	const gchar     *name,
 	MatrixMembership section,
+	const gchar     *room_id,
+	JsonObject      *entry,
 	gboolean        *index_changed,
 	GError         **error
 ){
-	JsonObject *list;
-	JsonObjectIter iter;
-	const gchar *room_id;
-	JsonNode *value;
+	MatrixRoom *room;
+	MatrixMembership before;
+	gboolean added;
 
-	list = matrix_json_get_object(rooms, name);
-	if (list == NULL)
-		return TRUE;
-	json_object_iter_init(&iter, list);
-	while (json_object_iter_next(&iter, &room_id, &value))
+	room = matrix_room_list_lookup(self->rooms, room_id);
+	added = room == NULL;
+	if (added)
 	{
-		MatrixRoom *room;
-		MatrixMembership before;
-		gboolean added;
-
-		if (!matrix_id_is_valid_room_id(room_id) || !JSON_NODE_HOLDS_OBJECT(value))
-		{
-			g_debug("Skipping a malformed room entry in rooms.%s", name);
-			continue;
-		}
-		room = matrix_room_list_lookup(self->rooms, room_id);
-		added = room == NULL;
-		if (added)
-		{
-			if (section == MATRIX_MEMBERSHIP_LEAVE)
-				continue;   /* never seen and already left: nothing to show */
-			room = add_room(self, room_id);
-
-			/* Anything the store still holds (a rejoined room) comes
-			 * first; for a new room this settles the empty timeline. */
-			if (!matrix_room_restore_internal(room, error))
-				return FALSE;
-		}
-		before = matrix_room_get_membership(room);
-		if (!matrix_room_process_sync_internal(room, section, json_node_get_object(value), error))
-			return FALSE;
-		if (added)
-		{
-			g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
-			*index_changed = TRUE;
-		}
-		if (before != matrix_room_get_membership(room))
-			*index_changed = TRUE;
 		if (section == MATRIX_MEMBERSHIP_LEAVE)
-		{
-			g_autoptr(MatrixRoom) keep = NULL;
+			return TRUE;   /* never seen and already left: nothing to show */
+		room = add_room(self, room_id);
 
-			keep = g_object_ref(room);
-			matrix_room_list_remove_internal(self->rooms, room);
-			g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
-			*index_changed = TRUE;
+		/* Anything the store still holds (a rejoined room) comes
+		 * first; for a new room this settles the empty timeline. */
+		if (!matrix_room_restore_internal(room, error))
+			return FALSE;
+	}
+	before = matrix_room_get_membership(room);
+	if (!matrix_room_process_sync_internal(room, section, entry, error))
+		return FALSE;
+	if (added)
+	{
+		g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
+		*index_changed = TRUE;
+	}
+	if (before != matrix_room_get_membership(room))
+		*index_changed = TRUE;
+	if (section == MATRIX_MEMBERSHIP_LEAVE)
+	{
+		g_autoptr(MatrixRoom) keep = NULL;
+
+		keep = g_object_ref(room);
+		matrix_room_list_remove_internal(self->rooms, room);
+		g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
+		*index_changed = TRUE;
+	}
+	return TRUE;
+}
+
+/*
+ * RoomEntry:
+ * One entry of a /sync response's rooms, in processing order.  Borrowed
+ * from the response, which the caller keeps alive.
+ */
+typedef struct
+{
+	MatrixMembership section;
+	const gchar     *room_id;
+	JsonObject      *entry;
+} RoomEntry;
+
+/*
+ * collect_room_entries:
+ * The well-formed entries of rooms.join, .invite, .knock and .leave, in
+ * that order (the order the batch is applied in); malformed ones are
+ * skipped here.
+ */
+static GArray *
+collect_room_entries(
+	JsonObject *response
+){
+	static const struct
+	{
+		const gchar     *name;
+		MatrixMembership section;
+	} sections[] = {
+		{ "join", MATRIX_MEMBERSHIP_JOIN },
+		{ "invite", MATRIX_MEMBERSHIP_INVITE },
+		{ "knock", MATRIX_MEMBERSHIP_KNOCK },
+		{ "leave", MATRIX_MEMBERSHIP_LEAVE }
+	};
+	JsonObject *rooms;
+	GArray *entries;
+	guint i;
+
+	entries = g_array_new(FALSE, FALSE, sizeof(RoomEntry));
+	rooms = matrix_json_get_object(response, "rooms");
+	for (i = 0; i < G_N_ELEMENTS(sections); i++)
+	{
+		JsonObject *list;
+		JsonObjectIter iter;
+		const gchar *room_id;
+		JsonNode *value;
+
+		list = matrix_json_get_object(rooms, sections[i].name);
+		if (list == NULL)
+			continue;
+		json_object_iter_init(&iter, list);
+		while (json_object_iter_next(&iter, &room_id, &value))
+		{
+			RoomEntry entry;
+
+			if (!matrix_id_is_valid_room_id(room_id) || !JSON_NODE_HOLDS_OBJECT(value))
+			{
+				g_debug("Skipping a malformed room entry in rooms.%s", sections[i].name);
+				continue;
+			}
+			entry.section = sections[i].section;
+			entry.room_id = room_id;
+			entry.entry = json_node_get_object(value);
+			g_array_append_val(entries, entry);
 		}
 	}
+	return entries;
+}
+
+/*
+ * begin_batch:
+ * Opens a store batch.  *@batched says whether one is open: a store
+ * without batches (%MATRIX_ERROR_NOT_SUPPORTED) is written to directly.
+ * FALSE only when the store failed.
+ */
+static gboolean
+begin_batch(
+	MatrixClient *self,
+	gboolean     *batched,
+	GError      **error
+){
+	GError *local_error;
+
+	local_error = NULL;
+	*batched = matrix_store_begin_batch(self->store, &local_error);
+	if (*batched)
+		return TRUE;
+	if (g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
+	{
+		g_clear_error(&local_error);
+		return TRUE;
+	}
+	g_propagate_error(error, local_error);
+	return FALSE;
+}
+
+/*
+ * finish_batch:
+ * The batch's last writes: the room index when it changed, then the
+ * caller's commit values (the sync position), so the position is durable
+ * exactly when everything it covers is.
+ */
+static gboolean
+finish_batch(
+	MatrixClient       *self,
+	gboolean            index_changed,
+	const gchar * const *commit_kv,
+	GError            **error
+){
+	guint i;
+
+	if (index_changed)
+	{
+		apply_direct(self);
+		if (!save_room_index(self, error))
+			return FALSE;
+	}
+	for (i = 0; commit_kv != NULL && commit_kv[i] != NULL && commit_kv[i + 1] != NULL; i += 2)
+	{
+		if (!matrix_store_set_value(self->store, commit_kv[i], commit_kv[i + 1], error))
+			return FALSE;
+	}
+	return TRUE;
+}
+
+/*
+ * apply_globals:
+ * Global account data and presence: the start of every batch.
+ */
+static gboolean
+apply_globals(
+	MatrixClient *self,
+	JsonObject   *response,
+	GError      **error
+){
+	if (!process_account_data(self, matrix_json_get_array(matrix_json_get_object(response, "account_data"),
+	                                                      "events"), error))
+		return FALSE;
+	process_presence(self, matrix_json_get_array(matrix_json_get_object(response, "presence"), "events"));
 	return TRUE;
 }
 
 /*
  * matrix_client_process_sync_internal:
  * Applies a /sync response (everything but the E2EE sections, which the
- * provider emits).  Every change is persisted as it is applied; FALSE
- * means the store failed and the batch must not be committed.
+ * provider emits) in one go, inside one store batch: everything is
+ * persisted, or (FALSE) nothing is and the caller must not commit the
+ * sync token.  The sync providers use the chunked
+ * matrix_client_process_sync_async_internal() instead; this one is for
+ * callers that need the batch applied before they return.
  */
 gboolean
 matrix_client_process_sync_internal(
@@ -1754,31 +1912,231 @@ matrix_client_process_sync_internal(
 	JsonObject   *response,
 	GError      **error
 ){
-	JsonObject *rooms;
+	g_autoptr(GArray) entries = NULL;
 	gboolean index_changed;
+	gboolean batched;
+	guint i;
 
 	if (!self->loaded && !matrix_client_load_from_store(self, error))
 		return FALSE;
-
-	if (!process_account_data(self, matrix_json_get_array(matrix_json_get_object(response, "account_data"),
-	                                                      "events"), error))
+	if (!begin_batch(self, &batched, error))
 		return FALSE;
-	process_presence(self, matrix_json_get_array(matrix_json_get_object(response, "presence"), "events"));
 
 	index_changed = FALSE;
-	rooms = matrix_json_get_object(response, "rooms");
-	if (!process_room_section(self, rooms, "join", MATRIX_MEMBERSHIP_JOIN, &index_changed, error) ||
-	    !process_room_section(self, rooms, "invite", MATRIX_MEMBERSHIP_INVITE, &index_changed, error) ||
-	    !process_room_section(self, rooms, "knock", MATRIX_MEMBERSHIP_KNOCK, &index_changed, error) ||
-	    !process_room_section(self, rooms, "leave", MATRIX_MEMBERSHIP_LEAVE, &index_changed, error))
-		return FALSE;
-	if (index_changed)
+	entries = collect_room_entries(response);
+	if (!apply_globals(self, response, error))
+		goto failed;
+	for (i = 0; i < entries->len; i++)
 	{
-		apply_direct(self);
-		if (!save_room_index(self, error))
-			return FALSE;
+		RoomEntry *entry;
+
+		entry = &g_array_index(entries, RoomEntry, i);
+		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, &index_changed, error))
+			goto failed;
+		matrix_sync_progress_room_loaded_internal(self->sync_progress, entry->room_id);
 	}
-	return TRUE;
+	if (!finish_batch(self, index_changed, NULL, error))
+		goto failed;
+	return !batched || matrix_store_commit_batch(self->store, error);
+
+failed:
+	if (batched)
+		matrix_store_rollback_batch(self->store);
+	return FALSE;
+}
+
+/* ── Chunked processing (the sync providers) ─────────────────────────── */
+
+/*
+ * ProcessData:
+ * One matrix_client_process_sync_async_internal() run.  @response keeps
+ * the borrowed @entries alive.  Each chunk is one store batch, opened and
+ * committed inside a single main-loop dispatch, so nothing that runs
+ * between chunks ever writes into (or is rolled back with) a batch.
+ */
+typedef struct
+{
+	JsonObject *response;
+	GArray     *entries;      /* RoomEntry */
+	guint       next;
+	gboolean    globals_done;
+	gboolean    index_changed;
+	gchar     **commit_kv;
+	GSource    *source;
+	gint64      busy_us;      /* time spent in chunks, for the debug line */
+	guint       chunks;
+} ProcessData;
+
+static void
+process_data_free(
+	gpointer user_data
+){
+	ProcessData *data;
+
+	data = user_data;
+	if (data->source != NULL)
+	{
+		g_source_destroy(data->source);
+		g_source_unref(data->source);
+	}
+	g_array_unref(data->entries);
+	json_object_unref(data->response);
+	g_strfreev(data->commit_kv);
+	g_free(data);
+}
+
+/*
+ * process_chunk:
+ * Applies rooms for about the chunk budget (MATRIX_CLIENT_SYNC_CHUNK_US
+ * unless a test changed it; at least one room), in
+ * one store batch, then yields to the main loop.  The last chunk also
+ * saves the room index and the caller's commit values, in the same batch.
+ */
+static gboolean
+process_chunk(
+	gpointer user_data
+){
+	GTask *task;
+	MatrixClient *self;
+	ProcessData *data;
+	GError *error;
+	gint64 started;
+	gboolean batched;
+	gboolean done;
+
+	task = G_TASK(user_data);
+	self = MATRIX_CLIENT(g_task_get_source_object(task));
+	data = g_task_get_task_data(task);
+	error = NULL;
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_clear_pointer(&data->source, g_source_unref);
+		return G_SOURCE_REMOVE;
+	}
+
+	started = g_get_monotonic_time();
+	if (!begin_batch(self, &batched, &error))
+		goto failed_unbatched;
+	if (!data->globals_done)
+	{
+		data->globals_done = TRUE;
+		if (!apply_globals(self, data->response, &error))
+			goto failed;
+	}
+	while (data->next < data->entries->len)
+	{
+		RoomEntry *entry;
+
+		entry = &g_array_index(data->entries, RoomEntry, data->next++);
+		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, &data->index_changed, &error))
+			goto failed;
+		matrix_sync_progress_room_loaded_internal(self->sync_progress, entry->room_id);
+		if (g_get_monotonic_time() - started >= (gint64)self->sync_chunk_us)
+			break;
+	}
+	done = data->next >= data->entries->len;
+	if (done && !finish_batch(self, data->index_changed, (const gchar * const *)data->commit_kv, &error))
+		goto failed;
+	if (batched && !matrix_store_commit_batch(self->store, &error))
+		goto failed_unbatched;   /* the commit rolled the batch back */
+	data->busy_us += g_get_monotonic_time() - started;
+	data->chunks++;
+	if (!done)
+		return G_SOURCE_CONTINUE;
+
+	g_debug("sync batch applied: %u rooms in %u chunks, %.1f ms on the main loop", data->entries->len,
+	        data->chunks, data->busy_us / 1000.0);
+	g_clear_pointer(&data->source, g_source_unref);
+	g_task_return_boolean(task, TRUE);
+	return G_SOURCE_REMOVE;
+
+failed:
+	if (batched)
+		matrix_store_rollback_batch(self->store);
+failed_unbatched:
+	g_clear_pointer(&data->source, g_source_unref);
+	g_task_return_error(task, error);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * matrix_client_process_sync_async_internal:
+ * Applies a /sync response (everything but the E2EE sections) in chunks
+ * that yield to the main loop between them, so a first sync with
+ * thousands of events never freezes the application.  Every chunk is one
+ * store batch; the last one also writes @commit_kv (a NULL-terminated
+ * list of key, value pairs for matrix_store_set_value(): the sync
+ * position), so the position becomes durable in the same commit as the
+ * last of the data it covers.  A chunk that fails is rolled back and the
+ * run fails: the position is never written, and the provider retries the
+ * batch (applying a room again is harmless).  @cancellable stops the run
+ * before its next chunk.  Each applied room is counted in the client's
+ * #MatrixSyncProgress.
+ */
+void
+matrix_client_process_sync_async_internal(
+	MatrixClient        *self,
+	JsonObject          *response,
+	const gchar * const *commit_kv,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+	ProcessData *data;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(response != NULL);
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_process_sync_async_internal);
+	error = NULL;
+	if (!self->loaded && !matrix_client_load_from_store(self, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	data = g_new0(ProcessData, 1);
+	data->response = json_object_ref(response);
+	data->entries = collect_room_entries(response);
+	data->commit_kv = g_strdupv((gchar **)commit_kv);
+	g_task_set_task_data(task, data, process_data_free);
+
+	/* Below the redraw priority, so the UI paints between chunks. */
+	data->source = g_idle_source_new();
+	g_source_set_priority(data->source, G_PRIORITY_DEFAULT_IDLE);
+	g_source_set_callback(data->source, process_chunk, g_object_ref(task), g_object_unref);
+	g_source_attach(data->source, g_task_get_context(task));
+}
+
+/*
+ * matrix_client_set_sync_chunk_us_internal:
+ * How long one chunk may apply rooms before it commits and yields (µs);
+ * 0 applies one room per chunk.  For tests, so chunking does not depend
+ * on the machine's speed.
+ */
+void
+matrix_client_set_sync_chunk_us_internal(
+	MatrixClient *self,
+	guint         chunk_us
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	self->sync_chunk_us = chunk_us;
+}
+
+/*
+ * matrix_client_process_sync_finish_internal:
+ * Returns: %TRUE if every room was applied and the commit values written
+ */
+gboolean
+matrix_client_process_sync_finish_internal(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /**

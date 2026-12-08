@@ -31,8 +31,9 @@ struct _MatrixStoreSql
 {
 	GObject        parent_instance;
 
-	OrmEngine     *engine;
-	OrmConnection *connection;
+	OrmEngine      *engine;
+	OrmConnection  *connection;
+	OrmTransaction *batch;      /* the open matrix_store_begin_batch(), or NULL */
 };
 
 static void matrix_store_sql_iface_init(MatrixStoreInterface *iface);
@@ -97,6 +98,7 @@ new_migrator(
 }
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */
+
 
 /* orm-glib errors become MATRIX_ERROR_STORE (no values in them: every
  * statement is parameterised). */
@@ -225,6 +227,12 @@ matrix_store_sql_dispose(
 	MatrixStoreSql *self;
 
 	self = MATRIX_STORE_SQL(object);
+	/* An unfinished batch is not committed: closing rolls it back. */
+	if (self->batch != NULL)
+	{
+		orm_transaction_rollback(self->batch, NULL);
+		g_clear_object(&self->batch);
+	}
 	if (self->connection != NULL)
 	{
 		orm_connection_close(self->connection);
@@ -579,12 +587,17 @@ sql_add_timeline_event(
 	self = MATRIX_STORE_SQL(store);
 	local_error = NULL;
 
-	/* Read the edge and insert atomically. */
-	transaction = orm_connection_begin_transaction(self->connection, &local_error);
-	if (transaction == NULL)
+	/* Read the edge and insert atomically: in the open batch if there is
+	 * one (its commit or rollback covers this event too), else in a
+	 * transaction of our own. */
+	if (self->batch == NULL)
 	{
-		store_error(error, local_error, "transaction");
-		return FALSE;
+		transaction = orm_connection_begin_transaction(self->connection, &local_error);
+		if (transaction == NULL)
+		{
+			store_error(error, local_error, "transaction");
+			return FALSE;
+		}
 	}
 
 	if (sql_query_int(self, "SELECT position FROM timeline WHERE room_id = ? AND event_id = ?",
@@ -610,6 +623,8 @@ sql_add_timeline_event(
 		              "write", error);
 	}
 
+	if (transaction == NULL)
+		return ok;
 	if (!ok)
 	{
 		orm_transaction_rollback(transaction, NULL);
@@ -736,6 +751,74 @@ sql_list_pickle_ids(
 	                      param_str(NULL, kind), "read", error);
 }
 
+/* ── Batches ─────────────────────────────────────────────────────────── */
+
+static gboolean
+sql_begin_batch(
+	MatrixStore *store,
+	GError     **error
+){
+	MatrixStoreSql *self;
+	GError *local_error;
+
+	self = MATRIX_STORE_SQL(store);
+	if (self->batch != NULL || orm_connection_in_transaction(self->connection))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "A store batch is already open; batches do not nest");
+		return FALSE;
+	}
+	local_error = NULL;
+	self->batch = orm_connection_begin_transaction(self->connection, &local_error);
+	if (self->batch == NULL)
+	{
+		store_error(error, local_error, "batch");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static gboolean
+sql_commit_batch(
+	MatrixStore *store,
+	GError     **error
+){
+	MatrixStoreSql *self;
+	g_autoptr(OrmTransaction) batch = NULL;
+	GError *local_error;
+
+	self = MATRIX_STORE_SQL(store);
+	if (self->batch == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "No store batch is open");
+		return FALSE;
+	}
+	batch = g_steal_pointer(&self->batch);
+	local_error = NULL;
+	if (!orm_transaction_commit(batch, &local_error))
+	{
+		/* SQLite may leave the transaction open after a failed COMMIT
+		 * (SQLITE_BUSY): end it, so nothing of the batch persists. */
+		orm_transaction_rollback(batch, NULL);
+		store_error(error, local_error, "commit");
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static void
+sql_rollback_batch(
+	MatrixStore *store
+){
+	MatrixStoreSql *self;
+	g_autoptr(OrmTransaction) batch = NULL;
+
+	self = MATRIX_STORE_SQL(store);
+	batch = g_steal_pointer(&self->batch);
+	if (batch != NULL)
+		orm_transaction_rollback(batch, NULL);
+}
+
 static void
 matrix_store_sql_iface_init(
 	MatrixStoreInterface *iface
@@ -754,4 +837,7 @@ matrix_store_sql_iface_init(
 	iface->get_pickle = sql_get_pickle;
 	iface->set_pickle = sql_set_pickle;
 	iface->list_pickle_ids = sql_list_pickle_ids;
+	iface->begin_batch = sql_begin_batch;
+	iface->commit_batch = sql_commit_batch;
+	iface->rollback_batch = sql_rollback_batch;
 }

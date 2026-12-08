@@ -267,6 +267,95 @@ db_path(void)
 	return g_build_filename(base, "state", "store.db", NULL);
 }
 
+/*
+ * Batches: everything written inside one is durable together or not at
+ * all; they do not nest; the memory store has none (NOT_SUPPORTED, and
+ * its writes apply at once).
+ */
+static void
+test_sql_batch(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(MatrixStoreMemory) memory = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *value = NULL;
+	g_auto(GStrv) timeline = NULL;
+	gint64 position;
+
+	path = db_path();
+	key = test_key(0x43);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+
+	/* rolled back: neither the value nor the timeline event persists */
+	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "rolled back", &error));
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, &position,
+	                                              &error));
+	g_assert_no_error(error);
+	/* inside the batch the writes read back */
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", NULL);
+	g_assert_cmpstr(value, ==, "rolled back");
+	g_clear_pointer(&value, g_free);
+	matrix_store_rollback_batch(MATRIX_STORE(store));
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", &error);
+	g_assert_no_error(error);
+	g_assert_null(value);
+	timeline = matrix_store_get_timeline(MATRIX_STORE(store), "!r:x", G_MAXINT64, 10, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(timeline), ==, 0);
+	g_clear_pointer(&timeline, g_strfreev);
+
+	/* committed: both persist, and survive a reopen */
+	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
+	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "kept", &error));
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, &position,
+	                                              &error));
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$b", "{\"b\":2}", FALSE, &position,
+	                                              &error));
+	g_assert_true(matrix_store_commit_batch(MATRIX_STORE(store), &error));
+	g_assert_no_error(error);
+	g_clear_object(&store);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", &error);
+	g_assert_cmpstr(value, ==, "kept");
+	timeline = matrix_store_get_timeline(MATRIX_STORE(store), "!r:x", G_MAXINT64, 10, NULL, &error);
+	g_assert_cmpuint(g_strv_length(timeline), ==, 2);
+
+	/* misuse: nesting, committing nothing; rolling back nothing is a no-op */
+	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
+	g_assert_false(matrix_store_begin_batch(MATRIX_STORE(store), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_true(matrix_store_commit_batch(MATRIX_STORE(store), &error));
+	g_assert_false(matrix_store_commit_batch(MATRIX_STORE(store), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	matrix_store_rollback_batch(MATRIX_STORE(store));
+
+	/* a batch left open when the store closes is rolled back */
+	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
+	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "never committed", &error));
+	g_clear_object(&store);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_clear_pointer(&value, g_free);
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", &error);
+	g_assert_cmpstr(value, ==, "kept");
+
+	/* the memory store has no batches; writes apply at once */
+	memory = matrix_store_memory_new();
+	g_assert_false(matrix_store_begin_batch(MATRIX_STORE(memory), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+	g_assert_false(matrix_store_commit_batch(MATRIX_STORE(memory), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+}
+
 static void
 test_sql_contract(void)
 {
@@ -383,5 +472,6 @@ main(
 	g_test_add_func("/store/sql/contract", test_sql_contract);
 	g_test_add_func("/store/sql/reopen-and-migrations", test_sql_reopen_and_migrations);
 	g_test_add_func("/store/sql/keys", test_sql_keys);
+	g_test_add_func("/store/sql/batch", test_sql_batch);
 	return g_test_run();
 }
