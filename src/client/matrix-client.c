@@ -13,8 +13,9 @@
  * Session lifetime: the session JSON (tokens included) is kept only in
  * the secret store, never in the local store.  When the homeserver
  * reports M_UNKNOWN_TOKEN with soft_logout and a refresh token exists,
- * the client stops syncing, refreshes, saves the new session and
- * resumes; otherwise (or if the refresh fails) it emits
+ * the client stops syncing, refreshes (at the OAuth 2.0 issuer's token
+ * endpoint for an OAuth session, with /refresh otherwise), saves the new
+ * session and resumes; otherwise (or if the refresh fails) it emits
  * MatrixClient::session-invalidated.
  */
 
@@ -1372,6 +1373,81 @@ on_refreshed_saved(
 	g_object_unref(self);
 }
 
+/* The refreshed session (from either grant) goes in and is saved. */
+static void
+refreshed_with(
+	MatrixClient  *self,
+	MatrixSession *session,
+	GError        *error
+){
+	g_autoptr(GError) local_error = error;
+	GTask *task;
+
+	if (session == NULL || !matrix_client_set_session(self, session, &local_error))
+	{
+		g_debug("Token refresh failed: %s", local_error != NULL ? local_error->message : "no session");
+		self->refreshing = FALSE;
+		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
+		g_object_unref(self);
+		return;
+	}
+	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
+	save_session(self, task);
+	g_object_unref(self);
+}
+
+/* OAuth 2.0: the token endpoint answered the refresh_token grant. */
+static void
+on_oidc_refreshed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixSession) session = NULL;
+	GError *error = NULL;
+
+	session = matrix_login_oidc_refresh_finish(MATRIX_LOGIN_OIDC(source), result, &error);
+	refreshed_with(MATRIX_CLIENT(user_data), session, error);
+}
+
+/*
+ * on_oidc_discovered:
+ *
+ * OAuth 2.0 sessions refresh at the issuer's token endpoint, never with
+ * /refresh.  The refresh token goes only to the issuer the session was
+ * created with: a homeserver now naming another issuer is refused (as a
+ * failed refresh: the application asks the user to sign in again).
+ */
+static void
+on_oidc_discovered(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixClient *self = MATRIX_CLIENT(user_data);
+	MatrixLoginOidc *oidc = MATRIX_LOGIN_OIDC(source);
+	GError *error = NULL;
+
+	if (!matrix_login_oidc_discover_finish(oidc, result, &error))
+	{
+		refreshed_with(self, NULL, error);
+		g_object_unref(oidc);
+		return;
+	}
+	if (self->session == NULL ||
+	    g_strcmp0(matrix_login_oidc_get_issuer(oidc), matrix_session_get_oidc_issuer(self->session)) != 0)
+	{
+		g_set_error_literal(&error, MATRIX_ERROR, MATRIX_ERROR_FAILED,
+		                    "The homeserver's OAuth 2.0 issuer changed; not sending the refresh token");
+		refreshed_with(self, NULL, error);
+		g_object_unref(oidc);
+		return;
+	}
+	/* our reference on self passes on */
+	matrix_login_oidc_refresh_async(oidc, self->http, self->session, NULL, on_oidc_refreshed, self);
+	g_object_unref(oidc);
+}
+
 static void
 on_refreshed(
 	GObject      *source,
@@ -1421,6 +1497,16 @@ on_token_invalid(
 	{
 		self->refreshing = TRUE;
 		self->resume_sync = was_syncing;
+		/* an OAuth 2.0 session refreshes at its issuer's token endpoint */
+		if (matrix_session_get_oidc_issuer(self->session) != NULL)
+		{
+			/* a refresh uses neither the redirect nor the name; the client
+			 * id comes from the session */
+			MatrixLoginOidc *oidc = matrix_login_oidc_new("http://127.0.0.1/", "matrix-glib", NULL);
+
+			matrix_login_oidc_discover_async(oidc, self->http, NULL, on_oidc_discovered, g_object_ref(self));
+			return;
+		}
 		matrix_session_refresh_async(self->session, self->http, NULL, on_refreshed, g_object_ref(self));
 		return;
 	}

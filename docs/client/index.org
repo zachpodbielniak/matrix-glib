@@ -39,7 +39,7 @@ g_signal_connect(client, "room-added", G_CALLBACK(on_room_added), NULL);
 | =set_session()= | adopts a session; refused (=MATRIX_ERROR_INVALID_ARGUMENT=) if it belongs to another homeserver |
 | =logout_async()= | stops sync, =POST /logout=, forgets the session locally and in the secret store |
 
-Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TOKEN= (=MatrixHttp::token-invalid=) the client stops syncing; with =soft_logout= and a refresh token it refreshes (=matrix_session_refresh_async()=), saves the new session and resumes; otherwise, or if the refresh fails, it emits =session-invalidated= (=gboolean= soft logout).
+Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TOKEN= (=MatrixHttp::token-invalid=) the client stops syncing; with =soft_logout= and a refresh token it refreshes, saves the new session and resumes. A session from =/login= refreshes with =matrix_session_refresh_async()= (=POST /refresh=); an OAuth 2.0 session (one with an issuer, =matrix_session_get_oidc_issuer()=) refreshes at its issuer's token endpoint (=matrix_login_oidc_discover_async()= then =matrix_login_oidc_refresh_async()=, the =refresh_token= grant), and only if the homeserver's metadata still names that issuer: a different one never gets the refresh token. Before 0.10.0 OAuth sessions went to =/refresh=, which OAuth servers do not offer, so their sync stopped when the access token expired. Tests: =/sync/soft-logout-refresh=, =/sync/soft-logout-oidc=, =/sync/soft-logout-oidc-issuer-changed=. otherwise, or if the refresh fails, it emits =session-invalidated= (=gboolean= soft logout).
 
 ** Sync and rooms
 

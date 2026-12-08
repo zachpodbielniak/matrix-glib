@@ -41,7 +41,7 @@ Headers: =matrix-session.h=, =matrix-auth-flow.h=, =matrix-login-password.h=, =m
 | =get_oidc_issuer/get_oidc_client_id=, =set_oidc()= | for OAuth 2.0 sessions, needed to refresh and revoke |
 | =matrix_session_to_json()= | versioned JSON (={"version":1,...}=) in a wipe-on-free =GBytes=, for a =MatrixSecretStore= |
 | =matrix_session_new_from_json(bytes, error)= | strict inverse; wrong version, invalid homeserver URL, bad fields → =MATRIX_ERROR_DECODE=; over 64 KiB → =MATRIX_ERROR_TOO_LARGE= |
-| =matrix_session_refresh_async(session, http, ...)= / =_finish= | legacy refresh: =POST /_matrix/client/v3/refresh=; returns a *new* session (a rotated refresh token replaces the old one, an absent one keeps it) |
+| =matrix_session_refresh_async(session, http, ...)= / =_finish= | legacy refresh: =POST /_matrix/client/v3/refresh=; returns a *new* session (a rotated refresh token replaces the old one, an absent one keeps it). OAuth 2.0 sessions refresh with =matrix_login_oidc_refresh_async()= instead; =MatrixClient= picks the right one on soft logout |
 
 The JSON form contains the tokens. It must only ever be written to a secret store, never to a file in clear.
 

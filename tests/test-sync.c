@@ -681,6 +681,79 @@ test_sync_soft_logout_refresh(void)
 	fixture_teardown(&f);
 }
 
+/*
+ * An OAuth 2.0 session that soft-logs-out refreshes at its issuer's token
+ * endpoint (never /refresh), then sync resumes with the new token; a
+ * homeserver that now names another issuer never gets the refresh token,
+ * and the application is told.
+ */
+static void
+oidc_session_fixture(
+	SyncFixture *f,
+	const gchar *issuer_suffix
+){
+	g_autoptr(MatrixSession) session = NULL;
+	g_autofree gchar *issuer = NULL;
+	g_autofree gchar *metadata = NULL;
+	const gchar *base;
+
+	fixture_setup(f, NULL);
+	base = mock_homeserver_get_url(f->mock);
+	issuer = g_strdup_printf("%s/", base);
+	session = matrix_session_new(base, "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	matrix_session_set_oidc(session, issuer, "client123");
+	matrix_client_set_session(f->client, session, NULL);
+	/* the server's metadata: its issuer, or another one */
+	metadata = g_strdup_printf("{\"issuer\":\"%s/%s\",\"authorization_endpoint\":\"%s/authorize\","
+	                           "\"token_endpoint\":\"%s/token\",\"response_types_supported\":[\"code\"],"
+	                           "\"code_challenge_methods_supported\":[\"S256\"]}",
+	                           base, issuer_suffix, base, base);
+	mock_homeserver_add_response(f->mock, "GET", "/_matrix/client/v1/auth_metadata", 200, metadata, NULL, NULL);
+	mock_homeserver_add_response(f->mock, "POST", "/token", 200,
+	                             "{\"access_token\":\"fresh\",\"token_type\":\"Bearer\",\"refresh_token\":\"r2\","
+	                             "\"expires_in\":300}", NULL, NULL);
+	mock_homeserver_add_response(f->mock, "GET", SYNC_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\",\"soft_logout\":true}", NULL, NULL);
+	mock_homeserver_add_response(f->mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+}
+
+static void
+test_sync_soft_logout_oidc(void)
+{
+	SyncFixture f;
+	const MockRequest *request;
+
+	oidc_session_fixture(&f, "");
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0)
+		g_main_context_iteration(NULL, TRUE);
+	run_until_stopped(&f);
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/token"), ==, 1);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/_matrix/client/v3/refresh"), ==, 0);
+	g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(f.client)), ==, "fresh");
+	g_assert_cmpstr(matrix_session_get_refresh_token(matrix_client_get_session(f.client)), ==, "r2");
+	request = mock_homeserver_last(f.mock, SYNC_PATH);
+	g_assert_cmpstr(request->authorization, ==, "Bearer fresh");
+	fixture_teardown(&f);
+}
+
+static void
+test_sync_soft_logout_oidc_issuer_changed(void)
+{
+	SyncFixture f;
+
+	oidc_session_fixture(&f, "elsewhere/");
+	matrix_client_start_sync(f.client);
+	while (f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(f.invalidated, ==, 1);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/token"), ==, 0);
+	g_assert_cmpuint(f.synced, ==, 0);
+	fixture_teardown(&f);
+}
+
 /* A hard logout stops sync in ERROR and tells the application. */
 static void
 test_sync_hard_logout(void)
@@ -710,6 +783,8 @@ main(
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);
+	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
+	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
 	g_test_add_func("/sync/hard-logout", test_sync_hard_logout);
 	return g_test_run();
 }
