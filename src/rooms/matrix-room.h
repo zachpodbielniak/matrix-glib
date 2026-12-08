@@ -320,6 +320,17 @@ matrix_room_get_state_event(
 	const gchar *state_key
 );
 
+GPtrArray *
+matrix_room_get_state_events(
+	MatrixRoom  *self,
+	const gchar *event_type
+);
+
+GPtrArray *
+matrix_room_get_sticky_events(
+	MatrixRoom *self
+);
+
 JsonObject *
 matrix_room_get_account_data(
 	MatrixRoom  *self,
