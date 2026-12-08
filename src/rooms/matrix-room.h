@@ -334,6 +334,11 @@ matrix_room_get_state_events(
 	const gchar *event_type
 );
 
+GListModel *
+matrix_room_get_sticky_events(
+	MatrixRoom *self
+);
+
 JsonObject *
 matrix_room_get_account_data(
 	MatrixRoom  *self,

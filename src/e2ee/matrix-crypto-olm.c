@@ -811,7 +811,13 @@ dispatch_payload(
 		matrix_crypto_machine_handle_secret_send_internal(self, sender, device, content);
 	else if (g_str_has_prefix(type, "m.key.verification."))
 		matrix_crypto_machine_handle_verification_internal(self, sender, type, content, NULL, NULL, 0);
-	/* m.dummy and anything else: nothing to do. */
+	else if (content != NULL && strcmp(type, "m.dummy") != 0 && strcmp(type, "m.room_key_request") != 0 &&
+	         strcmp(type, "m.room_key.withheld") != 0 && strcmp(type, "m.secret.request") != 0 &&
+	         strcmp(type, "m.room.encrypted") != 0 && strlen(type) <= 255)
+		/* An application message (MatrixRTC media keys, ...): surfaced
+		 * with the checked sender device. */
+		matrix_crypto_machine_emit_to_device_decrypted_internal(self, sender, device, type, content);
+	/* m.dummy: nothing to do. */
 }
 
 /* Checks the payload's claimed Ed25519 key against @device and

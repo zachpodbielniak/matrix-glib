@@ -1,0 +1,723 @@
+/* test-rtc-keys.c - MatrixRTC media key exchange over Olm (security-critical)
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Real clients and real Olm (vodozemac) through the stateful mock
+ * homeserver of mock-e2ee.c.  Pinned rules: keys are exchanged only
+ * Olm-encrypted, only with devices that hold an active call membership,
+ * only with devices the trust policy admits; plaintext keys, keys naming
+ * another room or another device, malformed keys are refused; a key that
+ * arrives before its membership is held and checked later; departures
+ * rotate (and the leaver never receives the new key); a stable key
+ * rotates for a newcomer; indices wrap around at 256.  The keys that
+ * arrive decrypt real frames encrypted with the sender's keyring.
+ */
+
+#include "mock-e2ee.c"
+#include "matrix-glib-rtc.h"
+
+#define E2EE_USER_C "@carol:example.org"
+
+typedef struct
+{
+	E2eeDevice           *device;
+	MatrixRtcSession     *session;
+	MatrixRtcKeyring     *keyring;
+	MatrixRtcKeyExchange *keys;
+	guint                 warnings;
+	guint                 received;
+} Member;
+
+typedef struct
+{
+	MockE2ee *server;
+	Member    alice;
+	Member    bob;
+	Member    carol;
+} Call;
+
+static void
+on_rtc_warning(
+	MatrixRtcKeyExchange *keys,
+	GError               *error,
+	gpointer              user_data
+){
+	((Member *)user_data)->warnings++;
+}
+
+static void
+on_rtc_key(
+	MatrixRtcKeyExchange *keys,
+	const gchar          *identity,
+	guint                 index,
+	gpointer              user_data
+){
+	((Member *)user_data)->received++;
+}
+
+static gchar *
+identity_of(
+	Member *m
+){
+	return g_strconcat(m->device->user_id, ":", m->device->device_id, NULL);
+}
+
+/* A call.member state event for @m (or {} when @leave). */
+static gchar *
+membership_json(
+	Member  *m,
+	gboolean leave,
+	gint64   ts
+){
+	if (leave)
+		return g_strdup_printf("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_%s_%s_m.call\","
+		                       "\"sender\":\"%s\",\"event_id\":\"$leave-%s-%" G_GINT64_FORMAT "\","
+		                       "\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{}}",
+		                       m->device->user_id, m->device->device_id, m->device->user_id, m->device->device_id,
+		                       ts, ts);
+	return g_strdup_printf("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_%s_%s_m.call\","
+	                       "\"sender\":\"%s\",\"event_id\":\"$join-%s-%" G_GINT64_FORMAT "\","
+	                       "\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"application\":\"m.call\","
+	                       "\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"%s\",\"expires\":3600000,"
+	                       "\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":"
+	                       "\"https://jwt.example.org\"}],\"focus_active\":{\"type\":\"livekit\","
+	                       "\"focus_selection\":\"oldest_membership\"}}}",
+	                       m->device->user_id, m->device->device_id, m->device->user_id, m->device->device_id, ts, ts,
+	                       m->device->device_id);
+}
+
+/* Delivers membership state events to @to's room. */
+static void
+deliver_state(
+	Member      *to,
+	const gchar *events
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	json = g_strdup_printf("{\"next_batch\":\"m\",\"rooms\":{\"join\":{\"" E2EE_ROOM "\":{\"state\":{\"events\":[%s]},"
+	                       "\"timeline\":{\"events\":[]}}}}}", events);
+	root = json_from_string(json, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_process_sync_internal(to->device->client, json_node_get_object(root), &error));
+	g_assert_no_error(error);
+}
+
+static void
+member_start(
+	Call   *c,
+	Member *m
+){
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *room;
+
+	room = matrix_client_get_room(m->device->client, E2EE_ROOM);
+	g_assert_nonnull(room);
+	m->session = matrix_rtc_session_new(m->device->client, room, m->device->machine);
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_livekit("https://jwt.example.org"));
+	matrix_rtc_session_join_async(m->session, MATRIX_RTC_CALL_INTENT_AUDIO, transports, NULL, mock_store_result,
+	                              &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_session_join_finish(m->session, result, &error));
+	g_assert_no_error(error);
+	m->keyring = matrix_rtc_keyring_new();
+	m->keys = matrix_rtc_key_exchange_new(m->session, m->keyring);
+	/* Fast timings for the tests. */
+	g_object_set(m->keys, "delay-before-use-ms", 50, "grace-period-ms", 300, "max-key-lifetime-ms", 3600000, NULL);
+	g_signal_connect(m->keys, "security-warning", G_CALLBACK(on_rtc_warning), m);
+	g_signal_connect(m->keys, "key-received", G_CALLBACK(on_rtc_key), m);
+}
+
+static void
+member_free(
+	Member *m
+){
+	if (m->keys != NULL)
+		matrix_rtc_key_exchange_stop(m->keys);
+	g_clear_object(&m->keys);
+	g_clear_object(&m->keyring);
+	g_clear_object(&m->session);
+	if (m->device != NULL)
+		e2ee_device_free(m->device);
+}
+
+/* alice, bob (and carol): devices, a shared encrypted room, sessions. */
+static void
+call_setup(
+	Call    *c,
+	gboolean verified,
+	gboolean with_carol
+){
+	static const gchar *const two[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+	static const gchar *const three[] = { E2EE_USER_A, E2EE_USER_B, E2EE_USER_C, NULL };
+
+	memset(c, 0, sizeof *c);
+	c->server = mock_e2ee_new();
+	c->alice.device = e2ee_device_new(c->server, E2EE_USER_A, "ALICE1");
+	c->bob.device = e2ee_device_new(c->server, E2EE_USER_B, "BOB1");
+	if (with_carol)
+		c->carol.device = e2ee_device_new(c->server, E2EE_USER_C, "CAROL1");
+	mock_e2ee_create_room(c->server, E2EE_ROOM, with_carol ? three : two);
+	mock_homeserver_add_response(c->server->mock, "PUT", "/_matrix/client/v3/rooms/" E2EE_ROOM "/state/*", 200,
+	                             "{\"event_id\":\"$state\"}", NULL, NULL);
+	e2ee_sync(c->alice.device);
+	e2ee_sync(c->bob.device);
+	if (with_carol)
+		e2ee_sync(c->carol.device);
+	e2ee_settle(c->alice.device, c->bob.device, c->carol.device, NULL);
+	if (verified)
+	{
+		e2ee_trust(c->alice.device, c->bob.device);
+		e2ee_trust(c->bob.device, c->alice.device);
+		if (with_carol)
+		{
+			e2ee_trust(c->alice.device, c->carol.device);
+			e2ee_trust(c->carol.device, c->alice.device);
+			e2ee_trust(c->bob.device, c->carol.device);
+			e2ee_trust(c->carol.device, c->bob.device);
+		}
+	}
+	member_start(c, &c->alice);
+	member_start(c, &c->bob);
+	if (with_carol)
+		member_start(c, &c->carol);
+}
+
+static void
+call_teardown(
+	Call *c
+){
+	member_free(&c->alice);
+	member_free(&c->bob);
+	member_free(&c->carol);
+	mock_e2ee_free(c->server);
+}
+
+/* Everyone learns every listed membership. */
+static void
+share_memberships(
+	Call    *c,
+	Member **joined,
+	guint    n
+){
+	GString *events;
+	Member *all[3];
+	guint i;
+
+	events = g_string_new(NULL);
+	for (i = 0; i < n; i++)
+	{
+		g_autofree gchar *json = NULL;
+
+		json = membership_json(joined[i], FALSE, g_get_real_time() / 1000 - 100 + i);
+		if (i > 0)
+			g_string_append_c(events, ',');
+		g_string_append(events, json);
+	}
+	all[0] = &c->alice;
+	all[1] = &c->bob;
+	all[2] = &c->carol;
+	for (i = 0; i < 3; i++)
+		if (all[i]->device != NULL)
+			deliver_state(all[i], events->str);
+	g_string_free(events, TRUE);
+}
+
+static void
+sync_all(
+	Call *c
+){
+	guint round;
+
+	/* Two rounds: Olm session establishment can take a reply. */
+	for (round = 0; round < 2; round++)
+	{
+		e2ee_settle(c->alice.device, c->bob.device, c->carol.device, NULL);
+		e2ee_sync(c->alice.device);
+		e2ee_sync(c->bob.device);
+		if (c->carol.device != NULL)
+			e2ee_sync(c->carol.device);
+		e2ee_settle(c->alice.device, c->bob.device, c->carol.device, NULL);
+	}
+}
+
+static void
+start_keys(
+	Member *m
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_true(matrix_rtc_key_exchange_start(m->keys, &error));
+	g_assert_no_error(error);
+}
+
+static void
+spin_ms(
+	guint ms
+){
+	gint64 until;
+
+	until = g_get_monotonic_time() + (gint64)ms * 1000;
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, FALSE);
+}
+
+/* Frames encrypted by @from decrypt with @to's copy of @from's key. */
+static void
+assert_can_decrypt(
+	Member  *from,
+	Member  *to,
+	gboolean expected
+){
+	g_autofree gchar *identity = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) enc = NULL;
+	g_autoptr(GBytes) dec = NULL;
+	g_autoptr(GError) error = NULL;
+
+	identity = identity_of(from);
+	plain = g_bytes_new_static("\x7c" "voice frame", 12);
+	enc = matrix_rtc_frame_encrypt(from->keyring, identity, MATRIX_RTC_MEDIA_KIND_AUDIO, 1, 1, plain, &error);
+	g_assert_no_error(error);
+	dec = matrix_rtc_frame_decrypt(to->keyring, identity, MATRIX_RTC_MEDIA_KIND_AUDIO, enc, NULL, NULL);
+	if (expected)
+	{
+		g_assert_nonnull(dec);
+		g_assert_true(g_bytes_equal(dec, plain));
+	}
+	else
+		g_assert_null(dec);
+}
+
+/* ── Happy path ──────────────────────────────────────────────────────── */
+
+static void
+test_exchange(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+	g_autofree gchar *bob_id = NULL;
+
+	call_setup(&c, TRUE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	sync_all(&c);
+
+	alice_id = identity_of(&c.alice);
+	bob_id = identity_of(&c.bob);
+	/* Each holds the other's key at index 0, and its own in use. */
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, bob_id, 0));
+	g_assert_cmpint(matrix_rtc_keyring_get_send_index(c.alice.keyring, alice_id), ==, 0);
+	g_assert_cmpuint(c.alice.warnings, ==, 0);
+	g_assert_cmpuint(c.bob.warnings, ==, 0);
+	assert_can_decrypt(&c.alice, &c.bob, TRUE);
+	assert_can_decrypt(&c.bob, &c.alice, TRUE);
+	call_teardown(&c);
+}
+
+/* ── Who may send keys ───────────────────────────────────────────────── */
+
+/* Sends a crafted key message from @from to @to's device. */
+static void
+send_crafted(
+	Member      *from,
+	Member      *to,
+	JsonObject  *content
+){
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixDevice *device;
+
+	device = matrix_crypto_machine_get_device(from->device->machine, to->device->user_id, to->device->device_id);
+	g_assert_nonnull(device);
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, device);
+	matrix_crypto_machine_send_encrypted_to_device_async(from->device->machine, devices,
+	                                                     MATRIX_RTC_ENCRYPTION_KEYS_TYPE, content, NULL,
+	                                                     mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_send_encrypted_to_device_finish(from->device->machine, result, &error));
+	g_assert_no_error(error);
+}
+
+static JsonObject *
+legacy_key_content(
+	const gchar *room,
+	const gchar *member_id,
+	const gchar *device_id,
+	gint64       index,
+	const gchar *key
+){
+	JsonObject *content;
+	JsonObject *keys;
+	JsonObject *member;
+
+	content = json_object_new();
+	keys = json_object_new();
+	json_object_set_int_member(keys, "index", index);
+	json_object_set_string_member(keys, "key", key);
+	json_object_set_object_member(content, "keys", keys);
+	member = json_object_new();
+	json_object_set_string_member(member, "id", member_id);
+	json_object_set_string_member(member, "claimed_device_id", device_id);
+	json_object_set_object_member(content, "member", member);
+	json_object_set_string_member(content, "device_id", device_id);
+	json_object_set_string_member(content, "room_id", room);
+	json_object_set_string_member(content, "call_id", "");
+	return content;
+}
+
+#define KEY16 "AAECAwQFBgcICQoLDA0ODw=="
+
+static void
+test_reject_non_members(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *carol_id = NULL;
+	g_autofree gchar *bob_id = NULL;
+	guint warnings;
+
+	call_setup(&c, TRUE, TRUE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	start_keys(&c.bob);
+	carol_id = identity_of(&c.carol);
+	bob_id = identity_of(&c.bob);
+
+	/* carol is in the room but not in the call: her key is held, not used. */
+	{
+		g_autoptr(JsonObject) content = NULL;
+
+		content = legacy_key_content(E2EE_ROOM, "@carol:example.org:CAROL1", "CAROL1", 4, KEY16);
+		send_crafted(&c.carol, &c.bob, content);
+		sync_all(&c);
+		g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, carol_id, 4));
+	}
+	/* Once carol's membership shows up, the held key is checked and taken. */
+	{
+		Member *three[3];
+
+		three[0] = &c.alice;
+		three[1] = &c.bob;
+		three[2] = &c.carol;
+		share_memberships(&c, three, 3);
+		g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, carol_id, 4));
+	}
+
+	/* alice (a member) sending a key that names another room, another
+	 * device, a call id, bad base64, a wrong length or index. */
+	warnings = c.bob.warnings;
+	{
+		const gchar *rooms[] = { "!other:example.org", E2EE_ROOM, E2EE_ROOM, E2EE_ROOM, E2EE_ROOM, E2EE_ROOM };
+		const gchar *devices[] = { "ALICE1", "ALICE2", "ALICE1", "ALICE1", "ALICE1", "ALICE1" };
+		const gchar *keys[] = { KEY16, KEY16, "not*base64", "AAECAwQFBgcICQoLDA0ODxAREhM=", KEY16, KEY16 };
+		gint64 indices[] = { 5, 6, 7, 8, 300, -1 };
+		g_autofree gchar *alice_id = NULL;
+		guint i;
+
+		alice_id = identity_of(&c.alice);
+		for (i = 0; i < G_N_ELEMENTS(rooms); i++)
+		{
+			g_autoptr(JsonObject) content = NULL;
+
+			content = legacy_key_content(rooms[i], "@alice:example.org:ALICE1", devices[i], indices[i], keys[i]);
+			send_crafted(&c.alice, &c.bob, content);
+			sync_all(&c);
+			if (indices[i] >= 0 && indices[i] < 256)
+				g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, (guint)indices[i]));
+		}
+		g_assert_cmpuint(c.bob.warnings, >=, warnings + G_N_ELEMENTS(rooms));
+		/* A call id other than the room call. */
+		{
+			g_autoptr(JsonObject) content = NULL;
+
+			content = legacy_key_content(E2EE_ROOM, "@alice:example.org:ALICE1", "ALICE1", 9, KEY16);
+			json_object_set_string_member(content, "call_id", "elsewhere");
+			send_crafted(&c.alice, &c.bob, content);
+			sync_all(&c);
+			g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 9));
+		}
+		/* And the same message done right is accepted. */
+		{
+			g_autoptr(JsonObject) content = NULL;
+
+			content = legacy_key_content(E2EE_ROOM, "@alice:example.org:ALICE1", "ALICE1", 10, KEY16);
+			send_crafted(&c.alice, &c.bob, content);
+			sync_all(&c);
+			g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 10));
+		}
+	}
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, bob_id, 10));
+	call_teardown(&c);
+}
+
+/* A plaintext key (straight from sync) is never used. */
+static void
+test_reject_cleartext(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autoptr(JsonObject) event = NULL;
+	g_autofree gchar *alice_id = NULL;
+	guint warnings;
+
+	call_setup(&c, TRUE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	start_keys(&c.bob);
+	alice_id = identity_of(&c.alice);
+	warnings = c.bob.warnings;
+	event = json_object_new();
+	json_object_set_string_member(event, "type", MATRIX_RTC_ENCRYPTION_KEYS_TYPE);
+	json_object_set_string_member(event, "sender", E2EE_USER_A);
+	json_object_set_object_member(event, "content",
+	                              legacy_key_content(E2EE_ROOM, "@alice:example.org:ALICE1", "ALICE1", 3, KEY16));
+	/* Through the sync provider (what a real sync does) and the machine. */
+	g_signal_emit_by_name(matrix_client_get_sync_provider(c.bob.device->client), "to-device-event", event);
+	matrix_crypto_machine_handle_to_device_internal(c.bob.device->machine, event);
+	e2ee_settle(c.alice.device, c.bob.device, NULL);
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 3));
+	g_assert_cmpuint(c.bob.warnings, ==, warnings + 1);
+	call_teardown(&c);
+}
+
+/* Unverified devices: the default policy (cross-signed or verified)
+ * neither sends to nor accepts from them; ANY does. */
+static void
+test_trust_policy(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+	g_autofree gchar *bob_id = NULL;
+
+	call_setup(&c, FALSE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	g_assert_cmpint(matrix_rtc_key_exchange_get_device_trust(c.alice.keys), ==, MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	sync_all(&c);
+	alice_id = identity_of(&c.alice);
+	bob_id = identity_of(&c.bob);
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, bob_id, 0));
+	g_assert_cmpuint(c.alice.warnings, >, 0);
+
+	/* Received anyway (crafted): still refused under the policy. */
+	{
+		g_autoptr(JsonObject) content = NULL;
+
+		content = legacy_key_content(E2EE_ROOM, "@alice:example.org:ALICE1", "ALICE1", 2, KEY16);
+		send_crafted(&c.alice, &c.bob, content);
+		sync_all(&c);
+		g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 2));
+	}
+
+	/* An explicit downgrade to ANY exchanges keys. */
+	matrix_rtc_key_exchange_set_device_trust(c.alice.keys, MATRIX_RTC_DEVICE_TRUST_ANY);
+	matrix_rtc_key_exchange_set_device_trust(c.bob.keys, MATRIX_RTC_DEVICE_TRUST_ANY);
+	matrix_rtc_key_exchange_rotate(c.alice.keys);
+	sync_all(&c);
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 1));
+	call_teardown(&c);
+}
+
+/* ── Rotation ────────────────────────────────────────────────────────── */
+
+static void
+test_rotate_on_leave(void)
+{
+	Call c;
+	Member *three[3];
+	g_autofree gchar *alice_id = NULL;
+	g_autofree gchar *carol_id = NULL;
+	g_autofree gchar *leave = NULL;
+
+	call_setup(&c, TRUE, TRUE);
+	three[0] = &c.alice;
+	three[1] = &c.bob;
+	three[2] = &c.carol;
+	share_memberships(&c, three, 3);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	start_keys(&c.carol);
+	sync_all(&c);
+	alice_id = identity_of(&c.alice);
+	carol_id = identity_of(&c.carol);
+	g_assert_true(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 0));
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
+
+	/* Let the key settle (older than the grace period), then carol leaves. */
+	spin_ms(400);
+	leave = membership_json(&c.carol, TRUE, g_get_real_time() / 1000);
+	deliver_state(&c.alice, leave);
+	deliver_state(&c.bob, leave);
+	/* The departure rotates at once (the key was stable) ... */
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 1);
+	g_assert_cmpint(matrix_rtc_key_exchange_get_own_key_index(c.alice.keys), ==, 1);
+	/* ... carol's keys are dropped ... */
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	sync_all(&c);
+	/* ... bob gets index 1, carol never does. */
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 1));
+	g_assert_false(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 1));
+	/* The new key comes into use after delay-before-use. */
+	g_assert_cmpint(matrix_rtc_keyring_get_send_index(c.alice.keyring, alice_id), ==, 0);
+	spin_ms(150);
+	g_assert_cmpint(matrix_rtc_keyring_get_send_index(c.alice.keyring, alice_id), ==, 1);
+	assert_can_decrypt(&c.alice, &c.bob, TRUE);
+	assert_can_decrypt(&c.alice, &c.carol, FALSE);
+	call_teardown(&c);
+}
+
+static void
+test_rotate_on_join(void)
+{
+	Call c;
+	Member *two[2];
+	Member *three[3];
+	g_autofree gchar *alice_id = NULL;
+
+	call_setup(&c, TRUE, TRUE);
+	two[0] = &c.alice;
+	two[1] = &c.bob;
+	share_memberships(&c, two, 2);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	sync_all(&c);
+	alice_id = identity_of(&c.alice);
+
+	/* carol arrives once alice's key is stable: alice rotates, and carol
+	 * only ever gets the new key (never the one that protected the past). */
+	spin_ms(400);
+	three[0] = &c.alice;
+	three[1] = &c.bob;
+	three[2] = &c.carol;
+	share_memberships(&c, three, 3);
+	start_keys(&c.carol);
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 1);
+	sync_all(&c);
+	g_assert_true(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 1));
+	g_assert_false(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 0));
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 1));
+	call_teardown(&c);
+}
+
+/* A newcomer meeting a fresh key just gets it (no rotation). */
+static void
+test_fresh_key_shared(void)
+{
+	Call c;
+	Member *two[2];
+	Member *three[3];
+	g_autofree gchar *alice_id = NULL;
+
+	call_setup(&c, TRUE, TRUE);
+	g_object_set(c.alice.keys, "grace-period-ms", 60000, NULL);
+	two[0] = &c.alice;
+	two[1] = &c.bob;
+	share_memberships(&c, two, 2);
+	start_keys(&c.alice);
+	three[0] = &c.alice;
+	three[1] = &c.bob;
+	three[2] = &c.carol;
+	share_memberships(&c, three, 3);
+	start_keys(&c.carol);
+	sync_all(&c);
+	alice_id = identity_of(&c.alice);
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
+	g_assert_true(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 0));
+	call_teardown(&c);
+}
+
+/* 256 rotations bring the index back to 0. */
+static void
+test_index_wraparound(void)
+{
+	Call c;
+	Member *one[1];
+	g_autofree gchar *alice_id = NULL;
+	guint i;
+
+	call_setup(&c, TRUE, FALSE);
+	one[0] = &c.alice;
+	share_memberships(&c, one, 1);
+	start_keys(&c.alice);
+	alice_id = identity_of(&c.alice);
+	for (i = 0; i < 255; i++)
+		matrix_rtc_key_exchange_rotate(c.alice.keys);
+	g_assert_cmpint(matrix_rtc_key_exchange_get_own_key_index(c.alice.keys), ==, 255);
+	matrix_rtc_key_exchange_rotate(c.alice.keys);
+	g_assert_cmpint(matrix_rtc_key_exchange_get_own_key_index(c.alice.keys), ==, 0);
+	g_assert_cmpint(matrix_rtc_keyring_get_latest_index(c.alice.keyring, alice_id), ==, 0);
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, alice_id, 255));
+
+	/* Stopping wipes everything. */
+	matrix_rtc_key_exchange_stop(c.alice.keys);
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, alice_id, 0));
+	g_assert_cmpint(matrix_rtc_key_exchange_get_own_key_index(c.alice.keys), ==, -1);
+	call_teardown(&c);
+}
+
+/* Without a machine (or without joining) there is no key exchange. */
+static void
+test_requirements(void)
+{
+	Call c;
+	g_autoptr(MatrixRtcSession) bare = NULL;
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(MatrixRtcKeyExchange) keys = NULL;
+	g_autoptr(GError) error = NULL;
+
+	call_setup(&c, TRUE, FALSE);
+	ring = matrix_rtc_keyring_new();
+	bare = matrix_rtc_session_new(c.alice.device->client, matrix_client_get_room(c.alice.device->client, E2EE_ROOM),
+	                              NULL);
+	keys = matrix_rtc_key_exchange_new(bare, ring);
+	g_assert_false(matrix_rtc_key_exchange_start(keys, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+	g_clear_object(&keys);
+	g_clear_object(&bare);
+	bare = matrix_rtc_session_new(c.alice.device->client, matrix_client_get_room(c.alice.device->client, E2EE_ROOM),
+	                              c.alice.device->machine);
+	keys = matrix_rtc_key_exchange_new(bare, ring);
+	g_assert_false(matrix_rtc_key_exchange_start(keys, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	call_teardown(&c);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/rtc/keys/exchange", test_exchange);
+	g_test_add_func("/rtc/keys/only-members", test_reject_non_members);
+	g_test_add_func("/rtc/keys/cleartext-rejected", test_reject_cleartext);
+	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
+	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
+	g_test_add_func("/rtc/keys/rotate-on-join", test_rotate_on_join);
+	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);
+	g_test_add_func("/rtc/keys/index-wraparound", test_index_wraparound);
+	g_test_add_func("/rtc/keys/requirements", test_requirements);
+	return g_test_run();
+}

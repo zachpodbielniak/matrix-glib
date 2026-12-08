@@ -156,12 +156,21 @@ Create (cross-signed, key in secret storage), weekly rotation, rehydration on lo
 
 * Phase 9 — MatrixRTC calls
 Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.
-** TODO MatrixRTC sessions (MSC4143)
-** TODO Call membership and signalling (MSC4195)
-** TODO Delayed events (MSC4140)
-** TODO Call notifications (MSC4075)
-** TODO LiveKit SFU integration
-Focus discovery, JWT service, end-to-end encrypted media keys.
+=libmatrix-glib-rtc-1.0= (=RTC=1=, auto-detected; GIR =MatrixRtc-1.0=); see [[file:docs/rtc/index.org][docs/rtc]].
+** DONE MatrixRTC sessions (MSC4143)
+Transport discovery, legacy state and MSC4354 sticky memberships, =MatrixRtcSession= memberships model.
+** DONE Call membership and signalling (MSC4195)
+OpenID + =/sfu/get=, homeserver =get_token= with hashed identities.
+** DONE Delayed events (MSC4140)
+Delayed leave scheduled before joining, restarted, cancelled, re-published when it fired.
+** DONE Call notifications (MSC4075)
+Ring/notification and MSC4310 decline, sent and received.
+** DONE LiveKit SFU integration
+WebSocket + hand-written protobuf signalling, webrtcbin publisher/subscriber, Olm media key exchange with rotation, LiveKit AES-GCM frame encryption as GStreamer elements, =MatrixRtcCall=.
+** TODO Multi-SFU calls
+Subscribe to each member's own transport (=multi_sfu=).
+** TODO Interop run against a real LiveKit SFU and Element Call
+Protobuf field numbers and the frame cryptor were written from the published definitions; verify against a live deployment.
 
 * Phase 10 — Native C crypto provider
 ** DONE Native implementation of =MatrixCryptoProvider= (opt-in)

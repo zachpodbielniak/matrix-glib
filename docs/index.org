@@ -34,6 +34,7 @@ Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it h
   - [[file:e2ee/secret-storage.org][secret-storage.org]] — SSSS (=matrix-secret-storage.h=) and secret sharing.
   - [[file:e2ee/key-backup.org][key-backup.org]] — key backup.
   - [[file:e2ee/verification.org][verification.org]] — SAS (=matrix-verification-request.h=), QR payloads (=matrix-qr-code.h=).
+- [[file:rtc/index.org][MatrixRTC calls]] — the optional =libmatrix-glib-rtc-1.0= library (=matrix-glib-rtc.h=, built with =RTC=1=): =MatrixRtcCall= (=matrix-rtc-call.h=), =MatrixRtcSession= (=matrix-rtc-session.h=), memberships (=matrix-rtc-membership.h=), transports (=matrix-rtc-transport.h=), SFU tokens (=matrix-rtc-sfu.h=), ringing (=matrix-rtc-notification.h=), media key exchange (=matrix-rtc-key-exchange.h=, =matrix-rtc-keyring.h=), LiveKit frame encryption (=matrix-rtc-frame-crypto.h=), participants (=matrix-rtc-participant.h=), types (=matrix-rtc-types.h=); interoperability status.
 - [[file:security/index.org][Security]]
   - [[file:security/threat-model.org][threat-model.org]] — assets, adversaries, trust boundaries.
   - [[file:security/secret-handling.org][secret-handling.org]] — the =matrix_secure_*= helpers and the rules around them.

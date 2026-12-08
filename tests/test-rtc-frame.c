@@ -1,0 +1,605 @@
+/* test-rtc-frame.c - LiveKit frame encryption, the keyring and the GStreamer elements
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Round trips and tamper rejection on synthetic frames, an independent
+ * vector (computed with Python's `cryptography` AES-GCM and HMAC-based
+ * HKDF from the documented LiveKit layout), and real GStreamer pipelines:
+ * audiotestsrc/videotestsrc -> encoder -> matrixrtcencrypt -> RTP
+ * payloader -> depayloader -> matrixrtcdecrypt -> decoder, proving media
+ * flows encrypted end to end and that a wrong key yields nothing.  The
+ * webrtcbin loopback runs only when libnice's GStreamer plugin is
+ * installed (it is skipped otherwise).  No devices, display or network.
+ */
+
+#include "matrix-glib-rtc.h"
+#include "rtc/matrix-rtc-keyring-private.h"
+
+#include <gst/gst.h>
+#include <gst/app/gstappsink.h>
+#define GST_USE_UNSTABLE_API
+#include <gst/webrtc/webrtc.h>
+#include <string.h>
+
+#define ME "@alice:example.org:ALICE"
+
+static GBytes *
+key_bytes(
+	guint8 seed,
+	gsize  len
+){
+	guint8 key[32];
+	gsize i;
+
+	for (i = 0; i < len; i++)
+		key[i] = (guint8)(seed + i);
+	return g_bytes_new(key, len);
+}
+
+static MatrixRtcKeyring *
+keyring_with(
+	const gchar *identity,
+	guint        index,
+	guint8       seed
+){
+	MatrixRtcKeyring *ring;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+
+	ring = matrix_rtc_keyring_new();
+	key = key_bytes(seed, 32);
+	g_assert_true(matrix_rtc_keyring_set_key(ring, identity, index, key, &error));
+	g_assert_no_error(error);
+	matrix_rtc_keyring_set_send_index(ring, identity, index);
+	return ring;
+}
+
+/* ── Keyring ─────────────────────────────────────────────────────────── */
+
+static void
+test_keyring(void)
+{
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(GBytes) good = NULL;
+	g_autoptr(GBytes) bad = NULL;
+	g_autoptr(GError) error = NULL;
+	guint8 derived[MATRIX_RTC_FRAME_KEY_LEN];
+	static const guint8 expected[16] = { 0x6d, 0x0d, 0xd7, 0xb3, 0xd6, 0xf4, 0xef, 0xde,
+	                                     0x47, 0xab, 0x9a, 0x9e, 0x15, 0xab, 0xde, 0x76 };
+
+	ring = matrix_rtc_keyring_new();
+	g_assert_cmpint(matrix_rtc_keyring_get_latest_index(ring, ME), ==, -1);
+	g_assert_cmpint(matrix_rtc_keyring_get_send_index(ring, ME), ==, -1);
+
+	/* HKDF-SHA-256(key, "LKFrameEncryptionKey", 128 zero bytes) -> 16 bytes. */
+	good = key_bytes(0, 32);
+	g_assert_true(matrix_rtc_keyring_set_key(ring, ME, 0, good, &error));
+	g_assert_true(matrix_rtc_keyring_copy_frame_key_internal(ring, ME, 0, derived));
+	g_assert_cmpmem(derived, 16, expected, 16);
+	g_assert_true(matrix_rtc_keyring_has_key(ring, ME, 0));
+	g_assert_false(matrix_rtc_keyring_has_key(ring, ME, 1));
+	g_assert_cmpint(matrix_rtc_keyring_get_latest_index(ring, ME), ==, 0);
+
+	/* Wrong lengths and indices are refused. */
+	bad = key_bytes(0, 20);
+	g_assert_false(matrix_rtc_keyring_set_key(ring, ME, 1, bad, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+	g_assert_false(matrix_rtc_keyring_set_key(ring, ME, 256, good, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+	g_assert_false(matrix_rtc_keyring_has_key(ring, ME, 999));
+
+	/* 16-byte (legacy) keys are fine; the last slot works. */
+	g_clear_pointer(&bad, g_bytes_unref);
+	bad = key_bytes(9, 16);
+	g_assert_true(matrix_rtc_keyring_set_key(ring, ME, 255, bad, &error));
+	g_assert_cmpint(matrix_rtc_keyring_get_latest_index(ring, ME), ==, 255);
+
+	matrix_rtc_keyring_remove_participant(ring, ME);
+	g_assert_false(matrix_rtc_keyring_has_key(ring, ME, 0));
+	matrix_secure_wipe(derived, sizeof derived);
+}
+
+/* ── Frame crypto ────────────────────────────────────────────────────── */
+
+static void
+check_round_trip(
+	MatrixRtcMediaKind  kind,
+	const guint8       *frame,
+	gsize               len,
+	gsize               clear
+){
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) enc = NULL;
+	g_autoptr(GBytes) dec = NULL;
+	g_autoptr(GError) error = NULL;
+	const guint8 *data;
+	gsize enc_len;
+	guint index;
+
+	ring = keyring_with(ME, 3, 0x40);
+	plain = g_bytes_new(frame, len);
+	enc = matrix_rtc_frame_encrypt(ring, ME, kind, 0x11223344, 90000, plain, &error);
+	g_assert_no_error(error);
+	data = g_bytes_get_data(enc, &enc_len);
+	g_assert_cmpuint(enc_len, ==, len + MATRIX_RTC_FRAME_OVERHEAD);
+	/* Header in clear; trailer = IV length, key index; IV starts with SSRC. */
+	g_assert_cmpmem(data, clear, frame, clear);
+	g_assert_cmpuint(data[enc_len - 2], ==, 12);
+	g_assert_cmpuint(data[enc_len - 1], ==, 3);
+	g_assert_cmpuint(data[enc_len - 14], ==, 0x11);
+	g_assert_cmpuint(data[enc_len - 11], ==, 0x44);
+	if (len > clear + 4)
+		g_assert_true(memcmp(data + clear, frame + clear, len - clear) != 0);
+	dec = matrix_rtc_frame_decrypt(ring, ME, kind, enc, &index, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(index, ==, 3);
+	g_assert_cmpmem(g_bytes_get_data(dec, NULL), g_bytes_get_size(dec), frame, len);
+}
+
+static void
+test_frame_round_trip(void)
+{
+	guint8 opus[60];
+	guint8 vp8_key[400];
+	guint8 vp8_delta[200];
+	guint i;
+
+	for (i = 0; i < sizeof opus; i++)
+		opus[i] = (guint8)(i * 7);
+	for (i = 0; i < sizeof vp8_key; i++)
+		vp8_key[i] = (guint8)(i * 13 + 1);
+	vp8_key[0] = 0x10;       /* P bit clear: key frame -> 10 clear bytes */
+	for (i = 0; i < sizeof vp8_delta; i++)
+		vp8_delta[i] = (guint8)(i * 5 + 2);
+	vp8_delta[0] = 0x31;     /* P bit set: delta frame -> 3 clear bytes */
+	g_assert_cmpuint(matrix_rtc_frame_unencrypted_bytes(MATRIX_RTC_MEDIA_KIND_AUDIO, opus, sizeof opus), ==, 1);
+	g_assert_cmpuint(matrix_rtc_frame_unencrypted_bytes(MATRIX_RTC_MEDIA_KIND_VIDEO, vp8_key, sizeof vp8_key), ==, 10);
+	g_assert_cmpuint(matrix_rtc_frame_unencrypted_bytes(MATRIX_RTC_MEDIA_KIND_VIDEO, vp8_delta, sizeof vp8_delta), ==,
+	                 3);
+	check_round_trip(MATRIX_RTC_MEDIA_KIND_AUDIO, opus, sizeof opus, 1);
+	check_round_trip(MATRIX_RTC_MEDIA_KIND_VIDEO, vp8_key, sizeof vp8_key, 10);
+	check_round_trip(MATRIX_RTC_MEDIA_KIND_VIDEO, vp8_delta, sizeof vp8_delta, 3);
+	/* Frames shorter than their header: all clear, still authenticated. */
+	check_round_trip(MATRIX_RTC_MEDIA_KIND_VIDEO, vp8_key, 4, 4);
+	check_round_trip(MATRIX_RTC_MEDIA_KIND_AUDIO, opus, 1, 1);
+}
+
+/* An independent vector: AES-128-GCM with the HKDF key of bytes 0..31,
+ * IV 00..0b, AAD = the Opus TOC byte, key index 7. */
+static void
+test_frame_vector(void)
+{
+	static const guint8 frame[] = {
+		0xfc, 0x9a, 0x3c, 0x78, 0x0f, 0x73, 0x0f, 0xb9, 0xf5, 0xa7, 0x63, 0x77, 0xc0, 0x19, 0x2d, 0xaa,
+		0x4d, 0xd3, 0x22, 0xd5, 0x3e, 0x73, 0x0c, 0x2c, 0x31, 0x78, 0x2c, 0x2a, 0x3b, 0xc5, 0xca, 0x69,
+		0x6b, 0xe7, 0x27, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x07
+	};
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GBytes) enc = NULL;
+	g_autoptr(GBytes) dec = NULL;
+	g_autoptr(GError) error = NULL;
+	guint index;
+
+	ring = matrix_rtc_keyring_new();
+	key = key_bytes(0, 32);
+	g_assert_true(matrix_rtc_keyring_set_key(ring, "peer", 7, key, NULL));
+	enc = g_bytes_new_static(frame, sizeof frame);
+	dec = matrix_rtc_frame_decrypt(ring, "peer", MATRIX_RTC_MEDIA_KIND_AUDIO, enc, &index, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(index, ==, 7);
+	g_assert_cmpmem(g_bytes_get_data(dec, NULL), g_bytes_get_size(dec), "\xfcopus-payload-bytes", 19);
+}
+
+static void
+test_frame_tamper(void)
+{
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(MatrixRtcKeyring) other = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) enc = NULL;
+	g_autoptr(GError) error = NULL;
+	guint8 frame[100];
+	const guint8 *data;
+	gsize len;
+	gsize i;
+
+	for (i = 0; i < sizeof frame; i++)
+		frame[i] = (guint8)i;
+	frame[0] = 0x10;
+	ring = keyring_with(ME, 0, 1);
+	plain = g_bytes_new(frame, sizeof frame);
+	enc = matrix_rtc_frame_encrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, 1, 2, plain, &error);
+	g_assert_no_error(error);
+	data = g_bytes_get_data(enc, &len);
+
+	/* Flip one bit anywhere but the trailer's index byte: refused
+	 * (header = AAD, body, tag and IV are all authenticated). */
+	for (i = 0; i < len - 2; i++)
+	{
+		g_autofree guint8 *copy = NULL;
+		g_autoptr(GBytes) bad = NULL;
+		g_autoptr(GBytes) out = NULL;
+		g_autoptr(GError) local_error = NULL;
+
+		copy = g_memdup2(data, len);
+		copy[i] ^= 0x04;
+		bad = g_bytes_new(copy, len);
+		out = matrix_rtc_frame_decrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, bad, NULL, &local_error);
+		g_assert_null(out);
+		g_assert_nonnull(local_error);
+	}
+
+	/* A wrong key, an absent index, a bad IV length, truncation. */
+	other = keyring_with(ME, 0, 2);
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = matrix_rtc_frame_decrypt(other, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, enc, NULL, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_CRYPTO);
+		g_clear_error(&error);
+		out = matrix_rtc_frame_decrypt(ring, "someone-else", MATRIX_RTC_MEDIA_KIND_VIDEO, enc, NULL, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+		g_clear_error(&error);
+	}
+	{
+		g_autofree guint8 *copy = NULL;
+		g_autoptr(GBytes) bad = NULL;
+		g_autoptr(GBytes) out = NULL;
+
+		copy = g_memdup2(data, len);
+		copy[len - 1] = 9;   /* key index without a key */
+		bad = g_bytes_new(copy, len);
+		out = matrix_rtc_frame_decrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, bad, NULL, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+		g_clear_error(&error);
+		g_clear_pointer(&bad, g_bytes_unref);
+		copy[len - 1] = 0;
+		copy[len - 2] = 16;  /* IV length other than 12 */
+		bad = g_bytes_new(copy, len);
+		out = matrix_rtc_frame_decrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, bad, NULL, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+		g_clear_error(&error);
+	}
+	for (i = 0; i < MATRIX_RTC_FRAME_OVERHEAD; i++)
+	{
+		g_autoptr(GBytes) bad = NULL;
+		g_autoptr(GBytes) out = NULL;
+		g_autoptr(GError) local_error = NULL;
+
+		bad = g_bytes_new(data + len - i, i);
+		out = matrix_rtc_frame_decrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_VIDEO, bad, NULL, &local_error);
+		g_assert_null(out);
+		g_assert_nonnull(local_error);
+	}
+
+	/* No send key selected: nothing is encrypted (never sent clear). */
+	{
+		g_autoptr(MatrixRtcKeyring) empty = NULL;
+		g_autoptr(GBytes) out = NULL;
+
+		empty = matrix_rtc_keyring_new();
+		out = matrix_rtc_frame_encrypt(empty, ME, MATRIX_RTC_MEDIA_KIND_AUDIO, 1, 1, plain, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+		g_clear_error(&error);
+	}
+}
+
+/* The IV of every frame is unique under one key (the counter). */
+static void
+test_frame_iv_unique(void)
+{
+	g_autoptr(MatrixRtcKeyring) ring = NULL;
+	g_autoptr(GHashTable) seen = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	guint i;
+
+	ring = keyring_with(ME, 0, 3);
+	seen = g_hash_table_new_full(g_bytes_hash, g_bytes_equal, (GDestroyNotify)g_bytes_unref, NULL);
+	plain = g_bytes_new("\x01\x02\x03\x04", 4);
+	for (i = 0; i < 2000; i++)
+	{
+		g_autoptr(GBytes) enc = NULL;
+		const guint8 *data;
+		gsize len;
+
+		/* Same SSRC and timestamp every time: only the counter differs. */
+		enc = matrix_rtc_frame_encrypt(ring, ME, MATRIX_RTC_MEDIA_KIND_AUDIO, 5, 5, plain, NULL);
+		data = g_bytes_get_data(enc, &len);
+		g_assert_true(g_hash_table_add(seen, g_bytes_new(data + len - 14, 12)));
+	}
+}
+
+/* ── GStreamer pipelines ─────────────────────────────────────────────── */
+
+static gboolean
+have_elements(
+	const gchar * const *names
+){
+	guint i;
+
+	for (i = 0; names[i] != NULL; i++)
+	{
+		GstElementFactory *factory;
+
+		factory = gst_element_factory_find(names[i]);
+		if (factory == NULL)
+			return FALSE;
+		gst_object_unref(factory);
+	}
+	return TRUE;
+}
+
+/* Runs @description to EOS; returns the decoded buffers that reached the
+ * appsink "out", and the decryptor's dropped count. */
+static guint
+run_pipeline(
+	const gchar      *description,
+	MatrixRtcKeyring *send_ring,
+	MatrixRtcKeyring *recv_ring,
+	MatrixRtcMediaKind kind,
+	guint            *dropped,
+	guint            *encrypted
+){
+	g_autoptr(GError) error = NULL;
+	GstElement *pipeline;
+	GstElement *enc;
+	GstElement *dec;
+	GstElement *sink;
+	GstBus *bus;
+	GstMessage *msg;
+	guint frames;
+
+	pipeline = gst_parse_launch(description, &error);
+	g_assert_no_error(error);
+	enc = gst_bin_get_by_name(GST_BIN(pipeline), "enc");
+	dec = gst_bin_get_by_name(GST_BIN(pipeline), "dec");
+	sink = gst_bin_get_by_name(GST_BIN(pipeline), "out");
+	g_object_set(enc, "keyring", send_ring, "identity", ME, "media-kind", kind, NULL);
+	g_object_set(dec, "keyring", recv_ring, "identity", ME, "media-kind", kind, NULL);
+	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+	frames = 0;
+	for (;;)
+	{
+		GstSample *sample;
+
+		sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), 5 * GST_SECOND);
+		if (sample == NULL)
+			break;
+		frames++;
+		gst_sample_unref(sample);
+	}
+	bus = gst_element_get_bus(pipeline);
+	msg = gst_bus_pop_filtered(bus, GST_MESSAGE_ERROR);
+	if (msg != NULL)
+	{
+		GError *gerror;
+
+		gst_message_parse_error(msg, &gerror, NULL);
+		g_test_message("pipeline error: %s", gerror->message);
+		g_error_free(gerror);
+		gst_message_unref(msg);
+	}
+	gst_object_unref(bus);
+	g_object_get(dec, "dropped", dropped, NULL);
+	g_object_get(enc, "processed", encrypted, NULL);
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(enc);
+	gst_object_unref(dec);
+	gst_object_unref(sink);
+	gst_object_unref(pipeline);
+	return frames;
+}
+
+static void
+test_pipeline(
+	gconstpointer data
+){
+	static const gchar * const audio_elements[] = {
+		"audiotestsrc", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec", "appsink", NULL };
+	static const gchar * const video_elements[] = {
+		"videotestsrc", "vp8enc", "rtpvp8pay", "rtpvp8depay", "vp8dec", "appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) wrong_ring = NULL;
+	gboolean video;
+	const gchar *description;
+	guint frames;
+	guint dropped;
+	guint encrypted;
+
+	video = GPOINTER_TO_UINT(data);
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(video ? video_elements : audio_elements))
+	{
+		g_test_skip("the opus/vpx GStreamer plugins are not installed");
+		return;
+	}
+	description = video
+		? "videotestsrc num-buffers=30 ! video/x-raw,width=160,height=120,framerate=30/1 ! vp8enc deadline=1 "
+		  "keyframe-max-dist=10 ! matrixrtcencrypt name=enc ! matrixrtcvp8pay mtu=400 ! rtpvp8depay ! "
+		  "matrixrtcdecrypt name=dec ! vp8dec ! appsink name=out sync=false"
+		: "audiotestsrc num-buffers=50 samplesperbuffer=960 ! audio/x-raw,rate=48000,channels=1 ! opusenc ! "
+		  "matrixrtcencrypt name=enc ! rtpopuspay ! rtpopusdepay ! matrixrtcdecrypt name=dec ! opusdec ! "
+		  "appsink name=out sync=false";
+	send_ring = keyring_with(ME, 1, 0x20);
+	recv_ring = keyring_with(ME, 1, 0x20);
+
+	/* Same key: media flows (every frame encrypted, none dropped). */
+	frames = run_pipeline(description, send_ring, recv_ring,
+	                      video ? MATRIX_RTC_MEDIA_KIND_VIDEO : MATRIX_RTC_MEDIA_KIND_AUDIO, &dropped, &encrypted);
+	g_assert_cmpuint(frames, >, video ? 20 : 30);
+	g_assert_cmpuint(dropped, ==, 0);
+	g_assert_cmpuint(encrypted, >, 0);
+
+	/* Another key: the decryptor lets nothing through. */
+	wrong_ring = keyring_with(ME, 1, 0x21);
+	frames = run_pipeline(description, send_ring, wrong_ring,
+	                      video ? MATRIX_RTC_MEDIA_KIND_VIDEO : MATRIX_RTC_MEDIA_KIND_AUDIO, &dropped, &encrypted);
+	g_assert_cmpuint(frames, ==, 0);
+	g_assert_cmpuint(dropped, >, 0);
+}
+
+/* Two webrtcbin peers on loopback, media encrypted end to end. */
+typedef struct
+{
+	GstElement *pipeline;
+	GstElement *offerer;
+	GstElement *answerer;
+	GstElement *sink;
+	MatrixRtcKeyring *recv_ring;
+} Loopback;
+
+static void
+loop_candidate(
+	GstElement *webrtc,
+	guint       mline,
+	gchar      *candidate,
+	gpointer    user_data
+){
+	GstElement *other;
+
+	other = user_data;
+	g_signal_emit_by_name(other, "add-ice-candidate", mline, candidate);
+}
+
+static void
+loop_pad_added(
+	GstElement *webrtc,
+	GstPad     *pad,
+	gpointer    user_data
+){
+	Loopback *l;
+	GstElement *depay;
+	GstElement *dec;
+	GstElement *decode;
+	GstPad *sinkpad;
+
+	l = user_data;
+	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
+		return;
+	depay = gst_element_factory_make("rtpopusdepay", NULL);
+	dec = gst_element_factory_make("matrixrtcdecrypt", "dec");
+	decode = gst_element_factory_make("opusdec", NULL);
+	g_object_set(dec, "keyring", l->recv_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_AUDIO, NULL);
+	gst_bin_add_many(GST_BIN(l->pipeline), depay, dec, decode, NULL);
+	gst_element_link_many(depay, dec, decode, l->sink, NULL);
+	gst_element_sync_state_with_parent(depay);
+	gst_element_sync_state_with_parent(dec);
+	gst_element_sync_state_with_parent(decode);
+	sinkpad = gst_element_get_static_pad(depay, "sink");
+	gst_pad_link(pad, sinkpad);
+	gst_object_unref(sinkpad);
+}
+
+static void
+test_webrtcbin_loopback(void)
+{
+	static const gchar * const needed[] = {
+		"webrtcbin", "nicesrc", "nicesink", "audiotestsrc", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec",
+		"appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(GError) error = NULL;
+	GstWebRTCSessionDescription *offer;
+	GstWebRTCSessionDescription *answer;
+	const GstStructure *reply;
+	GstPromise *promise;
+	GstElement *enc;
+	Loopback l;
+	guint frames;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(needed))
+	{
+		g_test_skip("webrtcbin loopback needs libnice's GStreamer plugin (nicesrc/nicesink)");
+		return;
+	}
+	send_ring = keyring_with(ME, 0, 0x55);
+	l.recv_ring = keyring_with(ME, 0, 0x55);
+	l.pipeline = gst_parse_launch("audiotestsrc is-live=true num-buffers=150 ! audioconvert ! audioresample ! "
+	                              "opusenc ! matrixrtcencrypt name=enc ! rtpopuspay pt=111 ! "
+	                              "application/x-rtp,media=audio,encoding-name=OPUS,payload=111 ! "
+	                              "webrtcbin name=offerer bundle-policy=max-bundle "
+	                              "webrtcbin name=answerer bundle-policy=max-bundle "
+	                              "appsink name=out sync=false", &error);
+	g_assert_no_error(error);
+	enc = gst_bin_get_by_name(GST_BIN(l.pipeline), "enc");
+	g_object_set(enc, "keyring", send_ring, "identity", ME, "media-kind", MATRIX_RTC_MEDIA_KIND_AUDIO, NULL);
+	l.offerer = gst_bin_get_by_name(GST_BIN(l.pipeline), "offerer");
+	l.answerer = gst_bin_get_by_name(GST_BIN(l.pipeline), "answerer");
+	l.sink = gst_bin_get_by_name(GST_BIN(l.pipeline), "out");
+	g_signal_connect(l.offerer, "on-ice-candidate", G_CALLBACK(loop_candidate), l.answerer);
+	g_signal_connect(l.answerer, "on-ice-candidate", G_CALLBACK(loop_candidate), l.offerer);
+	g_signal_connect(l.answerer, "pad-added", G_CALLBACK(loop_pad_added), &l);
+	gst_element_set_state(l.pipeline, GST_STATE_PLAYING);
+
+	/* Offer/answer between the two peers, synchronously. */
+	promise = gst_promise_new();
+	g_signal_emit_by_name(l.offerer, "create-offer", NULL, promise);
+	gst_promise_wait(promise);
+	reply = gst_promise_get_reply(promise);
+	gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &offer, NULL);
+	gst_promise_unref(promise);
+	g_signal_emit_by_name(l.offerer, "set-local-description", offer, NULL);
+	promise = gst_promise_new();
+	g_signal_emit_by_name(l.answerer, "set-remote-description", offer, promise);
+	gst_promise_wait(promise);
+	gst_promise_unref(promise);
+	gst_webrtc_session_description_free(offer);
+	promise = gst_promise_new();
+	g_signal_emit_by_name(l.answerer, "create-answer", NULL, promise);
+	gst_promise_wait(promise);
+	reply = gst_promise_get_reply(promise);
+	gst_structure_get(reply, "answer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &answer, NULL);
+	gst_promise_unref(promise);
+	g_signal_emit_by_name(l.answerer, "set-local-description", answer, NULL);
+	g_signal_emit_by_name(l.offerer, "set-remote-description", answer, NULL);
+	gst_webrtc_session_description_free(answer);
+
+	frames = 0;
+	while (frames < 20)
+	{
+		GstSample *sample;
+
+		sample = gst_app_sink_try_pull_sample(GST_APP_SINK(l.sink), 10 * GST_SECOND);
+		if (sample == NULL)
+			break;
+		frames++;
+		gst_sample_unref(sample);
+	}
+	g_assert_cmpuint(frames, >=, 20);
+	gst_element_set_state(l.pipeline, GST_STATE_NULL);
+	gst_object_unref(enc);
+	gst_object_unref(l.offerer);
+	gst_object_unref(l.answerer);
+	gst_object_unref(l.sink);
+	gst_object_unref(l.pipeline);
+	g_object_unref(l.recv_ring);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+	gst_init(&argc, &argv);
+	g_test_add_func("/rtc/keyring/derive-and-bounds", test_keyring);
+	g_test_add_func("/rtc/frame/round-trip", test_frame_round_trip);
+	g_test_add_func("/rtc/frame/independent-vector", test_frame_vector);
+	g_test_add_func("/rtc/frame/tamper-rejected", test_frame_tamper);
+	g_test_add_func("/rtc/frame/iv-unique", test_frame_iv_unique);
+	g_test_add_data_func("/rtc/pipeline/opus-encrypted", GUINT_TO_POINTER(FALSE), test_pipeline);
+	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
+	g_test_add_func("/rtc/pipeline/webrtcbin-loopback", test_webrtcbin_loopback);
+	return g_test_run();
+}

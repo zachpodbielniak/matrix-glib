@@ -1,0 +1,176 @@
+/* matrix-rtc-private.h - internal helpers of the MatrixRTC library
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Not installed.  The RTC library links the core library's *public* API
+ * only (its internal helpers are hidden in the shared object), so the few
+ * JSON, base64 and OpenSSL helpers it needs live here.  Like the media
+ * code in the core, the RTC library keeps its own small OpenSSL wrapper
+ * (AES-GCM for LiveKit frame encryption, HKDF-SHA-256, SHA-256); nothing
+ * else in src/rtc calls EVP_* directly.
+ */
+
+#ifndef MATRIX_RTC_PRIVATE_H
+#define MATRIX_RTC_PRIVATE_H
+
+#include <matrix-glib.h>
+#include "rtc/matrix-rtc-types.h"
+
+G_BEGIN_DECLS
+
+/* Bounds on untrusted input. */
+#define MATRIX_RTC_MAX_ID_LEN          (255)
+#define MATRIX_RTC_MAX_URL_LEN         (2048)
+#define MATRIX_RTC_MAX_TRANSPORTS      (16)
+#define MATRIX_RTC_MAX_MEMBERSHIPS     (1024)
+#define MATRIX_RTC_MAX_JWT_LEN         (16384)
+#define MATRIX_RTC_MAX_LIFETIME_MS     (G_GINT64_CONSTANT(4) * 60 * 60 * 1000)
+#define MATRIX_RTC_DEFAULT_EXPIRES_MS  (G_GINT64_CONSTANT(4) * 60 * 60 * 1000)
+
+/* ── JSON (typed getters that never coerce) ──────────────────────────── */
+
+G_GNUC_INTERNAL const gchar *
+matrix_rtc_json_string(
+	JsonObject  *object,
+	const gchar *member
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_rtc_json_object(
+	JsonObject  *object,
+	const gchar *member
+);
+
+G_GNUC_INTERNAL JsonArray *
+matrix_rtc_json_array(
+	JsonObject  *object,
+	const gchar *member
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_json_int(
+	JsonObject  *object,
+	const gchar *member,
+	gint64      *out
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_rtc_json_copy(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL JsonNode *
+matrix_rtc_json_node(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_rtc_json_to_string(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_rtc_json_parse(
+	const gchar *text,
+	gssize       len,
+	GError     **error
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_json_wipe(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_is_bounded_string(
+	const gchar *value,
+	gsize        max
+);
+
+/* ── Base64 (standard alphabet, padding optional on input) ───────────── */
+
+G_GNUC_INTERNAL guint8 *
+matrix_rtc_base64_decode(
+	const gchar *text,
+	gsize        max_len,
+	gsize       *out_len,
+	GError     **error
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_rtc_base64_encode(
+	const guint8 *data,
+	gsize         len,
+	gboolean      padded
+);
+
+/* ── OpenSSL wrapper ─────────────────────────────────────────────────── */
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_sha256(
+	const guint8 *data,
+	gsize         len,
+	guint8        out[32]
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_hkdf_sha256(
+	const guint8 *ikm,
+	gsize         ikm_len,
+	const guint8 *salt,
+	gsize         salt_len,
+	const guint8 *info,
+	gsize         info_len,
+	guint8       *out,
+	gsize         out_len
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_aes_gcm_encrypt(
+	const guint8 *key,
+	gsize         key_len,
+	const guint8 *iv,
+	gsize         iv_len,
+	const guint8 *aad,
+	gsize         aad_len,
+	const guint8 *plaintext,
+	gsize         len,
+	guint8       *ciphertext,
+	guint8        tag[16]
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_aes_gcm_decrypt(
+	const guint8 *key,
+	gsize         key_len,
+	const guint8 *iv,
+	gsize         iv_len,
+	const guint8 *aad,
+	gsize         aad_len,
+	const guint8 *ciphertext,
+	gsize         len,
+	const guint8  tag[16],
+	guint8       *plaintext
+);
+
+/* ── Misc ─────────────────────────────────────────────────────────────── */
+
+G_GNUC_INTERNAL gint64
+matrix_rtc_now_ms(void);
+
+G_GNUC_INTERNAL gchar *
+matrix_rtc_random_hex(
+	gsize bytes
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_check_service_url(
+	const gchar *url,
+	gboolean     websocket,
+	GError     **error
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_RTC_PRIVATE_H */

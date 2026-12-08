@@ -11,6 +11,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 - Crypto primitives are reached **only** through the `MatrixCryptoProvider` interface (`src/crypto/matrix-crypto-provider.h`) and the abstract classes it creates (`MatrixOlmAccount`, `MatrixOlmSession`, `MatrixMegolmSession`, `MatrixMegolmInboundSession`, `MatrixSas`, `MatrixPkDecryption`).
 - **Only** `src/crypto/vodozemac/matrix-crypto-vodozemac.c` may include `mvz.h` (the private C ABI of `crypto-shim/`). No other C file, test or tool includes it, links against `mvz_*` symbols directly, or reimplements an Olm/Megolm/SAS/PK primitive. This keeps the planned native-C provider a drop-in replacement.
 - The one exception to "no reimplemented primitive" is the opt-in native provider in `src/crypto/native/` (`MatrixCryptoNative`): it implements the same abstract classes over OpenSSL, must stay wire-compatible with vodozemac (`tests/test-crypto-native.c` checks every primitive both ways), may call `EVP_*` directly, never includes `mvz.h`, and is never selected implicitly (no environment variable, no build option): the default provider stays vodozemac. Read `docs/e2ee/native-provider.org` before touching it.
+- The MatrixRTC library keeps its own small OpenSSL wrapper in `src/rtc/matrix-rtc-util.c` (AES-GCM for LiveKit frame encryption, HKDF-SHA-256, SHA-256), as the media code does, because it may use the core's public API only; nothing else in `src/rtc/` calls `EVP_*`. MatrixRTC media keys travel only Olm-encrypted, only between devices with an active call membership that pass the trust policy (`docs/rtc/index.org`, invariants 56-61 in `docs/security/stricter-than-spec.org`).
 - Do not hand-roll crypto. Symmetric primitives the protocol needs outside vodozemac (AES-CTR, HMAC-SHA-256, HKDF, PBKDF2, SHA-256 for SSSS, key backup, SAS commitments) come from OpenSSL `libcrypto` through the internal helper `src/e2ee/matrix-crypto-symmetric-private.h` (`matrix_sym_*`); protocol code never calls `EVP_*` directly. Attachments and the media cache keep their own small OpenSSL wrappers in `src/media/`.
 - Cross-signing keys are 32-byte Ed25519 seeds used only through `matrix_crypto_provider_ed25519_public_key()` / `matrix_crypto_provider_ed25519_sign()`; seeds live in the secret store (and encrypted in SSSS), never in the local store.
 
@@ -35,7 +36,7 @@ matrix-glib parses untrusted input from homeservers and federation peers on ever
 
 ### E2EE invariants (enforced by `src/e2ee/`)
 
-These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (55 invariants, 42 of them for E2EE, with test names) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` that weakens any of them is wrong.
+These are stricter than the spec allows and are not negotiable; each has a negative test. The full, numbered list (61 invariants, with test names: 42 for E2EE, 43-55 for the protocol layers, 56-61 for application to-device messages and MatrixRTC) is `docs/security/stricter-than-spec.org`; a change to `src/e2ee/` or `src/rtc/` that weakens any of them is wrong.
 
 - Never accept removal or downgrade of `m.room.encryption` once a room is encrypted (a state event that drops it, or changes the algorithm to something weaker, is ignored and surfaced as `MATRIX_ERROR_UNTRUSTED`).
 - Megolm replay detection: remember `(session_id, message_index) -> event_id`; a second, different event id at an already-seen index is rejected with `MATRIX_ERROR_REPLAY`. Megolm itself does not prevent this (`test-crypto-vodozemac.c` pins that contract).
@@ -86,11 +87,13 @@ make version                        # print VERSION from config.mk
 make help                           # list targets and options
 ```
 
-- Options: `DEBUG=1`, `ASAN=1`, `UBSAN=1`, `GIR=0|1`, `PREFIX=/path`, `ORM_GLIB_DIR=/path`, `VODOZEMAC_DIR=/path`, `CARGO=/path/to/cargo`.
+- Options: `DEBUG=1`, `ASAN=1`, `UBSAN=1`, `GIR=0|1`, `RTC=0|1`, `PREFIX=/path`, `ORM_GLIB_DIR=/path`, `VODOZEMAC_DIR=/path`, `CARGO=/path/to/cargo`.
+- `RTC` (auto-detected from pkg-config) builds the optional MatrixRTC library `libmatrix-glib-rtc-1.0` (`src/rtc/`, header `matrix-glib-rtc.h`, GIR `MatrixRtc-1.0`, `make rtc`) and its `tests/test-rtc-*.c` suites; `RTC=0` skips them. The core library must never depend on GStreamer: only `src/rtc/` includes GStreamer headers, and it uses the core's public API only. Release gate with RTC: `make clean all && make tests` (RTC auto), `make RTC=0 clean all tests`, the sanitizer build, `make GIR=1 gir`, `make docs-check`.
 - Output goes to `build/release/` or `build/debug/`. Objects rebuild when flags change (a flags stamp), so switching `ASAN` on and off is safe.
 - `CARGO` defaults to `/usr/bin/cargo` when it exists, because a `cargo` earlier on `PATH` may be a distrobox/container wrapper that cannot see this tree or builds for the wrong root. Override with `CARGO=` only deliberately.
 - `install-deps` and `list-deps` are dispatched before `config.mk` runs `pkg-config`, so they work on a machine with nothing installed. On an immutable host (Silverblue, Immutablue, Hyacinth Macaw) use `make list-deps` and add the packages to the image build.
 - Fedora build packages: `gcc make pkgconf-pkg-config git glib2-devel libsoup3-devel json-glib-devel openssl-devel libsecret-devel sqlcipher-devel cargo rust gobject-introspection-devel`.
+- MatrixRTC (`RTC=1`) adds, to build: `gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel`; to run calls: `gstreamer1-plugins-base` (opus), `gstreamer1-plugins-good` (vpx, RTP), `gstreamer1-plugins-bad-free` (webrtcbin) and `libnice-gstreamer1` (nicesrc/nicesink for webrtcbin's ICE; without it calls with media fail with `MATRIX_ERROR_NOT_SUPPORTED` and the webrtcbin loopback test is skipped).
 
 ## Layout and architecture
 
@@ -130,7 +133,12 @@ src/e2ee/                           the E2EE protocol layer, provider-independen
 crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
 deps/orm-glib/                      submodule, pinned to tag v0.2.2 (built with SQLCipher)
-tests/                              GTest suites (test-*.c are picked up automatically);
+src/rtc/                            the optional MatrixRTC library (libmatrix-glib-rtc-1.0, RTC=1): matrix-glib-rtc.h,
+                                    MatrixRtcCall, MatrixRtcSession, memberships, transports, SFU tokens, ringing,
+                                    MatrixRtcKeyExchange/MatrixRtcKeyring (Olm media keys), LiveKit frame crypto
+                                    and GStreamer elements, hand-written LiveKit protobuf + WebSocket client,
+                                    webrtcbin media engine; private helpers in matrix-rtc-*-private.h
+tests/                              GTest suites (test-*.c are picked up automatically; test-rtc-*.c only with RTC=1);
                                     mock-homeserver.{h,c}: in-process SoupServer, #included by suites;
                                     mock-e2ee.c: stateful multi-device homeserver (keys, to-device, rooms,
                                     account data, backup, dehydrated devices) for the test-e2ee*.c suites;
@@ -216,7 +224,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 ## Workflow
 
 - Feature and bugfix work happens in git worktrees under `./trees/` (ignored by `.gitignore`), not in the main checkout: `git worktree add trees/<topic> -b <type>/<topic>`.
-- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `e2ee`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `notifications`, `core`, `build`, `deps`, `docs`, `tests`.
+- Commits follow Conventional Commits: `<type>[optional scope]: <description>`, `!` after the type for breaking changes. Types: `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `chore`, `ci`, `build`. Scopes in use: `crypto`, `shim`, `e2ee`, `error`, `secure`, `http`, `discovery`, `auth`, `secret`, `store`, `media`, `events`, `rooms`, `sync`, `client`, `notifications`, `core`, `rtc`, `build`, `deps`, `docs`, `tests`.
 - Documentation is updated in the same change as the code, never later. New public headers must appear under `docs/` (`make docs-check`); new invariants go in `docs/security/stricter-than-spec.org`; new features flip their row in `docs/spec-coverage.org` and `roadmap.org`.
 - Documentation is org-mode under `docs/` (this file is the one markdown exception). One paragraph per line; no hard wrapping.
 - Never commit secrets, `crypto-shim/vendor/` or `build/`.

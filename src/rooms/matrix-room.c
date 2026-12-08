@@ -29,6 +29,10 @@
 #define MAX_TOPIC_LEN       (16384)
 #define MAX_RECEIPTS        (20000)
 #define STATE_KEY_SEP       "\x1f"
+/* MSC4354 sticky events: at most this many are kept per room (the server
+ * sends at most 100 per sync), and none longer than the MSC's one-hour cap. */
+#define MAX_STICKY_EVENTS   (512)
+#define MAX_STICKY_MS       (G_GINT64_CONSTANT(3600000))
 
 struct _MatrixRoom
 {
@@ -44,6 +48,8 @@ struct _MatrixRoom
 	GHashTable             *account_data;  /* type -> JsonObject* */
 	GHashTable             *receipts;      /* "user\x1ftype\x1fthread" -> MatrixReceipt* */
 	JsonArray              *stripped;      /* invite/knock state, or NULL */
+	GHashTable             *sticky;        /* event id -> MatrixEvent* (MSC4354) */
+	GHashTable             *sticky_expiry; /* event id -> gint64* expiry (ms since epoch) */
 
 	gchar                  *display_name;
 	gchar                  *name;
@@ -114,6 +120,7 @@ enum
 	SIGNAL_SECURITY_WARNING,
 	SIGNAL_RECEIPTS_CHANGED,
 	SIGNAL_STATE_CHANGED,
+	SIGNAL_STICKY_EVENT,
 	N_SIGNALS
 };
 
@@ -296,6 +303,8 @@ matrix_room_finalize(
 	g_free(self->room_id);
 	g_hash_table_unref(self->state);
 	g_hash_table_unref(self->state_types);
+	g_hash_table_unref(self->sticky);
+	g_hash_table_unref(self->sticky_expiry);
 	g_hash_table_unref(self->members);
 	g_object_unref(self->member_list);
 	g_hash_table_unref(self->account_data);
@@ -535,6 +544,18 @@ matrix_room_class_init(
 	 */
 	signals[SIGNAL_STATE_CHANGED] = g_signal_new("state-changed", G_TYPE_FROM_CLASS(klass),
 		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_STRING, G_TYPE_STRING);
+	/**
+	 * MatrixRoom::sticky-event:
+	 * @self: the room
+	 * @event: the sticky #MatrixEvent (possibly `m.room.encrypted`)
+	 *
+	 * Emitted for each MSC4354 sticky event a sync delivers, from the
+	 * room's `msc4354_sticky` section or its timeline (an event carrying a
+	 * `msc4354_sticky` duration).  MatrixRTC call memberships travel this
+	 * way.  The event is untrusted; see matrix_room_get_sticky_events().
+	 */
+	signals[SIGNAL_STICKY_EVENT] = g_signal_new("sticky-event", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 1, MATRIX_TYPE_EVENT);
 }
 
 static void
@@ -543,6 +564,8 @@ matrix_room_init(
 ){
 	self->state = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	self->state_types = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->sticky = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	self->sticky_expiry = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	self->member_list = g_list_store_new(MATRIX_TYPE_ROOM_MEMBER);
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
@@ -1702,6 +1725,120 @@ finish_batch(
 	recompute_display_name(self);
 }
 
+/* Drops sticky events whose stickiness has run out. */
+static void
+prune_sticky(
+	MatrixRoom *self
+){
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gint64 now;
+
+	now = g_get_real_time() / 1000;
+	g_hash_table_iter_init(&iter, self->sticky_expiry);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		if (*(gint64 *)value <= now)
+		{
+			g_hash_table_remove(self->sticky, key);
+			g_hash_table_iter_remove(&iter);
+		}
+}
+
+/* Records one sticky event (untrusted JSON) and announces it.  The
+ * duration is the server's `msc4354_sticky.duration_ms`, capped at an hour;
+ * the stickiness is counted from the event's origin_server_ts, capped at
+ * our clock so a future timestamp cannot keep an event alive. */
+static void
+add_sticky_event(
+	MatrixRoom *self,
+	JsonNode   *node
+){
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *object;
+	JsonObject *sticky;
+	const gchar *event_id;
+	gint64 duration;
+	gint64 origin;
+	gint64 now;
+	gint64 *expiry;
+
+	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
+		return;
+	object = json_node_get_object(node);
+	sticky = matrix_json_get_object(object, "msc4354_sticky");
+	if (sticky == NULL || !matrix_json_object_get_int(sticky, "duration_ms", &duration) || duration <= 0)
+		return;
+	duration = MIN(duration, MAX_STICKY_MS);
+	event = matrix_event_new_from_json(node, self->room_id, &error);
+	if (event == NULL)
+		return;
+	event_id = matrix_event_get_event_id(event);
+	if (event_id == NULL || matrix_event_is_state(event))
+		return;
+	now = g_get_real_time() / 1000;
+	origin = MIN(matrix_event_get_origin_server_ts(event), now);
+	if (origin + duration <= now)
+		return;
+
+	prune_sticky(self);
+	if (!g_hash_table_contains(self->sticky, event_id) && g_hash_table_size(self->sticky) >= MAX_STICKY_EVENTS)
+	{
+		/* Full: evict the entry that expires first. */
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+		gchar *oldest;
+		gint64 oldest_expiry;
+
+		oldest = NULL;
+		oldest_expiry = G_MAXINT64;
+		g_hash_table_iter_init(&iter, self->sticky_expiry);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+			if (*(gint64 *)value < oldest_expiry)
+			{
+				oldest_expiry = *(gint64 *)value;
+				oldest = key;
+			}
+		if (oldest != NULL)
+		{
+			g_hash_table_remove(self->sticky, oldest);
+			g_hash_table_remove(self->sticky_expiry, oldest);
+		}
+	}
+	expiry = g_new(gint64, 1);
+	*expiry = origin + duration;
+	g_hash_table_replace(self->sticky_expiry, g_strdup(event_id), expiry);
+	g_hash_table_replace(self->sticky, g_strdup(event_id), g_object_ref(event));
+	g_signal_emit(self, signals[SIGNAL_STICKY_EVENT], 0, event);
+}
+
+/* The sticky events of one sync batch: the `msc4354_sticky` section and
+ * any timeline event that carries a sticky duration. */
+static void
+process_sticky(
+	MatrixRoom *self,
+	JsonObject *room_json
+){
+	JsonArray *events;
+	guint i;
+
+	events = matrix_json_get_array(matrix_json_get_object(room_json, "msc4354_sticky"), "events");
+	for (i = 0; events != NULL && i < json_array_get_length(events) && i < MAX_STICKY_EVENTS; i++)
+		add_sticky_event(self, json_array_get_element(events, i));
+	events = matrix_json_get_array(matrix_json_get_object(room_json, "timeline"), "events");
+	for (i = 0; events != NULL && i < json_array_get_length(events); i++)
+	{
+		JsonNode *element;
+
+		element = json_array_get_element(events, i);
+		if (JSON_NODE_HOLDS_OBJECT(element) &&
+		    json_object_has_member(json_node_get_object(element), "msc4354_sticky"))
+			add_sticky_event(self, element);
+	}
+}
+
 /*
  * matrix_room_process_sync_internal:
  * Applies one room entry of a /sync response.  @section is the list it
@@ -1806,6 +1943,9 @@ matrix_room_process_sync_internal(
 		                                          prev_batch, error))
 			goto failed;
 	}
+
+	/* MSC4354 sticky events (MatrixRTC memberships). */
+	process_sticky(self, room_json);
 
 	/* Typing, receipts, room account data, unread counts. */
 	apply_ephemeral(self, matrix_json_get_array(matrix_json_get_object(room_json, "ephemeral"), "events"));
@@ -2666,6 +2806,38 @@ matrix_room_get_state_events(
 		if (g_str_has_prefix(key, prefix))
 			g_list_store_insert_sorted(store, value, compare_state_keys, NULL);
 	return G_LIST_MODEL(store);
+}
+
+/**
+ * matrix_room_get_sticky_events:
+ * @self: a #MatrixRoom
+ *
+ * Returns the MSC4354 sticky events seen since the room was loaded whose
+ * stickiness has not run out (at most an hour each), in no particular
+ * order.  They are not persisted: a client that restarts learns them again
+ * from its next sync.  Encrypted ones are returned as received.
+ *
+ * A #GListModel rather than an array: unambiguous ownership for
+ * language bindings (a GPtrArray with an element free function is
+ * double-unreffed by PyGObject).
+ *
+ * Returns: (transfer full): a #GListModel of #MatrixEvent
+ */
+GListModel *
+matrix_room_get_sticky_events(
+	MatrixRoom *self
+){
+	GHashTableIter iter;
+	gpointer value;
+	GListStore *out;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	prune_sticky(self);
+	out = g_list_store_new(MATRIX_TYPE_EVENT);
+	g_hash_table_iter_init(&iter, self->sticky);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		g_list_store_append(out, value);
+	return G_LIST_MODEL(out);
 }
 
 /**

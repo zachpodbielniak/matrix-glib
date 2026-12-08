@@ -226,6 +226,26 @@ matrix_crypto_machine_query_keys_finish(
 	GError             **error
 );
 
+/* ── Application to-device messages ──────────────────────────────────── */
+
+void
+matrix_crypto_machine_send_encrypted_to_device_async(
+	MatrixCryptoMachine *self,
+	GPtrArray           *devices,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_send_encrypted_to_device_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
 /* ── Decryption ──────────────────────────────────────────────────────── */
 
 gboolean

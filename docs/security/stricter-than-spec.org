@@ -231,6 +231,30 @@ Events of users in =m.ignored_user_list= are removed from loaded timelines when 
 
 The server's =m.upload.size= (once fetched) and =max-upload-size= are both checked before any upload request (=MATRIX_ERROR_TOO_LARGE=); a download answered =M_NOT_YET_UPLOADED= is retried a bounded number of times with doubling delays, then fails. Tests: =/media/async/config-limit=, =/media/async/not-yet-uploaded=.
 
+** 56. Application to-device messages cannot impersonate the machine — enforced
+
+=matrix_crypto_machine_send_encrypted_to_device_async()= refuses the machine's own protocol types (room keys, forwarded keys, key requests and withheld notices, secrets, verification, =m.dummy=, =m.room.encrypted=) with =MATRIX_ERROR_INVALID_ARGUMENT= and never encrypts to blocked or deleted devices; =to-device-decrypted= surfaces only Olm-decrypted application payloads whose sender, recipient and keys passed the machine's checks, and wipes the content after emission. Test: =/e2ee/olm/application-to-device=.
+
+** 57. MatrixRTC media keys only over Olm — enforced
+
+Media keys are sent only Olm-encrypted and accepted only from =to-device-decrypted=; a plaintext =io.element.call.encryption_keys= / =m.rtc.encryption_key= is refused and reported (=MATRIX_ERROR_UNTRUSTED=). Test: =/rtc/keys/cleartext-rejected=.
+
+** 58. MatrixRTC media keys only with call members — enforced
+
+Keys go only to devices with an active call membership (never our own device), and a key is used only if its Olm sender user and device match an active membership (the claimed device of a state membership, the decryption-established device of a sticky one, plus the matching =member_id= for MSC4143), names our room and the room call, and does not claim a different device. A key arriving before its membership is held (64 at most, 60 s) and re-checked, never accepted on the user alone. Test: =/rtc/keys/only-members=.
+
+** 59. MatrixRTC media keys only with trusted devices by default — enforced
+
+The default device policy for media keys is "cross-signed by the owner, or verified" (MSC4153); blocked devices never take part; =MATRIX_RTC_DEVICE_TRUST_ANY= is an explicit downgrade. Test: =/rtc/keys/trust-policy=.
+
+** 60. Leavers lose the media key, joiners never get the past — enforced
+
+A departure rotates our key (coalesced within the grace period) and the leaver's keys are dropped; an arrival meeting a stable key rotates, so a newcomer is never handed a key that protected earlier media. Tests: =/rtc/keys/rotate-on-leave=, =/rtc/keys/rotate-on-join=.
+
+** 61. No clear media from an encrypted call; no unencrypted call in an encrypted room — enforced
+
+The frame encryptor drops frames while no key is selected and the decryptor drops frames that do not authenticate (header, payload, tag and IV are all covered); a call in an encrypted room without media encryption is refused (=MATRIX_ERROR_UNTRUSTED=) unless the application explicitly allows it. Tests: =/rtc/frame/tamper-rejected=, =/rtc/pipeline/opus-encrypted=, =/rtc/pipeline/vp8-encrypted=, =/rtc/call/encryption-required=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].

@@ -546,6 +546,71 @@ test_pagination_from_store(void)
 	teardown(&f);
 }
 
+/* MSC4354 sticky events and state enumeration by type. */
+static void
+on_sticky(
+	MatrixRoom  *r,
+	MatrixEvent *event,
+	gpointer     user_data
+){
+	(*(guint *)user_data)++;
+}
+
+static void
+test_sticky_events(void)
+{
+	RoomFixture f;
+	g_autoptr(GListModel) members = NULL;
+	g_autoptr(GListModel) sticky = NULL;
+	g_autofree gchar *json = NULL;
+	gint64 now;
+	guint emitted;
+
+	setup(&f, NULL);
+	now = g_get_real_time() / 1000;
+	emitted = 0;
+	feed_room(&f, NULL,
+	          "{\"type\":\"m.room.create\",\"state_key\":\"\",\"sender\":\"@alice:example.org\","
+	          "\"event_id\":\"$c\",\"origin_server_ts\":1,\"content\":{\"room_version\":\"11\"}},"
+	          "{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@alice:example.org_A_m.call\","
+	          "\"sender\":\"@alice:example.org\",\"event_id\":\"$m1\",\"origin_server_ts\":2,\"content\":{}},"
+	          "{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_B_m.call\","
+	          "\"sender\":\"@bob:example.org\",\"event_id\":\"$m2\",\"origin_server_ts\":3,\"content\":{}}",
+	          NULL);
+	members = matrix_room_get_state_events(room(&f), "org.matrix.msc3401.call.member");
+	g_assert_cmpuint(g_list_model_get_n_items(members), ==, 2);
+	g_clear_object(&members);
+	members = matrix_room_get_state_events(room(&f), "org.matrix.msc3401.call");
+	g_assert_cmpuint(g_list_model_get_n_items(members), ==, 0);
+
+	g_signal_connect(room(&f), "sticky-event", G_CALLBACK(on_sticky), &emitted);
+	/* One live sticky event in the sticky section, one in the timeline,
+	 * one expired, one without a duration and one with a bogus one. */
+	json = g_strdup_printf("{\"next_batch\":\"y\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	                       "\"msc4354_sticky\":{\"events\":["
+	                       "{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@bob:example.org\","
+	                       "\"event_id\":\"$s1\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+	                       "\"msc4354_sticky\":{\"duration_ms\":60000},\"content\":{}},"
+	                       "{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@bob:example.org\","
+	                       "\"event_id\":\"$s2\",\"origin_server_ts\":1,"
+	                       "\"msc4354_sticky\":{\"duration_ms\":60000},\"content\":{}},"
+	                       "{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@bob:example.org\","
+	                       "\"event_id\":\"$s3\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{}},"
+	                       "{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@bob:example.org\","
+	                       "\"event_id\":\"$s4\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+	                       "\"msc4354_sticky\":{\"duration_ms\":\"forever\"},\"content\":{}}]},"
+	                       "\"timeline\":{\"events\":["
+	                       "{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@carol:example.org\","
+	                       "\"event_id\":\"$s5\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+	                       "\"msc4354_sticky\":{\"duration_ms\":99999999},\"content\":{}}]}}}}}",
+	                       now, now, now, now);
+	feed(&f, json);
+	g_assert_cmpuint(emitted, ==, 2);
+	sticky = matrix_room_get_sticky_events(room(&f));
+	g_assert_cmpuint(g_list_model_get_n_items(sticky), ==, 2);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -557,6 +622,7 @@ main(
 	g_test_add_func("/room/encryption-sticky", test_encryption_sticky);
 	g_test_add_func("/room/relations", test_relations);
 	g_test_add_func("/room/misc-state", test_misc_state);
+	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	return g_test_run();

@@ -1,0 +1,1600 @@
+/* matrix-rtc-call.c - a MatrixRTC group call (LiveKit SFU, GStreamer webrtcbin)
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Ties the pieces together:
+ *
+ *   join      encryption check -> MatrixRtcSession join (membership +
+ *             delayed leave) -> SFU credentials for the active transport
+ *             -> media key exchange (encrypted calls) -> LiveKit signalling
+ *             -> JoinResponse: participants, ICE servers, local tracks
+ *             (AddTrackRequest, then the publisher offer once every track
+ *             is acknowledged) -> CONNECTED.
+ *   running   subscriber offers are answered, trickle candidates relayed,
+ *             participant/speaker/mute updates applied to the participants
+ *             model; keys arriving for a participant flip its `encrypted`.
+ *   failure   a lost signalling connection (socket closed, ping timeout,
+ *             LeaveRequest asking to reconnect) moves to RECONNECTING and
+ *             retries with back-off, rebuilding the media; after the last
+ *             attempt the call is FAILED (membership left).
+ *   leave     LeaveRequest, close, stop media and key exchange, leave the
+ *             session -> ENDED.
+ *
+ * Security: a call in an encrypted room is refused (FAILED,
+ * MATRIX_ERROR_UNTRUSTED) unless media encryption can be used (a crypto
+ * machine is present), or the application explicitly allowed an
+ * unencrypted call.  When encrypted, every published track goes through
+ * matrixrtcencrypt and every received one through matrixrtcdecrypt; frames
+ * that do not authenticate are dropped.
+ */
+
+#include "rtc/matrix-rtc-call.h"
+#include "rtc/matrix-rtc-sfu.h"
+#include "rtc/matrix-rtc-private.h"
+#include "rtc/matrix-rtc-participant-private.h"
+#include "rtc/matrix-rtc-livekit-private.h"
+#include "rtc/matrix-rtc-media-private.h"
+
+#include <string.h>
+
+#define JOIN_TIMEOUT_S        (15)
+#define DEFAULT_RECONNECT_MS  (1000)
+#define DEFAULT_MAX_ATTEMPTS  (5)
+
+struct _MatrixRtcCall
+{
+	GObject                  parent_instance;
+
+	MatrixClient            *client;
+	MatrixRoom              *room;
+	MatrixRtcSession        *session;
+	MatrixRtcKeyring        *keyring;
+	MatrixRtcKeyExchange    *keys;
+	MatrixRtcCallState       state;
+	GError                  *error;
+	GListStore              *participants;
+	MatrixRtcParticipant    *local;
+	gboolean                 allow_unencrypted;
+	gboolean                 encrypted;
+	gboolean                 media_enabled;
+	gboolean                 mic_muted;
+	gboolean                 camera_enabled;
+	MatrixRtcCallIntent      intent;
+	GstElement              *audio_source;
+	GstElement              *video_source;
+	MatrixRtcSinkFactory     sink_factory;
+	gpointer                 sink_data;
+	GDestroyNotify           sink_destroy;
+
+	MatrixRtcSfuCredentials *credentials;
+	MatrixRtcLivekitSignal  *signal;
+	MatrixRtcMedia          *media;
+	GTask                   *join_task;
+	guint                    join_timeout;
+	guint                    reconnect_source;
+	guint                    attempts;
+	guint                    max_attempts;
+	guint                    reconnect_ms;
+	GHashTable              *pending_cids;   /* cid -> kind */
+	GHashTable              *local_tracks;   /* kind -> track sid */
+	gulong                   key_set_handler;
+	GCancellable            *cancellable;
+};
+
+enum
+{
+	PROP_0,
+	PROP_STATE,
+	PROP_ENCRYPTED,
+	PROP_MICROPHONE_MUTED,
+	PROP_CAMERA_ENABLED,
+	PROP_RECONNECT_DELAY_MS,
+	PROP_MAX_RECONNECT_ATTEMPTS,
+	N_PROPS
+};
+
+enum
+{
+	SIGNAL_REMOTE_TRACK_ADDED,
+	N_SIGNALS
+};
+
+static GParamSpec *properties[N_PROPS];
+static guint signals[N_SIGNALS];
+
+G_DEFINE_FINAL_TYPE(MatrixRtcCall, matrix_rtc_call, G_TYPE_OBJECT)
+
+static void teardown_connection(MatrixRtcCall *self);
+
+static void
+matrix_rtc_call_dispose(
+	GObject *object
+){
+	MatrixRtcCall *self;
+
+	self = MATRIX_RTC_CALL(object);
+	if (self->cancellable != NULL)
+		g_cancellable_cancel(self->cancellable);
+	teardown_connection(self);
+	g_clear_handle_id(&self->reconnect_source, g_source_remove);
+	if (self->keyring != NULL)
+		g_clear_signal_handler(&self->key_set_handler, self->keyring);
+	if (self->keys != NULL)
+		matrix_rtc_key_exchange_stop(self->keys);
+	g_clear_object(&self->keys);
+	g_clear_object(&self->keyring);
+	g_clear_object(&self->session);
+	g_clear_object(&self->room);
+	g_clear_object(&self->client);
+	g_clear_object(&self->local);
+	if (self->audio_source != NULL)
+		gst_clear_object(&self->audio_source);
+	if (self->video_source != NULL)
+		gst_clear_object(&self->video_source);
+	if (self->sink_destroy != NULL && self->sink_data != NULL)
+		self->sink_destroy(self->sink_data);
+	self->sink_destroy = NULL;
+	self->sink_data = NULL;
+	g_clear_object(&self->cancellable);
+	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->dispose(object);
+}
+
+static void
+matrix_rtc_call_finalize(
+	GObject *object
+){
+	MatrixRtcCall *self;
+
+	self = MATRIX_RTC_CALL(object);
+	g_clear_error(&self->error);
+	g_object_unref(self->participants);
+	g_hash_table_unref(self->pending_cids);
+	g_hash_table_unref(self->local_tracks);
+	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->finalize(object);
+}
+
+static void
+matrix_rtc_call_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	MatrixRtcCall *self;
+
+	self = MATRIX_RTC_CALL(object);
+	switch (prop_id)
+	{
+	case PROP_STATE: g_value_set_enum(value, self->state); break;
+	case PROP_ENCRYPTED: g_value_set_boolean(value, self->encrypted); break;
+	case PROP_MICROPHONE_MUTED: g_value_set_boolean(value, self->mic_muted); break;
+	case PROP_CAMERA_ENABLED: g_value_set_boolean(value, self->camera_enabled); break;
+	case PROP_RECONNECT_DELAY_MS: g_value_set_uint(value, self->reconnect_ms); break;
+	case PROP_MAX_RECONNECT_ATTEMPTS: g_value_set_uint(value, self->max_attempts); break;
+	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_rtc_call_set_property(
+	GObject      *object,
+	guint         prop_id,
+	const GValue *value,
+	GParamSpec   *pspec
+){
+	MatrixRtcCall *self;
+
+	self = MATRIX_RTC_CALL(object);
+	switch (prop_id)
+	{
+	case PROP_MICROPHONE_MUTED: matrix_rtc_call_set_microphone_muted(self, g_value_get_boolean(value)); break;
+	case PROP_CAMERA_ENABLED: matrix_rtc_call_set_camera_enabled(self, g_value_get_boolean(value)); break;
+	case PROP_RECONNECT_DELAY_MS: self->reconnect_ms = g_value_get_uint(value); break;
+	case PROP_MAX_RECONNECT_ATTEMPTS: self->max_attempts = g_value_get_uint(value); break;
+	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+	}
+}
+
+static void
+matrix_rtc_call_class_init(
+	MatrixRtcCallClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->dispose = matrix_rtc_call_dispose;
+	object_class->finalize = matrix_rtc_call_finalize;
+	object_class->get_property = matrix_rtc_call_get_property;
+	object_class->set_property = matrix_rtc_call_set_property;
+
+	/**
+	 * MatrixRtcCall:state:
+	 *
+	 * The #MatrixRtcCallState.
+	 */
+	properties[PROP_STATE] = g_param_spec_enum("state", NULL, NULL, MATRIX_RTC_TYPE_CALL_STATE,
+		MATRIX_RTC_CALL_STATE_IDLE, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixRtcCall:encrypted:
+	 *
+	 * Whether media is end-to-end encrypted (decided when joining).
+	 */
+	properties[PROP_ENCRYPTED] = g_param_spec_boolean("encrypted", NULL, NULL, FALSE,
+		G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixRtcCall:microphone-muted:
+	 *
+	 * Whether our microphone is muted.
+	 */
+	properties[PROP_MICROPHONE_MUTED] = g_param_spec_boolean("microphone-muted", NULL, NULL, FALSE,
+		G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixRtcCall:camera-enabled:
+	 *
+	 * Whether our camera is sending (video calls).
+	 */
+	properties[PROP_CAMERA_ENABLED] = g_param_spec_boolean("camera-enabled", NULL, NULL, TRUE,
+		G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+	/**
+	 * MatrixRtcCall:reconnect-delay-ms:
+	 *
+	 * The first reconnection delay; it doubles per attempt.
+	 */
+	properties[PROP_RECONNECT_DELAY_MS] = g_param_spec_uint("reconnect-delay-ms", NULL, NULL, 10, 60000,
+		DEFAULT_RECONNECT_MS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	/**
+	 * MatrixRtcCall:max-reconnect-attempts:
+	 *
+	 * Reconnection attempts before the call fails.
+	 */
+	properties[PROP_MAX_RECONNECT_ATTEMPTS] = g_param_spec_uint("max-reconnect-attempts", NULL, NULL, 0, 100,
+		DEFAULT_MAX_ATTEMPTS, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS);
+	g_object_class_install_properties(object_class, N_PROPS, properties);
+
+	/**
+	 * MatrixRtcCall::remote-track-added:
+	 * @self: the call
+	 * @participant: the sender
+	 * @kind: audio or video
+	 * @sink: the element the decoded media is rendered into
+	 *
+	 * Emitted when a remote track starts playing.
+	 */
+	signals[SIGNAL_REMOTE_TRACK_ADDED] = g_signal_new("remote-track-added", G_TYPE_FROM_CLASS(klass),
+		G_SIGNAL_RUN_LAST, 0, NULL, NULL, NULL, G_TYPE_NONE, 3, MATRIX_RTC_TYPE_PARTICIPANT,
+		MATRIX_RTC_TYPE_MEDIA_KIND, GST_TYPE_ELEMENT);
+}
+
+static void
+matrix_rtc_call_init(
+	MatrixRtcCall *self
+){
+	self->participants = g_list_store_new(MATRIX_RTC_TYPE_PARTICIPANT);
+	self->media_enabled = TRUE;
+	self->camera_enabled = TRUE;
+	self->reconnect_ms = DEFAULT_RECONNECT_MS;
+	self->max_attempts = DEFAULT_MAX_ATTEMPTS;
+	self->pending_cids = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->local_tracks = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+	self->cancellable = g_cancellable_new();
+}
+
+/* ── State ───────────────────────────────────────────────────────────── */
+
+static void
+set_state(
+	MatrixRtcCall      *self,
+	MatrixRtcCallState  state
+){
+	if (self->state == state)
+		return;
+	self->state = state;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_STATE]);
+}
+
+static void
+fail(
+	MatrixRtcCall *self,
+	GError        *error
+){
+	g_clear_error(&self->error);
+	self->error = error;
+	g_message("MatrixRTC: the call failed: %s", error->message);
+	teardown_connection(self);
+	if (self->keys != NULL)
+		matrix_rtc_key_exchange_stop(self->keys);
+	if (matrix_rtc_session_is_joined(self->session))
+		matrix_rtc_session_leave_async(self->session, NULL, NULL, NULL);
+	if (self->join_task != NULL)
+	{
+		GTask *task;
+
+		task = g_steal_pointer(&self->join_task);
+		g_task_return_error(task, g_error_copy(error));
+		g_object_unref(task);
+	}
+	set_state(self, MATRIX_RTC_CALL_STATE_FAILED);
+}
+
+/* ── Participants ────────────────────────────────────────────────────── */
+
+static MatrixRtcParticipant *
+find_participant(
+	MatrixRtcCall *self,
+	const gchar   *sid,
+	const gchar   *identity,
+	guint         *position
+){
+	guint i;
+	guint n;
+
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->participants));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+
+		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+		if ((sid != NULL && g_strcmp0(matrix_rtc_participant_get_sid(p), sid) == 0) ||
+		    (identity != NULL && g_strcmp0(matrix_rtc_participant_get_identity(p), identity) == 0))
+		{
+			if (position != NULL)
+				*position = i;
+			return p;   /* the store keeps a reference */
+		}
+	}
+	return NULL;
+}
+
+static void
+refresh_encryption(
+	MatrixRtcCall        *self,
+	MatrixRtcParticipant *p
+){
+	const gchar *identity;
+
+	identity = matrix_rtc_participant_get_identity(p);
+	if (!self->encrypted || identity == NULL)
+		matrix_rtc_participant_set_encrypted_internal(p, FALSE);
+	else if (matrix_rtc_participant_is_local(p))
+		matrix_rtc_participant_set_encrypted_internal(p, TRUE);
+	else
+		matrix_rtc_participant_set_encrypted_internal(p,
+			matrix_rtc_keyring_get_latest_index(self->keyring, identity) >= 0);
+}
+
+/* Applies one ParticipantInfo (untrusted) to the model. */
+static void
+apply_participant(
+	MatrixRtcCall                *self,
+	const MatrixRtcLkParticipant *info
+){
+	MatrixRtcParticipant *p;
+	guint position;
+
+	if (info->identity == NULL || info->sid == NULL)
+		return;
+	if (self->local != NULL && g_strcmp0(info->identity, matrix_rtc_participant_get_identity(self->local)) == 0)
+		return;
+	p = find_participant(self, info->sid, info->identity, &position);
+	if (info->state == MATRIX_RTC_LK_STATE_DISCONNECTED)
+	{
+		if (p != NULL)
+			g_list_store_remove(self->participants, position);
+		return;
+	}
+	if (p == NULL)
+	{
+		g_autoptr(MatrixRtcParticipant) fresh = NULL;
+
+		if (g_list_model_get_n_items(G_LIST_MODEL(self->participants)) >= MATRIX_RTC_LK_MAX_PARTICIPANTS)
+			return;
+		fresh = matrix_rtc_participant_new_internal(info->identity, FALSE);
+		matrix_rtc_participant_update_internal(fresh, info);
+		refresh_encryption(self, fresh);
+		g_list_store_append(self->participants, fresh);
+		return;
+	}
+	matrix_rtc_participant_update_internal(p, info);
+	refresh_encryption(self, p);
+}
+
+static void
+on_key_set(
+	MatrixRtcKeyring *keyring,
+	const gchar      *identity,
+	guint             index,
+	gpointer          user_data
+){
+	MatrixRtcCall *self;
+	MatrixRtcParticipant *p;
+
+	self = user_data;
+	p = find_participant(self, NULL, identity, NULL);
+	if (p != NULL)
+		refresh_encryption(self, p);
+}
+
+static void
+update_local_media(
+	MatrixRtcCall *self
+){
+	gboolean video;
+
+	if (self->local == NULL)
+		return;
+	video = self->intent == MATRIX_RTC_CALL_INTENT_VIDEO;
+	matrix_rtc_participant_set_local_media_internal(self->local, TRUE, self->mic_muted, video,
+	                                                video && !self->camera_enabled);
+}
+
+/* ── Media plumbing ──────────────────────────────────────────────────── */
+
+static gchar *
+media_identity(
+	const gchar *track_sid,
+	const gchar *stream_id,
+	gpointer     user_data
+){
+	MatrixRtcCall *self;
+	const gchar *bar;
+	guint i;
+	guint n;
+
+	self = user_data;
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->participants));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+
+		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+		if (!matrix_rtc_participant_is_local(p) && *track_sid != '\0' &&
+		    matrix_rtc_participant_owns_track_internal(p, track_sid))
+			return g_strdup(matrix_rtc_participant_get_identity(p));
+	}
+	/* LiveKit stream ids are "<participant sid>|<track sid>". */
+	bar = strchr(stream_id, '|');
+	if (bar != NULL)
+	{
+		g_autofree gchar *sid = NULL;
+		MatrixRtcParticipant *p;
+
+		sid = g_strndup(stream_id, (gsize)(bar - stream_id));
+		p = find_participant(self, sid, NULL, NULL);
+		if (p != NULL && !matrix_rtc_participant_is_local(p))
+			return g_strdup(matrix_rtc_participant_get_identity(p));
+	}
+	return NULL;
+}
+
+static GstElement *
+media_sink(
+	const gchar        *identity,
+	MatrixRtcMediaKind  kind,
+	gpointer            user_data
+){
+	MatrixRtcCall *self;
+	MatrixRtcParticipant *p;
+
+	self = user_data;
+	p = find_participant(self, NULL, identity, NULL);
+	if (self->sink_factory == NULL || p == NULL)
+		return NULL;
+	return self->sink_factory(p, kind, self->sink_data);
+}
+
+static void
+on_remote_sink(
+	MatrixRtcMedia     *media,
+	const gchar        *identity,
+	MatrixRtcMediaKind  kind,
+	GstElement         *sink,
+	gpointer            user_data
+){
+	MatrixRtcCall *self;
+	MatrixRtcParticipant *p;
+
+	self = user_data;
+	p = find_participant(self, NULL, identity, NULL);
+	if (p != NULL)
+		g_signal_emit(self, signals[SIGNAL_REMOTE_TRACK_ADDED], 0, p, kind, sink);
+}
+
+static void
+send_sdp(
+	MatrixRtcCall          *self,
+	MatrixRtcLkRequestKind  kind,
+	const gchar            *type,
+	const gchar            *sdp
+){
+	g_autoptr(MatrixRtcLkRequest) request = NULL;
+
+	request = matrix_rtc_lk_request_new(kind);
+	request->sdp.type = g_strdup(type);
+	request->sdp.sdp = g_strdup(sdp);
+	matrix_rtc_livekit_signal_send(self->signal, request);
+}
+
+static void
+on_publisher_offer(
+	MatrixRtcMedia *media,
+	const gchar    *sdp,
+	gpointer        user_data
+){
+	send_sdp(MATRIX_RTC_CALL(user_data), MATRIX_RTC_LK_REQ_OFFER, "offer", sdp);
+}
+
+static void
+on_subscriber_answer(
+	MatrixRtcMedia *media,
+	const gchar    *sdp,
+	gpointer        user_data
+){
+	send_sdp(MATRIX_RTC_CALL(user_data), MATRIX_RTC_LK_REQ_ANSWER, "answer", sdp);
+}
+
+static void
+on_local_candidate(
+	MatrixRtcMedia *media,
+	guint           target,
+	const gchar    *candidate_init,
+	gpointer        user_data
+){
+	MatrixRtcCall *self;
+	g_autoptr(MatrixRtcLkRequest) request = NULL;
+
+	self = user_data;
+	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_TRICKLE);
+	request->trickle.candidate_init = g_strdup(candidate_init);
+	request->trickle.target = target;
+	matrix_rtc_livekit_signal_send(self->signal, request);
+}
+
+static void
+on_media_error(
+	MatrixRtcMedia *media,
+	GError         *error,
+	gpointer        user_data
+){
+	g_message("MatrixRTC: media: %s", error->message);
+}
+
+/* Builds the media engine and announces our tracks (AddTrackRequest);
+ * the offer follows the last TrackPublished. */
+static gboolean
+start_media(
+	MatrixRtcCall   *self,
+	MatrixRtcLkJoin *join,
+	GError         **error
+){
+	const gchar *identity;
+	guint kinds;
+	guint k;
+
+	if (!self->media_enabled)
+		return TRUE;
+	identity = matrix_rtc_session_get_own_livekit_identity(self->session);
+	self->media = matrix_rtc_media_new(self->keyring, identity, self->encrypted, error);
+	if (self->media == NULL)
+		return FALSE;
+	matrix_rtc_media_set_identity_func(self->media, media_identity, self);
+	matrix_rtc_media_set_sink_func(self->media, media_sink, self);
+	g_signal_connect(self->media, "publisher-offer", G_CALLBACK(on_publisher_offer), self);
+	g_signal_connect(self->media, "subscriber-answer", G_CALLBACK(on_subscriber_answer), self);
+	g_signal_connect(self->media, "ice-candidate", G_CALLBACK(on_local_candidate), self);
+	g_signal_connect(self->media, "remote-sink", G_CALLBACK(on_remote_sink), self);
+	g_signal_connect(self->media, "error", G_CALLBACK(on_media_error), self);
+	matrix_rtc_media_set_ice_servers(self->media, join->ice_servers);
+	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_AUDIO, self->mic_muted);
+	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_VIDEO, !self->camera_enabled);
+
+	g_hash_table_remove_all(self->pending_cids);
+	g_hash_table_remove_all(self->local_tracks);
+	kinds = self->intent == MATRIX_RTC_CALL_INTENT_VIDEO ? 2 : 1;
+	for (k = 0; k < kinds; k++)
+	{
+		g_autoptr(MatrixRtcLkRequest) request = NULL;
+		g_autofree gchar *cid = NULL;
+		GstElement *source;
+		MatrixRtcMediaKind kind;
+
+		kind = k == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
+		source = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? self->audio_source : self->video_source;
+		cid = matrix_rtc_random_hex(8);
+		if (!matrix_rtc_media_add_local_track(self->media, kind, cid, source, error))
+			return FALSE;
+		g_hash_table_insert(self->pending_cids, g_strdup(cid), GUINT_TO_POINTER(kind));
+		request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_ADD_TRACK);
+		request->add_track.cid = g_strdup(cid);
+		request->add_track.name = g_strdup(kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? "microphone" : "camera");
+		request->add_track.type = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_TRACK_AUDIO
+		                                                              : MATRIX_RTC_LK_TRACK_VIDEO;
+		request->add_track.source = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? MATRIX_RTC_LK_SOURCE_MICROPHONE
+		                                                                : MATRIX_RTC_LK_SOURCE_CAMERA;
+		request->add_track.muted = kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? self->mic_muted : !self->camera_enabled;
+		request->add_track.encryption = self->encrypted ? MATRIX_RTC_LK_ENCRYPTION_GCM
+		                                                : MATRIX_RTC_LK_ENCRYPTION_NONE;
+		if (kind == MATRIX_RTC_MEDIA_KIND_VIDEO)
+		{
+			request->add_track.width = 640;
+			request->add_track.height = 480;
+		}
+		matrix_rtc_livekit_signal_send(self->signal, request);
+	}
+	return matrix_rtc_media_start(self->media, error);
+}
+
+/* ── Signalling ──────────────────────────────────────────────────────── */
+
+static void connect_signal(MatrixRtcCall *self);
+
+static void
+teardown_connection(
+	MatrixRtcCall *self
+){
+	g_clear_handle_id(&self->join_timeout, g_source_remove);
+	if (self->signal != NULL)
+	{
+		g_signal_handlers_disconnect_by_data(self->signal, self);
+		matrix_rtc_livekit_signal_close(self->signal);
+		g_clear_object(&self->signal);
+	}
+	if (self->media != NULL)
+	{
+		g_signal_handlers_disconnect_by_data(self->media, self);
+		matrix_rtc_media_stop(self->media);
+		g_clear_object(&self->media);
+	}
+}
+
+static gboolean
+on_reconnect_due(
+	gpointer user_data
+){
+	MatrixRtcCall *self;
+
+	self = user_data;
+	self->reconnect_source = 0;
+	connect_signal(self);
+	return G_SOURCE_REMOVE;
+}
+
+/* The connection dropped: retry with back-off, or give up. */
+static void
+connection_lost(
+	MatrixRtcCall *self
+){
+	teardown_connection(self);
+	if (self->state == MATRIX_RTC_CALL_STATE_ENDED || self->state == MATRIX_RTC_CALL_STATE_FAILED)
+		return;
+	if (self->attempts >= self->max_attempts)
+	{
+		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                               "Lost the connection to the SFU and could not reconnect"));
+		return;
+	}
+	self->attempts++;
+	set_state(self, MATRIX_RTC_CALL_STATE_RECONNECTING);
+	g_clear_handle_id(&self->reconnect_source, g_source_remove);
+	self->reconnect_source = g_timeout_add(MIN(self->reconnect_ms << MIN(self->attempts - 1, 6), 60000),
+	                                       on_reconnect_due, self);
+}
+
+static void
+on_join_response(
+	MatrixRtcCall   *self,
+	MatrixRtcLkJoin *join
+){
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	g_clear_handle_id(&self->join_timeout, g_source_remove);
+	if (self->local == NULL)
+	{
+		self->local = matrix_rtc_participant_new_internal(matrix_rtc_session_get_own_livekit_identity(self->session),
+		                                                  TRUE);
+		g_list_store_insert(self->participants, 0, self->local);
+	}
+	matrix_rtc_participant_update_internal(self->local, join->participant);
+	update_local_media(self);
+	refresh_encryption(self, self->local);
+	for (i = 0; i < join->others->len; i++)
+		apply_participant(self, g_ptr_array_index(join->others, i));
+	matrix_rtc_livekit_signal_start_pings(self->signal, join->ping_interval, join->ping_timeout);
+	if (!start_media(self, join, &error))
+	{
+		fail(self, g_steal_pointer(&error));
+		return;
+	}
+	self->attempts = 0;
+	set_state(self, MATRIX_RTC_CALL_STATE_CONNECTED);
+	if (self->join_task != NULL)
+	{
+		GTask *task;
+
+		task = g_steal_pointer(&self->join_task);
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+	}
+}
+
+static void
+on_signal_response(
+	MatrixRtcLivekitSignal *signal,
+	gpointer                data,
+	gpointer                user_data
+){
+	MatrixRtcCall *self;
+	MatrixRtcLkResponse *response;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	self = user_data;
+	response = data;
+	if (self->state != MATRIX_RTC_CALL_STATE_CONNECTED && response->kind != MATRIX_RTC_LK_RESP_JOIN &&
+	    response->kind != MATRIX_RTC_LK_RESP_LEAVE)
+		return;   /* nothing but a JoinResponse is valid before joining */
+	switch (response->kind)
+	{
+	case MATRIX_RTC_LK_RESP_JOIN:
+		if (self->state != MATRIX_RTC_CALL_STATE_CONNECTED)
+			on_join_response(self, response->join);
+		break;
+	case MATRIX_RTC_LK_RESP_OFFER:
+		if (self->media != NULL && !matrix_rtc_media_set_subscriber_offer(self->media, response->sdp.sdp, &error))
+			g_message("MatrixRTC: subscriber offer refused: %s", error->message);
+		break;
+	case MATRIX_RTC_LK_RESP_ANSWER:
+		if (self->media != NULL && !matrix_rtc_media_set_publisher_answer(self->media, response->sdp.sdp, &error))
+			g_message("MatrixRTC: publisher answer refused: %s", error->message);
+		break;
+	case MATRIX_RTC_LK_RESP_TRICKLE:
+		if (self->media != NULL &&
+		    !matrix_rtc_media_add_ice_candidate(self->media, response->trickle.target,
+		                                        response->trickle.candidate_init, &error))
+			g_debug("MatrixRTC: candidate refused: %s", error->message);
+		break;
+	case MATRIX_RTC_LK_RESP_UPDATE:
+		for (i = 0; response->participants != NULL && i < response->participants->len; i++)
+			apply_participant(self, g_ptr_array_index(response->participants, i));
+		break;
+	case MATRIX_RTC_LK_RESP_TRACK_PUBLISHED:
+	{
+		gpointer kind;
+
+		if (!g_hash_table_lookup_extended(self->pending_cids, response->cid, NULL, &kind))
+			break;   /* not a track we asked for */
+		g_hash_table_replace(self->local_tracks, kind, g_strdup(response->track->sid));
+		g_hash_table_remove(self->pending_cids, response->cid);
+		if (g_hash_table_size(self->pending_cids) == 0 && self->media != NULL)
+			matrix_rtc_media_create_offer(self->media);
+		break;
+	}
+	case MATRIX_RTC_LK_RESP_MUTE:
+	{
+		/* The SFU muting one of our tracks (moderation), or a remote one. */
+		gpointer key;
+		gpointer value;
+		GHashTableIter iter;
+		gboolean ours;
+
+		ours = FALSE;
+		g_hash_table_iter_init(&iter, self->local_tracks);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+			if (g_strcmp0(value, response->mute.sid) == 0)
+			{
+				ours = TRUE;
+				if (GPOINTER_TO_UINT(key) == MATRIX_RTC_MEDIA_KIND_AUDIO)
+					matrix_rtc_call_set_microphone_muted(self, response->mute.muted);
+				else
+					matrix_rtc_call_set_camera_enabled(self, !response->mute.muted);
+			}
+		if (!ours)
+		{
+			guint n;
+
+			n = g_list_model_get_n_items(G_LIST_MODEL(self->participants));
+			for (i = 0; i < n; i++)
+			{
+				g_autoptr(MatrixRtcParticipant) p = NULL;
+
+				p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+				if (matrix_rtc_participant_owns_track_internal(p, response->mute.sid))
+					matrix_rtc_participant_set_track_muted_internal(p, response->mute.sid, response->mute.muted);
+			}
+		}
+		break;
+	}
+	case MATRIX_RTC_LK_RESP_SPEAKERS_CHANGED:
+		for (i = 0; response->speakers != NULL && i < response->speakers->len; i++)
+		{
+			MatrixRtcLkSpeaker *s;
+			MatrixRtcParticipant *p;
+
+			s = g_ptr_array_index(response->speakers, i);
+			p = find_participant(self, s->sid, NULL, NULL);
+			if (p != NULL)
+				matrix_rtc_participant_set_speaking_internal(p, s->active, s->level);
+		}
+		break;
+	case MATRIX_RTC_LK_RESP_LEAVE:
+		if (response->leave.action == MATRIX_RTC_LK_LEAVE_DISCONNECT && !response->leave.can_reconnect)
+		{
+			fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED, "The SFU ended our participation"));
+			return;
+		}
+		connection_lost(self);
+		break;
+	default:
+		break;
+	}
+}
+
+static void
+on_signal_disconnected(
+	MatrixRtcLivekitSignal *signal,
+	gboolean                lost,
+	gpointer                user_data
+){
+	MatrixRtcCall *self;
+
+	self = user_data;
+	if (self->state == MATRIX_RTC_CALL_STATE_CONNECTED || self->state == MATRIX_RTC_CALL_STATE_RECONNECTING ||
+	    self->state == MATRIX_RTC_CALL_STATE_CONNECTING)
+		connection_lost(self);
+}
+
+static gboolean
+on_join_timeout(
+	gpointer user_data
+){
+	MatrixRtcCall *self;
+
+	self = user_data;
+	self->join_timeout = 0;
+	connection_lost(self);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_signal_connected(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixRtcCall *self;
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_rtc_livekit_signal_connect_finish(MATRIX_RTC_LIVEKIT_SIGNAL(source), result, &error))
+	{
+		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+			return;
+		self = user_data;
+		if (MATRIX_RTC_LIVEKIT_SIGNAL(source) != self->signal)
+			return;
+		g_debug("MatrixRTC: SFU connection failed: %s", error->message);
+		connection_lost(self);
+		return;
+	}
+	self = user_data;
+	if (MATRIX_RTC_LIVEKIT_SIGNAL(source) != self->signal)
+		return;   /* a connection we already gave up on */
+	/* Wait for the JoinResponse. */
+	self->join_timeout = g_timeout_add_seconds(JOIN_TIMEOUT_S, on_join_timeout, self);
+}
+
+static void
+connect_signal(
+	MatrixRtcCall *self
+){
+	teardown_connection(self);
+	self->signal = matrix_rtc_livekit_signal_new();
+	g_signal_connect(self->signal, "response", G_CALLBACK(on_signal_response), self);
+	g_signal_connect(self->signal, "disconnected", G_CALLBACK(on_signal_disconnected), self);
+	matrix_rtc_livekit_signal_connect_async(self->signal, matrix_rtc_sfu_credentials_get_url(self->credentials),
+	                                        matrix_rtc_sfu_credentials_get_jwt(self->credentials), self->cancellable,
+	                                        on_signal_connected, self);
+}
+
+/* ── Join ────────────────────────────────────────────────────────────── */
+
+static void
+on_credentials(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixRtcCall *self;
+	GError *error;
+
+	self = user_data;
+	error = NULL;
+	if (self->state != MATRIX_RTC_CALL_STATE_CONNECTING)
+	{
+		/* Left while the token was being fetched. */
+		g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+		{
+			MatrixRtcSfuCredentials *late;
+
+			late = matrix_rtc_get_sfu_credentials_finish(MATRIX_RTC_SESSION(source), result, NULL);
+			if (late != NULL)
+				matrix_rtc_sfu_credentials_unref(late);
+		}
+		g_object_unref(self);
+		return;
+	}
+	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+	self->credentials = matrix_rtc_get_sfu_credentials_finish(MATRIX_RTC_SESSION(source), result, &error);
+	if (self->credentials == NULL)
+	{
+		if (!g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+			fail(self, error);
+		else
+			g_error_free(error);
+		g_object_unref(self);
+		return;
+	}
+	if (self->encrypted && !matrix_rtc_key_exchange_start(self->keys, &error))
+	{
+		fail(self, error);
+		g_object_unref(self);
+		return;
+	}
+	connect_signal(self);
+	g_object_unref(self);
+}
+
+static void
+on_session_joined(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixRtcCall *self;
+	GError *error;
+	MatrixRtcTransport *transport;
+
+	self = user_data;
+	error = NULL;
+	if (!matrix_rtc_session_join_finish(MATRIX_RTC_SESSION(source), result, &error))
+	{
+		if (self->state == MATRIX_RTC_CALL_STATE_CONNECTING)
+			fail(self, error);
+		else
+			g_error_free(error);
+		g_object_unref(self);
+		return;
+	}
+	if (self->state != MATRIX_RTC_CALL_STATE_CONNECTING)
+	{
+		/* Left (or disposed) while the membership was being published. */
+		matrix_rtc_session_leave_async(self->session, NULL, NULL, NULL);
+		g_object_unref(self);
+		return;
+	}
+	transport = matrix_rtc_session_get_active_transport(self->session);
+	if (transport == NULL)
+	{
+		fail(self, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "No SFU to connect to"));
+		g_object_unref(self);
+		return;
+	}
+	matrix_rtc_get_sfu_credentials_async(self->session, transport, self->cancellable, on_credentials, self);
+}
+
+/**
+ * matrix_rtc_call_new:
+ * @client: a logged-in #MatrixClient
+ * @room: the room whose call to join
+ * @machine: (nullable): the client's #MatrixCryptoMachine; required for
+ *   end-to-end encrypted media (and so for calls in encrypted rooms)
+ *
+ * Returns: (transfer full): a new, idle call
+ */
+MatrixRtcCall *
+matrix_rtc_call_new(
+	MatrixClient        *client,
+	MatrixRoom          *room,
+	MatrixCryptoMachine *machine
+){
+	MatrixRtcCall *self;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(client), NULL);
+	g_return_val_if_fail(MATRIX_IS_ROOM(room), NULL);
+	self = g_object_new(MATRIX_RTC_TYPE_CALL, NULL);
+	self->client = g_object_ref(client);
+	self->room = g_object_ref(room);
+	self->session = matrix_rtc_session_new(client, room, machine);
+	self->keyring = matrix_rtc_keyring_new();
+	self->keys = matrix_rtc_key_exchange_new(self->session, self->keyring);
+	self->key_set_handler = g_signal_connect(self->keyring, "key-set", G_CALLBACK(on_key_set), self);
+	return self;
+}
+
+/**
+ * matrix_rtc_call_join_async:
+ * @self: a #MatrixRtcCall
+ * @intent: audio (microphone) or video (microphone and camera)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called once connected (or failed)
+ * @user_data: data for @callback
+ *
+ * Joins the room's call.  In an encrypted room this fails with
+ * %MATRIX_ERROR_UNTRUSTED when media encryption is impossible (no crypto
+ * machine) unless matrix_rtc_call_set_allow_unencrypted() was called.
+ * Without libnice's GStreamer plugin the media engine is unavailable and
+ * the join fails with %MATRIX_ERROR_NOT_SUPPORTED (unless media was
+ * disabled with matrix_rtc_call_set_media_enabled()).
+ */
+void
+matrix_rtc_call_join_async(
+	MatrixRtcCall       *self,
+	MatrixRtcCallIntent  intent,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	GError *error;
+
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_rtc_call_join_async);
+	if (self->state == MATRIX_RTC_CALL_STATE_CONNECTING || self->state == MATRIX_RTC_CALL_STATE_CONNECTED ||
+	    self->state == MATRIX_RTC_CALL_STATE_RECONNECTING)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Already in the call");
+		g_object_unref(task);
+		return;
+	}
+	g_clear_error(&self->error);
+	error = NULL;
+	if (!matrix_rtc_init(&error) || (self->media_enabled && !matrix_rtc_media_is_available(&error)))
+	{
+		g_task_return_error(task, g_error_copy(error));
+		g_object_unref(task);
+		g_clear_error(&self->error);
+		self->error = error;
+		set_state(self, MATRIX_RTC_CALL_STATE_FAILED);
+		return;
+	}
+
+	/* Encryption: required in encrypted rooms unless explicitly waived. */
+	self->encrypted = matrix_rtc_session_get_machine(self->session) != NULL && matrix_room_is_encrypted(self->room);
+	if (matrix_room_is_encrypted(self->room) && !self->encrypted && !self->allow_unencrypted)
+	{
+		error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                            "Refusing an unencrypted call in an encrypted room");
+		g_task_return_error(task, g_error_copy(error));
+		g_object_unref(task);
+		g_clear_error(&self->error);
+		self->error = error;
+		set_state(self, MATRIX_RTC_CALL_STATE_FAILED);
+		return;
+	}
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_ENCRYPTED]);
+	self->intent = intent;
+	self->attempts = 0;
+	self->join_task = task;
+	set_state(self, MATRIX_RTC_CALL_STATE_CONNECTING);
+	matrix_rtc_session_join_async(self->session, intent, NULL, self->cancellable, on_session_joined,
+	                              g_object_ref(self));
+}
+
+/**
+ * matrix_rtc_call_join_finish:
+ * @self: a #MatrixRtcCall
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE once connected to the SFU
+ */
+gboolean
+matrix_rtc_call_join_finish(
+	MatrixRtcCall *self,
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+on_session_left(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = user_data;
+	error = NULL;
+	if (!matrix_rtc_session_leave_finish(MATRIX_RTC_SESSION(source), result, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_rtc_call_leave_async:
+ * @self: a #MatrixRtcCall
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Leaves the call: tells the SFU, stops media and key exchange (wiping
+ * every key) and publishes our leave.
+ */
+void
+matrix_rtc_call_leave_async(
+	MatrixRtcCall       *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_rtc_call_leave_async);
+	if (self->signal != NULL)
+	{
+		g_autoptr(MatrixRtcLkRequest) leave = NULL;
+
+		leave = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_LEAVE);
+		matrix_rtc_livekit_signal_send(self->signal, leave);
+	}
+	g_clear_handle_id(&self->reconnect_source, g_source_remove);
+	teardown_connection(self);
+	matrix_rtc_key_exchange_stop(self->keys);
+	if (self->join_task != NULL)
+	{
+		GTask *join;
+
+		join = g_steal_pointer(&self->join_task);
+		g_task_return_new_error(join, G_IO_ERROR, G_IO_ERROR_CANCELLED, "Left before connecting");
+		g_object_unref(join);
+	}
+	g_list_store_remove_all(self->participants);
+	g_clear_object(&self->local);
+	set_state(self, MATRIX_RTC_CALL_STATE_ENDED);
+	matrix_rtc_session_leave_async(self->session, cancellable, on_session_left, task);
+}
+
+/**
+ * matrix_rtc_call_leave_finish:
+ * @self: a #MatrixRtcCall
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE once our leave is published
+ */
+gboolean
+matrix_rtc_call_leave_finish(
+	MatrixRtcCall *self,
+	GAsyncResult  *result,
+	GError       **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* ── Accessors ───────────────────────────────────────────────────────── */
+
+/**
+ * matrix_rtc_call_get_session:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none): the call's session (memberships, ringing)
+ */
+MatrixRtcSession *
+matrix_rtc_call_get_session(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return self->session;
+}
+
+/**
+ * matrix_rtc_call_get_key_exchange:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none): the media key exchange (trust policy,
+ *   rotation timings, security warnings)
+ */
+MatrixRtcKeyExchange *
+matrix_rtc_call_get_key_exchange(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return self->keys;
+}
+
+/**
+ * matrix_rtc_call_get_keyring:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none): the media keyring
+ */
+MatrixRtcKeyring *
+matrix_rtc_call_get_keyring(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return self->keyring;
+}
+
+/**
+ * matrix_rtc_call_get_state:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: the call state
+ */
+MatrixRtcCallState
+matrix_rtc_call_get_state(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), MATRIX_RTC_CALL_STATE_IDLE);
+	return self->state;
+}
+
+/**
+ * matrix_rtc_call_get_error:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none) (nullable): why the call failed
+ */
+const GError *
+matrix_rtc_call_get_error(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return self->error;
+}
+
+/**
+ * matrix_rtc_call_get_participants:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none): a #GListModel of #MatrixRtcParticipant, ours
+ *   first
+ */
+GListModel *
+matrix_rtc_call_get_participants(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return G_LIST_MODEL(self->participants);
+}
+
+/**
+ * matrix_rtc_call_get_local_participant:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: (transfer none) (nullable): ourselves, once connected
+ */
+MatrixRtcParticipant *
+matrix_rtc_call_get_local_participant(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), NULL);
+	return self->local;
+}
+
+/**
+ * matrix_rtc_call_is_encrypted:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether media is end-to-end encrypted
+ */
+gboolean
+matrix_rtc_call_is_encrypted(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->encrypted;
+}
+
+/**
+ * matrix_rtc_call_set_allow_unencrypted:
+ * @self: a #MatrixRtcCall
+ * @allow: whether an unencrypted call in an encrypted room is acceptable
+ *
+ * An explicit, user-visible opt-out of the "encrypted room, encrypted
+ * call" rule.  Off by default.
+ */
+void
+matrix_rtc_call_set_allow_unencrypted(
+	MatrixRtcCall *self,
+	gboolean       allow
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	self->allow_unencrypted = allow;
+}
+
+/**
+ * matrix_rtc_call_get_allow_unencrypted:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether unencrypted calls in encrypted rooms are allowed
+ */
+gboolean
+matrix_rtc_call_get_allow_unencrypted(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->allow_unencrypted;
+}
+
+/**
+ * matrix_rtc_call_set_media_enabled:
+ * @self: a #MatrixRtcCall
+ * @enabled: %FALSE to join without media (signalling, membership and key
+ *   exchange only)
+ *
+ * Without media no GStreamer pipeline is built: useful for presence in a
+ * call, and for hermetic tests.  Takes effect on the next join.
+ */
+void
+matrix_rtc_call_set_media_enabled(
+	MatrixRtcCall *self,
+	gboolean       enabled
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	self->media_enabled = enabled;
+}
+
+/**
+ * matrix_rtc_call_get_media_enabled:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether media is set up on join
+ */
+gboolean
+matrix_rtc_call_get_media_enabled(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->media_enabled;
+}
+
+/**
+ * matrix_rtc_call_set_audio_source:
+ * @self: a #MatrixRtcCall
+ * @source: (nullable) (transfer none): the element producing raw audio
+ *   (e.g. `audiotestsrc`), or %NULL for `autoaudiosrc`
+ *
+ * Overrides the microphone; takes effect on the next (re)connection.
+ */
+void
+matrix_rtc_call_set_audio_source(
+	MatrixRtcCall *self,
+	GstElement    *source
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	if (source != NULL)
+		gst_object_ref_sink(source);
+	gst_clear_object(&self->audio_source);
+	self->audio_source = source;
+}
+
+/**
+ * matrix_rtc_call_set_video_source:
+ * @self: a #MatrixRtcCall
+ * @source: (nullable) (transfer none): the element producing raw video,
+ *   or %NULL for `autovideosrc`
+ *
+ * Overrides the camera; takes effect on the next (re)connection.
+ */
+void
+matrix_rtc_call_set_video_source(
+	MatrixRtcCall *self,
+	GstElement    *source
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	if (source != NULL)
+		gst_object_ref_sink(source);
+	gst_clear_object(&self->video_source);
+	self->video_source = source;
+}
+
+static gboolean
+set_device(
+	MatrixRtcCall *self,
+	GstDevice     *device,
+	const gchar   *klass,
+	gboolean       video,
+	GError       **error
+){
+	GstElement *source;
+
+	if (device == NULL)
+	{
+		if (video)
+			matrix_rtc_call_set_video_source(self, NULL);
+		else
+			matrix_rtc_call_set_audio_source(self, NULL);
+		return TRUE;
+	}
+	if (!gst_device_has_classes(device, klass))
+	{
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The device is not a %s", klass);
+		return FALSE;
+	}
+	source = gst_device_create_element(device, NULL);
+	if (source == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The device has no source element");
+		return FALSE;
+	}
+	if (video)
+		matrix_rtc_call_set_video_source(self, source);
+	else
+		matrix_rtc_call_set_audio_source(self, source);
+	return TRUE;
+}
+
+/**
+ * matrix_rtc_call_set_audio_device:
+ * @self: a #MatrixRtcCall
+ * @device: (nullable): an `Audio/Source` #GstDevice (from a
+ *   #GstDeviceMonitor), or %NULL for the default
+ * @error: return location for a #GError
+ *
+ * Selects the microphone.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_rtc_call_set_audio_device(
+	MatrixRtcCall *self,
+	GstDevice     *device,
+	GError       **error
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return set_device(self, device, "Audio/Source", FALSE, error);
+}
+
+/**
+ * matrix_rtc_call_set_video_device:
+ * @self: a #MatrixRtcCall
+ * @device: (nullable): a `Video/Source` #GstDevice, or %NULL for the default
+ * @error: return location for a #GError
+ *
+ * Selects the camera.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_rtc_call_set_video_device(
+	MatrixRtcCall *self,
+	GstDevice     *device,
+	GError       **error
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return set_device(self, device, "Video/Source", TRUE, error);
+}
+
+/**
+ * matrix_rtc_call_set_sink_factory:
+ * @self: a #MatrixRtcCall
+ * @factory: (nullable) (scope notified) (closure user_data) (destroy destroy):
+ *   creates the sink of each remote track
+ * @user_data: data for @factory
+ * @destroy: (nullable): frees @user_data
+ *
+ * Lets the frontend render remote tracks (e.g. into a toolkit video
+ * sink).  Without a factory, audio plays on `autoaudiosink` and video goes
+ * to an RGBA `appsink` handed out by #MatrixRtcCall::remote-track-added.
+ */
+void
+matrix_rtc_call_set_sink_factory(
+	MatrixRtcCall        *self,
+	MatrixRtcSinkFactory  factory,
+	gpointer              user_data,
+	GDestroyNotify        destroy
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	if (self->sink_destroy != NULL && self->sink_data != NULL)
+		self->sink_destroy(self->sink_data);
+	self->sink_factory = factory;
+	self->sink_data = user_data;
+	self->sink_destroy = destroy;
+}
+
+static void
+send_mute(
+	MatrixRtcCall      *self,
+	MatrixRtcMediaKind  kind,
+	gboolean            muted
+){
+	g_autoptr(MatrixRtcLkRequest) request = NULL;
+	const gchar *sid;
+
+	sid = g_hash_table_lookup(self->local_tracks, GUINT_TO_POINTER(kind));
+	if (sid == NULL || self->signal == NULL)
+		return;
+	request = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_MUTE);
+	request->mute.sid = g_strdup(sid);
+	request->mute.muted = muted;
+	matrix_rtc_livekit_signal_send(self->signal, request);
+}
+
+/**
+ * matrix_rtc_call_set_microphone_muted:
+ * @self: a #MatrixRtcCall
+ * @muted: whether to mute
+ *
+ * Mutes or unmutes the microphone (no audio frames leave while muted) and
+ * tells the SFU.
+ */
+void
+matrix_rtc_call_set_microphone_muted(
+	MatrixRtcCall *self,
+	gboolean       muted
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	muted = !!muted;
+	if (self->mic_muted == muted)
+		return;
+	self->mic_muted = muted;
+	if (self->media != NULL)
+		matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_AUDIO, muted);
+	send_mute(self, MATRIX_RTC_MEDIA_KIND_AUDIO, muted);
+	update_local_media(self);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MICROPHONE_MUTED]);
+}
+
+/**
+ * matrix_rtc_call_get_microphone_muted:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether the microphone is muted
+ */
+gboolean
+matrix_rtc_call_get_microphone_muted(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->mic_muted;
+}
+
+/**
+ * matrix_rtc_call_set_camera_enabled:
+ * @self: a #MatrixRtcCall
+ * @enabled: whether the camera sends
+ *
+ * Turns the camera on or off (video calls) and tells the SFU.
+ */
+void
+matrix_rtc_call_set_camera_enabled(
+	MatrixRtcCall *self,
+	gboolean       enabled
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	enabled = !!enabled;
+	if (self->camera_enabled == enabled)
+		return;
+	self->camera_enabled = enabled;
+	if (self->media != NULL)
+		matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_VIDEO, !enabled);
+	send_mute(self, MATRIX_RTC_MEDIA_KIND_VIDEO, !enabled);
+	update_local_media(self);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_CAMERA_ENABLED]);
+}
+
+/**
+ * matrix_rtc_call_get_camera_enabled:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether the camera sends
+ */
+gboolean
+matrix_rtc_call_get_camera_enabled(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->camera_enabled;
+}

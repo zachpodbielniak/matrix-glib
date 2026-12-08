@@ -1,0 +1,1018 @@
+/* test-rtc-signalling.c - MatrixRTC signalling: transports, memberships, delayed events, tokens, ringing
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Everything that needs no media, against the in-process mock homeserver
+ * (and a second mock playing the MatrixRTC JWT service): transport
+ * discovery with its fallbacks, membership parsing (legacy state, MSC4143
+ * sticky, Element Call 2025), the session's join/refresh/leave including
+ * MSC4140 delayed leaves, OpenID + /sfu/get and MSC4195 get_token, the
+ * MSC4195 identity hash vectors, and MSC4075/MSC4310 ringing.
+ */
+
+#include "mock-homeserver.c"
+#include "rooms/matrix-room-private.h"
+#include "matrix-glib-rtc.h"
+
+#include <string.h>
+
+#define ROOM      "!call:example.org"
+#define ALICE     "@alice:example.org"
+#define BOB       "@bob:example.org"
+#define DELAYED   "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/"
+#define LEGACY_KEY "_@alice:example.org_ALICE_m.call"
+#define STATE_PATH "/_matrix/client/v3/rooms/" ROOM "/state/org.matrix.msc3401.call.member/" LEGACY_KEY
+
+typedef struct
+{
+	MockHomeserver *mock;
+	MatrixClient   *client;
+} Fixture;
+
+static void
+feed(
+	Fixture     *f,
+	const gchar *json
+){
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	root = json_from_string(json, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_process_sync_internal(f->client, json_node_get_object(root), &error));
+	g_assert_no_error(error);
+}
+
+/* A joined room with the given extra state and timeline events. */
+static void
+feed_room(
+	Fixture     *f,
+	const gchar *state,
+	const gchar *timeline
+){
+	g_autofree gchar *json = NULL;
+
+	json = g_strdup_printf("{\"next_batch\":\"x\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	                       "{\"type\":\"m.room.create\",\"state_key\":\"\",\"sender\":\"" ALICE "\","
+	                       "\"event_id\":\"$create\",\"origin_server_ts\":1,\"content\":{\"room_version\":\"11\"}},"
+	                       "{\"type\":\"m.room.member\",\"state_key\":\"" ALICE "\",\"sender\":\"" ALICE "\","
+	                       "\"event_id\":\"$m\",\"origin_server_ts\":1,\"content\":{\"membership\":\"join\"}}%s%s]},"
+	                       "\"timeline\":{\"events\":[%s]}}}}}",
+	                       state != NULL ? "," : "", state != NULL ? state : "", timeline != NULL ? timeline : "");
+	feed(f, json);
+}
+
+static void
+setup(
+	Fixture *f
+){
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+
+	f->mock = mock_homeserver_new();
+	http = mock_http_new(f->mock);
+	matrix_http_set_max_retries(http, 0);
+	f->client = matrix_client_new(http, NULL, MATRIX_STORE(matrix_store_memory_new()));
+	session = matrix_session_new(mock_homeserver_get_url(f->mock), ALICE, "ALICE", "tok");
+	g_assert_true(matrix_client_set_session(f->client, session, NULL));
+	g_object_unref(matrix_client_get_store(f->client));
+	feed_room(f, NULL, NULL);
+}
+
+static void
+teardown(
+	Fixture *f
+){
+	g_clear_object(&f->client);
+	mock_homeserver_free(f->mock);
+}
+
+static MatrixRoom *
+room(
+	Fixture *f
+){
+	MatrixRoom *r;
+
+	r = matrix_client_get_room(f->client, ROOM);
+	g_assert_nonnull(r);
+	return r;
+}
+
+static JsonObject *
+parse(
+	const gchar *text
+){
+	g_autoptr(JsonNode) node = NULL;
+
+	node = json_from_string(text, NULL);
+	g_assert_nonnull(node);
+	g_assert_true(JSON_NODE_HOLDS_OBJECT(node));
+	return json_object_ref(json_node_get_object(node));
+}
+
+
+/* Spins until @path was requested @n times. */
+static void
+wait_requests(
+	Fixture     *f,
+	const gchar *path,
+	guint        n
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (mock_homeserver_count(f->mock, path) < n)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/* ── Identity hashing (MSC4195 vectors) ──────────────────────────────── */
+
+static void
+test_hash_identity(void)
+{
+	g_autofree gchar *identity = NULL;
+	g_autofree gchar *alias = NULL;
+
+	identity = matrix_rtc_hash_identity("@alice:example.com", "memberABC");
+	g_assert_cmpstr(identity, ==, "M3VnsLXrkbxIDINXO64u8PZzFyD9ZYFiQULR2dshWYs");
+	alias = matrix_rtc_hash_identity("!roomid:example.com", "slot1234");
+	g_assert_cmpstr(alias, ==, "O8437W3+jmzMVjoIP3tNwbm+XxHQk2iKpOA7aqw3qSc");
+	g_assert_null(matrix_rtc_hash_identity("\xff", "x"));
+}
+
+/* ── Transports ──────────────────────────────────────────────────────── */
+
+static GPtrArray *
+discover(
+	Fixture *f
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GPtrArray *transports;
+
+	matrix_rtc_discover_transports_async(f->client, NULL, mock_store_result, &result);
+	mock_await(&result);
+	transports = matrix_rtc_discover_transports_finish(f->client, result, &error);
+	g_assert_no_error(error);
+	return transports;
+}
+
+static void
+test_transports(void)
+{
+	Fixture f;
+	g_autoptr(GPtrArray) t = NULL;
+	MatrixRtcTransport *first;
+
+	setup(&f);
+	/* Nothing anywhere: an empty list. */
+	t = discover(&f);
+	g_assert_cmpuint(t->len, ==, 0);
+	g_clear_pointer(&t, g_ptr_array_unref);
+
+	/* .well-known only: the single-object form; an insecure entry is
+	 * skipped in the list form. */
+	mock_homeserver_add_response(f.mock, "GET", "/.well-known/matrix/client", 200,
+		"{\"org.matrix.msc4143.rtc_foci\":{\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\"}}",
+		NULL, NULL);
+	t = discover(&f);
+	g_assert_cmpuint(t->len, ==, 1);
+	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(g_ptr_array_index(t, 0)), ==,
+	                "https://jwt.example.org");
+	g_assert_null(mock_homeserver_last(f.mock, "/.well-known/matrix/client")->authorization);
+	g_clear_pointer(&t, g_ptr_array_unref);
+
+	/* The unstable endpoint (field rtc_transports) beats .well-known. */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/unstable/org.matrix.msc4143/rtc/transports", 200,
+		"{\"rtc_transports\":[{\"type\":\"livekit\",\"livekit_service_url\":\"http://evil.example.org\"},"
+		"{\"type\":\"carrier-pigeon\"},{\"type\":\"m.livekit\",\"url\":\"wss://sfu.example.org\"}]}", NULL, NULL);
+	t = discover(&f);
+	g_assert_cmpuint(t->len, ==, 1);
+	first = g_ptr_array_index(t, 0);
+	g_assert_cmpstr(matrix_rtc_transport_get_transport_type(first), ==, MATRIX_RTC_TRANSPORT_M_LIVEKIT);
+	g_assert_cmpstr(matrix_rtc_transport_get_url(first), ==, "wss://sfu.example.org");
+	g_assert_true(matrix_rtc_transport_uses_hashed_identity(first));
+	g_clear_pointer(&t, g_ptr_array_unref);
+
+	/* v1 (field transports) beats both. */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v1/rtc/transports", 200,
+		"{\"transports\":[{\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org/v1\"}]}",
+		NULL, NULL);
+	t = discover(&f);
+	g_assert_cmpuint(t->len, ==, 1);
+	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(g_ptr_array_index(t, 0)), ==,
+	                "https://jwt.example.org/v1");
+	g_assert_nonnull(mock_homeserver_last(f.mock, "/_matrix/client/v1/rtc/transports")->authorization);
+	teardown(&f);
+}
+
+static void
+test_transport_json(void)
+{
+	g_autoptr(JsonObject) bad_ws = NULL;
+	g_autoptr(JsonObject) userinfo = NULL;
+	g_autoptr(JsonObject) both = NULL;
+	g_autoptr(JsonObject) out = NULL;
+	g_autoptr(MatrixRtcTransport) t = NULL;
+	g_autoptr(GError) error = NULL;
+
+	bad_ws = parse("{\"type\":\"m.livekit\",\"url\":\"ws://sfu.example.org\"}");
+	g_assert_null(matrix_rtc_transport_new_from_json(bad_ws, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	userinfo = parse("{\"type\":\"livekit\",\"livekit_service_url\":\"https://u:p@jwt.example.org\"}");
+	g_assert_null(matrix_rtc_transport_new_from_json(userinfo, &error));
+	g_clear_error(&error);
+	both = parse("{\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\","
+	             "\"url\":\"wss://sfu.example.org\",\"livekit_alias\":\"!x:y\"}");
+	t = matrix_rtc_transport_new_from_json(both, &error);
+	g_assert_no_error(error);
+	g_assert_false(matrix_rtc_transport_uses_hashed_identity(t));
+	g_assert_cmpstr(matrix_rtc_transport_get_url(t), ==, "wss://sfu.example.org");
+	out = matrix_rtc_transport_to_json(t);
+	g_assert_cmpstr(json_object_get_string_member(out, "type"), ==, "livekit");
+	g_assert_null(matrix_rtc_transport_new_livekit("ftp://x.example.org"));
+	g_assert_null(matrix_rtc_transport_new_m_livekit("https://x.example.org"));
+}
+
+/* ── Membership parsing ──────────────────────────────────────────────── */
+
+static MatrixEvent *
+event_from(
+	const gchar *json
+){
+	g_autoptr(GError) error = NULL;
+	MatrixEvent *event;
+
+	event = matrix_event_new_from_string(json, ROOM, &error);
+	g_assert_no_error(error);
+	return event;
+}
+
+static void
+test_membership_legacy(void)
+{
+	g_autoptr(MatrixEvent) join = NULL;
+	g_autoptr(MatrixEvent) leave = NULL;
+	g_autoptr(MatrixEvent) bad = NULL;
+	g_autoptr(MatrixRtcMembership) m = NULL;
+	g_autoptr(GError) error = NULL;
+
+	/* Element Call's state membership (created_ts earlier than the event). */
+	join = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+	                  "\"sender\":\"" BOB "\",\"event_id\":\"$j\",\"origin_server_ts\":2000,\"content\":{"
+	                  "\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"BOB\","
+	                  "\"membershipID\":\"@bob:example.org:BOB\",\"created_ts\":1000,\"expires\":5000,"
+	                  "\"m.call.intent\":\"audio\",\"focus_active\":{\"type\":\"livekit\","
+	                  "\"focus_selection\":\"oldest_membership\"},\"foci_preferred\":[{\"type\":\"livekit\","
+	                  "\"livekit_service_url\":\"https://jwt.example.org\",\"livekit_alias\":\"" ROOM "\"}]}}");
+	m = matrix_rtc_membership_new_from_event(join, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_rtc_membership_is_joined(m));
+	g_assert_cmpint(matrix_rtc_membership_get_kind(m), ==, MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE);
+	g_assert_cmpstr(matrix_rtc_membership_get_user_id(m), ==, BOB);
+	g_assert_cmpstr(matrix_rtc_membership_get_device_id(m), ==, "BOB");
+	g_assert_false(matrix_rtc_membership_is_device_authenticated(m));
+	g_assert_cmpstr(matrix_rtc_membership_get_slot_id(m), ==, "m.call#room");
+	g_assert_cmpstr(matrix_rtc_membership_get_call_id(m), ==, "");
+	g_assert_cmpint(matrix_rtc_membership_get_intent(m), ==, MATRIX_RTC_CALL_INTENT_AUDIO);
+	g_assert_cmpstr(matrix_rtc_membership_get_focus_selection(m), ==, "oldest_membership");
+	g_assert_cmpuint(matrix_rtc_membership_get_foci_preferred(m)->len, ==, 1);
+	g_assert_cmpint(matrix_rtc_membership_get_joined_ts(m), ==, 1000);
+	g_assert_cmpint(matrix_rtc_membership_get_expires_ts(m), ==, 6000);
+	g_assert_false(matrix_rtc_membership_is_expired(m, 5999));
+	g_assert_true(matrix_rtc_membership_is_expired(m, 6000));
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(m), ==, "@bob:example.org:BOB");
+	g_assert_cmpstr(matrix_rtc_membership_get_key(m), ==, "_@bob:example.org_BOB_m.call");
+	g_clear_object(&m);
+
+	/* {} is a leave. */
+	leave = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+	                   "\"sender\":\"" BOB "\",\"event_id\":\"$l\",\"origin_server_ts\":3000,\"content\":{}}");
+	m = matrix_rtc_membership_new_from_event(leave, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_false(matrix_rtc_membership_is_joined(m));
+	g_assert_true(matrix_rtc_membership_is_expired(m, 0));
+	g_clear_object(&m);
+
+	/* No device id: refused. */
+	bad = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"x\",\"sender\":\"" BOB "\","
+	                 "\"event_id\":\"$b\",\"origin_server_ts\":1,\"content\":{\"application\":\"m.call\"}}");
+	g_assert_null(matrix_rtc_membership_new_from_event(bad, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+}
+
+static void
+test_membership_sticky(void)
+{
+	g_autoptr(MatrixEvent) join = NULL;
+	g_autoptr(MatrixEvent) leave = NULL;
+	g_autoptr(MatrixEvent) mismatch = NULL;
+	g_autoptr(MatrixEvent) ec2025 = NULL;
+	g_autoptr(MatrixRtcMembership) m = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *hash = NULL;
+	gint64 now;
+
+	now = g_get_real_time() / 1000;
+	json = g_strdup_printf("{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"" BOB "\",\"event_id\":\"$s\","
+	                       "\"origin_server_ts\":%" G_GINT64_FORMAT ",\"msc4354_sticky\":{\"duration_ms\":60000},"
+	                       "\"content\":{\"slot_id\":\"m.call#ROOM\",\"application\":{\"type\":\"m.call\","
+	                       "\"m.call.intent\":\"video\"},\"member\":{\"id\":\"abc123\",\"membership\":\"join\"},"
+	                       "\"msc4354_sticky_key\":\"abc123\",\"transports\":{\"published\":[{\"type\":\"m.livekit\","
+	                       "\"url\":\"wss://sfu.example.org\"}],\"can_subscribe\":[\"m.livekit\"]}}}", now);
+	join = event_from(json);
+	/* Cleartext: no attributable device. */
+	m = matrix_rtc_membership_new_from_event(join, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_rtc_membership_is_joined(m));
+	g_assert_cmpint(matrix_rtc_membership_get_kind(m), ==, MATRIX_RTC_MEMBERSHIP_KIND_STICKY);
+	g_assert_null(matrix_rtc_membership_get_device_id(m));
+	g_assert_cmpstr(matrix_rtc_membership_get_slot_id(m), ==, "m.call#room");
+	g_assert_cmpstr(matrix_rtc_membership_get_member_id(m), ==, "abc123");
+	g_assert_cmpint(matrix_rtc_membership_get_expires_ts(m), ==, now + 60000);
+	hash = matrix_rtc_hash_identity(BOB, "abc123");
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(m), ==, hash);
+	g_clear_object(&m);
+	/* Decrypted: the device comes from the Megolm session. */
+	m = matrix_rtc_membership_new_from_event(join, "BOBDEV", &error);
+	g_assert_cmpstr(matrix_rtc_membership_get_device_id(m), ==, "BOBDEV");
+	g_assert_true(matrix_rtc_membership_is_device_authenticated(m));
+	g_clear_object(&m);
+
+	leave = event_from("{\"type\":\"m.rtc.member\",\"sender\":\"" BOB "\",\"event_id\":\"$sl\","
+	                   "\"origin_server_ts\":5,\"content\":{\"slot_id\":\"m.call#room\",\"member\":{\"id\":\"abc123\","
+	                   "\"membership\":\"leave\"},\"msc4354_sticky_key\":\"abc123\",\"leave_reason\":{\"code\":\"leave\"}}}");
+	m = matrix_rtc_membership_new_from_event(leave, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_false(matrix_rtc_membership_is_joined(m));
+	g_clear_object(&m);
+
+	mismatch = event_from("{\"type\":\"m.rtc.member\",\"sender\":\"" BOB "\",\"event_id\":\"$x\","
+	                      "\"origin_server_ts\":5,\"content\":{\"member\":{\"id\":\"a\",\"membership\":\"join\"},"
+	                      "\"msc4354_sticky_key\":\"a\",\"sticky_key\":\"b\",\"application\":{\"type\":\"m.call\"}}}");
+	g_assert_null(matrix_rtc_membership_new_from_event(mismatch, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	/* Element Call 2025: rtc_transports with a JWT service, no membership
+	 * field: joined, user:device identity once the device is known. */
+	ec2025 = event_from("{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"" BOB "\",\"event_id\":\"$e\","
+	                    "\"origin_server_ts\":5,\"content\":{\"application\":{\"type\":\"m.call\","
+	                    "\"m.call.intent\":\"audio\"},\"slot_id\":\"m.call#ROOM\",\"rtc_transports\":[{\"type\":"
+	                    "\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\"}],\"member\":{\"device_id\":"
+	                    "\"BOB\",\"user_id\":\"" BOB "\",\"id\":\"m1\"},\"versions\":[],\"msc4354_sticky_key\":\"m1\"}}");
+	m = matrix_rtc_membership_new_from_event(ec2025, "BOB", &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_rtc_membership_is_joined(m));
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(m), ==, "@bob:example.org:BOB");
+}
+
+/* ── Session ─────────────────────────────────────────────────────────── */
+
+static GPtrArray *
+legacy_transports(void)
+{
+	GPtrArray *t;
+
+	t = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(t, matrix_rtc_transport_new_livekit("https://jwt.example.org"));
+	return t;
+}
+
+static void
+join_session(
+	MatrixRtcSession *session,
+	GPtrArray        *transports
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	matrix_rtc_session_join_async(session, MATRIX_RTC_CALL_INTENT_VIDEO, transports, NULL, mock_store_result,
+	                              &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_session_join_finish(session, result, &error));
+	g_assert_no_error(error);
+}
+
+static void
+leave_session(
+	MatrixRtcSession *session
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	matrix_rtc_session_leave_async(session, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_session_leave_finish(session, result, &error));
+	g_assert_no_error(error);
+}
+
+static void
+test_session_legacy(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(JsonObject) join = NULL;
+	const MockRequest *request;
+	JsonObject *foci;
+	guint state_puts;
+
+	setup(&f);
+	/* The delayed leave answers first, then the join. */
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"delay_id\":\"syd_1\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$myjoin\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", DELAYED "syd_1", 200, "{}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	g_object_set(session, "delayed-leave-ms", 5000, "delayed-leave-restart-ms", 100, NULL);
+	transports = legacy_transports();
+	join_session(session, transports);
+	g_assert_true(matrix_rtc_session_is_joined(session));
+	g_assert_cmpstr(matrix_rtc_session_get_delayed_leave_id(session), ==, "syd_1");
+	g_assert_cmpstr(matrix_rtc_session_get_own_event_id(session), ==, "$myjoin");
+	g_assert_cmpstr(matrix_rtc_session_get_own_livekit_identity(session), ==, "@alice:example.org:ALICE");
+
+	/* Request 1: the delayed leave ({} with the MSC4140 delay). */
+	g_assert_cmpuint(mock_homeserver_count(f.mock, STATE_PATH), ==, 2);
+	request = g_ptr_array_index(f.mock->requests, f.mock->requests->len - 2);
+	g_assert_cmpstr(request->path, ==, STATE_PATH);
+	g_assert_cmpstr(request->query, ==, "org.matrix.msc4140.delay=5000");
+	g_assert_cmpstr(request->body, ==, "{}");
+	/* Request 2: the join, as Element Call writes it. */
+	request = mock_homeserver_last(f.mock, STATE_PATH);
+	g_assert_null(request->query);
+	join = parse(request->body);
+	g_assert_cmpstr(json_object_get_string_member(join, "application"), ==, "m.call");
+	g_assert_cmpstr(json_object_get_string_member(join, "call_id"), ==, "");
+	g_assert_cmpstr(json_object_get_string_member(join, "scope"), ==, "m.room");
+	g_assert_cmpstr(json_object_get_string_member(join, "device_id"), ==, "ALICE");
+	g_assert_cmpstr(json_object_get_string_member(join, "membershipID"), ==, "@alice:example.org:ALICE");
+	g_assert_cmpstr(json_object_get_string_member(join, "m.call.intent"), ==, "video");
+	g_assert_cmpint(json_object_get_int_member(join, "expires"), >=, G_GINT64_CONSTANT(14400000));
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(join, "focus_active"),
+	                                              "focus_selection"), ==, "oldest_membership");
+	foci = json_array_get_object_element(json_object_get_array_member(join, "foci_preferred"), 0);
+	g_assert_cmpstr(json_object_get_string_member(foci, "livekit_service_url"), ==, "https://jwt.example.org");
+	g_assert_cmpstr(json_object_get_string_member(foci, "livekit_alias"), ==, ROOM);
+
+	/* The delayed leave is restarted periodically. */
+	wait_requests(&f, DELAYED "syd_1", 2);
+	{
+		g_autoptr(JsonObject) action = NULL;
+
+		action = parse(mock_homeserver_last(f.mock, DELAYED "syd_1")->body);
+		g_assert_cmpstr(json_object_get_string_member(action, "action"), ==, "restart");
+	}
+
+	/* A restart that finds the delayed event gone (it fired): publish
+	 * again with a new delayed leave. */
+	state_puts = mock_homeserver_count(f.mock, STATE_PATH);
+	mock_homeserver_add_response(f.mock, "POST", DELAYED "syd_1", 404,
+	                             "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"gone\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"delay_id\":\"syd_2\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$rejoin\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", DELAYED "syd_2", 200, "{}", NULL, NULL);
+	wait_requests(&f, STATE_PATH, state_puts + 2);
+	wait_requests(&f, DELAYED "syd_2", 1);
+	g_assert_cmpstr(matrix_rtc_session_get_delayed_leave_id(session), ==, "syd_2");
+
+	/* A clean leave: cancel the delayed leave, then publish {}. */
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$leave\"}", NULL, NULL);
+	leave_session(session);
+	g_assert_false(matrix_rtc_session_is_joined(session));
+	{
+		g_autoptr(JsonObject) action = NULL;
+
+		action = parse(mock_homeserver_last(f.mock, DELAYED "syd_2")->body);
+		g_assert_cmpstr(json_object_get_string_member(action, "action"), ==, "cancel");
+	}
+	g_assert_cmpstr(mock_homeserver_last(f.mock, STATE_PATH)->body, ==, "{}");
+	g_assert_null(matrix_rtc_session_get_delayed_leave_id(session));
+	teardown(&f);
+}
+
+/* A server without delayed events: joining still works. */
+static void
+test_session_no_delayed_events(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 400,
+	                             "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"no\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$j\"}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	transports = legacy_transports();
+	join_session(session, transports);
+	g_assert_true(matrix_rtc_session_is_joined(session));
+	g_assert_null(matrix_rtc_session_get_delayed_leave_id(session));
+	leave_session(session);
+
+	/* No usable transport: refused. */
+	{
+		g_autoptr(GPtrArray) none = NULL;
+		g_autoptr(GAsyncResult) result = NULL;
+		g_autoptr(GError) error = NULL;
+
+		none = g_ptr_array_new_with_free_func(g_object_unref);
+		g_ptr_array_add(none, matrix_rtc_transport_new_m_livekit("wss://sfu.example.org"));
+		matrix_rtc_session_join_async(session, MATRIX_RTC_CALL_INTENT_AUDIO, none, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_rtc_session_join_finish(session, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	}
+	teardown(&f);
+}
+
+static void
+test_session_sticky(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(JsonObject) delayed = NULL;
+	g_autoptr(JsonObject) join = NULL;
+	g_autoptr(JsonObject) leave = NULL;
+	const MockRequest *request;
+	JsonObject *content;
+	const gchar *member_id;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/unstable/org.matrix.msc4140/rooms/" ROOM "/delayed_event/org.matrix.msc4143.rtc.member/*",
+		200, "{\"delay_id\":\"d1\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/v3/rooms/" ROOM "/send/org.matrix.msc4143.rtc.member/*", 200, "{\"event_id\":\"$st\"}",
+		NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", DELAYED "d1", 200, "{}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	matrix_rtc_session_set_membership_kind(session, MATRIX_RTC_MEMBERSHIP_KIND_STICKY);
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_livekit("https://jwt.example.org"));
+	g_ptr_array_add(transports, matrix_rtc_transport_new_m_livekit("wss://sfu.example.org"));
+	join_session(session, transports);
+	member_id = matrix_rtc_session_get_own_member_id(session);
+	g_assert_cmpuint(strlen(member_id), ==, 32);
+	/* The m.livekit transport is preferred, so the identity is hashed. */
+	{
+		g_autofree gchar *hash = NULL;
+
+		hash = matrix_rtc_hash_identity(ALICE, member_id);
+		g_assert_cmpstr(matrix_rtc_session_get_own_livekit_identity(session), ==, hash);
+	}
+
+	/* The delayed sticky leave goes through the body-based endpoint. */
+	request = g_ptr_array_index(f.mock->requests, f.mock->requests->len - 2);
+	g_assert_true(g_str_has_prefix(request->path, "/_matrix/client/unstable/org.matrix.msc4140/rooms/"));
+	delayed = parse(request->body);
+	g_assert_cmpint(json_object_get_int_member(delayed, "delay_ms"), ==, 18000);
+	g_assert_cmpint(json_object_get_int_member(delayed, "org.matrix.msc4354.sticky_duration_ms"), ==, 3600000);
+	content = json_object_get_object_member(delayed, "content");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "member"), "membership"),
+	                ==, "leave");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "leave_reason"), "code"),
+	                ==, "delayed_leave");
+	/* The join is a sticky event. */
+	request = g_ptr_array_index(f.mock->requests, f.mock->requests->len - 1);
+	g_assert_cmpstr(request->query, ==, "org.matrix.msc4354.sticky_duration_ms=3600000");
+	join = parse(request->body);
+	g_assert_cmpstr(json_object_get_string_member(join, "slot_id"), ==, "m.call#room");
+	g_assert_cmpstr(json_object_get_string_member(join, "msc4354_sticky_key"), ==, member_id);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(join, "member"), "id"), ==,
+	                member_id);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(join, "application"), "type"), ==,
+	                "m.call");
+	g_assert_cmpstr(json_object_get_string_member(json_array_get_object_element(json_object_get_array_member(
+		json_object_get_object_member(join, "transports"), "published"), 0), "type"), ==, "m.livekit");
+
+	leave_session(session);
+	leave = parse(mock_homeserver_last(f.mock, NULL)->body);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(leave, "member"), "membership"), ==,
+	                "leave");
+	teardown(&f);
+}
+
+static void
+on_changed(
+	MatrixRtcSession *session,
+	gpointer          user_data
+){
+	(*(guint *)user_data)++;
+}
+
+static void
+test_session_memberships(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *timeline = NULL;
+	GListModel *list;
+	MatrixRtcMembership *m;
+	gint64 now;
+	guint changed;
+
+	setup(&f);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	list = matrix_rtc_session_get_memberships(session);
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 0);
+	changed = 0;
+	g_signal_connect(session, "memberships-changed", G_CALLBACK(on_changed), &changed);
+
+	now = g_get_real_time() / 1000;
+	/* bob (joined earlier), dave (expires in 300 ms), erin (left), frank
+	 * (another call id), carol (sticky). */
+	state = g_strdup_printf(
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+		"\"sender\":\"" BOB "\",\"event_id\":\"$b\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+		"\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"BOB\",\"created_ts\":%" G_GINT64_FORMAT ","
+		"\"expires\":60000,\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":"
+		"\"https://bob-jwt.example.org\"}],\"focus_active\":{\"type\":\"livekit\",\"focus_selection\":"
+		"\"oldest_membership\"}}},"
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@dave:example.org_D_m.call\","
+		"\"sender\":\"@dave:example.org\",\"event_id\":\"$d\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+		"\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"D\",\"expires\":300}},"
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@erin:example.org_E_m.call\","
+		"\"sender\":\"@erin:example.org\",\"event_id\":\"$e\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{}},"
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@frank:example.org_F_m.call\","
+		"\"sender\":\"@frank:example.org\",\"event_id\":\"$f\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+		"\"application\":\"m.call\",\"call_id\":\"other\",\"device_id\":\"F\"}}",
+		now, now - 10000, now, now, now);
+	timeline = g_strdup_printf(
+		"{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@carol:example.org\",\"event_id\":\"$c\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"msc4354_sticky\":{\"duration_ms\":60000},\"content\":{"
+		"\"slot_id\":\"m.call#room\",\"application\":{\"type\":\"m.call\"},\"member\":{\"id\":\"c1\","
+		"\"membership\":\"join\"},\"msc4354_sticky_key\":\"c1\"}}", now);
+	feed_room(&f, state, timeline);
+	g_assert_cmpuint(changed, >=, 1);
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 3);
+	m = g_list_model_get_item(list, 0);
+	g_assert_cmpstr(matrix_rtc_membership_get_user_id(m), ==, BOB);   /* the oldest */
+	g_object_unref(m);
+	g_assert_nonnull(matrix_rtc_session_find_membership(session, BOB, "BOB"));
+	g_assert_null(matrix_rtc_session_find_membership(session, BOB, "OTHER"));
+	g_assert_null(matrix_rtc_session_find_membership(session, "@erin:example.org", "E"));
+	/* oldest_membership: bob's transport is the active one. */
+	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_active_transport(session)),
+	                ==, "https://bob-jwt.example.org");
+
+	/* dave's membership expires by itself. */
+	{
+		gint64 deadline;
+
+		deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+		while (g_list_model_get_n_items(list) != 2)
+		{
+			g_main_context_iteration(NULL, TRUE);
+			g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		}
+	}
+	g_assert_null(matrix_rtc_session_find_membership(session, "@dave:example.org", "D"));
+
+	/* bob leaves ({} replaces his state). */
+	feed_room(&f, "{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+	              "\"sender\":\"" BOB "\",\"event_id\":\"$b2\",\"origin_server_ts\":99,\"content\":{}}", NULL);
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 1);
+	teardown(&f);
+}
+
+/* ── OpenID and SFU tokens ───────────────────────────────────────────── */
+
+typedef struct
+{
+	gchar *answer;
+} JwtService;
+
+static void
+h_sfu_get(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	JwtService *service;
+
+	service = user_data;
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, service->answer,
+	                                 strlen(service->answer));
+}
+
+static MatrixRtcSfuCredentials *
+get_credentials(
+	MatrixRtcSession   *session,
+	MatrixRtcTransport *transport,
+	GError            **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+
+	matrix_rtc_get_sfu_credentials_async(session, transport, NULL, mock_store_result, &result);
+	mock_await(&result);
+	return matrix_rtc_get_sfu_credentials_finish(session, result, error);
+}
+
+static void
+test_sfu_legacy(void)
+{
+	Fixture f;
+	MockHomeserver *jwt;
+	JwtService service;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(MatrixRtcTransport) transport = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(MatrixRtcSfuCredentials) creds = NULL;
+	g_autoptr(JsonObject) body = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *service_url = NULL;
+	const MockRequest *request;
+	JsonObject *openid;
+
+	setup(&f);
+	jwt = mock_homeserver_new();
+	service.answer = g_strdup("{\"url\":\"ws://127.0.0.1:7880\",\"jwt\":\"eyJ.secret.sig\"}");
+	mock_homeserver_add_handler(jwt, "POST", "/livekit/jwt/sfu/get", h_sfu_get, &service);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/user/" ALICE "/openid/request_token", 200,
+		"{\"access_token\":\"openid-tok\",\"token_type\":\"Bearer\",\"matrix_server_name\":\"example.org\","
+		"\"expires_in\":3600}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$j\"}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	service_url = g_strconcat(mock_homeserver_get_url(jwt), "/livekit/jwt/", NULL);
+	transport = matrix_rtc_transport_new_livekit(service_url);
+
+	/* Not joined yet: refused. */
+	g_assert_null(get_credentials(session, transport, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, g_object_ref(transport));
+	join_session(session, transports);
+	creds = get_credentials(session, transport, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_url(creds), ==, "ws://127.0.0.1:7880");
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_jwt(creds), ==, "eyJ.secret.sig");
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_identity(creds), ==, "@alice:example.org:ALICE");
+	/* The service gets {room, openid_token, device_id} and never our
+	 * homeserver access token. */
+	request = mock_homeserver_last(jwt, "/livekit/jwt/sfu/get");
+	g_assert_null(request->authorization);
+	body = parse(request->body);
+	g_assert_cmpstr(json_object_get_string_member(body, "room"), ==, ROOM);
+	g_assert_cmpstr(json_object_get_string_member(body, "device_id"), ==, "ALICE");
+	openid = json_object_get_object_member(body, "openid_token");
+	g_assert_cmpstr(json_object_get_string_member(openid, "access_token"), ==, "openid-tok");
+	g_assert_cmpstr(json_object_get_string_member(openid, "matrix_server_name"), ==, "example.org");
+	g_assert_cmpint(json_object_get_int_member(openid, "expires_in"), ==, 3600);
+	g_clear_pointer(&creds, matrix_rtc_sfu_credentials_unref);
+
+	/* Hostile answers: a non-WebSocket or insecure SFU URL, no jwt. */
+	g_free(service.answer);
+	service.answer = g_strdup("{\"url\":\"ws://sfu.example.org\",\"jwt\":\"x\"}");
+	g_assert_null(get_credentials(session, transport, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+	g_free(service.answer);
+	service.answer = g_strdup("{\"url\":\"https://sfu.example.org\",\"jwt\":\"x\"}");
+	g_assert_null(get_credentials(session, transport, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+	g_free(service.answer);
+	service.answer = g_strdup("{\"url\":\"wss://sfu.example.org\"}");
+	g_assert_null(get_credentials(session, transport, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	/* A malformed OpenID answer. */
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/user/" ALICE "/openid/request_token", 200,
+	                             "{\"access_token\":\"t\"}", NULL, NULL);
+	g_assert_null(get_credentials(session, transport, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+	g_free(service.answer);
+	mock_homeserver_free(jwt);
+	teardown(&f);
+}
+
+static void
+test_sfu_msc4195(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(MatrixRtcSfuCredentials) creds = NULL;
+	g_autoptr(JsonObject) body = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *hash = NULL;
+	MatrixRtcTransport *transport;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/unstable/org.matrix.msc4140/rooms/" ROOM "/delayed_event/org.matrix.msc4143.rtc.member/*",
+		404, "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"no\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/v3/rooms/" ROOM "/send/org.matrix.msc4143.rtc.member/*", 200, "{\"event_id\":\"$st\"}",
+		NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token",
+	                             200, "{\"jwt\":\"tok\",\"url\":\"wss://elsewhere.example.org\"}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	matrix_rtc_session_set_membership_kind(session, MATRIX_RTC_MEMBERSHIP_KIND_STICKY);
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_m_livekit("wss://sfu.example.org"));
+	join_session(session, transports);
+	transport = matrix_rtc_session_get_own_transport(session);
+	creds = get_credentials(session, transport, &error);
+	g_assert_no_error(error);
+	/* The SFU URL is the one we asked for, never the server's. */
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_url(creds), ==, "wss://sfu.example.org");
+	hash = matrix_rtc_hash_identity(ALICE, matrix_rtc_session_get_own_member_id(session));
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_identity(creds), ==, hash);
+	body = parse(mock_homeserver_last(f.mock, "/_matrix/client/unstable/io.element.msc4195/rtc/livekit/get_token")->body);
+	g_assert_cmpstr(json_object_get_string_member(body, "url"), ==, "wss://sfu.example.org");
+	g_assert_cmpstr(json_object_get_string_member(body, "room_id"), ==, ROOM);
+	g_assert_cmpstr(json_object_get_string_member(body, "slot_id"), ==, "m.call#room");
+	g_assert_cmpstr(json_object_get_string_member(body, "member_id"), ==, matrix_rtc_session_get_own_member_id(session));
+	teardown(&f);
+}
+
+/* ── Ringing ─────────────────────────────────────────────────────────── */
+
+static void
+test_notification_content(void)
+{
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(JsonObject) decline = NULL;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEvent) bad = NULL;
+	g_autoptr(MatrixRtcNotification) n = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *content_json = NULL;
+	const gchar *users[] = { BOB, NULL };
+	gint64 now;
+
+	content = matrix_rtc_notification_build_content(MATRIX_RTC_NOTIFICATION_KIND_RING, MATRIX_RTC_CALL_INTENT_AUDIO,
+	                                                "$member", users, FALSE, 999999);
+	g_assert_cmpstr(json_object_get_string_member(content, "notification_type"), ==, "ring");
+	g_assert_cmpint(json_object_get_int_member(content, "lifetime"), ==, MATRIX_RTC_NOTIFICATION_MAX_LIFETIME_MS);
+	g_assert_cmpstr(json_object_get_string_member(content, "m.call.intent"), ==, "audio");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "m.relates_to"),
+	                                              "rel_type"), ==, "m.reference");
+
+	/* Parse it back as an event from bob. */
+	now = g_get_real_time() / 1000;
+	{
+		g_autoptr(JsonNode) node = NULL;
+
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_set_object(node, content);
+		content_json = json_to_string(node, FALSE);
+	}
+	json = g_strdup_printf("{\"type\":\"org.matrix.msc4075.rtc.notification\",\"sender\":\"" BOB "\","
+	                       "\"event_id\":\"$ring\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":%s}",
+	                       now, content_json);
+	event = event_from(json);
+	n = matrix_rtc_notification_new_from_event(event, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_rtc_notification_get_kind(n), ==, MATRIX_RTC_NOTIFICATION_KIND_RING);
+	g_assert_cmpint(matrix_rtc_notification_get_intent(n), ==, MATRIX_RTC_CALL_INTENT_AUDIO);
+	g_assert_cmpstr(matrix_rtc_notification_get_member_event_id(n), ==, "$member");
+	g_assert_true(matrix_rtc_notification_mentions_user(n, BOB));
+	g_assert_false(matrix_rtc_notification_mentions_user(n, "@carol:example.org"));
+	/* Lifetime clamped to 120 s from the earlier timestamp. */
+	g_assert_cmpint(matrix_rtc_notification_get_expires_ts(n), <=, now + MATRIX_RTC_NOTIFICATION_MAX_LIFETIME_MS);
+	g_assert_false(matrix_rtc_notification_is_expired(n, now));
+	g_assert_true(matrix_rtc_notification_is_expired(n, now + 121000));
+
+	bad = event_from("{\"type\":\"org.matrix.msc4075.rtc.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$x\","
+	                 "\"origin_server_ts\":1,\"content\":{\"notification_type\":\"scream\"}}");
+	g_assert_null(matrix_rtc_notification_new_from_event(bad, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+
+	decline = matrix_rtc_decline_build_content("$ring");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(decline, "m.relates_to"), "event_id"),
+	                ==, "$ring");
+}
+
+typedef struct
+{
+	guint  rings;
+	guint  declines;
+	gchar *declined;
+} RingSeen;
+
+static void
+on_ring(
+	MatrixRtcSession      *session,
+	MatrixRtcNotification *notification,
+	gpointer               user_data
+){
+	((RingSeen *)user_data)->rings++;
+}
+
+static void
+on_decline(
+	MatrixRtcSession *session,
+	const gchar      *sender,
+	const gchar      *event_id,
+	gpointer          user_data
+){
+	RingSeen *seen;
+
+	seen = user_data;
+	seen->declines++;
+	g_free(seen->declined);
+	seen->declined = g_strdup(event_id);
+}
+
+static void
+test_session_ringing(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *timeline = NULL;
+	RingSeen seen;
+	gint64 now;
+
+	memset(&seen, 0, sizeof seen);
+	setup(&f);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	g_signal_connect(session, "notification-received", G_CALLBACK(on_ring), &seen);
+	g_signal_connect(session, "declined", G_CALLBACK(on_decline), &seen);
+
+	/* Ringing before joining is refused. */
+	g_assert_null(matrix_rtc_session_send_notification(session, MATRIX_RTC_NOTIFICATION_KIND_RING, NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$j\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/v3/rooms/" ROOM "/send/org.matrix.msc4075.rtc.notification/*", 200,
+		"{\"event_id\":\"$myring\"}", NULL, NULL);
+	transports = legacy_transports();
+	join_session(session, transports);
+	echo = matrix_rtc_session_send_notification(session, MATRIX_RTC_NOTIFICATION_KIND_RING, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(echo);
+	wait_requests(&f, "/_matrix/client/v3/rooms/" ROOM "/send/org.matrix.msc4075.rtc.notification/*", 0);
+	{
+		gint64 deadline;
+
+		deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+		while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+		{
+			g_main_context_iteration(NULL, TRUE);
+			g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		}
+	}
+
+	/* Bob rings (live), an expired ring, and a decline of ours. */
+	now = g_get_real_time() / 1000;
+	timeline = g_strdup_printf(
+		"{\"type\":\"org.matrix.msc4075.rtc.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$r1\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"notification_type\":\"ring\",\"sender_ts\":"
+		"%" G_GINT64_FORMAT ",\"lifetime\":30000}},"
+		"{\"type\":\"org.matrix.msc4075.rtc.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$r2\","
+		"\"origin_server_ts\":1000,\"content\":{\"notification_type\":\"ring\",\"sender_ts\":1000,\"lifetime\":30000}},"
+		"{\"type\":\"org.matrix.msc4310.rtc.decline\",\"sender\":\"" BOB "\",\"event_id\":\"$d1\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"m.relates_to\":{\"rel_type\":\"m.reference\","
+		"\"event_id\":\"$myring\"}}}", now, now, now);
+	feed_room(&f, NULL, timeline);
+	g_assert_cmpuint(seen.rings, ==, 1);
+	g_assert_cmpuint(seen.declines, ==, 1);
+	g_assert_cmpstr(seen.declined, ==, "$myring");
+	g_free(seen.declined);
+	teardown(&f);
+}
+
+int
+main(
+	int    argc,
+	char **argv
+){
+	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/rtc/identity/msc4195-vectors", test_hash_identity);
+	g_test_add_func("/rtc/transports/discovery", test_transports);
+	g_test_add_func("/rtc/transports/json", test_transport_json);
+	g_test_add_func("/rtc/membership/legacy", test_membership_legacy);
+	g_test_add_func("/rtc/membership/sticky", test_membership_sticky);
+	g_test_add_func("/rtc/session/legacy-join-restart-leave", test_session_legacy);
+	g_test_add_func("/rtc/session/no-delayed-events", test_session_no_delayed_events);
+	g_test_add_func("/rtc/session/sticky-join-leave", test_session_sticky);
+	g_test_add_func("/rtc/session/memberships", test_session_memberships);
+	g_test_add_func("/rtc/sfu/legacy-openid", test_sfu_legacy);
+	g_test_add_func("/rtc/sfu/msc4195", test_sfu_msc4195);
+	g_test_add_func("/rtc/ringing/content", test_notification_content);
+	g_test_add_func("/rtc/ringing/session", test_session_ringing);
+	return g_test_run();
+}

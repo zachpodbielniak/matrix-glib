@@ -7,7 +7,7 @@
 # per-object "mkdir -p" calls race on shared parents and fail
 # intermittently.  The stamp depends on the Makefile because the object
 # list (and so the directory list) is defined there.
-OBJ_DIRS       := $(sort $(dir $(LIB_OBJECTS)))
+OBJ_DIRS       := $(sort $(dir $(LIB_OBJECTS) $(RTC_OBJECTS)))
 OBJ_DIRS_STAMP := $(OBJDIR)/.dirs-stamp
 
 $(OBJ_DIRS_STAMP): Makefile config.mk
@@ -22,13 +22,25 @@ FORCE:
 
 $(BUILD_FLAGS_STAMP): FORCE
 	@mkdir -p $(OUTDIR)
-	@printf '%s\n' "CC=$(CC)" "CFLAGS=$(CFLAGS)" "LDFLAGS=$(LDFLAGS)" > $@.tmp
+	@printf '%s\n' "CC=$(CC)" "CFLAGS=$(CFLAGS)" "LDFLAGS=$(LDFLAGS)" "RTC=$(RTC) $(RTC_PKG_CFLAGS)" > $@.tmp
 	@if test -r $@ && cmp -s $@.tmp $@; then rm -f $@.tmp; else mv -f $@.tmp $@; fi
+
+# MatrixRTC objects: the same, with the GStreamer flags (a more specific
+# pattern, so make prefers it for src/rtc).
+$(OBJDIR)/rtc/%.o: src/rtc/%.c $(BUILD_FLAGS_STAMP) $(GENERATED_HEADERS) | $(OBJ_DIRS_STAMP)
+	$(CC) $(RTC_CFLAGS) -MMD -MP -c $< -o $@
 
 # -MMD -MP: a header edit rebuilds what includes it; a deleted header does
 # not wedge the build.
 $(OBJDIR)/%.o: src/%.c $(BUILD_FLAGS_STAMP) $(GENERATED_HEADERS) | $(OBJ_DIRS_STAMP)
 	$(CC) $(CFLAGS) -MMD -MP -c $< -o $@
+
+# MatrixRTC suites link the RTC archive before the core one, with the
+# GStreamer flags.  A more specific pattern, so make prefers it.
+$(OUTDIR)/tests/test-rtc-%: tests/test-rtc-%.c $(RTC_LIB_STATIC) $(LIB_STATIC) $(DEP_LIBS) $(BUILD_FLAGS_STAMP) | $(OBJ_DIRS_STAMP)
+	$(CC) $(RTC_CFLAGS) -MMD -MP -Itests -Isrc/rtc \
+		-DMATRIX_TEST_FIXTURES='"$(CURDIR)/tests/fixtures"' \
+		$< -o $@ $(RTC_LIB_STATIC) $(LIB_STATIC) $(DEP_LIBS) $(RTC_PKG_LIBS) $(LDFLAGS)
 
 # Tests link the static library plus every dependency archive.  The
 # archives are prerequisites so a fix in a dependency relinks the tests.
@@ -65,7 +77,7 @@ help:
 		printf "  %-16s %s\n", t[j], (desc == "" ? "(undocumented)" : desc); } }' \
 		Makefile rules.mk
 	@echo ""
-	@echo "Options: DEBUG=1 ASAN=1 UBSAN=1 GIR=0|1 PREFIX=/path"
+	@echo "Options: DEBUG=1 ASAN=1 UBSAN=1 GIR=0|1 RTC=0|1 PREFIX=/path"
 	@echo "         ORM_GLIB_DIR=/path  (use a consumer's orm-glib checkout)"
 
 -include $(shell find $(OUTDIR) -name '*.d' 2>/dev/null)

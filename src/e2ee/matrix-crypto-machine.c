@@ -52,6 +52,7 @@ enum
 	SIGNAL_IDENTITY_CHANGED,
 	SIGNAL_ROOM_KEY_RECEIVED,
 	SIGNAL_SECURITY_WARNING,
+	SIGNAL_TO_DEVICE_DECRYPTED,
 	N_SIGNALS
 };
 
@@ -352,6 +353,28 @@ matrix_crypto_machine_class_init(
 	signals[SIGNAL_SECURITY_WARNING] =
 		g_signal_new("security-warning", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		             NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_ERROR);
+
+	/**
+	 * MatrixCryptoMachine::to-device-decrypted:
+	 * @self: the machine
+	 * @sender: the sending user (authenticated by Olm)
+	 * @device: the sending #MatrixDevice: its Curve25519 key is the Olm
+	 *   sender key and its Ed25519 key matches the one in the payload
+	 * @event_type: the decrypted event type
+	 * @content: the decrypted content (untrusted shape; may hold secrets)
+	 *
+	 * Emitted for an Olm-encrypted to-device message of a type the machine
+	 * does not consume itself (room keys, secrets, verification and
+	 * `m.dummy` are never surfaced), after the sender device was checked.
+	 * Applications such as MatrixRTC media key exchange use it.  Only a
+	 * message delivered through this signal was encrypted; a plaintext
+	 * to-device event of the same type is never trustworthy.  @content is
+	 * wiped after emission: copy what you keep, and wipe your copies.
+	 */
+	signals[SIGNAL_TO_DEVICE_DECRYPTED] =
+		g_signal_new("to-device-decrypted", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+		             NULL, NULL, NULL, G_TYPE_NONE, 4, G_TYPE_STRING, MATRIX_TYPE_DEVICE, G_TYPE_STRING,
+		             JSON_TYPE_OBJECT);
 }
 
 /**
@@ -898,6 +921,133 @@ matrix_crypto_machine_send_to_device_finish_internal(
 	GAsyncResult        *result,
 	GError             **error
 ){
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/* Event types an application may not send through
+ * matrix_crypto_machine_send_encrypted_to_device_async(): the machine's
+ * own protocol messages.  Letting a caller forge them would let it
+ * inject room keys, secrets or verification steps in our name. */
+static gboolean
+is_reserved_to_device_type(
+	const gchar *event_type
+){
+	static const gchar * const reserved[] = {
+		"m.room_key", "m.forwarded_room_key", "m.room_key_request", "m.room_key.withheld",
+		"m.secret.request", "m.secret.send", "m.dummy", "m.room.encrypted", NULL
+	};
+
+	return g_strv_contains(reserved, event_type) || g_str_has_prefix(event_type, "m.key.verification.");
+}
+
+static void
+on_encrypted_to_device_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = user_data;
+	error = NULL;
+	if (matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_task_return_boolean(task, TRUE);
+	else
+		g_task_return_error(task, error);
+}
+
+/**
+ * matrix_crypto_machine_send_encrypted_to_device_async:
+ * @self: a #MatrixCryptoMachine
+ * @devices: (element-type MatrixDevice): the recipient devices
+ * @event_type: the inner event type, e.g. `io.element.call.encryption_keys`
+ * @content: the inner content (copied; the caller may wipe its own at once)
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Sends {@event_type, @content} Olm-encrypted to each of @devices,
+ * claiming one-time keys and creating Olm sessions where needed.  The
+ * payload binds our user, device and Ed25519 key and the recipient's, so
+ * the recipient learns exactly which device sent it.  Blocked and deleted
+ * devices are skipped; choosing which (verified, cross-signed) devices may
+ * receive the content is the caller's policy.  The machine's own protocol
+ * types (room keys, secrets, verification, `m.dummy`) are refused with
+ * %MATRIX_ERROR_INVALID_ARGUMENT.  Fails with %MATRIX_ERROR_KEY when no
+ * device could be reached.
+ */
+void
+matrix_crypto_machine_send_encrypted_to_device_async(
+	MatrixCryptoMachine *self,
+	GPtrArray           *devices,
+	const gchar         *event_type,
+	JsonObject          *content,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GPtrArray) targets = NULL;
+	GTask *task;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	g_return_if_fail(devices != NULL);
+	g_return_if_fail(event_type != NULL);
+	g_return_if_fail(content != NULL);
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_send_encrypted_to_device_async);
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_FAILED, "The crypto machine is not started");
+		g_object_unref(task);
+		return;
+	}
+	if (*event_type == '\0' || strlen(event_type) > 255 || is_reserved_to_device_type(event_type))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                        "This to-device event type cannot be sent by an application");
+		g_object_unref(task);
+		return;
+	}
+
+	/* Never encrypt to a blocked or deleted device. */
+	targets = g_ptr_array_new();
+	for (i = 0; i < devices->len; i++)
+	{
+		MatrixDevice *device;
+
+		device = g_ptr_array_index(devices, i);
+		if (MATRIX_IS_DEVICE(device) && !matrix_device_is_blocked(device) && !matrix_device_is_deleted(device))
+			g_ptr_array_add(targets, device);
+	}
+	if (targets->len == 0)
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	matrix_crypto_machine_send_olm_async_internal(self, targets, event_type, content,
+	                                              on_encrypted_to_device_sent, task);
+}
+
+/**
+ * matrix_crypto_machine_send_encrypted_to_device_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE if the message was sent to at least one device (or there
+ *   was no eligible device)
+ */
+gboolean
+matrix_crypto_machine_send_encrypted_to_device_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
@@ -1846,6 +1996,17 @@ matrix_crypto_machine_emit_room_key_internal(
 	const gchar         *session_id
 ){
 	g_signal_emit(self, signals[SIGNAL_ROOM_KEY_RECEIVED], 0, room_id, session_id);
+}
+
+void
+matrix_crypto_machine_emit_to_device_decrypted_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	const gchar         *event_type,
+	JsonObject          *content
+){
+	g_signal_emit(self, signals[SIGNAL_TO_DEVICE_DECRYPTED], 0, sender, device, event_type, content);
 }
 
 void

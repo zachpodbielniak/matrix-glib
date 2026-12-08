@@ -44,8 +44,10 @@ Everything derived from state goes through one function (=apply_state()=), for f
 | =tombstone-replacement=, =get_tombstone_body()= | =m.room.tombstone= |
 | =pinned-events= | =m.room.pinned_events= (valid ids, at most 1000) |
 | =get_state_event(type, key)=, =get_account_data(type)=, =get_power_levels()= | raw access |
+| =get_state_events(type)= | every current state event of a type, whatever its state key (MatrixRTC call memberships) |
+| =get_sticky_events()= | the MSC4354 sticky events whose stickiness has not run out (in memory only, at most 512, each at most an hour) |
 
-Signals: =security-warning= (a =GError=, =MATRIX_ERROR_UNTRUSTED=), =receipts-changed=, =state-changed= (type, state key), plus =notify::= on every property.
+Signals: =security-warning= (a =GError=, =MATRIX_ERROR_UNTRUSTED=), =receipts-changed=, =state-changed= (type, state key), =sticky-event= (a =MatrixEvent= from the =msc4354_sticky= section or a timeline event carrying =msc4354_sticky=; possibly encrypted), plus =notify::= on every property.
 
 ** Display name
 

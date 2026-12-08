@@ -23,7 +23,9 @@ Output goes to =build/<type>/= where =<type>= is =release= or =debug=: objects i
 | =check-deps= | names every missing pkg-config package and missing submodule instead of failing with "glib.h: No such file" |
 | =deps= | builds orm-glib (static, SQLCipher on) and the vodozemac shim |
 | =vendor= | =cargo vendor --locked= the shim's crates into =crypto-shim/vendor/= |
-| =gir= | builds =Matrix-1.0.gir= and =Matrix-1.0.typelib= |
+| =gir= | builds =Matrix-1.0.gir= and =Matrix-1.0.typelib= (and =MatrixRtc-1.0= when =RTC=1=) |
+| =rtc= | builds the optional MatrixRTC library =libmatrix-glib-rtc-1.0= (static, shared, =matrix-glib-rtc-1.0.pc=, =MatrixRtc-1.0= GIR); fails naming the missing packages when =RTC=0= ([[file:../rtc/index.org][rtc]]) |
+| =check-rtc-deps= | names every missing pkg-config package of the MatrixRTC library |
 | =tests= / =test= | builds and runs every =tests/test-*.c= in the hermetic sandbox (see [[file:../testing/index.org][testing]]) |
 | =install= | installs libraries, headers (under =include/matrix-glib-1.0/=), the generated version header, the =.pc= file and GIR/typelib under =PREFIX= (honours =DESTDIR=) |
 | =uninstall= | removes what =install= put there |
@@ -47,6 +49,7 @@ Output goes to =build/<type>/= where =<type>= is =release= or =debug=: objects i
 | =ASAN= | =0= | =1=: =-fsanitize=address -fno-omit-frame-pointer= |
 | =UBSAN= | =0= | =1=: =-fsanitize=undefined -fno-sanitize-recover=undefined= |
 | =GIR= | auto | =1= when =g-ir-scanner= is on =PATH= and no sanitizer is on; =GIR=1= forces it, =GIR=0= disables it |
+| =RTC= | auto | =1= when pkg-config finds GStreamer (=gstreamer-1.0=, =-base=, =-app=, =-rtp=, =-sdp=, =-webrtc=), libsoup, json-glib and libcrypto: =all=, =gir=, =install= and =tests= then include the MatrixRTC library and its =tests/test-rtc-*.c= suites; =RTC=0= leaves them out (=make tests= reports the skipped suites) |
 | =PREFIX= | =/usr/local= | install prefix; =LIBDIR= defaults to =$(PREFIX)/lib64= |
 | =INCLUDEDIR=, =LIBDIR=, =DATADIR= | under =PREFIX= | individual install directories |
 | =DESTDIR= | empty | staging root for packaging |
@@ -132,6 +135,7 @@ $(CARGO) build --release --locked --manifest-path crypto-shim/Cargo.toml --targe
 - =matrix-glib.pc.in= is filled by =sed=. =Requires=: =glib-2.0 gobject-2.0 gio-2.0 libsoup-3.0 json-glib-1.0=; =Requires.private=: =gmodule-2.0 libcrypto libsecret-1 sqlcipher=.
 - The static archive contains only matrix-glib's objects; static consumers also link =liborm-glib-0.2.a= and =libmvz.a= (the test rule shows how). The shared library contains both.
 - =matrix-version-generated.h= is generated from =config.mk= and installed next to the headers; =matrix-version.h= includes it.
+- With =RTC=1=: =libmatrix-glib-rtc-1.0.{a,so}= (soname =libmatrix-glib-rtc-1.0.so.<MAJOR>=), linked against the core shared library and its public API only, never against GStreamer from the core; =matrix-glib-rtc-1.0.pc= (=Requires: matrix-glib-1.0 gstreamer-1.0 gstreamer-webrtc-1.0=); the umbrella header =matrix-glib-rtc.h= and =rtc/matrix-rtc-*.h= next to the core headers; =MatrixRtc-1.0.gir= (scanned with =--include-uninstalled= of =Matrix-1.0.gir= and =--include=Gst-1.0=). RTC objects are compiled with =RTC_CFLAGS= (the GStreamer flags, =-DMATRIX_RTC_COMPILATION=, log domain =MatrixRtc=). See [[file:../rtc/index.org][rtc]].
 
 * GObject Introspection
 

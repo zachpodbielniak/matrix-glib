@@ -424,6 +424,15 @@ matrix_crypto_machine_emit_room_key_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_crypto_machine_emit_to_device_decrypted_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	MatrixDevice        *device,
+	const gchar         *event_type,
+	JsonObject          *content
+);
+
+G_GNUC_INTERNAL void
 matrix_crypto_machine_emit_verification_request_internal(
 	MatrixCryptoMachine       *self,
 	MatrixVerificationRequest *request

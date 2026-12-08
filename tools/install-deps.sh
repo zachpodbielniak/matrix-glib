@@ -10,6 +10,11 @@
 # unless given.  `install` refuses on an ostree/bootc host (Silverblue,
 # Immutablue, ...): there the packages belong in the image build, and
 # `list` prints them for that purpose.
+#
+# The RTC_PACKAGES are for the optional MatrixRTC library
+# (libmatrix-glib-rtc, RTC=1): GStreamer and webrtcbin headers to build,
+# the plugins (opus, vpx, RTP, webrtcbin, libnice's nicesrc/nicesink) to
+# run calls.  Both lists are printed and installed.
 
 set -euo pipefail
 
@@ -17,6 +22,12 @@ declare -A PACKAGES=(
 	[fedora]="gcc make pkgconf-pkg-config git glib2-devel libsoup3-devel json-glib-devel openssl-devel libsecret-devel sqlcipher-devel cargo rust gobject-introspection-devel"
 	[debian]="gcc make pkg-config git libglib2.0-dev libsoup-3.0-dev libjson-glib-dev libssl-dev libsecret-1-dev libsqlcipher-dev cargo rustc gobject-introspection libgirepository1.0-dev"
 	[arch]="gcc make pkgconf git glib2 libsoup3 json-glib openssl libsecret sqlcipher rust gobject-introspection"
+)
+
+declare -A RTC_PACKAGES=(
+	[fedora]="gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel gstreamer1-plugins-base gstreamer1-plugins-good gstreamer1-plugins-bad-free libnice-gstreamer1"
+	[debian]="libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-nice"
+	[arch]="gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad libnice"
 )
 
 detect_distro () {
@@ -70,20 +81,20 @@ main () {
 
 	case "${action}" in
 		list)
-			echo "${PACKAGES[${distro}]}"
+			echo "${PACKAGES[${distro}]} ${RTC_PACKAGES[${distro}]}"
 			;;
 		install)
 			if [[ -e /run/ostree-booted ]]
 			then
 				echo "install-deps: this is an ostree/bootc host; add these to the image instead:" >&2
-				echo "  ${PACKAGES[${distro}]}" >&2
+				echo "  ${PACKAGES[${distro}]} ${RTC_PACKAGES[${distro}]}" >&2
 				exit 1
 			fi
 			# shellcheck disable=SC2086
 			case "${distro}" in
-				fedora) sudo dnf install -y ${PACKAGES[fedora]} ;;
-				debian) sudo apt-get update && sudo apt-get install -y ${PACKAGES[debian]} ;;
-				arch) sudo pacman -S --needed --noconfirm ${PACKAGES[arch]} ;;
+				fedora) sudo dnf install -y ${PACKAGES[fedora]} ${RTC_PACKAGES[fedora]} ;;
+				debian) sudo apt-get update && sudo apt-get install -y ${PACKAGES[debian]} ${RTC_PACKAGES[debian]} ;;
+				arch) sudo pacman -S --needed --noconfirm ${PACKAGES[arch]} ${RTC_PACKAGES[arch]} ;;
 			esac
 			;;
 		*)
