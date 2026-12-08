@@ -255,6 +255,22 @@ A departure rotates our key (coalesced within the grace period) and the leaver's
 
 The frame encryptor drops frames while no key is selected and the decryptor drops frames that do not authenticate (header, payload, tag and IV are all covered); a call in an encrypted room without media encryption is refused (=MATRIX_ERROR_UNTRUSTED=) unless the application explicitly allows it. Tests: =/rtc/frame/tamper-rejected=, =/rtc/pipeline/opus-encrypted=, =/rtc/pipeline/vp8-encrypted=, =/rtc/call/encryption-required=.
 
+** 62. Parsed URL previews carry only sanitised text and mxc images — enforced
+
+=MatrixUrlPreview= (=matrix-url-preview.h=) keeps =og:title=, =og:description= and =og:site_name= only as valid UTF-8 without control or format (bidi) characters, cut to 256 / 1024 characters; =og:image= only as a valid =mxc://= URI, so a page-chosen =http(s)= image (a tracking pixel) is never handed to a client to fetch; dimensions and size only as integers in range, the image type only as =image/...=. A preview with nothing usable is =MATRIX_ERROR_PROTOCOL=. Invariant 21 (opt-in, never for encrypted rooms) applies to =matrix_media_manager_get_url_preview_async()= unchanged. Tests: =/media/url-preview/parse=, =/media/url-preview/async=.
+
+** 63. Voice message waveforms and durations are bounded both ways — enforced
+
+=matrix_room_send_voice_message()= refuses (=MATRIX_ERROR_INVALID_ARGUMENT=, nothing queued) a non-=audio/*= mimetype, a duration outside 0..24 h, more than 1024 waveform samples or a sample above 1024, and (=MATRIX_ERROR_UNTRUSTED=) an unencrypted attachment in an encrypted room. On receipt =matrix_message_event_get_audio_waveform()= drops a waveform that is too long or has any sample that is not an integer in range, whole, and =get_audio_duration()= reads a mistyped or out-of-range duration as unknown. Tests: =/send/voice-message=, =/e2ee/megolm/voice-message=.
+
+** 64. Edits are judged by the homeserver-attested sender and the decrypted original — enforced
+
+=matrix_room_send_edit()= checks the sender on the outer event (what the homeserver attests) and, in an encrypted room, the type and =msgtype= on the decrypted original, whose sender must equal the outer one; another user's message is never editable, decrypted or not. Tests: =/e2ee/megolm/edit-own-after-remote-echo=, =/send/message-shapes=.
+
+** 65. Clearing the dehydration key clears every copy — enforced
+
+=matrix_crypto_machine_delete_dehydrated_device_async()= with =clear_secret= drops the key from memory, overwrites the =org.matrix.msc3814= secret-storage account data with ={}= and clears the local secret store, after stopping the rotation timer and deleting the device; a later login unlocking secret storage cannot rehydrate with it. Test: =/e2ee/dehydrated/delete=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].
