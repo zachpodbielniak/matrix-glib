@@ -46,6 +46,8 @@ typedef struct
 	guint           next_backup;
 	gboolean        require_uia;
 	gboolean        hold_to_device; /* tests that tamper with messages */
+	JsonObject     *dehydrated;    /* user -> {device_id, device_data} (MSC3814) */
+	guint           dehydrated_page; /* events per /events page (paging tests) */
 } MockE2ee;
 
 typedef struct
@@ -722,6 +724,162 @@ h_backup_keys(
 	e2ee_reply_text(msg, 200, "{\"etag\":\"1\",\"count\":1}");
 }
 
+/* ── Dehydrated devices (MSC3814) ────────────────────────────────────── */
+
+#define E2EE_DEHYDRATED_PATH "/_matrix/client/unstable/org.matrix.msc3814.v1/dehydrated_device"
+
+/* Forgets @user's dehydrated device: record, keys, OTKs and inbox. */
+G_GNUC_UNUSED static void
+e2ee_drop_dehydrated(
+	MockE2ee    *server,
+	const gchar *user
+){
+	g_autofree gchar *pair = NULL;
+	JsonObject *record;
+	const gchar *device_id;
+
+	if (!json_object_has_member(server->dehydrated, user))
+		return;
+	record = json_object_get_object_member(server->dehydrated, user);
+	device_id = json_object_get_string_member(record, "device_id");
+	pair = e2ee_pair(user, device_id);
+	if (json_object_has_member(server->device_keys, user))
+		json_object_remove_member(json_object_get_object_member(server->device_keys, user), device_id);
+	if (json_object_has_member(server->otks, pair))
+		json_object_remove_member(server->otks, pair);
+	if (json_object_has_member(server->fallbacks, pair))
+		json_object_remove_member(server->fallbacks, pair);
+	if (json_object_has_member(server->inbox, pair))
+		json_object_remove_member(server->inbox, pair);
+	json_object_remove_member(server->dehydrated, user);
+	e2ee_mark_changed(server, user);
+}
+
+G_GNUC_UNUSED static void
+h_dehydrated(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	MockE2ee *server;
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *reply = NULL;
+	g_autoptr(JsonObject) body = NULL;
+	g_autofree gchar *pair = NULL;
+	JsonObject *record;
+	JsonObject *mine;
+	JsonObject *otks;
+	const gchar *device_id;
+	GList *members;
+	GList *l;
+
+	server = user_data;
+	user = e2ee_caller_user(server, request);
+	if (strcmp(request->method, "GET") == 0 || strcmp(request->method, "DELETE") == 0)
+	{
+		if (!json_object_has_member(server->dehydrated, user))
+		{
+			e2ee_reply_text(msg, 404, "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"No dehydrated device\"}");
+			return;
+		}
+		record = json_object_get_object_member(server->dehydrated, user);
+		if (strcmp(request->method, "GET") == 0)
+		{
+			e2ee_reply(msg, 200, record);
+			return;
+		}
+		reply = g_strdup_printf("{\"device_id\":\"%s\"}", json_object_get_string_member(record, "device_id"));
+		e2ee_drop_dehydrated(server, user);
+		e2ee_reply_text(msg, 200, reply);
+		return;
+	}
+
+	/* PUT: replaces any previous one, publishes keys like /keys/upload. */
+	body = e2ee_parse(request->body);
+	if (!json_object_has_member(body, "device_keys") || !json_object_has_member(body, "device_data"))
+	{
+		e2ee_reply_text(msg, 400, "{\"errcode\":\"M_BAD_JSON\",\"error\":\"missing fields\"}");
+		return;
+	}
+	e2ee_drop_dehydrated(server, user);
+	device_id = json_object_get_string_member(body, "device_id");
+	record = json_object_new();
+	json_object_set_string_member(record, "device_id", device_id);
+	json_object_set_object_member(record, "device_data",
+	                              e2ee_copy(json_object_get_object_member(body, "device_data")));
+	json_object_set_object_member(server->dehydrated, user, record);
+	json_object_set_object_member(e2ee_child(server->device_keys, user), device_id,
+	                              e2ee_copy(json_object_get_object_member(body, "device_keys")));
+	pair = e2ee_pair(user, device_id);
+	mine = e2ee_child(server->otks, pair);
+	otks = json_object_has_member(body, "one_time_keys") ? json_object_get_object_member(body, "one_time_keys") :
+	       NULL;
+	members = otks != NULL ? json_object_get_members(otks) : NULL;
+	for (l = members; l != NULL; l = l->next)
+		json_object_set_object_member(mine, l->data, e2ee_copy(json_object_get_object_member(otks, l->data)));
+	g_list_free(members);
+	if (json_object_has_member(body, "fallback_keys"))
+		json_object_set_object_member(server->fallbacks, pair,
+		                              e2ee_copy(json_object_get_object_member(body, "fallback_keys")));
+	e2ee_mark_changed(server, user);
+	reply = g_strdup_printf("{\"device_id\":\"%s\"}", device_id);
+	e2ee_reply_text(msg, 200, reply);
+}
+
+/* GET .../dehydrated_device/{id}/events?from=N: pages of the inbox. */
+G_GNUC_UNUSED static void
+h_dehydrated_events(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	MockE2ee *server;
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *raw_id = NULL;
+	g_autofree gchar *device_id = NULL;
+	g_autofree gchar *pair = NULL;
+	g_autoptr(JsonObject) reply = NULL;
+	JsonArray *inbox;
+	JsonArray *page;
+	const gchar *rest;
+	guint from;
+	guint i;
+	guint size;
+
+	server = user_data;
+	user = e2ee_caller_user(server, request);
+	rest = request->path + strlen(E2EE_DEHYDRATED_PATH "/");
+	g_assert_true(g_str_has_suffix(rest, "/events"));
+	raw_id = g_strndup(rest, strlen(rest) - strlen("/events"));
+	device_id = g_uri_unescape_string(raw_id, NULL);
+	if (!json_object_has_member(server->dehydrated, user) ||
+	    g_strcmp0(json_object_get_string_member(json_object_get_object_member(server->dehydrated, user),
+	                                            "device_id"), device_id) != 0)
+	{
+		e2ee_reply_text(msg, 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"not your dehydrated device\"}");
+		return;
+	}
+	pair = e2ee_pair(user, device_id);
+	inbox = json_object_has_member(server->inbox, pair) ? json_object_get_array_member(server->inbox, pair) : NULL;
+	from = request->query != NULL && g_str_has_prefix(request->query, "from=d") ?
+	       (guint)g_ascii_strtoull(request->query + 6, NULL, 10) : 0;
+	size = server->dehydrated_page > 0 ? server->dehydrated_page : 100;
+	reply = json_object_new();
+	page = json_array_new();
+	for (i = from; inbox != NULL && i < json_array_get_length(inbox) && i < from + size; i++)
+		json_array_add_object_element(page, e2ee_copy(json_array_get_object_element(inbox, i)));
+	json_object_set_array_member(reply, "events", page);
+	if (inbox != NULL && from + size < json_array_get_length(inbox))
+	{
+		g_autofree gchar *next = g_strdup_printf("d%u", from + size);
+
+		json_object_set_string_member(reply, "next_batch", next);
+	}
+	e2ee_reply(msg, 200, reply);
+}
+
 /* ── Lifecycle ───────────────────────────────────────────────────────── */
 
 G_GNUC_UNUSED static MockE2ee *
@@ -742,6 +900,11 @@ mock_e2ee_new(void)
 	server->cursors = json_object_new();
 	server->account_data = json_object_new();
 	server->require_uia = TRUE;
+	server->dehydrated = json_object_new();
+	mock_homeserver_add_handler(server->mock, "PUT", E2EE_DEHYDRATED_PATH, h_dehydrated, server);
+	mock_homeserver_add_handler(server->mock, "GET", E2EE_DEHYDRATED_PATH, h_dehydrated, server);
+	mock_homeserver_add_handler(server->mock, "DELETE", E2EE_DEHYDRATED_PATH, h_dehydrated, server);
+	mock_homeserver_add_handler(server->mock, "GET", E2EE_DEHYDRATED_PATH "/*", h_dehydrated_events, server);
 	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/upload", h_keys_upload, server);
 	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/query", h_keys_query, server);
 	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/claim", h_keys_claim, server);
@@ -776,6 +939,7 @@ mock_e2ee_free(
 	json_object_unref(server->rooms);
 	json_object_unref(server->cursors);
 	json_object_unref(server->account_data);
+	json_object_unref(server->dehydrated);
 	g_clear_pointer(&server->backup, json_object_unref);
 	g_clear_pointer(&server->backup_keys, json_object_unref);
 	g_free(server);

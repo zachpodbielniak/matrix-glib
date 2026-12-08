@@ -33,6 +33,8 @@ local_name(
 		return MATRIX_E2EE_SECRET_USER_SIGNING;
 	if (g_strcmp0(spec_name, MATRIX_SECRET_MEGOLM_BACKUP) == 0)
 		return MATRIX_E2EE_SECRET_BACKUP;
+	if (g_strcmp0(spec_name, MATRIX_SECRET_DEHYDRATED_DEVICE) == 0)
+		return MATRIX_E2EE_SECRET_DEHYDRATED;
 	return NULL;
 }
 
@@ -50,6 +52,8 @@ seed_slot(
 		return &self->user_signing_seed;
 	if (g_strcmp0(spec_name, MATRIX_SECRET_MEGOLM_BACKUP) == 0)
 		return &self->backup_key;
+	if (g_strcmp0(spec_name, MATRIX_SECRET_DEHYDRATED_DEVICE) == 0)
+		return &self->dehydration_key;
 	return NULL;
 }
 
@@ -133,7 +137,7 @@ matrix_crypto_machine_import_cross_signing_seed_internal(
 	GBytes **slot;
 
 	slot = seed_slot(self, spec_name);
-	if (slot == NULL || slot == &self->backup_key)
+	if (slot == NULL || slot == &self->backup_key || slot == &self->dehydration_key)
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not a cross-signing secret");
 		return FALSE;
@@ -162,6 +166,7 @@ static const gchar *const LOADED_SECRETS[] = {
 	MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING,
 	MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING,
 	MATRIX_SECRET_MEGOLM_BACKUP,
+	MATRIX_SECRET_DEHYDRATED_DEVICE,
 	NULL
 };
 

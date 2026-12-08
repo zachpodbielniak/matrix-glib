@@ -326,6 +326,22 @@ matrix_device_is_verified(
 }
 
 /**
+ * matrix_device_is_dehydrated:
+ * @self: a #MatrixDevice
+ *
+ * Whether this is an MSC3814 dehydrated device (a server-stored device that receives keys while its owner is offline).  Room keys are only ever shared with a dehydrated device its owner cross-signed.
+ *
+ * Returns: %TRUE if the device's signed keys carry `"dehydrated": true`
+ */
+gboolean
+matrix_device_is_dehydrated(
+	MatrixDevice *self
+){
+	g_return_val_if_fail(MATRIX_IS_DEVICE(self), FALSE);
+	return self->dehydrated;
+}
+
+/**
  * matrix_device_is_blocked:
  * @self: a #MatrixDevice
  *

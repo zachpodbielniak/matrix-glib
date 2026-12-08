@@ -122,6 +122,7 @@ matrix_crypto_machine_dispose(
 		g_source_remove(self->backup_timer);
 		self->backup_timer = 0;
 	}
+	matrix_crypto_machine_stop_dehydration_internal(self);
 	if (self->verifications != NULL)
 	{
 		GHashTableIter iter;
@@ -175,6 +176,8 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->master_seed, g_bytes_unref);
 	g_clear_pointer(&self->self_signing_seed, g_bytes_unref);
 	g_clear_pointer(&self->user_signing_seed, g_bytes_unref);
+	g_clear_pointer(&self->dehydration_key, g_bytes_unref);
+	g_free(self->dehydrated_device_id);
 	g_clear_pointer(&self->secret_requests, g_hash_table_unref);
 	g_clear_pointer(&self->ssss_key, g_bytes_unref);
 	g_free(self->ssss_key_id);
@@ -226,6 +229,8 @@ matrix_crypto_machine_init(
 ){
 	self->cancellable = g_cancellable_new();
 	self->policy = matrix_crypto_policy_new();
+	self->dehydrated_state = MATRIX_DEHYDRATED_DEVICE_STATE_UNKNOWN;
+	self->dehydration_rotation_s = MATRIX_DEHYDRATED_DEVICE_ROTATION_S;
 	self->users = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_user_devices_free);
 	self->query_waiters = g_ptr_array_new_with_free_func(g_object_unref);
 	g_queue_init(&self->pending_to_device);

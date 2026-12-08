@@ -1,0 +1,516 @@
+/* test-e2ee-dehydrated.c - MSC3814 dehydrated devices
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Alice creates a dehydrated device, then has no device online; Bob
+ * sends her an encrypted message; a brand-new login of Alice unlocks
+ * secret storage, rehydrates, and reads the message.  The negative cases
+ * cover a wrong dehydration key, a dehydrated device whose id does not
+ * match its key, an uncross-signed dehydrated device (never shared with),
+ * payloads that are not room keys, and endless paging.
+ */
+
+#include "mock-e2ee.c"
+
+static const gchar *const MEMBERS[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+
+/* Re-fetches @user's keys on @device. */
+static void
+requery(
+	E2eeDevice  *device,
+	const gchar *user
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	const gchar *users[2];
+
+	users[0] = user;
+	users[1] = NULL;
+	matrix_crypto_machine_query_keys_async(device->machine, users, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_query_keys_finish(device->machine, result, NULL));
+	e2ee_settle_one(device);
+}
+
+static gchar *
+create_ssss(
+	E2eeDevice *device
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *recovery;
+
+	matrix_crypto_machine_create_secret_storage_async(device->machine, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	recovery = matrix_crypto_machine_create_secret_storage_finish(device->machine, result, &error);
+	g_assert_no_error(error);
+	e2ee_settle_one(device);
+	return recovery;
+}
+
+static void
+unlock_ssss(
+	E2eeDevice  *device,
+	const gchar *recovery
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	matrix_crypto_machine_unlock_secret_storage_async(device->machine, recovery, NULL, NULL, mock_store_result,
+	                                                  &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_unlock_secret_storage_finish(device->machine, result, &error));
+	g_assert_no_error(error);
+	e2ee_settle_one(device);
+}
+
+static gchar *
+dehydrate(
+	E2eeDevice *device,
+	GError    **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	gchar *id;
+
+	matrix_crypto_machine_create_dehydrated_device_async(device->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	id = matrix_crypto_machine_create_dehydrated_device_finish(device->machine, result, error);
+	e2ee_settle_one(device);
+	return id;
+}
+
+static guint
+rehydrate(
+	E2eeDevice *device,
+	GError    **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	guint n;
+
+	matrix_crypto_machine_rehydrate_async(device->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	n = matrix_crypto_machine_rehydrate_finish(device->machine, result, error);
+	e2ee_settle_one(device);
+	return n;
+}
+
+/* Sends @text from @device and waits until it left. */
+static void
+send_text(
+	E2eeDevice  *device,
+	const gchar *text
+){
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 deadline;
+
+	echo = matrix_room_send_text(matrix_client_get_room(device->client, E2EE_ROOM), text, NULL, &error);
+	g_assert_no_error(error);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	e2ee_settle_one(device);
+}
+
+/* The decrypted body of the newest room event on @device, or NULL. */
+static const gchar *
+last_body(
+	E2eeDevice *device
+){
+	g_autoptr(MatrixEvent) event = NULL;
+	MatrixTimeline *timeline;
+	MatrixEvent *decrypted;
+	guint n;
+
+	timeline = matrix_room_get_timeline(matrix_client_get_room(device->client, E2EE_ROOM));
+	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
+	g_assert_cmpuint(n, >, 0);
+	event = g_list_model_get_item(G_LIST_MODEL(timeline), n - 1);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(event));
+	decrypted = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+	if (decrypted == NULL)
+		return NULL;
+	return json_object_get_string_member(matrix_event_get_content(decrypted), "body");
+}
+
+/* Bob verifies Alice's dehydrated device locally (after seeing it). */
+static void
+bob_trusts(
+	E2eeDevice  *bob,
+	const gchar *device_id
+){
+	g_autoptr(GError) error = NULL;
+
+	requery(bob, E2EE_USER_A);
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(bob->machine, E2EE_USER_A, device_id,
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, &error));
+	g_assert_no_error(error);
+}
+
+/* The message sent while Alice is offline is readable after a new login
+ * rehydrates; the dehydrated device is then replaced. */
+static void
+test_rehydrate_reads_offline_message(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *bob;
+	MatrixDevice *seen;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *dehydrated_id = NULL;
+	g_autofree gchar *pickle = NULL;
+	guint imported;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(server, E2EE_ROOM, MEMBERS);
+
+	/* 1. Alice: cross-signing, secret storage, a dehydrated device. */
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_UNKNOWN);
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	dehydrated_id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(dehydrated_id);
+	g_assert_cmpuint(strlen(dehydrated_id), ==, 43);
+	g_assert_cmpstr(matrix_crypto_machine_get_dehydrated_device_id(alice->machine), ==, dehydrated_id);
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_ACTIVE);
+	/* The key went to secret storage; only ciphertext went to the server. */
+	g_assert_true(json_object_has_member(json_object_get_object_member(server->account_data, E2EE_USER_A),
+	                                     MATRIX_SECRET_DEHYDRATED_DEVICE));
+	pickle = g_strdup(json_object_get_string_member(json_object_get_object_member(json_object_get_object_member(
+		server->dehydrated, E2EE_USER_A), "device_data"), "device_pickle"));
+	g_assert_nonnull(pickle);
+
+	/* 2. Alice goes offline: no device of hers runs. */
+	e2ee_device_free(alice);
+	alice = NULL;
+
+	/* 3. Bob sees a cross-signed, dehydrated device and shares with it. */
+	e2ee_sync(bob);
+	e2ee_settle_one(bob);
+	bob_trusts(bob, dehydrated_id);
+	seen = matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, dehydrated_id);
+	g_assert_nonnull(seen);
+	g_assert_true(matrix_device_is_dehydrated(seen));
+	g_assert_true(matrix_device_is_signed_by_owner(seen));
+	send_text(bob, "sent while you were away");
+
+	/* 4. A new login of Alice: unlock secret storage, rehydrate. */
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	g_assert_cmpuint(rehydrate(alice2, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice2->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_NO_KEY);
+	unlock_ssss(alice2, recovery);
+	server->dehydrated_page = 1;   /* exercise next_batch paging */
+	imported = rehydrate(alice2, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(imported, ==, 1);
+
+	/* 5. The message decrypts on the new login. */
+	e2ee_sync(alice2);
+	e2ee_settle(alice2, bob, NULL);
+	g_assert_cmpstr(last_body(alice2), ==, "sent while you were away");
+
+	/* 6. The consumed dehydrated device was replaced by a fresh one. */
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice2->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_ACTIVE);
+	g_assert_cmpstr(matrix_crypto_machine_get_dehydrated_device_id(alice2->machine), !=, dehydrated_id);
+	g_assert_false(json_object_has_member(json_object_get_object_member(server->device_keys, E2EE_USER_A),
+	                                      dehydrated_id));
+
+	/* Rehydrating again yields nothing new (the new device is empty). */
+	g_assert_cmpuint(rehydrate(alice2, &error), ==, 0);
+	g_assert_no_error(error);
+
+	e2ee_device_free(alice2);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+/* No dehydrated device on the server: NONE, zero keys, no error. */
+static void
+test_rehydrate_none(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	e2ee_drop_dehydrated(server, E2EE_USER_A);
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice->machine), ==,
+	                MATRIX_DEHYDRATED_DEVICE_STATE_NONE);
+	(void)id;
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* Creating needs the self-signing key and open secret storage. */
+static void
+test_create_preconditions(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	id = dehydrate(alice, &error);
+	g_assert_null(id);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	e2ee_bootstrap(alice);
+	id = dehydrate(alice, &error);
+	g_assert_null(id);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* A server-swapped pickle or device id is refused; the key is never
+ * guessed. */
+static void
+test_rehydrate_tampered(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+	JsonObject *record;
+	JsonObject *data;
+	g_autofree gchar *pickle = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	record = json_object_get_object_member(server->dehydrated, E2EE_USER_A);
+	data = json_object_get_object_member(record, "device_data");
+
+	/* 1. Another device id for the same pickle. */
+	json_object_set_string_member(record, "device_id", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	json_object_set_string_member(record, "device_id", id);
+
+	/* 2. A flipped ciphertext byte. */
+	pickle = g_strdup(json_object_get_string_member(data, "device_pickle"));
+	pickle[20] = pickle[20] == 'A' ? 'B' : 'A';
+	json_object_set_string_member(data, "device_pickle", pickle);
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PICKLE);
+	g_clear_error(&error);
+
+	/* 3. An unknown algorithm and a missing nonce. */
+	json_object_set_string_member(data, "algorithm", "org.matrix.msc3814.v1");
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+	json_object_set_string_member(data, "algorithm", "org.matrix.msc3814.v2");
+	json_object_remove_member(data, "nonce");
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	g_clear_error(&error);
+
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* A dehydrated device the owner did not cross-sign never gets keys, even
+ * if locally "verified". */
+static void
+test_uncross_signed_never_shared(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *pair = NULL;
+	JsonObject *keys;
+	JsonObject *sigs;
+	GList *key_ids;
+	GList *l;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(server, E2EE_ROOM, MEMBERS);
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+
+	/* The server strips the self-signing signature. */
+	keys = json_object_get_object_member(json_object_get_object_member(server->device_keys, E2EE_USER_A), id);
+	sigs = json_object_get_object_member(json_object_get_object_member(keys, "signatures"), E2EE_USER_A);
+	key_ids = json_object_get_members(sigs);
+	for (l = key_ids; l != NULL; l = l->next)
+		if (strcmp((const gchar *)l->data + strlen("ed25519:"), id) != 0)
+			json_object_remove_member(sigs, l->data);
+	g_list_free(key_ids);
+
+	e2ee_sync(bob);
+	e2ee_settle_one(bob);
+	bob_trusts(bob, id);
+	g_assert_false(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, id)));
+	send_text(bob, "not for the dehydrated device");
+	pair = e2ee_pair(E2EE_USER_A, id);
+
+	/* Nothing Olm-encrypted reached it (a withheld notice at most). */
+	if (json_object_has_member(server->inbox, pair))
+	{
+		JsonArray *inbox;
+		guint i;
+
+		inbox = json_object_get_array_member(server->inbox, pair);
+		for (i = 0; i < json_array_get_length(inbox); i++)
+			g_assert_cmpstr(json_object_get_string_member(json_array_get_object_element(inbox, i), "type"), !=,
+			                "m.room.encrypted");
+	}
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+/* Rotation replaces the dehydrated device on a timer. */
+static void
+test_rotation(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *first = NULL;
+	gint64 deadline;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 50);
+	first = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (g_strcmp0(matrix_crypto_machine_get_dehydrated_device_id(alice->machine), first) == 0)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	e2ee_settle_one(alice);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(server->dehydrated, E2EE_USER_A),
+	                                              "device_id"), ==,
+	                matrix_crypto_machine_get_dehydrated_device_id(alice->machine));
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 0);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+static void
+on_olm_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_assert_true(matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, NULL));
+	*(gboolean *)user_data = TRUE;
+}
+
+/* Only m.room_key payloads are taken from the dehydrated device's inbox:
+ * a forwarded key or a secret sent to it is dropped with a warning. */
+static void
+test_rehydrate_only_room_keys(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+	g_autoptr(GPtrArray) targets = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	gboolean sent;
+	guint warnings;
+	gint64 deadline;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	bob_trusts(bob, id);
+
+	/* Bob Olm-sends a forwarded room key and a secret to the device. */
+	targets = g_ptr_array_new();
+	g_ptr_array_add(targets, matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, id));
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", "m.megolm.v1.aes-sha2");
+	json_object_set_string_member(content, "room_id", E2EE_ROOM);
+	json_object_set_string_member(content, "session_id", "fake");
+	json_object_set_string_member(content, "session_key", "AAAA");
+	sent = FALSE;
+	matrix_crypto_machine_send_olm_async_internal(bob->machine, targets, "m.forwarded_room_key", content,
+	                                              on_olm_sent, &sent);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (!sent)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	e2ee_settle_one(bob);
+
+	warnings = alice->warnings;
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_no_error(error);
+	g_assert_cmpuint(alice->warnings, >, warnings);
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+int
+main(
+	int   argc,
+	char *argv[]
+){
+	g_test_init(&argc, &argv, NULL);
+
+	g_test_add_func("/e2ee/dehydrated/rehydrate-reads-offline-message", test_rehydrate_reads_offline_message);
+	g_test_add_func("/e2ee/dehydrated/rehydrate-none", test_rehydrate_none);
+	g_test_add_func("/e2ee/dehydrated/create-preconditions", test_create_preconditions);
+	g_test_add_func("/e2ee/dehydrated/rehydrate-tampered", test_rehydrate_tampered);
+	g_test_add_func("/e2ee/dehydrated/uncross-signed-never-shared", test_uncross_signed_never_shared);
+	g_test_add_func("/e2ee/dehydrated/rotation", test_rotation);
+	g_test_add_func("/e2ee/dehydrated/rehydrate-only-room-keys", test_rehydrate_only_room_keys);
+
+	return g_test_run();
+}

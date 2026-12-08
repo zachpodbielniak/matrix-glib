@@ -1159,6 +1159,10 @@ withheld_code_for(
 
 	if (matrix_device_is_blocked(device))
 		return "m.blacklisted";
+	/* MSC3814: never encrypt to a dehydrated device its owner has not
+	 * cross-signed, whatever the local trust or policy says. */
+	if (device->dehydrated && !matrix_device_is_signed_by_owner(device))
+		return "m.unverified";
 	if (matrix_device_is_verified(device))
 		return NULL;
 	if (matrix_crypto_policy_get_blacklist_unverified(self->policy))

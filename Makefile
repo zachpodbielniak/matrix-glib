@@ -88,7 +88,8 @@ LIB_SOURCES = \
 	src/e2ee/matrix-crypto-megolm.c \
 	src/e2ee/matrix-crypto-cross-signing.c \
 	src/e2ee/matrix-crypto-ssss.c \
-	src/e2ee/matrix-crypto-backup.c
+	src/e2ee/matrix-crypto-backup.c \
+	src/e2ee/matrix-crypto-dehydrated.c
 
 PUBLIC_HEADERS = \
 	src/matrix-glib.h \

@@ -73,6 +73,13 @@ G_BEGIN_DECLS
  */
 #define MATRIX_SECRET_MEGOLM_BACKUP "m.megolm_backup.v1"
 
+/**
+ * MATRIX_SECRET_DEHYDRATED_DEVICE:
+ *
+ * The secret name of the MSC3814 dehydrated-device key (unstable name; the 32-byte key that encrypts the dehydrated device's pickle).
+ */
+#define MATRIX_SECRET_DEHYDRATED_DEVICE "org.matrix.msc3814"
+
 gchar *
 matrix_recovery_key_encode(
 	GBytes  *key,

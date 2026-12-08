@@ -458,6 +458,8 @@ apply_device(
 	g_clear_pointer(&device->keys, json_object_unref);
 	device->keys = json_object_ref(keys_json);
 	device->deleted = FALSE;
+	/* MSC3814: covered by the device's own signature. */
+	device->dehydrated = matrix_json_get_bool(keys_json, "dehydrated", FALSE);
 	g_strfreev(device->algorithms);
 	device->algorithms = matrix_json_array_to_id_strv(matrix_json_get_array(keys_json, "algorithms"), NULL, 16);
 	unsigned_obj = matrix_json_get_object(keys_json, "unsigned");

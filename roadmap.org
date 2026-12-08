@@ -141,7 +141,7 @@ Outbound session per room with =rotation_period_ms= / =rotation_period_msgs=, ro
 Retry on new keys, withheld codes (=m.room_key.withheld=), reporting reasons to the client.
 
 * Phase 8 — Trust
-Done in v0.3.0 (QR verification in v0.3.1) except dehydrated devices ([[file:docs/e2ee/index.org][docs/e2ee]]).
+Done in v0.3.0 (QR verification in v0.3.1; dehydrated devices after v0.3.4) ([[file:docs/e2ee/index.org][docs/e2ee]]).
 ** DONE Cross-signing
 Master, self-signing and user-signing keys; signing devices and users; trust propagation.
 ** DONE Secret storage (SSSS)
@@ -154,8 +154,8 @@ Master, self-signing and user-signing keys; signing devices and users; trust pro
 In-room and to-device =m.key.verification.*= flows over =MatrixSas=, emoji and decimals.
 ** DONE QR code verification
 Show and scan, modes 0x00/0x01/0x02, =m.reciprocate.v1= with a constant-time secret check (v0.3.1).
-** TODO Dehydrated devices (MSC3814)
-Deferred past v0.3.0.
+** DONE Dehydrated devices (MSC3814)
+Create (cross-signed, key in secret storage), weekly rotation, rehydration on login with direct-delivery trust ([[file:docs/e2ee/dehydrated-devices.org][dehydrated-devices.org]]).
 
 * Phase 9 — MatrixRTC calls
 Shipped as a *separate, optional library* so matrix-glib stays free of media dependencies.
