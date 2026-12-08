@@ -67,6 +67,7 @@ struct _MatrixLoginOidc
 	gchar    *account_management_uri;
 
 	gchar    *client_id;
+	gchar    *registered_issuer;  /* issuer of a dynamic registration */
 	gchar    *device_id;
 
 	/* One authorization attempt; secrets wiped. */
@@ -118,6 +119,7 @@ matrix_login_oidc_finalize(
 	g_free(self->client_name);
 	g_free(self->client_uri);
 	g_free(self->client_id);
+	g_free(self->registered_issuer);
 	g_free(self->device_id);
 	G_OBJECT_CLASS(matrix_login_oidc_parent_class)->finalize(object);
 }
@@ -540,7 +542,49 @@ on_registered(
 		return;
 	}
 	matrix_login_oidc_set_client_id(self, client_id);
+	self->registered_issuer = g_strdup(self->issuer);
 	g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * registration_redirect_uri:
+ * The redirect URI to register.  For a loopback IP literal over http
+ * (127.0.0.1, [::1]) the port is dropped, as RFC 8252 section 7.3
+ * prescribes: the authorization server must then accept any port at
+ * authorization time, so one registration serves every sign-in although
+ * the loopback listener's port changes.
+ */
+static gchar *
+registration_redirect_uri(
+	MatrixLoginOidc *self
+){
+	g_autoptr(GUri) uri = NULL;
+	const gchar *host;
+
+	uri = g_uri_parse(self->redirect_uri, G_URI_FLAGS_ENCODED, NULL);
+	if (uri == NULL || g_ascii_strcasecmp(g_uri_get_scheme(uri), "http") != 0 || g_uri_get_port(uri) < 0)
+		return g_strdup(self->redirect_uri);
+	host = g_uri_get_host(uri);
+	if (g_strcmp0(host, "127.0.0.1") != 0 && g_strcmp0(host, "::1") != 0)
+		return g_strdup(self->redirect_uri);
+	return g_uri_join(G_URI_FLAGS_ENCODED, "http", NULL, host, -1, g_uri_get_path(uri), g_uri_get_query(uri),
+	                  NULL);
+}
+
+/* Forgets the client registration (the server rejected it); the next
+ * matrix_login_oidc_register_client_async() registers again. */
+static void
+check_client_rejected(
+	MatrixLoginOidc *self,
+	const GError    *error
+){
+	if (error == NULL || !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) ||
+	    (strstr(error->message, ": invalid_client") == NULL &&
+	     strstr(error->message, ": unauthorized_client") == NULL))
+		return;
+	g_message("OAuth 2.0: the server rejected the client registration; it will be renewed");
+	g_clear_pointer(&self->client_id, g_free);
+	g_clear_pointer(&self->registered_issuer, g_free);
 }
 
 /**
@@ -553,8 +597,17 @@ on_registered(
  *
  * Registers this client as a public (`token_endpoint_auth_method: none`)
  * native client with the redirect URI, for the authorization code and
- * refresh token grants.  The resulting client id should be persisted and
- * reused (matrix_login_oidc_set_client_id()).
+ * refresh token grants.  A loopback redirect URI (`http://127.0.0.1:PORT/...`
+ * or `http://[::1]:PORT/...`) is registered without its port (RFC 8252
+ * section 7.3), so the registration can be reused across sign-ins with
+ * different listener ports.
+ *
+ * If a registration set with matrix_login_oidc_set_client_registration()
+ * (or obtained earlier) belongs to the discovered issuer, it is reused and
+ * no request is made.  A registration for another issuer is discarded.  A
+ * registration the server later rejects (`invalid_client` from the token
+ * endpoint) is forgotten, so the next call registers again.  Persist
+ * matrix_login_oidc_get_client_registration() after this call.
  */
 void
 matrix_login_oidc_register_client_async(
@@ -581,6 +634,19 @@ matrix_login_oidc_register_client_async(
 		return;
 	}
 
+	/* Reuse a registration made with this very issuer. */
+	if (self->client_id != NULL && self->registered_issuer != NULL)
+	{
+		if (g_strcmp0(self->registered_issuer, self->issuer) == 0)
+		{
+			g_task_return_boolean(task, TRUE);
+			g_object_unref(task);
+			return;
+		}
+		g_clear_pointer(&self->client_id, g_free);
+		g_clear_pointer(&self->registered_issuer, g_free);
+	}
+
 	builder = json_builder_new();
 	json_builder_begin_object(builder);
 	json_builder_set_member_name(builder, "client_name");
@@ -596,7 +662,12 @@ matrix_login_oidc_register_client_async(
 	json_builder_add_string_value(builder, "none");
 	json_builder_set_member_name(builder, "redirect_uris");
 	json_builder_begin_array(builder);
-	json_builder_add_string_value(builder, self->redirect_uri);
+	{
+		g_autofree gchar *registered = NULL;
+
+		registered = registration_redirect_uri(self);
+		json_builder_add_string_value(builder, registered);
+	}
 	json_builder_end_array(builder);
 	json_builder_set_member_name(builder, "grant_types");
 	json_builder_begin_array(builder);
@@ -699,6 +770,70 @@ matrix_login_oidc_set_client_id(
 	g_return_if_fail(MATRIX_IS_LOGIN_OIDC(self));
 	g_free(self->client_id);
 	self->client_id = g_strdup(client_id);
+	g_clear_pointer(&self->registered_issuer, g_free);
+}
+
+/**
+ * matrix_login_oidc_set_client_registration:
+ * @self: a #MatrixLoginOidc
+ * @client_id: a client id from an earlier dynamic registration
+ * @issuer: the issuer it was registered with
+ * @error: return location for a #GError
+ *
+ * Restores a persisted dynamic client registration.  Public clients have
+ * no client secret, so the client id and its issuer are all there is to
+ * keep.  matrix_login_oidc_register_client_async() reuses it if the
+ * discovered issuer matches.
+ *
+ * Returns: %TRUE if the values were acceptable
+ */
+gboolean
+matrix_login_oidc_set_client_registration(
+	MatrixLoginOidc *self,
+	const gchar     *client_id,
+	const gchar     *issuer,
+	GError         **error
+){
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+	if (!matrix_auth_check_text(client_id, 1024) || !matrix_auth_check_text(issuer, 2048))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid client registration");
+		return FALSE;
+	}
+	g_free(self->client_id);
+	self->client_id = g_strdup(client_id);
+	g_free(self->registered_issuer);
+	self->registered_issuer = g_strdup(issuer);
+	return TRUE;
+}
+
+/**
+ * matrix_login_oidc_get_client_registration:
+ * @self: a #MatrixLoginOidc
+ * @client_id: (out) (transfer full) (optional) (nullable): the client id
+ * @issuer: (out) (transfer full) (optional) (nullable): its issuer
+ *
+ * The dynamic client registration to persist for reuse (see
+ * matrix_login_oidc_set_client_registration()).  Nothing secret.
+ *
+ * Returns: %TRUE if there is a registration
+ */
+gboolean
+matrix_login_oidc_get_client_registration(
+	MatrixLoginOidc *self,
+	gchar          **client_id,
+	gchar          **issuer
+){
+	gboolean have;
+
+	g_return_val_if_fail(MATRIX_IS_LOGIN_OIDC(self), FALSE);
+	have = self->client_id != NULL && self->registered_issuer != NULL;
+	if (client_id != NULL)
+		*client_id = have ? g_strdup(self->client_id) : NULL;
+	if (issuer != NULL)
+		*issuer = have ? g_strdup(self->registered_issuer) : NULL;
+	return have;
 }
 
 /**
@@ -782,6 +917,12 @@ matrix_login_oidc_build_authorization_url(
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
 		                    "Discover the authorization server and register a client first");
+		return NULL;
+	}
+	if (self->registered_issuer != NULL && g_strcmp0(self->registered_issuer, self->issuer) != 0)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "The client registration belongs to another authorization server");
 		return NULL;
 	}
 	if (device_id != NULL && !matrix_auth_check_text(device_id, 255))
@@ -1031,6 +1172,8 @@ on_code_exchanged(
 	data = g_task_get_task_data(task);
 	error = NULL;
 	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (node == NULL)
+		check_client_rejected(MATRIX_LOGIN_OIDC(g_task_get_source_object(task)), error);
 	if (node == NULL || !parse_token_response(node, data, &error))
 	{
 		matrix_json_node_free_wiped(node);
@@ -1139,6 +1282,8 @@ on_refreshed(
 	data = g_task_get_task_data(task);
 	error = NULL;
 	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (node == NULL)
+		check_client_rejected(MATRIX_LOGIN_OIDC(g_task_get_source_object(task)), error);
 	if (node == NULL || !parse_token_response(node, data, &error))
 	{
 		matrix_json_node_free_wiped(node);

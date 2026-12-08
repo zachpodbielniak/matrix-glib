@@ -79,6 +79,21 @@ matrix_login_oidc_set_client_id(
 	const gchar     *client_id
 );
 
+gboolean
+matrix_login_oidc_set_client_registration(
+	MatrixLoginOidc *self,
+	const gchar     *client_id,
+	const gchar     *issuer,
+	GError         **error
+);
+
+gboolean
+matrix_login_oidc_get_client_registration(
+	MatrixLoginOidc *self,
+	gchar          **client_id,
+	gchar          **issuer
+);
+
 const gchar *
 matrix_login_oidc_get_device_id(
 	MatrixLoginOidc *self

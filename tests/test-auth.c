@@ -838,7 +838,7 @@ test_oidc_full_flow(void)
 	g_assert_cmpstr(json_object_get_string_member(json_node_get_object(registration), "token_endpoint_auth_method"),
 	                ==, "none");
 	g_assert_cmpstr(json_array_get_string_element(json_object_get_array_member(
-		json_node_get_object(registration), "redirect_uris"), 0), ==, "http://127.0.0.1:9/callback");
+		json_node_get_object(registration), "redirect_uris"), 0), ==, "http://127.0.0.1/callback");
 
 	/* Authorization URL: PKCE S256, state, nonce, scopes. */
 	params = start_attempt(oidc, &state);
@@ -988,6 +988,95 @@ test_oidc_negative(void)
 	mock_homeserver_free(mock);
 }
 
+/* The token endpoint rejects the client. */
+static void
+token_rejects_client(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar body[] = "{\"error\":\"invalid_client\",\"error_description\":\"unknown client\"}";
+
+	soup_server_message_set_status(msg, 401, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, body, strlen(body));
+}
+
+static void
+test_oidc_registration_reuse(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixLoginOidc) first = NULL;
+	g_autoptr(MatrixLoginOidc) second = NULL;
+	g_autoptr(GHashTable) params = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *client_id = NULL;
+	g_autofree gchar *issuer = NULL;
+	g_autofree gchar *redirect = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	OidcState state = { NULL, NULL, NULL, FALSE, FALSE, 0 };
+
+	mock = mock_homeserver_new();
+	state.mock = mock;
+	setup_oidc_mock(mock, &state, "[\"S256\"]");
+	http = mock_http_new(mock);
+
+	/* First sign-in: registers, without the loopback port. */
+	first = matrix_login_oidc_new("http://127.0.0.1:41000/callback", "lattice", "https://lattice.example");
+	g_assert_true(oidc_discover_and_register(first, http, &error));
+	g_assert_cmpuint(mock_homeserver_count(mock, "/register"), ==, 1);
+	g_assert_true(matrix_login_oidc_get_client_registration(first, &client_id, &issuer));
+	g_assert_cmpstr(client_id, ==, "client123");
+	g_assert_cmpstr(issuer, ==, matrix_login_oidc_get_issuer(first));
+
+	/* Next sign-in, another port: the registration is reused. */
+	second = matrix_login_oidc_new("http://127.0.0.1:42000/callback", "lattice", "https://lattice.example");
+	g_assert_false(matrix_login_oidc_set_client_registration(second, "", issuer, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_true(matrix_login_oidc_set_client_registration(second, client_id, issuer, &error));
+	g_assert_true(oidc_discover_and_register(second, http, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(mock_homeserver_count(mock, "/register"), ==, 1);
+	params = start_attempt(second, &state);
+	g_assert_cmpstr(g_hash_table_lookup(params, "client_id"), ==, "client123");
+	g_assert_cmpstr(g_hash_table_lookup(params, "redirect_uri"), ==, "http://127.0.0.1:42000/callback");
+
+	/* A registration made with another issuer is not reused. */
+	{
+		g_autoptr(MatrixLoginOidc) other = NULL;
+
+		other = matrix_login_oidc_new("http://127.0.0.1:43000/callback", "lattice", NULL);
+		g_assert_true(matrix_login_oidc_set_client_registration(other, "stale", "https://elsewhere.example/",
+		                                                        NULL));
+		g_assert_true(oidc_discover_and_register(other, http, &error));
+		g_assert_cmpuint(mock_homeserver_count(mock, "/register"), ==, 2);
+		g_assert_cmpstr(matrix_login_oidc_get_client_id(other), ==, "client123");
+	}
+
+	/* The server no longer knows the client: the registration is
+	 * forgotten and the next attempt registers again. */
+	mock_homeserver_add_handler(mock, "POST", "/token", token_rejects_client, NULL);
+	redirect = g_strdup_printf("http://127.0.0.1:42000/callback?code=the-code&state=%s",
+	                           (const gchar *)g_hash_table_lookup(params, "state"));
+	g_assert_true(matrix_login_oidc_set_redirect_response(second, redirect, &error));
+	session = run_login(MATRIX_AUTH_FLOW(second), http, &error);
+	g_assert_null(session);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_clear_error(&error);
+	g_assert_false(matrix_login_oidc_get_client_registration(second, NULL, NULL));
+	g_assert_null(matrix_login_oidc_get_client_id(second));
+	g_assert_true(oidc_discover_and_register(second, http, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(mock_homeserver_count(mock, "/register"), ==, 3);
+	g_assert_true(matrix_login_oidc_get_client_registration(second, NULL, NULL));
+
+	g_free(state.challenge);
+	g_free(state.device_id);
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int   argc,
@@ -1009,6 +1098,7 @@ main(
 	g_test_add_func("/auth/oidc/pkce-challenge", test_pkce_challenge);
 	g_test_add_func("/auth/oidc/parse-redirect", test_oidc_parse_redirect);
 	g_test_add_func("/auth/oidc/full-flow", test_oidc_full_flow);
+	g_test_add_func("/auth/oidc/registration-reuse", test_oidc_registration_reuse);
 	g_test_add_func("/auth/oidc/negative", test_oidc_negative);
 	return g_test_run();
 }
