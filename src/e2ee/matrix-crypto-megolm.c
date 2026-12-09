@@ -860,7 +860,94 @@ matrix_crypto_machine_decrypt_room_event(
 
 	matrix_encrypted_event_set_result_internal(event, decrypted, verification,
 	                                           device != NULL ? device->device_id : NULL, NULL);
+	/* the keys behind the verdict, to check it again when trust changes
+	 * (a forwarded or backed-up key's verdict never changes) */
+	if (verification == MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED)
+		matrix_encrypted_event_set_sender_keys_internal(event, NULL, NULL);
+	else
+		matrix_encrypted_event_set_sender_keys_internal(event, entry->sender_key, entry->sender_ed25519);
 	return TRUE;
+}
+
+/*
+ * reverify_event:
+ *
+ * The verdict of a decrypted event, checked again against what is known
+ * now, exactly as decryption decided it (step 6): the device the
+ * session's keys belong to, verified or not.  Only verdicts that depend
+ * on trust move (verified, unverified device, unknown device); a
+ * forwarded key or an undecryptable event stays as it is.
+ */
+static void
+reverify_event(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event
+){
+	const gchar *curve = matrix_encrypted_event_get_sender_curve25519_internal(event);
+	const gchar *ed25519 = matrix_encrypted_event_get_sender_ed25519_internal(event);
+	MatrixEventVerification before = matrix_encrypted_event_get_verification(event);
+	MatrixEventVerification now;
+	MatrixDevice *device;
+
+	if (curve == NULL || matrix_encrypted_event_get_decrypted(event) == NULL ||
+	    (before != MATRIX_EVENT_VERIFICATION_VERIFIED && before != MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE &&
+	     before != MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE))
+		return;
+	device = matrix_crypto_machine_device_by_curve_internal(self, matrix_event_get_sender(MATRIX_EVENT(event)), curve);
+	if (device == NULL || g_strcmp0(device->ed25519, ed25519) != 0)
+	{
+		device = NULL;
+		now = MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE;
+	}
+	else if (matrix_device_is_verified(device))
+		now = MATRIX_EVENT_VERIFICATION_VERIFIED;
+	else
+		now = MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE;
+	if (now != before)
+		matrix_encrypted_event_set_result_internal(event, matrix_encrypted_event_get_decrypted(event), now,
+		                                           device != NULL ? device->device_id : NULL, NULL);
+}
+
+/*
+ * matrix_crypto_machine_reverify_events_internal:
+ * @user_id: (nullable): whose events, or %NULL for everyone's
+ *
+ * A message's verdict ("verified", "unverified session") was decided
+ * when it was decrypted.  When trust changes afterwards (a verification
+ * finished, a session was marked verified or not, cross-signing changed)
+ * the decrypted events in the loaded timelines are checked again, and
+ * those whose verdict moved notify MatrixEncryptedEvent:verification
+ * (the timeline re-announces them).  Without this an old message kept
+ * "unverified session" after a successful verification.
+ */
+void
+matrix_crypto_machine_reverify_events_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+){
+	GListModel *rooms;
+	guint r;
+
+	if (self->client == NULL || (rooms = matrix_client_get_rooms(self->client)) == NULL)
+		return;
+	for (r = 0; r < g_list_model_get_n_items(rooms); r++)
+	{
+		g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, r);
+		GListModel *timeline;
+		guint i;
+
+		if (!matrix_room_is_encrypted(room))
+			continue;
+		timeline = G_LIST_MODEL(matrix_room_get_timeline(room));
+		for (i = 0; i < g_list_model_get_n_items(timeline); i++)
+		{
+			g_autoptr(MatrixEvent) event = g_list_model_get_item(timeline, i);
+
+			if (MATRIX_IS_ENCRYPTED_EVENT(event) &&
+			    (user_id == NULL || g_strcmp0(matrix_event_get_sender(event), user_id) == 0))
+				reverify_event(self, MATRIX_ENCRYPTED_EVENT(event));
+		}
+	}
 }
 
 /* Re-attempts every remembered event of @session_id. */

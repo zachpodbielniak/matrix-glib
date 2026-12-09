@@ -763,6 +763,9 @@ matrix_crypto_machine_recompute_trust_internal(
 			matrix_device_set_trust_internal(device, verified && by_owner, by_owner);
 		}
 	}
+	/* cross-signing trust may have moved for anyone: the decrypted
+	 * messages follow (matrix_crypto_machine_reverify_events_internal()) */
+	matrix_crypto_machine_reverify_events_internal(self, NULL);
 }
 
 /* Whether @device is verified (local decision or cross-signing). */

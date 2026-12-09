@@ -672,6 +672,31 @@ on_item_decrypted(
 		apply_relation(self, event);
 }
 
+/*
+ * on_item_verification:
+ *
+ * A listed event's verdict changed (trust moved after it was decrypted,
+ * matrix_crypto_machine_reverify_events_internal()): the row is announced
+ * again so views redraw its badge.
+ */
+static void
+on_item_verification(
+	GObject    *object,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	MatrixTimeline *self = MATRIX_TIMELINE(user_data);
+	guint i;
+
+	(void)pspec;
+	for (i = 0; i < self->items->len; i++)
+		if (g_ptr_array_index(self->items, i) == (gpointer)object)
+		{
+			g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
+			return;
+		}
+}
+
 /* Lets the E2EE layer see @event (decryption, in-room verification)
  * before it becomes visible. */
 static void
@@ -688,7 +713,10 @@ process_crypto(
 	client = matrix_room_get_client_internal(self->room);
 	encryptor = client != NULL ? matrix_client_get_encryptor(client) : NULL;
 	if (MATRIX_IS_ENCRYPTED_EVENT(event))
+	{
 		g_signal_connect_object(event, "notify::decrypted", G_CALLBACK(on_item_decrypted), self, 0);
+		g_signal_connect_object(event, "notify::verification", G_CALLBACK(on_item_verification), self, 0);
+	}
 	if (encryptor != NULL)
 		matrix_encryptor_process_event(encryptor, self->room, event, live);
 }

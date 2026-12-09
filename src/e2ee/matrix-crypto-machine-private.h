@@ -523,6 +523,12 @@ matrix_crypto_machine_ensure_user_internal(
 	const gchar         *user_id
 );
 
+G_GNUC_INTERNAL void
+matrix_crypto_machine_reverify_events_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+);
+
 G_GNUC_INTERNAL MatrixDevice *
 matrix_crypto_machine_device_by_curve_internal(
 	MatrixCryptoMachine *self,

@@ -147,6 +147,23 @@ matrix_encrypted_event_set_result_internal(
 	const GError           *error
 );
 
+G_GNUC_INTERNAL void
+matrix_encrypted_event_set_sender_keys_internal(
+	MatrixEncryptedEvent *self,
+	const gchar          *curve25519,
+	const gchar          *ed25519
+);
+
+G_GNUC_INTERNAL const gchar *
+matrix_encrypted_event_get_sender_curve25519_internal(
+	MatrixEncryptedEvent *self
+);
+
+G_GNUC_INTERNAL const gchar *
+matrix_encrypted_event_get_sender_ed25519_internal(
+	MatrixEncryptedEvent *self
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_event_is_gap_marker_json(
 	JsonObject *object

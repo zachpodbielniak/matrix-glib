@@ -185,6 +185,8 @@ struct _MatrixEncryptedEvent
 	MatrixEvent             *decrypted;
 	MatrixEventVerification  verification;
 	gchar                   *sender_device_id;
+	gchar                   *sender_curve25519;  /* the keys the Megolm session named, */
+	gchar                   *sender_ed25519;     /* for re-checking the verdict later */
 	GError                  *decryption_error;
 };
 
@@ -263,6 +265,8 @@ matrix_encrypted_event_finalize(
 	MatrixEncryptedEvent *self;
 
 	self = MATRIX_ENCRYPTED_EVENT(object);
+	g_free(self->sender_curve25519);
+	g_free(self->sender_ed25519);
 	g_free(self->sender_device_id);
 	g_clear_error(&self->decryption_error);
 	G_OBJECT_CLASS(matrix_encrypted_event_parent_class)->finalize(object);
@@ -526,6 +530,43 @@ matrix_encrypted_event_set_result_internal(
 	if (verification_changed)
 		g_object_notify_by_pspec(G_OBJECT(self), enc_properties[ENC_PROP_VERIFICATION]);
 	g_object_thaw_notify(G_OBJECT(self));
+}
+
+/*
+ * matrix_encrypted_event_set_sender_keys_internal:
+ * The sender's keys as the Megolm session named them (curve25519, the
+ * claimed ed25519), kept so the verdict can be checked again when trust
+ * changes (matrix_crypto_machine_reverify_events_internal()).  NULL for a
+ * key that came forwarded or from the backup: its verdict never changes.
+ */
+void
+matrix_encrypted_event_set_sender_keys_internal(
+	MatrixEncryptedEvent *self,
+	const gchar          *curve25519,
+	const gchar          *ed25519
+){
+	g_return_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self));
+	g_free(self->sender_curve25519);
+	self->sender_curve25519 = g_strdup(curve25519);
+	g_free(self->sender_ed25519);
+	self->sender_ed25519 = g_strdup(ed25519);
+}
+
+/* The keys matrix_encrypted_event_set_sender_keys_internal() kept. */
+const gchar *
+matrix_encrypted_event_get_sender_curve25519_internal(
+	MatrixEncryptedEvent *self
+){
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self), NULL);
+	return self->sender_curve25519;
+}
+
+const gchar *
+matrix_encrypted_event_get_sender_ed25519_internal(
+	MatrixEncryptedEvent *self
+){
+	g_return_val_if_fail(MATRIX_IS_ENCRYPTED_EVENT(self), NULL);
+	return self->sender_ed25519;
 }
 
 /* ── MatrixStateEvent ────────────────────────────────────────────────── */

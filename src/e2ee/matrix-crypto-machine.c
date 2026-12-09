@@ -468,6 +468,9 @@ emit_devices_changed(
 	MatrixCryptoMachine *self,
 	const gchar         *user_id
 ){
+	/* messages already decrypted take the new trust first, so whoever
+	 * hears ::devices-changed sees them current */
+	matrix_crypto_machine_reverify_events_internal(self, user_id);
 	g_signal_emit(self, signals[SIGNAL_DEVICES_CHANGED], 0, user_id);
 }
 

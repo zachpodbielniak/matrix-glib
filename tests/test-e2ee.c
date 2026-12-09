@@ -790,6 +790,78 @@ test_megolm_withheld_unverified(void)
 }
 
 static void
+count_items_changed(
+	GListModel *model,
+	guint       position,
+	guint       removed,
+	guint       added,
+	gpointer    user_data
+){
+	(void)model;
+	(void)position;
+	(void)removed;
+	(void)added;
+	(*(guint *)user_data)++;
+}
+
+/*
+ * A message's verdict follows trust after it was decrypted: bob reads
+ * alice's message from an unverified session, then verifies her session;
+ * the same message is verified now and the timeline announces it again
+ * (views redraw the badge).  Taking the trust back moves it back.  It
+ * once kept "unverified session" for good.
+ */
+static void
+test_megolm_verdict_follows_trust(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixCryptoPolicy) policy = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixTimeline *timeline;
+	guint changed = 0;
+	gulong handler;
+
+	pair_setup(&p, FALSE);
+	policy = matrix_crypto_policy_new();
+	matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
+	matrix_crypto_machine_set_policy(p.alice->machine, policy);
+	send_text(p.alice, "before the verification");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "before the verification");
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE);
+
+	timeline = matrix_room_get_timeline(matrix_client_get_room(p.bob->client, E2EE_ROOM));
+	handler = g_signal_connect(timeline, "items-changed", G_CALLBACK(count_items_changed), &changed);
+
+	/* bob verifies alice's session: the old message is verified now */
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(p.bob->machine, p.alice->user_id,
+	                                                           p.alice->device_id,
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_VERIFIED);
+	g_assert_cmpuint(changed, >=, 1);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "before the verification");
+
+	/* and back */
+	changed = 0;
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(p.bob->machine, p.alice->user_id,
+	                                                           p.alice->device_id,
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_UNSET, &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)), ==,
+	                MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE);
+	g_assert_cmpuint(changed, >=, 1);
+
+	g_signal_handler_disconnect(timeline, handler);
+	pair_teardown(&p);
+}
+
+static void
 test_megolm_rotation(void)
 {
 	Pair p;
@@ -1486,6 +1558,7 @@ main(
 	g_test_add_func("/e2ee/olm/unwedge", test_olm_unwedge);
 	g_test_add_func("/e2ee/olm/application-to-device", test_app_to_device);
 	g_test_add_func("/e2ee/megolm/withheld-unverified", test_megolm_withheld_unverified);
+	g_test_add_func("/e2ee/megolm/verdict-follows-trust", test_megolm_verdict_follows_trust);
 	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
 	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
 	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
