@@ -288,6 +288,132 @@ test_sas_mismatched_sas(void)
 	flow_teardown(&f);
 }
 
+/* ── Ordering ────────────────────────────────────────────────────────── */
+
+typedef struct
+{
+	MockE2ee          *server;
+	gboolean           hold_mac;   /* pause the response to the next MAC */
+	SoupServerMessage *held;
+	GPtrArray         *types;      /* event types, as the server got them */
+} Order;
+
+/* sendToDevice, recording the order and holding a MAC's response. */
+static void
+h_ordered_to_device(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	Order *order = user_data;
+	g_auto(GStrv) parts = g_strsplit(request->path, "/", -1);
+	const gchar *type = g_strv_length(parts) > 5 ? parts[5] : "";
+
+	g_ptr_array_add(order->types, g_strdup(type));
+	h_send_to_device(mock, msg, request, order->server);
+	if (order->hold_mac && strcmp(type, "m.key.verification.mac") == 0)
+	{
+		order->hold_mac = FALSE;
+		order->held = msg;
+		soup_server_message_pause(msg);
+	}
+}
+
+static gboolean
+on_spin_done(
+	gpointer user_data
+){
+	*(gboolean *)user_data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+/* Runs the main loop for @ms, whatever comes. */
+static void
+spin(
+	guint ms
+){
+	gboolean done = FALSE;
+
+	g_timeout_add(ms, on_spin_done, &done);
+	while (!done)
+		g_main_context_iteration(NULL, TRUE);
+}
+
+static gboolean
+order_has(
+	Order       *order,
+	const gchar *type
+){
+	guint i;
+
+	for (i = 0; i < order->types->len; i++)
+		if (strcmp(g_ptr_array_index(order->types, i), type) == 0)
+			return TRUE;
+	return FALSE;
+}
+
+/*
+ * A flow's messages leave one at a time: the side that confirms last
+ * sends its MAC and its done at once, and a done that overtook the MAC
+ * made Element cancel with m.unexpected_message.  While the server holds
+ * the MAC's response, the done must not have been sent.
+ */
+static void
+test_sas_ordered_sends(void)
+{
+	Flow f;
+	Order order = { NULL };
+	g_autoptr(GError) error = NULL;
+	guint mac_at;
+	guint done_at;
+	guint i;
+
+	flow_setup(&f, TRUE);
+	order.server = f.server;
+	order.types = g_ptr_array_new_with_free_func(g_free);
+	mock_homeserver_add_handler(f.server->mock, "PUT", "/_matrix/client/v3/sendToDevice/*", h_ordered_to_device,
+	                            &order);
+	run_to_sas(&f);
+
+	/* Alice confirms first: her MAC waits on Bob's side. */
+	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, &error));
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+
+	/* Bob confirms: MAC, then done.  The MAC's answer is held. */
+	order.hold_mac = TRUE;
+	g_ptr_array_set_size(order.types, 0);
+	g_assert_true(matrix_verification_request_confirm_sas(f.incoming, &error));
+	g_assert_no_error(error);
+	spin(300);
+	g_assert_nonnull(order.held);
+	g_assert_true(order_has(&order, "m.key.verification.mac"));
+	g_assert_false(order_has(&order, "m.key.verification.done"));
+
+	/* Released: the done follows, and both sides finish. */
+	soup_server_message_unpause(order.held);
+	exchange(&f);
+	mac_at = done_at = G_MAXUINT;
+	for (i = 0; i < order.types->len; i++)
+	{
+		const gchar *type = g_ptr_array_index(order.types, i);
+
+		if (mac_at == G_MAXUINT && strcmp(type, "m.key.verification.mac") == 0)
+			mac_at = i;
+		if (done_at == G_MAXUINT && strcmp(type, "m.key.verification.done") == 0)
+			done_at = i;
+	}
+	g_assert_cmpuint(mac_at, <, done_at);
+	g_assert_cmpuint(done_at, !=, G_MAXUINT);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_ptr_array_unref(order.types);
+	flow_teardown(&f);
+}
+
 static void
 test_sas_unexpected_message(void)
 {
@@ -745,6 +871,7 @@ main(
 	g_test_add_func("/e2ee/verification/commitment-mismatch", test_sas_commitment_mismatch);
 	g_test_add_func("/e2ee/verification/mismatched-sas", test_sas_mismatched_sas);
 	g_test_add_func("/e2ee/verification/unexpected-message", test_sas_unexpected_message);
+	g_test_add_func("/e2ee/verification/ordered-sends", test_sas_ordered_sends);
 	g_test_add_func("/e2ee/verification/timeout", test_sas_timeout);
 	g_test_add_func("/e2ee/verification/in-room", test_sas_in_room);
 	g_test_add_func("/e2ee/verification/in-room-default-policy", test_sas_in_room_default_policy);

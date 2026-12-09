@@ -77,6 +77,8 @@ struct _MatrixVerificationRequest
 	gchar                   *cancel_code;
 	gchar                   *cancel_reason;
 	guint                    timeout_source;
+	GQueue                   outbox;         /* OutMessage*: sent one at a time, in order */
+	gboolean                 sending;        /* one of them is on its way */
 
 	/* SAS. */
 	MatrixSas               *sas;
@@ -104,6 +106,24 @@ struct _MatrixVerificationRequest
 };
 
 G_DEFINE_FINAL_TYPE(MatrixVerificationRequest, matrix_verification_request, G_TYPE_OBJECT)
+
+/* One message of a flow waiting in its outbox. */
+typedef struct
+{
+	gchar      *event_type;
+	JsonObject *content;
+} OutMessage;
+
+static void
+out_message_free(
+	gpointer data
+){
+	OutMessage *message = data;
+
+	g_free(message->event_type);
+	json_object_unref(message->content);
+	g_free(message);
+}
 
 enum
 {
@@ -168,6 +188,7 @@ matrix_verification_request_dispose(
 	self = MATRIX_VERIFICATION_REQUEST(object);
 	clear_timeout(self);
 	g_clear_object(&self->sas);
+	g_queue_clear_full(&self->outbox, out_message_free);
 	G_OBJECT_CLASS(matrix_verification_request_parent_class)->dispose(object);
 }
 
@@ -265,16 +286,21 @@ is_final(
 
 /* ── Sending ─────────────────────────────────────────────────────────── */
 
+static void outbox_sent(MatrixVerificationRequest *self);
+
+/* A to-device message of the flow went out (or failed): send the next. */
 static void
 on_sent(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	g_autoptr(MatrixVerificationRequest) self = user_data;
 	g_autoptr(GError) error = NULL;
 
 	if (!matrix_crypto_machine_send_to_device_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
 		g_debug("E2EE: a verification message failed: %s", error->message);
+	outbox_sent(self);
 }
 
 typedef struct
@@ -283,6 +309,7 @@ typedef struct
 	gchar               *room_id;
 	gchar               *event_type;
 	MatrixVerificationRequest *request;   /* set when the event id is the flow id */
+	MatrixVerificationRequest *outbox;    /* set when the flow's outbox waits for this one */
 } RoomSendData;
 
 static void
@@ -293,6 +320,13 @@ room_send_data_free(
 	g_free(rd->room_id);
 	g_free(rd->event_type);
 	g_clear_object(&rd->request);
+	/* the flow's next message goes out once this one is done, whichever
+	 * way it ended */
+	if (rd->outbox != NULL)
+	{
+		outbox_sent(rd->outbox);
+		g_object_unref(rd->outbox);
+	}
 	g_free(rd);
 }
 
@@ -385,7 +419,8 @@ send_room_event(
 	const gchar               *event_type,
 	JsonObject                *content,
 	MatrixVerificationRequest *flow_owner,
-	const gchar               *peer_user_id
+	const gchar               *peer_user_id,
+	MatrixVerificationRequest *outbox
 ){
 	RoomSendData *rd;
 	MatrixRoom *room;
@@ -395,6 +430,7 @@ send_room_event(
 	rd->room_id = g_strdup(room_id);
 	rd->event_type = g_strdup(event_type);
 	rd->request = flow_owner != NULL ? g_object_ref(flow_owner) : NULL;
+	rd->outbox = outbox != NULL ? g_object_ref(outbox) : NULL;
 	room = machine->client != NULL ? matrix_client_get_room(machine->client, room_id) : NULL;
 	if (room != NULL && matrix_room_is_encrypted(room))
 	{
@@ -431,15 +467,21 @@ send_room_event(
 	}
 }
 
-/* Sends one verification message of this flow to the other party. */
+/*
+ * Sends one queued message (the flow's outbox holds the rest).  Messages
+ * of a flow go out one at a time, the next once the previous request
+ * finished: two in flight at once can reach the other side in either
+ * order (each in-room one even comes with a room key of its own), and a
+ * done that overtakes its MAC makes the other side cancel the flow with
+ * m.unexpected_message.
+ */
 static void
-send_message(
+outbox_send(
 	MatrixVerificationRequest *self,
-	const gchar               *event_type,
-	JsonObject                *content
+	OutMessage                *message
 ){
-	if (self->machine == NULL)
-		return;
+	JsonObject *content = message->content;
+
 	if (self->room_id != NULL)
 	{
 		JsonObject *relates;
@@ -448,7 +490,7 @@ send_message(
 		json_object_set_string_member(relates, "rel_type", "m.reference");
 		json_object_set_string_member(relates, "event_id", self->flow_id);
 		json_object_set_object_member(content, "m.relates_to", relates);
-		send_room_event(self->machine, self->room_id, event_type, content, NULL, self->other_user_id);
+		send_room_event(self->machine, self->room_id, message->event_type, content, NULL, self->other_user_id, self);
 		return;
 	}
 	{
@@ -461,8 +503,61 @@ send_message(
 		json_object_set_object_member(per_user, self->other_device_id != NULL ? self->other_device_id : "*",
 		                              json_object_ref(content));
 		json_object_set_object_member(messages, self->other_user_id, per_user);
-		matrix_crypto_machine_send_to_device_internal(self->machine, event_type, messages, on_sent, NULL);
+		matrix_crypto_machine_send_to_device_internal(self->machine, message->event_type, messages, on_sent,
+		                                              g_object_ref(self));
 	}
+}
+
+/* Sends the next queued message, unless one is on its way. */
+static void
+outbox_pump(
+	MatrixVerificationRequest *self
+){
+	OutMessage *message;
+
+	if (self->sending)
+		return;
+	message = g_queue_pop_head(&self->outbox);
+	if (message == NULL)
+		return;
+	if (self->machine == NULL)
+	{
+		/* the machine went away: nothing more can be sent */
+		out_message_free(message);
+		g_queue_clear_full(&self->outbox, out_message_free);
+		return;
+	}
+	self->sending = TRUE;
+	outbox_send(self, message);
+	out_message_free(message);
+}
+
+/* The message on its way finished (sent or failed): on to the next. */
+static void
+outbox_sent(
+	MatrixVerificationRequest *self
+){
+	self->sending = FALSE;
+	outbox_pump(self);
+}
+
+/* Sends one verification message of this flow to the other party, after
+ * every message queued before it. */
+static void
+send_message(
+	MatrixVerificationRequest *self,
+	const gchar               *event_type,
+	JsonObject                *content
+){
+	OutMessage *message;
+
+	if (self->machine == NULL)
+		return;
+	message = g_new0(OutMessage, 1);
+	message->event_type = g_strdup(event_type);
+	message->content = json_object_ref(content);
+	g_queue_push_tail(&self->outbox, message);
+	outbox_pump(self);
 }
 
 /* Cancels the flow with @code, telling the other side. */
@@ -1840,8 +1935,11 @@ matrix_crypto_machine_request_user_verification(
 	json_object_set_string_member(content, "to", user_id);
 	methods = our_methods();
 	json_object_set_array_member(content, "methods", methods);
+	/* the flow's outbox waits for the request itself: its event id is
+	 * the flow id the next messages relate to */
+	request->sending = TRUE;
 	send_room_event(self, matrix_room_get_room_id(room), "m.room.message", content, request,
-	                request->other_user_id);
+	                request->other_user_id, request);
 	users[0] = user_id;
 	users[1] = NULL;
 	matrix_crypto_machine_track_users_internal(self, users);
