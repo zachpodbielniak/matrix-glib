@@ -187,12 +187,13 @@ matrix_rtc_media_hold_pad(
  * Lets @pad's buffers through again, once it is linked.
  */
 /*
- * matrix_rtc_media_accept_remb:
- * Adds "a=rtcp-fb:<pt> goog-remb" to each video payload type of @answer
- * that @offer marked with it (webrtcbin never answers goog-remb).
+ * matrix_rtc_media_accept_feedback:
+ * Adds "a=rtcp-fb:<pt> goog-remb" and "a=rtcp-fb:<pt> nack" to each video
+ * payload type of @answer that @offer marked with them (webrtcbin answers
+ * neither).
  */
 G_GNUC_INTERNAL void
-matrix_rtc_media_accept_remb(
+matrix_rtc_media_accept_feedback(
 	const GstSDPMessage *offer,
 	GstSDPMessage       *answer
 );

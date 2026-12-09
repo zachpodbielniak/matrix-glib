@@ -191,7 +191,68 @@ test_estimate(void)
 	matrix_rtc_bwe_free(NULL);
 }
 
-/* goog-remb answered where offered, on video only, once. */
+/* A PLI read back: PSFB, FMT 1, the sender and the media SSRC, no FCI. */
+static void
+test_pli_packet(void)
+{
+	GstBuffer *buffer;
+	GstRTCPBuffer rtcp = GST_RTCP_BUFFER_INIT;
+	GstRTCPPacket packet;
+
+	buffer = gst_rtcp_buffer_new(1400);
+	g_assert_true(gst_rtcp_buffer_map(buffer, GST_MAP_READWRITE, &rtcp));
+	g_assert_true(gst_rtcp_buffer_add_packet(&rtcp, GST_RTCP_TYPE_RR, &packet));
+	gst_rtcp_packet_rr_set_ssrc(&packet, 0xCAFEBABE);
+	gst_rtcp_buffer_unmap(&rtcp);
+	g_assert_true(matrix_rtc_bwe_add_pli(buffer, 0xCAFEBABE, 0x0BADF00D));
+	g_assert_true(gst_rtcp_buffer_validate(buffer));
+	g_assert_true(gst_rtcp_buffer_map(buffer, GST_MAP_READ, &rtcp));
+	g_assert_true(gst_rtcp_buffer_get_first_packet(&rtcp, &packet));
+	g_assert_true(gst_rtcp_packet_move_to_next(&packet));
+	g_assert_cmpint(gst_rtcp_packet_get_type(&packet), ==, GST_RTCP_TYPE_PSFB);
+	g_assert_cmpint(gst_rtcp_packet_fb_get_type(&packet), ==, GST_RTCP_PSFB_TYPE_PLI);
+	g_assert_cmpuint(gst_rtcp_packet_fb_get_sender_ssrc(&packet), ==, 0xCAFEBABE);
+	g_assert_cmpuint(gst_rtcp_packet_fb_get_media_ssrc(&packet), ==, 0x0BADF00D);
+	g_assert_cmpuint(gst_rtcp_packet_fb_get_fci_length(&packet), ==, 0);
+	gst_rtcp_buffer_unmap(&rtcp);
+	gst_buffer_unref(buffer);
+}
+
+/* PLI requests: merged per SSRC, one per 500 ms, none for SSRC 0. */
+static void
+test_pli_requests(void)
+{
+	MatrixRtcBwe *bwe;
+	GArray *due;
+	gint64 now;
+
+	bwe = matrix_rtc_bwe_new();
+	now = 1000 * SECOND;
+	/* not attached: requests still queue (the session comes later) */
+	matrix_rtc_bwe_request_pli(bwe, 11);
+	matrix_rtc_bwe_request_pli(bwe, 11);
+	matrix_rtc_bwe_request_pli(bwe, 22);
+	matrix_rtc_bwe_request_pli(bwe, 0);
+	due = matrix_rtc_bwe_take_plis(bwe, now);
+	g_assert_cmpuint(due->len, ==, 2);
+	g_array_unref(due);
+	/* nothing left */
+	due = matrix_rtc_bwe_take_plis(bwe, now);
+	g_assert_cmpuint(due->len, ==, 0);
+	g_array_unref(due);
+	/* again 100 ms later: stays pending until 500 ms after the last */
+	matrix_rtc_bwe_request_pli(bwe, 11);
+	due = matrix_rtc_bwe_take_plis(bwe, now + SECOND / 10);
+	g_assert_cmpuint(due->len, ==, 0);
+	g_array_unref(due);
+	due = matrix_rtc_bwe_take_plis(bwe, now + SECOND / 2);
+	g_assert_cmpuint(due->len, ==, 1);
+	g_assert_cmpuint(g_array_index(due, guint32, 0), ==, 11);
+	g_array_unref(due);
+	matrix_rtc_bwe_free(bwe);
+}
+
+/* goog-remb and nack answered where offered, on video only, once. */
 static void
 test_answer(void)
 {
@@ -200,7 +261,7 @@ test_answer(void)
 		"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=rtpmap:111 opus/48000/2\r\n"
 		"a=rtcp-fb:111 goog-remb\r\n"
 		"m=video 9 UDP/TLS/RTP/SAVPF 96 98\r\na=mid:2\r\na=rtpmap:96 VP8/90000\r\na=rtpmap:98 VP9/90000\r\n"
-		"a=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 nack pli\r\n";
+		"a=rtcp-fb:96 goog-remb\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n";
 	static const gchar answer_text[] =
 		"v=0\r\no=- 2 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
 		"m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:1\r\na=rtpmap:111 OPUS/48000/2\r\n"
@@ -213,16 +274,18 @@ test_answer(void)
 
 	g_assert_cmpint(gst_sdp_message_new_from_text(offer_text, &offer), ==, GST_SDP_OK);
 	g_assert_cmpint(gst_sdp_message_new_from_text(answer_text, &answer), ==, GST_SDP_OK);
-	matrix_rtc_media_accept_remb(offer, answer);
+	matrix_rtc_media_accept_feedback(offer, answer);
 	text = gst_sdp_message_as_text(answer);
-	/* VP8 was offered goog-remb: answered */
+	/* VP8 was offered goog-remb and nack: both answered */
 	g_assert_nonnull(strstr(text, "a=rtcp-fb:96 goog-remb\r\n"));
+	g_assert_nonnull(strstr(text, "a=rtcp-fb:96 nack\r\n"));
+	g_assert_null(strstr(text, "a=rtcp-fb:98 nack\r\n"));
 	/* VP9 was not offered it: not claimed */
 	g_assert_null(strstr(text, "a=rtcp-fb:98 goog-remb"));
 	/* audio is never given it */
 	g_assert_null(strstr(text, "a=rtcp-fb:111 goog-remb"));
 	/* a second pass adds nothing */
-	matrix_rtc_media_accept_remb(offer, answer);
+	matrix_rtc_media_accept_feedback(offer, answer);
 	again = gst_sdp_message_as_text(answer);
 	g_assert_cmpstr(again, ==, text);
 	gst_sdp_message_free(offer);
@@ -239,6 +302,8 @@ main(
 	g_test_add_func("/rtc/bwe/encode", test_encode);
 	g_test_add_func("/rtc/bwe/remb-packet", test_remb_packet);
 	g_test_add_func("/rtc/bwe/estimate", test_estimate);
-	g_test_add_func("/rtc/bwe/answer", test_answer);
+	g_test_add_func("/rtc/bwe/answer-feedback", test_answer);
+	g_test_add_func("/rtc/bwe/pli-packet", test_pli_packet);
+	g_test_add_func("/rtc/bwe/pli-requests", test_pli_requests);
 	return g_test_run();
 }

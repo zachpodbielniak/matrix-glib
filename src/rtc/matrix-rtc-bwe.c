@@ -20,6 +20,11 @@
  *     start value while traffic is light;
  *   - in between it holds; it always stays within FLOOR..CAP.
  *
+ * The same RTCP hook carries keyframe requests: matrix_rtc_bwe_request_pli()
+ * queues a PLI for an SSRC (GStreamer's own GstForceKeyUnit handling sent
+ * FIR, which LiveKit does not act on for subscribers, or nothing), and the
+ * next, early, RTCP packet carries it.
+ *
  * It reacts to loss, not to queueing delay (no abs-send-time analysis as
  * in Google's GCC): on a congested path it backs off only once packets
  * are lost.  The REMB goes into the same compound RTCP packet as the
@@ -38,6 +43,7 @@
 #define HEADROOM         (2.0)
 #define RATE_SMOOTHING   (0.3)          /* weight of the newest sample */
 #define MIN_INTERVAL_US  (200 * 1000)
+#define PLI_INTERVAL_US  (500 * 1000)
 
 struct _MatrixRtcBwe
 {
@@ -51,6 +57,8 @@ struct _MatrixRtcBwe
 	gdouble  estimate;        /* bits per second */
 	GObject *session;         /* RTPSession (ref) while attached */
 	gulong   handler;
+	GHashTable *pli_wanted;   /* ssrc -> TRUE: a PLI is due */
+	GHashTable *pli_sent;     /* ssrc -> gint64*: when the last one went */
 };
 
 MatrixRtcBwe *
@@ -61,6 +69,8 @@ matrix_rtc_bwe_new(void)
 	self = g_new0(MatrixRtcBwe, 1);
 	g_mutex_init(&self->lock);
 	self->estimate = MATRIX_RTC_BWE_START_BPS;
+	self->pli_wanted = g_hash_table_new(g_direct_hash, g_direct_equal);
+	self->pli_sent = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
 	return self;
 }
 
@@ -76,6 +86,8 @@ matrix_rtc_bwe_free(
 			g_signal_handler_disconnect(self->session, self->handler);
 		g_object_unref(self->session);
 	}
+	g_hash_table_unref(self->pli_wanted);
+	g_hash_table_unref(self->pli_sent);
 	g_mutex_clear(&self->lock);
 	g_free(self);
 }
@@ -257,6 +269,93 @@ matrix_rtc_bwe_add_remb(
 }
 
 /*
+ * matrix_rtc_bwe_add_pli:
+ *
+ * RFC 4585 picture loss indication: PSFB with FMT 1, the sender, the
+ * media SSRC, no FCI.
+ */
+gboolean
+matrix_rtc_bwe_add_pli(
+	GstBuffer *buffer,
+	guint32    sender_ssrc,
+	guint32    media_ssrc
+){
+	GstRTCPBuffer rtcp = GST_RTCP_BUFFER_INIT;
+	GstRTCPPacket packet;
+	gboolean ok;
+
+	g_return_val_if_fail(GST_IS_BUFFER(buffer), FALSE);
+	if (!gst_rtcp_buffer_map(buffer, GST_MAP_READWRITE, &rtcp))
+		return FALSE;
+	ok = gst_rtcp_buffer_add_packet(&rtcp, GST_RTCP_TYPE_PSFB, &packet);
+	if (ok)
+	{
+		gst_rtcp_packet_fb_set_type(&packet, GST_RTCP_PSFB_TYPE_PLI);
+		gst_rtcp_packet_fb_set_sender_ssrc(&packet, sender_ssrc);
+		gst_rtcp_packet_fb_set_media_ssrc(&packet, media_ssrc);
+	}
+	gst_rtcp_buffer_unmap(&rtcp);
+	return ok;
+}
+
+void
+matrix_rtc_bwe_request_pli(
+	MatrixRtcBwe *self,
+	guint32       ssrc
+){
+	GObject *session;
+
+	g_return_if_fail(self != NULL);
+	if (ssrc == 0)
+		return;
+	g_mutex_lock(&self->lock);
+	g_hash_table_add(self->pli_wanted, GUINT_TO_POINTER(ssrc));
+	session = self->session != NULL ? g_object_ref(self->session) : NULL;
+	g_mutex_unlock(&self->lock);
+	/* an early RTCP packet: the PLI should not wait for the next interval */
+	if (session != NULL)
+	{
+		g_signal_emit_by_name(session, "send-rtcp", (guint64)(20 * GST_MSECOND));
+		g_object_unref(session);
+	}
+}
+
+GArray *
+matrix_rtc_bwe_take_plis(
+	MatrixRtcBwe *self,
+	gint64        now_us
+){
+	GArray *due;
+	GHashTableIter iter;
+	gpointer key;
+
+	g_return_val_if_fail(self != NULL, NULL);
+	due = g_array_new(FALSE, FALSE, sizeof(guint32));
+	g_mutex_lock(&self->lock);
+	g_hash_table_iter_init(&iter, self->pli_wanted);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+	{
+		gint64 *last;
+		guint32 ssrc;
+
+		last = g_hash_table_lookup(self->pli_sent, key);
+		if (last != NULL && now_us - *last < PLI_INTERVAL_US)
+			continue;   /* stays pending: one per interval */
+		ssrc = GPOINTER_TO_UINT(key);
+		g_array_append_val(due, ssrc);
+		if (last == NULL)
+		{
+			last = g_new(gint64, 1);
+			g_hash_table_insert(self->pli_sent, key, last);
+		}
+		*last = now_us;
+		g_hash_table_iter_remove(&iter);
+	}
+	g_mutex_unlock(&self->lock);
+	return due;
+}
+
+/*
  * on_sending_rtcp:
  *
  * RTPSession::on-sending-rtcp (the session's RTCP thread): the remote
@@ -334,6 +433,18 @@ on_sending_rtcp(
 	}
 	g_value_array_free(sources);
 	G_GNUC_END_IGNORE_DEPRECATIONS
+	/* keyframe requests first: they matter even before any sender counts */
+	{
+		g_autoptr(GArray) plis = matrix_rtc_bwe_take_plis(self, g_get_monotonic_time());
+
+		for (i = 0; i < plis->len; i++)
+		{
+			guint32 media = g_array_index(plis, guint32, i);
+
+			if (matrix_rtc_bwe_add_pli(buffer, sender, media))
+				g_debug("MatrixRTC: PLI for %u", media);
+		}
+	}
 	if (n_ssrcs == 0)
 	{
 		g_debug("MatrixRTC: no remote sender to estimate for yet (%u sources)", sources_seen);

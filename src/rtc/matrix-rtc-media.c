@@ -442,6 +442,50 @@ matrix_rtc_media_release_pad(
 		gst_pad_remove_probe(pad, hold);
 }
 
+/* The SSRC a remote track's pad carries (its caps), or 0. */
+static guint32
+pad_ssrc(
+	GstPad *pad
+){
+	g_autoptr(GstCaps) caps = NULL;
+	const GstStructure *s;
+	guint ssrc;
+
+	caps = gst_pad_get_current_caps(pad);
+	s = (caps != NULL && gst_caps_get_size(caps) > 0) ? gst_caps_get_structure(caps, 0) : NULL;
+	ssrc = 0;
+	if (s != NULL)
+		gst_structure_get_uint(s, "ssrc", &ssrc);
+	return ssrc;
+}
+
+/*
+ * keyframe_to_pli:
+ *
+ * An upstream GstForceKeyUnit from a remote video branch (our own after
+ * linking, the decryptor's after missing keys, the depayloader's after a
+ * loss) becomes a PLI for the pad's SSRC (matrix_rtc_bwe_request_pli()),
+ * and goes no further: webrtcbin's rtpsession would send a FIR, which
+ * LiveKit does not act on for a subscriber, or nothing.
+ */
+static GstPadProbeReturn
+keyframe_to_pli(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	MatrixRtcMedia *self;
+	GstEvent *event;
+
+	self = user_data;
+	event = GST_PAD_PROBE_INFO_EVENT(info);
+	if (GST_EVENT_TYPE(event) != GST_EVENT_CUSTOM_UPSTREAM || !gst_event_has_name(event, "GstForceKeyUnit"))
+		return GST_PAD_PROBE_OK;
+	if (self->bwe != NULL)
+		matrix_rtc_bwe_request_pli(self->bwe, pad_ssrc(pad));
+	return GST_PAD_PROBE_DROP;
+}
+
 /* Builds depay ! decrypt ! decode ! convert ! sink for a new pad (main
  * context, so the identity/sink callbacks run there). */
 static gboolean
@@ -500,8 +544,14 @@ attach_remote_idle(
 		matrix_rtc_media_release_pad(r->pad, r->hold);
 		r->hold = 0;
 		if (!audio)
-			gst_pad_push_event(sinkpad, gst_event_new_custom(GST_EVENT_CUSTOM_UPSTREAM,
-			                   gst_structure_new("GstForceKeyUnit", "all-headers", G_TYPE_BOOLEAN, TRUE, NULL)));
+		{
+			/* every keyframe request of this branch leaves as a PLI, and
+			 * the first now: the dropped packets may have held one */
+			/* no reference: the pad lives in our pipeline, which goes first */
+			gst_pad_add_probe(r->pad, GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, keyframe_to_pli, self, NULL);
+			if (self->bwe != NULL)
+				matrix_rtc_bwe_request_pli(self->bwe, pad_ssrc(r->pad));
+		}
 	}
 	gst_object_unref(sinkpad);
 	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, r->identity, r->kind, r->source, sink);
@@ -1370,18 +1420,25 @@ matrix_rtc_media_set_publisher_answer(
 
 /* Applies the SFU's subscriber offer and answers it ("subscriber-answer"). */
 /*
- * matrix_rtc_media_accept_remb:
+ * matrix_rtc_media_accept_feedback:
  *
- * Adds "a=rtcp-fb:<pt> goog-remb" to every video payload type of our
- * subscriber answer that the offer marked with it: the SFU then takes
- * the REMB this side sends (matrix-rtc-bwe.c) as the subscriber's
- * bandwidth.  webrtcbin itself never answers goog-remb.
+ * Adds "a=rtcp-fb:<pt> <kind>" to every video payload type of our
+ * subscriber answer that the offer marked with it, for each kind webrtcbin
+ * leaves out of its answer:
+ *
+ *   goog-remb  the SFU takes the REMB this side sends (matrix-rtc-bwe.c)
+ *              as the subscriber's bandwidth;
+ *   nack       the SFU resends what we report lost: without it a lost
+ *              packet of a keyframe was never recovered, and video from a
+ *              browser (which sends keyframes only when asked) did not
+ *              start or froze for good.
  */
 void
-matrix_rtc_media_accept_remb(
+matrix_rtc_media_accept_feedback(
 	const GstSDPMessage *offer,
 	GstSDPMessage       *answer
 ){
+	static const gchar * const kinds[] = { "goog-remb", "nack" };
 	guint m;
 
 	for (m = 0; m < gst_sdp_message_medias_len(answer) && m < gst_sdp_message_medias_len(offer); m++)
@@ -1394,14 +1451,15 @@ matrix_rtc_media_accept_remb(
 		ours = (GstSDPMedia *)gst_sdp_message_get_media(answer, m);
 		if (g_strcmp0(gst_sdp_media_get_media(ours), "video") != 0 || gst_sdp_media_get_port(ours) == 0)
 			continue;
-		for (f = 0; f < gst_sdp_media_formats_len(ours); f++)
+		for (f = 0; f < gst_sdp_media_formats_len(ours) * G_N_ELEMENTS(kinds); f++)
 		{
 			g_autofree gchar *wanted = NULL;
 			gboolean offered;
 			gboolean present;
 			guint a;
 
-			wanted = g_strdup_printf("%s goog-remb", gst_sdp_media_get_format(ours, f));
+			wanted = g_strdup_printf("%s %s", gst_sdp_media_get_format(ours, f / G_N_ELEMENTS(kinds)),
+			                         kinds[f % G_N_ELEMENTS(kinds)]);
 			offered = FALSE;
 			present = FALSE;
 			for (a = 0; a < gst_sdp_media_attributes_len(theirs); a++)
@@ -1422,6 +1480,39 @@ matrix_rtc_media_accept_remb(
 				gst_sdp_media_add_attribute(ours, "rtcp-fb", wanted);
 		}
 	}
+}
+
+/*
+ * request_retransmission:
+ *
+ * Turns on NACK for the subscriber's video transceivers: the jitterbuffer
+ * then asks the SFU for each lost packet (and webrtcbin maps the SFU's
+ * RTX payload types), so a keyframe that lost a packet is completed
+ * instead of thrown away.
+ */
+static void
+request_retransmission(
+	GstElement *webrtcbin
+){
+	GArray *transceivers;
+	guint i;
+
+	transceivers = NULL;
+	g_signal_emit_by_name(webrtcbin, "get-transceivers", &transceivers);
+	if (transceivers == NULL)
+		return;
+	for (i = 0; i < transceivers->len; i++)
+	{
+		GstWebRTCRTPTransceiver *trans;
+		GstWebRTCKind kind;
+
+		trans = g_array_index(transceivers, GstWebRTCRTPTransceiver *, i);
+		kind = GST_WEBRTC_KIND_UNKNOWN;
+		g_object_get(trans, "kind", &kind, NULL);
+		if (kind == GST_WEBRTC_KIND_VIDEO)
+			g_object_set(trans, "do-nack", TRUE, NULL);
+	}
+	g_array_unref(transceivers);
 }
 
 gboolean
@@ -1475,9 +1566,10 @@ matrix_rtc_media_set_subscriber_offer(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "webrtcbin could not answer the SFU offer");
 		return FALSE;
 	}
-	matrix_rtc_media_accept_remb(offer->sdp, answer->sdp);
+	matrix_rtc_media_accept_feedback(offer->sdp, answer->sdp);
 	gst_webrtc_session_description_free(offer);
 	g_signal_emit_by_name(self->subscriber, "set-local-description", answer, NULL);
+	request_retransmission(self->subscriber);
 	text = gst_sdp_message_as_text(answer->sdp);
 	gst_webrtc_session_description_free(answer);
 	g_signal_emit(self, signals[SIGNAL_SUBSCRIBER_ANSWER], 0, text);

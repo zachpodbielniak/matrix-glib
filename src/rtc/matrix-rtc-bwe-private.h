@@ -99,6 +99,42 @@ matrix_rtc_bwe_add_remb(
 );
 
 /*
+ * matrix_rtc_bwe_add_pli:
+ * Appends a PLI (RTCP PSFB, FMT 1) from @sender_ssrc for @media_ssrc to
+ * the RTCP compound in @buffer.
+ * Returns: whether it fitted
+ */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_bwe_add_pli(
+	GstBuffer *buffer,
+	guint32    sender_ssrc,
+	guint32    media_ssrc
+);
+
+/*
+ * matrix_rtc_bwe_request_pli:
+ * Asks the sender of @ssrc for a keyframe: a PLI goes with the next RTCP
+ * packet, which is sent early.  Requests for one SSRC closer than 500 ms
+ * are merged.  Thread-safe.
+ */
+G_GNUC_INTERNAL void
+matrix_rtc_bwe_request_pli(
+	MatrixRtcBwe *self,
+	guint32       ssrc
+);
+
+/*
+ * matrix_rtc_bwe_take_plis:
+ * Returns: (transfer full): the SSRCs whose PLI is due (removed from the
+ * pending set; at most 500 ms after the last one sent for each)
+ */
+G_GNUC_INTERNAL GArray *
+matrix_rtc_bwe_take_plis(
+	MatrixRtcBwe *self,
+	gint64        now_us
+);
+
+/*
  * matrix_rtc_bwe_attach:
  * Sends @self's estimate with every RTCP of @webrtcbin's bundled RTP
  * session (session 0), updating it from that session's remote senders.
