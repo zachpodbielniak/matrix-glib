@@ -717,6 +717,18 @@ count_signal(
 	(*(guint *)user_data)++;
 }
 
+/* ::account-data-changed: counts the changes of one type */
+static void
+count_account_data(
+	MatrixClient *client,
+	const gchar  *type,
+	gpointer      user_data
+){
+	(void)client;
+	if (g_strcmp0(type, "org.example.test") == 0)
+		(*(guint *)user_data)++;
+}
+
 /* One room's sync with @timeline events and the server's counts. */
 static gchar *
 counts_sync(
@@ -1018,10 +1030,44 @@ test_room_actions(void)
 	matrix_room_set_tag_async(r, "m.favourite", 0.25, NULL, mock_store_result, &result);
 	finish_ok(r, &result, (BoolFinish)matrix_room_set_tag_finish);
 	assert_request(&f, "PUT", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/m.favourite", "\"order\":0.25");
+	/* accepted: the room has the tag now, before any sync */
+	g_assert_true(matrix_room_is_favourite(r));
 	mock_homeserver_add_response(f.mock, "DELETE", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/m.favourite",
 	                             200, "{}", NULL, NULL);
 	matrix_room_remove_tag_async(r, "m.favourite", NULL, mock_store_result, &result);
 	finish_ok(r, &result, (BoolFinish)matrix_room_remove_tag_finish);
+	g_assert_false(matrix_room_is_favourite(r));
+	/* refused: nothing changes */
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/user/@alice:example.org/rooms/" ROOM "/tags/u.work",
+	                             403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\"}", NULL, NULL);
+	matrix_room_set_tag_async(r, "u.work", -1, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_room_set_tag_finish(r, result, &error));
+	g_clear_error(&error);
+	g_clear_object(&result);
+	g_assert_false(matrix_room_has_tag(r, "u.work"));
+
+	/* account data: accepted, it is the client's at once, with the signal */
+	{
+		g_autoptr(JsonObject) content = json_object_new();
+		guint changed = 0;
+		JsonObject *local;
+
+		json_object_set_string_member(content, "hello", "world");
+		g_signal_connect(f.client, "account-data-changed", G_CALLBACK(count_account_data), &changed);
+		mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/user/@alice:example.org/account_data/org.example.test",
+		                             200, "{}", NULL, NULL);
+		matrix_client_set_account_data_async(f.client, "org.example.test", content, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_true(matrix_client_set_account_data_finish(f.client, result, &error));
+		g_assert_no_error(error);
+		g_clear_object(&result);
+		local = matrix_client_get_account_data(f.client, "org.example.test");
+		g_assert_nonnull(local);
+		g_assert_cmpstr(json_object_get_string_member(local, "hello"), ==, "world");
+		g_assert_cmpuint(changed, ==, 1);
+		g_signal_handlers_disconnect_by_data(f.client, &changed);
+	}
 
 	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/leave", 200, "{}", NULL, NULL);
 	matrix_room_leave_async(r, NULL, NULL, mock_store_result, &result);

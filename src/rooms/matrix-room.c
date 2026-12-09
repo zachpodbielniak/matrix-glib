@@ -3959,6 +3959,69 @@ apply_own_receipt(
 		g_hash_table_remove(self->thread_counts, receipt->thread_id);
 }
 
+/* ── Our own tags ────────────────────────────────────────────────────── */
+
+/* A tag change on its way: the tag, and whether it is added. */
+typedef struct
+{
+	gchar    *tag;
+	gboolean  add;
+} OwnTag;
+
+static void
+own_tag_free(
+	gpointer data
+){
+	OwnTag *own = data;
+
+	g_free(own->tag);
+	g_free(own);
+}
+
+/*
+ * on_tag_done:
+ *
+ * The server took the tag change: the room's tags change now, as the
+ * m.tag account data the next sync brings would change them (a room
+ * moved to another group did not move until then; sliding sync sends a
+ * room's account data only when the room comes back).  The sync still
+ * replaces the tags with the server's.
+ */
+static void
+on_tag_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	MatrixRoom *self;
+	OwnTag *own;
+	JsonNode *root;
+	GError *error;
+	GPtrArray *tags;
+	guint i;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	self = MATRIX_ROOM(g_task_get_source_object(task));
+	own = g_task_get_task_data(task);
+	tags = g_ptr_array_new();
+	for (i = 0; self->tags != NULL && self->tags[i] != NULL; i++)
+		if (strcmp(self->tags[i], own->tag) != 0)
+			g_ptr_array_add(tags, g_strdup(self->tags[i]));
+	if (own->add)
+		g_ptr_array_add(tags, g_strdup(own->tag));
+	g_ptr_array_add(tags, NULL);
+	set_strv(self, &self->tags, (gchar **)g_ptr_array_free(tags, FALSE), PROP_TAGS);
+	g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
 /* on_action_done() for a receipt: applies it locally once accepted. */
 static void
 on_receipt_done(
@@ -5326,7 +5389,9 @@ tag_path(
  * @callback: (scope async): called when done
  * @user_data: data for @callback
  *
- * Adds a tag to the room.
+ * Adds a tag to the room.  Once the server accepts it, the room's
+ * #MatrixRoom:tags include it at once (the next sync still brings the
+ * server's tags).
  */
 void
 matrix_room_set_tag_async(
@@ -5338,6 +5403,7 @@ matrix_room_set_tag_async(
 	gpointer            user_data
 ){
 	g_autofree gchar *path = NULL;
+	OwnTag *own;
 	JsonObject *body;
 
 	g_return_if_fail(MATRIX_IS_ROOM(self));
@@ -5353,7 +5419,11 @@ matrix_room_set_tag_async(
 	body = json_object_new();
 	if (order >= 0)
 		json_object_set_double_member(body, "order", order);
-	room_request(self, matrix_room_set_tag_async, "PUT", path, body, cancellable, callback, user_data);
+	own = g_new0(OwnTag, 1);
+	own->tag = g_strdup(tag);
+	own->add = TRUE;
+	room_request_full(self, matrix_room_set_tag_async, "PUT", path, body, cancellable, on_tag_done, own,
+	                  own_tag_free, callback, user_data);
 }
 
 /**
@@ -5392,6 +5462,7 @@ matrix_room_remove_tag_async(
 	gpointer            user_data
 ){
 	g_autofree gchar *path = NULL;
+	OwnTag *own;
 
 	g_return_if_fail(MATRIX_IS_ROOM(self));
 	g_return_if_fail(tag != NULL);
@@ -5403,7 +5474,11 @@ matrix_room_remove_tag_async(
 		return;
 	}
 	path = tag_path(self, tag);
-	room_request(self, matrix_room_remove_tag_async, "DELETE", path, NULL, cancellable, callback, user_data);
+	own = g_new0(OwnTag, 1);
+	own->tag = g_strdup(tag);
+	own->add = FALSE;
+	room_request_full(self, matrix_room_remove_tag_async, "DELETE", path, NULL, cancellable, on_tag_done, own,
+	                  own_tag_free, callback, user_data);
 }
 
 /**

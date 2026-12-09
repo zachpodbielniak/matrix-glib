@@ -36,7 +36,7 @@ Everything derived from state goes through one function (=apply_state()=), for f
 | =is-direct= | the global =m.direct= account data |
 | =notification-count=, =highlight-count= | =unread_notifications= |
 | =get_heroes()=, member counts | the sync =summary= |
-| =tags= / =has_tag()= / =is_favourite()= / =is_low_priority()= | room account data =m.tag= |
+| =tags= / =has_tag()= / =is_favourite()= / =is_low_priority()= | room account data =m.tag=; =set_tag_async()= / =remove_tag_async()= change them as soon as the server accepts (from 0.10.9; before, only the next sync did, and sliding sync sends a room's account data only when the room comes back) |
 | =fully-read= | room account data =m.fully_read= |
 | =typing-user-ids= | ephemeral =m.typing= (valid ids, at most 100) |
 | =get_receipts(event_id)=, =get_user_receipt()= | ephemeral =m.receipt= (public and private, latest per user/type/thread) |

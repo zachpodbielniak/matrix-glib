@@ -2539,6 +2539,65 @@ on_request_done(
 		g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
 }
 
+/* The content of an account data write on its way. */
+typedef struct
+{
+	gchar      *type;
+	JsonObject *content;
+} OwnAccountData;
+
+static void
+own_account_data_free(
+	gpointer data
+){
+	OwnAccountData *own = data;
+
+	g_free(own->type);
+	json_object_unref(own->content);
+	g_free(own);
+}
+
+static void apply_direct(MatrixClient *self);
+static void apply_derived_account_data(MatrixClient *self, const gchar *type, gboolean changed);
+
+/*
+ * on_account_data_done:
+ *
+ * The server took the account data: the local copy changes now (what
+ * matrix_client_get_account_data() returns, the derived state such as
+ * m.direct, and ::account-data-changed), not when it comes back through
+ * sync.  The sync stores and replaces it as usual.
+ */
+static void
+on_account_data_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	MatrixClient *self;
+	OwnAccountData *own;
+	JsonNode *root;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	self = MATRIX_CLIENT(g_task_get_source_object(task));
+	own = g_task_get_task_data(task);
+	g_hash_table_replace(self->account_data, g_strdup(own->type), matrix_json_object_copy(own->content));
+	if (strcmp(own->type, "m.direct") == 0)
+		apply_direct(self);
+	apply_derived_account_data(self, own->type, TRUE);
+	g_signal_emit(self, signals[SIGNAL_ACCOUNT_DATA_CHANGED], 0, own->type);
+	g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
 static void
 client_request(
 	MatrixClient       *self,
@@ -2698,7 +2757,8 @@ user_path(
  * @user_data: data for @callback
  *
  * Sets global account data with `PUT /user/{userId}/account_data/{type}`.
- * The local copy updates when it comes back through sync.
+ * Once the server accepts it, the local copy (matrix_client_get_account_data())
+ * changes and ::account-data-changed is emitted, without waiting for sync.
  */
 void
 matrix_client_set_account_data_async(
@@ -2721,8 +2781,19 @@ matrix_client_set_account_data_async(
 	type = matrix_http_escape_path_segment(event_type);
 	suffix = g_strconcat("/account_data/", type, NULL);
 	path = user_path(self, "/_matrix/client/v3/user/", matrix_client_get_user_id(self), suffix);
-	client_request(self, matrix_client_set_account_data_async, "PUT", path, NULL,
-	               matrix_json_object_copy(content), cancellable, callback, user_data);
+	{
+		g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+		g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+		OwnAccountData *own = g_new0(OwnAccountData, 1);
+
+		own->type = g_strdup(event_type);
+		own->content = matrix_json_object_copy(content);
+		g_task_set_source_tag(task, matrix_client_set_account_data_async);
+		g_task_set_task_data(task, own, own_account_data_free);
+		json_node_take_object(node, matrix_json_object_copy(content));
+		matrix_http_request_async(self->http, "PUT", path, NULL, node, MATRIX_HTTP_FLAG_NONE, cancellable,
+		                          on_account_data_done, g_steal_pointer(&task));
+	}
 }
 
 /**
