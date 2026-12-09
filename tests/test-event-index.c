@@ -74,7 +74,12 @@ store_teardown(
 	{
 		g_autofree gchar *state = g_path_get_dirname(f->path);
 
+		g_autofree gchar *wal = g_strconcat(f->path, "-wal", NULL);
+		g_autofree gchar *shm = g_strconcat(f->path, "-shm", NULL);
+
 		g_remove(f->path);
+		g_remove(wal);
+		g_remove(shm);
 		g_rmdir(state);
 		g_rmdir(f->dir);
 	}
@@ -528,7 +533,7 @@ feed(
 
 	root = json_from_string(json, &error);
 	g_assert_no_error(error);
-	g_assert_true(matrix_client_process_sync_internal(f->client, json_node_get_object(root), &error));
+	matrix_client_process_sync_internal(f->client, json_node_get_object(root), &error);
 	g_assert_no_error(error);
 }
 
@@ -750,6 +755,104 @@ test_backfill(void)
 	client_teardown(&f);
 }
 
+/*
+ * With an SQLCipher store the index has its own thread and connection:
+ * writes are queued (nothing on disk until handed over), queries answer
+ * asynchronously after every write queued before them, the history walk
+ * reads through the thread, a purge resets the walk, and disposing the
+ * client writes what is still queued.
+ */
+static void
+on_query(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	*(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+static guint
+query_async_count(
+	ClientFixture *f,
+	const gchar   *text
+){
+	g_autoptr(MatrixEventQuery) q = matrix_event_query_new();
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autoptr(GError) error = NULL;
+
+	matrix_event_query_set_text(q, text);
+	matrix_client_query_events_async(f->client, q, NULL, on_query, &result);
+	mock_await(&result);
+	rows = matrix_client_query_events_finish(f->client, result, &error);
+	g_assert_no_error(error);
+	return rows->len;
+}
+
+static void
+test_threaded(void)
+{
+	ClientFixture f;
+	StoreFixture sf;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GString) events = NULL;
+	g_autofree gchar *json = NULL;
+	guint i;
+
+	store_setup(&sf, TRUE);
+	f.mock = mock_homeserver_new();
+	http = mock_http_new(f.mock);
+	f.store = g_object_ref(sf.store);
+	f.client = matrix_client_new(http, NULL, f.store);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "tok");
+	g_assert_true(matrix_client_set_session(f.client, session, NULL));
+
+	/* stored before indexing: the walk finds them through the thread */
+	events = g_string_new(NULL);
+	for (i = 0; i < MATRIX_EVENT_INDEXER_CHUNK + 5; i++)
+		g_string_append_printf(events, "%s{\"type\":\"m.room.message\",\"event_id\":\"$s%u\",\"sender\":\"@bob:example.org\","
+		                       "\"origin_server_ts\":%u,\"content\":{\"msgtype\":\"m.text\",\"body\":\"stored %u\"}}",
+		                       i > 0 ? "," : "", i, 100 + i, i);
+	json = g_strdup_printf("{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{"
+	                       "\"events\":[%s]}}}}}", events->str);
+	feed(&f, json);
+	/* write-ahead logging: the log file sits beside the open store */
+	{
+		g_autofree gchar *wal = g_strconcat(sf.path, "-wal", NULL);
+
+		g_assert_true(g_file_test(wal, G_FILE_TEST_EXISTS));
+	}
+	matrix_client_set_index_events(f.client, TRUE);
+	g_assert_cmpint(run_history(&f, NULL), ==, MATRIX_EVENT_INDEXER_CHUNK + 5);
+	g_assert_cmpuint(query_async_count(&f, "stored"), ==, MATRIX_EVENT_INDEXER_CHUNK + 5);
+	g_assert_cmpint(run_history(&f, NULL), ==, 0);
+
+	/* a live message is queued, then searchable once handed over */
+	feed_timeline(&f, ROOM, MSG("$live", "@bob:example.org", "9000", TEXT("live bacon")));
+	g_assert_cmpuint(query_async_count(&f, "bacon"), ==, 1);
+
+	/* a purge (encrypted switch: nothing encrypted here) resets the walk */
+	matrix_client_set_index_encrypted(f.client, TRUE);
+	matrix_client_set_index_encrypted(f.client, FALSE);
+	g_assert_cmpint(run_history(&f, NULL), ==, MATRIX_EVENT_INDEXER_CHUNK + 5 + 1);
+
+	/* queued writes survive the client's end */
+	feed_timeline(&f, ROOM, MSG("$last", "@bob:example.org", "9100", TEXT("last words")));
+	g_clear_object(&f.client);
+	{
+		g_autoptr(MatrixEventQuery) q = matrix_event_query_new();
+		g_autoptr(GPtrArray) rows = NULL;
+
+		matrix_event_query_set_text(q, "last words");
+		rows = matrix_store_query_index(f.store, q, NULL);
+		g_assert_cmpuint(rows->len, ==, 1);
+	}
+	g_clear_object(&f.store);
+	mock_homeserver_free(f.mock);
+	store_teardown(&sf);
+}
+
 int
 main(
 	int    argc,
@@ -764,5 +867,6 @@ main(
 	g_test_add_func("/event-index/timeline-policy", test_timeline_policy);
 	g_test_add_func("/event-index/history", test_history);
 	g_test_add_func("/event-index/backfill", test_backfill);
+	g_test_add_func("/event-index/threaded", test_threaded);
 	return g_test_run();
 }

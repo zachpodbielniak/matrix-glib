@@ -832,3 +832,28 @@ matrix_store_count_index(
 	GET_IFACE_OR_FAIL(self, count_index, error, -1);
 	return MATRIX_STORE_GET_IFACE(self)->count_index(self, room_id, error);
 }
+
+/**
+ * matrix_store_open_thread_handle:
+ * @self: a #MatrixStore
+ * @error: return location for a #GError
+ *
+ * Opens a second handle on the same store for one other thread: its own
+ * database connection (store calls are synchronous; a handle lets that
+ * thread make them without blocking the main loop, and without sharing
+ * a connection between threads).  Use the handle from that one thread
+ * only.  The in-memory store has none (%MATRIX_ERROR_NOT_SUPPORTED).
+ *
+ * Returns: (transfer full) (nullable): the handle, or %NULL
+ */
+MatrixStore *
+matrix_store_open_thread_handle(
+	MatrixStore *self,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	GET_IFACE_OR_FAIL(self, open_thread_handle, error, NULL);
+	return MATRIX_STORE_GET_IFACE(self)->open_thread_handle(self, error);
+}

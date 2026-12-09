@@ -33,7 +33,8 @@ struct _MatrixStoreSql
 
 	OrmEngine      *engine;
 	OrmConnection  *connection;
-	OrmTransaction *batch;      /* the open matrix_store_begin_batch(), or NULL */
+	gboolean        batch;      /* a matrix_store_begin_batch() is open */
+	gboolean        handle;     /* a thread handle: shares the engine, owns no key */
 };
 
 static void matrix_store_sql_iface_init(MatrixStoreInterface *iface);
@@ -138,6 +139,42 @@ store_error(
 	g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Store %s failed: %s", what,
 	            orm_error != NULL ? orm_error->message : "unknown error");
 	g_clear_error(&orm_error);
+}
+
+/*
+ * Write transactions start IMMEDIATE: they take the write lock first.
+ * With the event index's thread writing through its own connection, a
+ * deferred transaction that read first could find its snapshot stale
+ * when it came to write, and fail at once; an immediate one waits its
+ * turn (busy_timeout) instead.  orm-glib's transactions are deferred, so
+ * the store runs these statements itself.
+ */
+static gboolean
+tx_begin(
+	OrmConnection *connection,
+	GError       **error
+){
+	return orm_connection_execute(connection, "BEGIN IMMEDIATE", error);
+}
+
+static gboolean
+tx_commit(
+	OrmConnection *connection,
+	GError       **error
+){
+	if (orm_connection_execute(connection, "COMMIT", error))
+		return TRUE;
+	/* SQLite may leave the transaction open after a failed COMMIT
+	 * (SQLITE_BUSY): end it, so nothing of it persists. */
+	orm_connection_execute(connection, "ROLLBACK", NULL);
+	return FALSE;
+}
+
+static void
+tx_rollback(
+	OrmConnection *connection
+){
+	orm_connection_execute(connection, "ROLLBACK", NULL);
 }
 
 static GList *
@@ -264,10 +301,10 @@ matrix_store_sql_dispose(
 
 	self = MATRIX_STORE_SQL(object);
 	/* An unfinished batch is not committed: closing rolls it back. */
-	if (self->batch != NULL)
+	if (self->batch)
 	{
-		orm_transaction_rollback(self->batch, NULL);
-		g_clear_object(&self->batch);
+		tx_rollback(self->connection);
+		self->batch = FALSE;
 	}
 	if (self->connection != NULL)
 	{
@@ -276,7 +313,9 @@ matrix_store_sql_dispose(
 	}
 	if (self->engine != NULL)
 	{
-		orm_engine_clear_encryption_key(self->engine);
+		/* the store wipes the key; a thread handle only lets go */
+		if (!self->handle)
+			orm_engine_clear_encryption_key(self->engine);
 		g_clear_object(&self->engine);
 	}
 	G_OBJECT_CLASS(matrix_store_sql_parent_class)->dispose(object);
@@ -294,6 +333,44 @@ matrix_store_sql_init(
 	MatrixStoreSql *self
 ){
 	(void)self;
+}
+
+/*
+ * configure_connection:
+ *
+ * Every connection: deleted rows (tokens, pickles, index rows) are
+ * overwritten, not left in free pages; a connection that finds the
+ * database locked by the other one waits a little instead of failing.
+ * The store's own connection also puts the database in write-ahead
+ * logging with synchronous FULL: every commit is still durable (the log
+ * is synced), and readers (the event index's thread) never block a
+ * writer (sync) or the other way round.
+ */
+static gboolean
+configure_connection(
+	OrmConnection *connection,
+	gboolean       owner,
+	GError       **error
+){
+	if (!orm_connection_execute(connection, "PRAGMA secure_delete = ON", error) ||
+	    !orm_connection_execute(connection, "PRAGMA busy_timeout = 5000", error))
+		return FALSE;
+	if (owner)
+	{
+		g_autoptr(OrmResult) mode = orm_connection_query(connection, "PRAGMA journal_mode = WAL", error);
+		OrmRow *row;
+
+		/* the pragma runs when its row is read; it answers the mode */
+		if (mode == NULL)
+			return FALSE;
+		row = orm_result_next(mode) ? orm_result_get_row(mode) : NULL;
+		if (row == NULL || orm_row_is_null(row, 0) || g_ascii_strcasecmp(orm_row_get_string(row, 0), "wal") != 0)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Write-ahead logging could not be turned on");
+			return FALSE;
+		}
+	}
+	return orm_connection_execute(connection, "PRAGMA synchronous = FULL", error);
 }
 
 /* 0700 parent directory and a 0600 database file before SQLite opens it. */
@@ -409,8 +486,7 @@ matrix_store_sql_new(
 		return NULL;
 	}
 
-	/* Deleted rows (tokens, pickles) are overwritten, not left in free pages. */
-	if (!orm_connection_execute(self->connection, "PRAGMA secure_delete = ON", &local_error))
+	if (!configure_connection(self->connection, TRUE, &local_error))
 	{
 		store_error(error, local_error, "configuration");
 		return NULL;
@@ -614,7 +690,7 @@ sql_add_timeline_event(
 	GError     **error
 ){
 	MatrixStoreSql *self;
-	g_autoptr(OrmTransaction) transaction = NULL;
+	gboolean own_tx;
 	GError *local_error;
 	gboolean failed;
 	gboolean ok;
@@ -626,14 +702,11 @@ sql_add_timeline_event(
 	/* Read the edge and insert atomically: in the open batch if there is
 	 * one (its commit or rollback covers this event too), else in a
 	 * transaction of our own. */
-	if (self->batch == NULL)
+	own_tx = !self->batch;
+	if (own_tx && !tx_begin(self->connection, &local_error))
 	{
-		transaction = orm_connection_begin_transaction(self->connection, &local_error);
-		if (transaction == NULL)
-		{
-			store_error(error, local_error, "transaction");
-			return FALSE;
-		}
+		store_error(error, local_error, "transaction");
+		return FALSE;
 	}
 
 	if (sql_query_int(self, "SELECT position FROM timeline WHERE room_id = ? AND event_id = ?",
@@ -659,14 +732,14 @@ sql_add_timeline_event(
 		              "write", error);
 	}
 
-	if (transaction == NULL)
+	if (!own_tx)
 		return ok;
 	if (!ok)
 	{
-		orm_transaction_rollback(transaction, NULL);
+		tx_rollback(self->connection);
 		return FALSE;
 	}
-	if (!orm_transaction_commit(transaction, &local_error))
+	if (!tx_commit(self->connection, &local_error))
 	{
 		store_error(error, local_error, "commit");
 		return FALSE;
@@ -798,19 +871,19 @@ sql_begin_batch(
 	GError *local_error;
 
 	self = MATRIX_STORE_SQL(store);
-	if (self->batch != NULL || orm_connection_in_transaction(self->connection))
+	if (self->batch || orm_connection_in_transaction(self->connection))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
 		                    "A store batch is already open; batches do not nest");
 		return FALSE;
 	}
 	local_error = NULL;
-	self->batch = orm_connection_begin_transaction(self->connection, &local_error);
-	if (self->batch == NULL)
+	if (!tx_begin(self->connection, &local_error))
 	{
 		store_error(error, local_error, "batch");
 		return FALSE;
 	}
+	self->batch = TRUE;
 	return TRUE;
 }
 
@@ -820,22 +893,18 @@ sql_commit_batch(
 	GError     **error
 ){
 	MatrixStoreSql *self;
-	g_autoptr(OrmTransaction) batch = NULL;
 	GError *local_error;
 
 	self = MATRIX_STORE_SQL(store);
-	if (self->batch == NULL)
+	if (!self->batch)
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "No store batch is open");
 		return FALSE;
 	}
-	batch = g_steal_pointer(&self->batch);
+	self->batch = FALSE;
 	local_error = NULL;
-	if (!orm_transaction_commit(batch, &local_error))
+	if (!tx_commit(self->connection, &local_error))
 	{
-		/* SQLite may leave the transaction open after a failed COMMIT
-		 * (SQLITE_BUSY): end it, so nothing of the batch persists. */
-		orm_transaction_rollback(batch, NULL);
 		store_error(error, local_error, "commit");
 		return FALSE;
 	}
@@ -847,12 +916,12 @@ sql_rollback_batch(
 	MatrixStore *store
 ){
 	MatrixStoreSql *self;
-	g_autoptr(OrmTransaction) batch = NULL;
 
 	self = MATRIX_STORE_SQL(store);
-	batch = g_steal_pointer(&self->batch);
-	if (batch != NULL)
-		orm_transaction_rollback(batch, NULL);
+	if (!self->batch)
+		return;
+	self->batch = FALSE;
+	tx_rollback(self->connection);
 }
 
 /* ── The event index ─────────────────────────────────────────────────── */
@@ -1064,6 +1133,34 @@ sql_count_index(
 	return failed ? -1 : n;
 }
 
+/*
+ * sql_open_thread_handle:
+ *
+ * A second connection to the same database through the same keyed
+ * engine, for one other thread (the event index's): SQLite connections
+ * are never shared between threads.  No migrations: the store ran them.
+ */
+static MatrixStore *
+sql_open_thread_handle(
+	MatrixStore *store,
+	GError     **error
+){
+	MatrixStoreSql *self = MATRIX_STORE_SQL(store);
+	g_autoptr(MatrixStoreSql) handle = NULL;
+	GError *local_error = NULL;
+
+	handle = g_object_new(MATRIX_TYPE_STORE_SQL, NULL);
+	handle->handle = TRUE;
+	handle->engine = g_object_ref(self->engine);
+	handle->connection = orm_engine_connect(self->engine, &local_error);
+	if (handle->connection == NULL || !configure_connection(handle->connection, FALSE, &local_error))
+	{
+		store_error(error, local_error, "open");
+		return NULL;
+	}
+	return MATRIX_STORE(g_steal_pointer(&handle));
+}
+
 static void
 matrix_store_sql_iface_init(
 	MatrixStoreInterface *iface
@@ -1090,4 +1187,5 @@ matrix_store_sql_iface_init(
 	iface->query_index = sql_query_index;
 	iface->purge_index = sql_purge_index;
 	iface->count_index = sql_count_index;
+	iface->open_thread_handle = sql_open_thread_handle;
 }

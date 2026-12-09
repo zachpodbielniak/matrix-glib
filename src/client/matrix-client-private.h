@@ -58,6 +58,29 @@ matrix_client_check_logged_in_internal(
 );
 
 
+G_GNUC_INTERNAL GPtrArray *
+matrix_client_get_index_queue_internal(
+	MatrixClient   *self,
+	GDestroyNotify  free_func
+);
+
+G_GNUC_INTERNAL guint *
+matrix_client_get_index_flush_id_internal(
+	MatrixClient *self
+);
+
+G_GNUC_INTERNAL struct _MatrixIndexWorker *
+matrix_client_get_index_worker_internal(
+	MatrixClient *self
+);
+
+G_GNUC_INTERNAL void
+matrix_client_index_purge_internal(
+	MatrixClient *self,
+	const gchar  *room_id,
+	gboolean      encrypted_only
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_CLIENT_PRIVATE_H */

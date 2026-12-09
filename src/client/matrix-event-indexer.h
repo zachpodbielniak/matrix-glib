@@ -20,10 +20,19 @@ G_BEGIN_DECLS
 /**
  * MATRIX_EVENT_INDEXER_CHUNK:
  *
- * How many stored events matrix_client_index_history_async() reads,
- * decrypts and indexes per main-loop iteration.
+ * How many stored events matrix_client_index_history_async() reads (on
+ * the index's thread), then decrypts and indexes, at a time.
  */
 #define MATRIX_EVENT_INDEXER_CHUNK (100)
+
+/**
+ * MATRIX_EVENT_INDEXER_QUEUE_MAX:
+ *
+ * How many index writes matrix_client_index_event() queues before it
+ * writes them at once (otherwise an idle writes them, in one
+ * transaction).
+ */
+#define MATRIX_EVENT_INDEXER_QUEUE_MAX (1000)
 
 /**
  * MATRIX_EVENT_INDEXER_PAGE_DELAY_MS:
@@ -63,11 +72,33 @@ matrix_client_index_event(
 	GError      **error
 );
 
+gboolean
+matrix_client_flush_event_index(
+	MatrixClient *self,
+	GError      **error
+);
+
 GPtrArray *
 matrix_client_query_events(
 	MatrixClient     *self,
 	MatrixEventQuery *query,
 	GError          **error
+);
+
+void
+matrix_client_query_events_async(
+	MatrixClient       *self,
+	MatrixEventQuery   *query,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+GPtrArray *
+matrix_client_query_events_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
 );
 
 void

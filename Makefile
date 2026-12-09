@@ -77,6 +77,7 @@ LIB_SOURCES = \
 	src/secret/matrix-secret-store-libsecret.c \
 	src/secret/matrix-secret-store-passphrase.c \
 	src/store/matrix-event-index.c \
+	src/store/matrix-event-index-worker.c \
 	src/store/matrix-store.c \
 	src/store/matrix-store-memory.c \
 	src/store/matrix-store-sql.c \

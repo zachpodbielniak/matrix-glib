@@ -47,6 +47,18 @@ Encrypted messages are a separate switch because the index is a second copy of t
 - An attachment comes from =url= or =file= (=MatrixMediaInfo=). A file without =filename= takes its body as the name, as the spec says.
 - Not rows: state events, reactions, redactions, the edit events themselves, local echoes, redacted events, and encrypted events that are not decrypted yet.
 
+* Nothing on the main loop
+
+The index never makes the main loop wait for the disk:
+
+- =matrix_client_index_event()= only builds the row and queues it. When the main loop is idle (or when the queue reaches =MATRIX_EVENT_INDEXER_QUEUE_MAX=, 1000), the queue goes to the index's thread in one piece.
+- The index's thread (=src/store/matrix-event-index-worker.c=) has its own connection (=matrix_store_open_thread_handle()=) and runs jobs one at a time, in order: writes (each handed-over queue in one transaction), purges, queries, and the history walk's reads. A query therefore sees every write queued before it.
+- =matrix_client_query_events_async()= answers on that thread. =matrix_client_query_events()= (synchronous, for tests and tools) blocks: applications use the async call.
+- The history walk reads each chunk on the thread and decrypts it on the main loop (the crypto machine lives there), then queues the rows.
+- Disposing the client hands over what is still queued and waits for the thread to write it.
+
+With =MatrixStoreMemory= (tests) there is no thread: the jobs run at once, with the same results.
+
 * How rows get in and out
 
 ** Timelines
@@ -64,11 +76,11 @@ Every place a timeline learns something calls =matrix_client_index_event()= (=sr
 
 ** Stored history
 
-=matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It runs on the main loop at low priority, =MATRIX_EVENT_INDEXER_CHUNK= (100) events per iteration, because the crypto machine and the store are main-thread objects.
+=matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It reads =MATRIX_EVENT_INDEXER_CHUNK= (100) stored events at a time on the index's thread, and decrypts and queues each chunk on the main loop between reads.
 
 - It reads each room newest first, so an edit is seen before the message it edits; the newest edit from the message's own sender is applied.
 - Encrypted messages are decrypted with the keys this device holds (=matrix_encryptor_process_event()=, not live: in-room verification messages are never acted on). Messages whose keys are missing are skipped; they get their row later, when a timeline decrypts them.
-- A room walked to the end is marked in the store (=matrix.index.history.<room id>=) and skipped next time.
+- A room walked to the end is marked in the store (=matrix.index.history.<room id>=) and skipped next time. A purge (a room left, a switch turned off) removes the marks of the rooms it emptied, so the next walk indexes them again.
 - Passing a room id walks that room again from scratch: its rows are removed first, then rebuilt.
 
 ** Backfill

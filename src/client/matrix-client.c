@@ -26,6 +26,7 @@
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
 #include "client/matrix-client-private.h"
+#include "store/matrix-event-index-worker-private.h"
 #include "sync/matrix-sync-private.h"
 #include "notifications/matrix-push-private.h"
 
@@ -59,6 +60,10 @@ struct _MatrixClient
 	gulong              token_invalid_id;
 	gboolean            index_events;    /* keep the event index (off by default) */
 	gboolean            index_encrypted; /* index decrypted messages too */
+	GPtrArray          *index_queue;     /* index writes waiting for one transaction (matrix-event-indexer.c) */
+	gboolean            disposed_index;  /* the queue was written at dispose */
+	struct _MatrixIndexWorker *index_worker; /* the index's thread, made on first use */
+	guint               index_flush_id;  /* the idle that writes them */
 };
 
 enum
@@ -148,6 +153,16 @@ matrix_client_dispose(
 
 	self = MATRIX_CLIENT(object);
 	self->disposed = TRUE;
+	/* queued index writes reach the store before it can go */
+	if (!self->disposed_index)
+	{
+		self->disposed_index = TRUE;
+		matrix_client_flush_event_index(self, NULL);
+		/* waits for the thread to finish what it was given */
+		matrix_index_worker_free_internal(self->index_worker);
+		self->index_worker = NULL;
+	}
+	g_clear_handle_id(&self->index_flush_id, g_source_remove);
 	if (self->sync != NULL)
 	{
 		matrix_sync_provider_stop(self->sync);
@@ -190,6 +205,7 @@ matrix_client_finalize(
 	g_clear_object(&self->http);
 	g_clear_object(&self->secrets);
 	g_clear_object(&self->store);
+	g_clear_pointer(&self->index_queue, g_ptr_array_unref);
 	g_clear_pointer(&self->session, matrix_session_free);
 	g_clear_pointer(&self->server_info, matrix_server_info_unref);
 	g_clear_object(&self->rooms);
@@ -502,6 +518,36 @@ matrix_client_get_http(
 	return self->http;
 }
 
+/* The index writes waiting for one transaction (lazily made). */
+GPtrArray *
+matrix_client_get_index_queue_internal(
+	MatrixClient   *self,
+	GDestroyNotify  free_func
+){
+	if (self->index_queue == NULL)
+		self->index_queue = g_ptr_array_new_with_free_func(free_func);
+	return self->index_queue;
+}
+
+/* The index's thread for this client's store (made on first use); NULL
+ * without a store. */
+struct _MatrixIndexWorker *
+matrix_client_get_index_worker_internal(
+	MatrixClient *self
+){
+	if (self->index_worker == NULL && self->store != NULL && !self->disposed_index)
+		self->index_worker = matrix_index_worker_new_internal(self->store);
+	return self->index_worker;
+}
+
+/* The idle source that writes them, 0 when none is scheduled. */
+guint *
+matrix_client_get_index_flush_id_internal(
+	MatrixClient *self
+){
+	return &self->index_flush_id;
+}
+
 /**
  * matrix_client_set_index_events:
  * @self: a #MatrixClient
@@ -518,16 +564,18 @@ matrix_client_set_index_events(
 	MatrixClient *self,
 	gboolean      enabled
 ){
-	g_autoptr(GError) error = NULL;
-
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	enabled = enabled != FALSE;
 	if (self->index_events == enabled)
 		return;
 	self->index_events = enabled;
-	if (!enabled && self->store != NULL && !matrix_store_purge_index(self->store, NULL, FALSE, &error) &&
-	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
-		g_warning("Could not clear the event index: %s", error->message);
+	if (enabled || self->store == NULL)
+		return;
+	/* off: what waits is not written, and every row goes (on the
+	 * index's thread), every room to be walked again when it is on */
+	if (self->index_queue != NULL)
+		g_ptr_array_set_size(self->index_queue, 0);
+	matrix_client_index_purge_internal(self, NULL, FALSE);
 }
 
 /**
@@ -559,16 +607,16 @@ matrix_client_set_index_encrypted(
 	MatrixClient *self,
 	gboolean      enabled
 ){
-	g_autoptr(GError) error = NULL;
-
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	enabled = enabled != FALSE;
 	if (self->index_encrypted == enabled)
 		return;
 	self->index_encrypted = enabled;
-	if (!enabled && self->store != NULL && !matrix_store_purge_index(self->store, NULL, TRUE, &error) &&
-	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
-		g_warning("Could not remove encrypted messages from the event index: %s", error->message);
+	/* off: the rows of encrypted messages go (after what waits is
+	 * written, so the purge takes it too), and every room is walked
+	 * again when it is on */
+	if (!enabled && self->store != NULL)
+		matrix_client_index_purge_internal(self, NULL, TRUE);
 }
 
 /**
@@ -1652,13 +1700,8 @@ purge_room_index(
 	MatrixClient *self,
 	MatrixRoom   *room
 ){
-	g_autoptr(GError) error = NULL;
-
-	if (self->store == NULL)
-		return;
-	if (!matrix_store_purge_index(self->store, matrix_room_get_room_id(room), FALSE, &error) &&
-	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
-		g_debug("Could not purge a left room from the event index: %s", error->message);
+	if (self->store != NULL && self->index_events)
+		matrix_client_index_purge_internal(self, matrix_room_get_room_id(room), FALSE);
 }
 
 void

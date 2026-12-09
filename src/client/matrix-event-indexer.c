@@ -10,10 +10,19 @@
  *      matrix_client_index_event() (matrix-timeline.c).
  *   2. History: matrix_client_index_history_async() walks what is
  *      already stored for rooms no timeline has opened yet, decrypting
- *      with the keys we hold, a chunk per main-loop iteration.  A room
- *      done once is marked in the store and not walked again.
+ *      with the keys we hold.  A room done once is marked in the store
+ *      and not walked again (until its rows are purged).
  *   3. Backfill: matrix_client_backfill_room_async() pages a room's
  *      history back from the homeserver (which goes through 1).
+ *
+ * No disk I/O happens on the main loop.  matrix_client_index_event()
+ * only builds the row and queues it; an idle (or a full queue) hands the
+ * queue to the index's thread (matrix-event-index-worker.c), which
+ * writes it in one transaction with its own database connection.
+ * Queries, purges and the history walk's reads run on that thread too,
+ * in order, so a query sees every write queued before it.  Only
+ * decryption stays on the main loop (the crypto machine lives there),
+ * one chunk of a walk at a time.
  *
  * Policy lives on the client: nothing is indexed until
  * matrix_client_set_index_events(), and decrypted messages only with
@@ -24,11 +33,140 @@
 #include "matrix-glib.h"
 #include "util/matrix-util-private.h"
 #include "events/matrix-event-private.h"
+#include "client/matrix-client-private.h"
+#include "store/matrix-event-index-worker-private.h"
 
 #include <string.h>
 
 /* The store key marking a room's stored history as indexed. */
 #define HISTORY_DONE_KEY "matrix.index.history."
+
+static gchar *
+done_key(
+	const gchar *room_id
+){
+	return g_strconcat(HISTORY_DONE_KEY, room_id, NULL);
+}
+
+/* ── The queue ───────────────────────────────────────────────────────── */
+
+static GPtrArray *
+index_queue(
+	MatrixClient *self
+){
+	return matrix_client_get_index_queue_internal(self, matrix_index_op_free_internal);
+}
+
+/**
+ * matrix_client_flush_event_index:
+ * @self: a #MatrixClient
+ * @error: return location for a #GError
+ *
+ * Hands the queued index writes to the index's thread at once (they are
+ * otherwise handed over when the main loop is idle).  Never waits for
+ * the disk.  Queries made after it see the writes.
+ *
+ * Returns: %TRUE
+ */
+gboolean
+matrix_client_flush_event_index(
+	MatrixClient *self,
+	GError      **error
+){
+	GPtrArray *queue;
+	GPtrArray *ops;
+	MatrixIndexWorker *worker;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	(void)error;
+	g_clear_handle_id(matrix_client_get_index_flush_id_internal(self), g_source_remove);
+	queue = index_queue(self);
+	if (queue->len == 0)
+		return TRUE;
+	worker = matrix_client_get_index_worker_internal(self);
+	if (worker == NULL)
+	{
+		g_ptr_array_set_size(queue, 0);
+		return TRUE;
+	}
+	/* the worker takes the ops; the queue starts over, empty */
+	ops = g_ptr_array_new_full(queue->len, matrix_index_op_free_internal);
+	for (i = 0; i < queue->len; i++)
+		g_ptr_array_add(ops, g_ptr_array_index(queue, i));
+	g_ptr_array_set_free_func(queue, NULL);
+	g_ptr_array_set_size(queue, 0);
+	g_ptr_array_set_free_func(queue, matrix_index_op_free_internal);
+	matrix_index_worker_write_internal(worker, ops);
+	return TRUE;
+}
+
+static gboolean
+on_flush_idle(
+	gpointer user_data
+){
+	MatrixClient *self = user_data;
+
+	*matrix_client_get_index_flush_id_internal(self) = 0;
+	matrix_client_flush_event_index(self, NULL);
+	return G_SOURCE_REMOVE;
+}
+
+/* Queues one write; a full queue goes at once, else at the next idle. */
+static void
+enqueue(
+	MatrixClient  *self,
+	MatrixIndexOp *op
+){
+	GPtrArray *queue = index_queue(self);
+	guint *flush_id = matrix_client_get_index_flush_id_internal(self);
+
+	g_ptr_array_add(queue, op);
+	if (queue->len >= MATRIX_EVENT_INDEXER_QUEUE_MAX)
+		matrix_client_flush_event_index(self, NULL);
+	else if (*flush_id == 0)
+		*flush_id = g_idle_add_full(G_PRIORITY_LOW, on_flush_idle, self, NULL);
+}
+
+/*
+ * matrix_client_index_purge_internal:
+ *
+ * Removes rows on the index's thread (one room's, or every room's; only
+ * encrypted ones if asked), after the writes queued before, and forgets
+ * that those rooms' history was walked, so the next walk indexes them
+ * again.
+ */
+void
+matrix_client_index_purge_internal(
+	MatrixClient *self,
+	const gchar  *room_id,
+	gboolean      encrypted_only
+){
+	g_autoptr(GPtrArray) marks = NULL;
+	MatrixIndexWorker *worker;
+
+	matrix_client_flush_event_index(self, NULL);
+	worker = matrix_client_get_index_worker_internal(self);
+	if (worker == NULL)
+		return;
+	marks = g_ptr_array_new_with_free_func(g_free);
+	if (room_id != NULL)
+		g_ptr_array_add(marks, done_key(room_id));
+	else
+	{
+		GListModel *rooms = matrix_client_get_rooms(self);
+		guint i;
+
+		for (i = 0; i < g_list_model_get_n_items(rooms); i++)
+		{
+			g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, i);
+
+			g_ptr_array_add(marks, done_key(matrix_room_get_room_id(room)));
+		}
+	}
+	g_ptr_array_add(marks, NULL);
+	matrix_index_worker_purge_internal(worker, room_id, encrypted_only, (const gchar * const *)marks->pdata);
+}
 
 /* ── One event ───────────────────────────────────────────────────────── */
 
@@ -44,7 +182,10 @@
  * an encrypted message while matrix_client_get_index_encrypted() is
  * %FALSE, this does nothing.
  *
- * Returns: %TRUE on success (including when there was nothing to do)
+ * The write is queued and done on the index's thread, so this never
+ * waits for the disk (see matrix_client_flush_event_index()).
+ *
+ * Returns: %TRUE
  */
 gboolean
 matrix_client_index_event(
@@ -53,7 +194,6 @@ matrix_client_index_event(
 	GError      **error
 ){
 	g_autoptr(MatrixIndexedEvent) row = NULL;
-	MatrixStore *store;
 	const gchar *room_id;
 	const gchar *event_id;
 
@@ -61,8 +201,8 @@ matrix_client_index_event(
 	g_return_val_if_fail(MATRIX_IS_EVENT(event), FALSE);
 	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
 
-	store = matrix_client_get_store(self);
-	if (!matrix_client_get_index_events(self) || store == NULL || matrix_event_is_local_echo(event))
+	if (!matrix_client_get_index_events(self) || matrix_client_get_store(self) == NULL ||
+	    matrix_event_is_local_echo(event))
 		return TRUE;
 	room_id = matrix_event_get_room_id(event);
 	event_id = matrix_event_get_event_id(event);
@@ -73,15 +213,21 @@ matrix_client_index_event(
 	if (matrix_event_is_redacted(event) ||
 	    (MATRIX_IS_ENCRYPTED_EVENT(event) && matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)) != NULL &&
 	     matrix_event_is_redacted(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)))))
-		return matrix_store_unindex_event(store, room_id, event_id, error);
+	{
+		enqueue(self, matrix_index_op_new_internal(NULL, room_id, event_id));
+		return TRUE;
+	}
 
 	row = matrix_indexed_event_new_from_event(event);
 	if (row == NULL)
 		return TRUE;
 	if (matrix_indexed_event_get_encrypted(row) && !matrix_client_get_index_encrypted(self))
 		return TRUE;
-	return matrix_store_index_event(store, row, error);
+	enqueue(self, matrix_index_op_new_internal(row, room_id, event_id));
+	return TRUE;
 }
+
+/* ── Queries ─────────────────────────────────────────────────────────── */
 
 /**
  * matrix_client_query_events:
@@ -89,10 +235,11 @@ matrix_client_index_event(
  * @query: the question
  * @error: return location for a #GError
  *
- * Searches the event index across every room (see
- * matrix_store_query_index()).  The index holds what this client has
- * seen since indexing was turned on, plus stored history once
- * matrix_client_index_history_async() has walked it.
+ * Searches the event index across every room, *waiting for the answer*:
+ * for tests and tools; an application uses
+ * matrix_client_query_events_async().  Writes still queued are handed
+ * over first; with a store that has an index thread the answer may not
+ * include writes that thread has not done yet.
  *
  * Returns: (transfer full) (element-type MatrixIndexedEvent) (nullable):
  *   the matching rows, or %NULL on error
@@ -115,7 +262,66 @@ matrix_client_query_events(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The client has no store");
 		return NULL;
 	}
+	matrix_client_flush_event_index(self, NULL);
 	return matrix_store_query_index(store, query, error);
+}
+
+/**
+ * matrix_client_query_events_async:
+ * @self: a #MatrixClient
+ * @query: the question
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the answer
+ * @user_data: data for @callback
+ *
+ * Searches the event index across every room, on the index's thread
+ * (see matrix_store_query_index() for the rules): after every write
+ * queued before it, and without blocking the main loop.  The index holds
+ * what this client has seen since indexing was turned on, plus stored
+ * history once matrix_client_index_history_async() has walked it.
+ */
+void
+matrix_client_query_events_async(
+	MatrixClient       *self,
+	MatrixEventQuery   *query,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	MatrixIndexWorker *worker;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	g_return_if_fail(query != NULL);
+	matrix_client_flush_event_index(self, NULL);
+	worker = matrix_client_get_index_worker_internal(self);
+	if (worker == NULL)
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_query_events_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_NOT_SUPPORTED, "The client has no store");
+		return;
+	}
+	matrix_index_worker_query_async_internal(worker, query, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_query_events_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (element-type MatrixIndexedEvent) (nullable):
+ *   the matching rows, or %NULL on error
+ */
+GPtrArray *
+matrix_client_query_events_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	if (g_async_result_is_tagged(result, matrix_client_query_events_async))
+		return g_task_propagate_pointer(G_TASK(result), error);
+	return matrix_index_worker_query_finish_internal(result, error);
 }
 
 /* ── Stored history ──────────────────────────────────────────────────── */
@@ -127,16 +333,13 @@ typedef struct
 	gint64      before;     /* store cursor in the current room */
 	gboolean    force;      /* walk even rooms marked done */
 	GHashTable *edits;      /* target id -> newest edit MatrixEvent (current room) */
-	gint64      indexed;    /* rows written */
-	guint       source;
+	gint64      indexed;    /* rows queued */
 } HistoryWalk;
 
 static void
 history_walk_free(
 	HistoryWalk *walk
 ){
-	if (walk->source != 0)
-		g_source_remove(walk->source);
 	g_ptr_array_unref(walk->room_ids);
 	g_hash_table_unref(walk->edits);
 	g_free(walk);
@@ -155,17 +358,16 @@ readable(
 /*
  * index_stored:
  *
- * Indexes one stored event of the walk.  The walk goes newest first, so
- * an edit is always seen before the message it edits: edits are kept
- * (the newest per target, from the target's sender) and applied when
- * their target comes up.
+ * Queues the row of one stored event of the walk.  The walk goes newest
+ * first, so an edit is always seen before the message it edits: edits
+ * are kept (the newest per target, from the target's sender) and applied
+ * when their target comes up.
  */
-static gboolean
+static void
 index_stored(
 	MatrixClient *self,
 	HistoryWalk  *walk,
-	MatrixEvent  *event,
-	GError      **error
+	MatrixEvent  *event
 ){
 	g_autoptr(MatrixIndexedEvent) row = NULL;
 	MatrixEvent *eff;
@@ -174,7 +376,7 @@ index_stored(
 
 	eff = readable(event);
 	if (eff == NULL || matrix_event_is_redacted(event))
-		return TRUE;
+		return;
 	if (MATRIX_IS_MESSAGE_EVENT(eff))
 	{
 		replaces = matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(eff));
@@ -182,15 +384,15 @@ index_stored(
 		{
 			if (!g_hash_table_contains(walk->edits, replaces))
 				g_hash_table_insert(walk->edits, g_strdup(replaces), g_object_ref(event));
-			return TRUE;
+			return;
 		}
 	}
 
 	row = matrix_indexed_event_new_from_event(event);
 	if (row == NULL)
-		return TRUE;
+		return;
 	if (matrix_indexed_event_get_encrypted(row) && !matrix_client_get_index_encrypted(self))
-		return TRUE;
+		return;
 
 	/* A valid edit (same sender, same type) replaces the text. */
 	edit = g_hash_table_lookup(walk->edits, matrix_indexed_event_get_event_id(row));
@@ -209,109 +411,78 @@ index_stored(
 			matrix_indexed_event_set_edited(row, TRUE);
 		}
 	}
-	if (!matrix_store_index_event(matrix_client_get_store(self), row, error))
-		return FALSE;
+	enqueue(self, matrix_index_op_new_internal(row, matrix_indexed_event_get_room_id(row),
+	                                           matrix_indexed_event_get_event_id(row)));
 	walk->indexed++;
-	return TRUE;
 }
 
-/* Moves to the next room, marking the finished one done. */
-static void
-next_room(
-	MatrixClient *self,
-	HistoryWalk  *walk,
-	gboolean      finished
-){
-	if (finished)
-	{
-		g_autofree gchar *key = NULL;
-		g_autoptr(GError) error = NULL;
+static void history_next(GTask *task);
 
-		key = g_strconcat(HISTORY_DONE_KEY, (const gchar *)g_ptr_array_index(walk->room_ids, walk->room), NULL);
-		if (!matrix_store_set_value(matrix_client_get_store(self), key, "1", &error))
-			g_debug("Could not mark a room's history indexed: %s", error->message);
-	}
+/* The current room is walked to the end: mark it, then the next one. */
+static void
+room_finished(
+	GTask *task
+){
+	MatrixClient *self = g_task_get_source_object(task);
+	HistoryWalk *walk = g_task_get_task_data(task);
+	g_autofree gchar *key = done_key(g_ptr_array_index(walk->room_ids, walk->room));
+	MatrixIndexWorker *worker = matrix_client_get_index_worker_internal(self);
+
+	/* the rows first, then the mark: both in order on the thread */
+	matrix_client_flush_event_index(self, NULL);
+	if (worker != NULL)
+		matrix_index_worker_set_value_internal(worker, key, "1");
 	walk->room++;
 	walk->before = G_MAXINT64;
 	g_hash_table_remove_all(walk->edits);
 }
 
 /*
- * history_step:
+ * on_chunk_read:
  *
- * One main-loop iteration of the walk: skip rooms already done, else
- * read, decrypt and index one chunk of the current room.  Decryption and
- * the store are main-thread only, so the walk yields between chunks
- * instead of running on a worker.
+ * A chunk of stored events came from the index's thread: parse it,
+ * decrypt what is encrypted (main loop: the crypto machine lives here)
+ * and queue the rows; then the next chunk.
  */
-static gboolean
-history_step(
-	gpointer user_data
+static void
+on_chunk_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
 ){
-	GTask *task;
-	MatrixClient *self;
-	HistoryWalk *walk;
-	MatrixStore *store;
+	g_autoptr(GTask) task = G_TASK(user_data);
+	MatrixClient *self = g_task_get_source_object(task);
+	HistoryWalk *walk = g_task_get_task_data(task);
+	g_auto(GStrv) rows = NULL;
 	MatrixEncryptor *encryptor;
 	MatrixRoom *room;
-	g_auto(GStrv) rows = NULL;
-	GError *error;
 	const gchar *room_id;
-	gint64 oldest;
+	GError *error = NULL;
+	gboolean done = FALSE;
+	gint64 oldest = 0;
 	guint n;
 	guint i;
 
-	task = G_TASK(user_data);
-	self = g_task_get_source_object(task);
-	walk = g_task_get_task_data(task);
-	store = matrix_client_get_store(self);
-	error = NULL;
-
-	if (g_task_return_error_if_cancelled(task))
-	{
-		walk->source = 0;
-		return G_SOURCE_REMOVE;
-	}
-
-	/* Skip rooms that are done or gone. */
-	while (walk->room < walk->room_ids->len)
-	{
-		g_autofree gchar *key = NULL;
-		g_autofree gchar *done = NULL;
-
-		room_id = g_ptr_array_index(walk->room_ids, walk->room);
-		if (matrix_client_get_room(self, room_id) == NULL)
-		{
-			next_room(self, walk, FALSE);
-			continue;
-		}
-		if (walk->force || walk->before != G_MAXINT64)
-			break;
-		key = g_strconcat(HISTORY_DONE_KEY, room_id, NULL);
-		done = matrix_store_get_value(store, key, NULL);
-		if (g_strcmp0(done, "1") != 0)
-			break;
-		next_room(self, walk, FALSE);
-	}
-	if (walk->room >= walk->room_ids->len)
-	{
-		walk->source = 0;
-		g_task_return_int(task, walk->indexed);
-		return G_SOURCE_REMOVE;
-	}
-
-	room_id = g_ptr_array_index(walk->room_ids, walk->room);
-	room = matrix_client_get_room(self, room_id);
-	encryptor = matrix_client_get_encryptor(self);
-	rows = matrix_store_get_timeline(store, room_id, walk->before, MATRIX_EVENT_INDEXER_CHUNK, &oldest, &error);
+	(void)source;
+	rows = matrix_index_worker_read_finish_internal(result, &oldest, &done, &error);
 	if (rows == NULL)
 	{
-		walk->source = 0;
 		g_task_return_error(task, error);
-		return G_SOURCE_REMOVE;
+		return;
 	}
+	room_id = g_ptr_array_index(walk->room_ids, walk->room);
+	room = matrix_client_get_room(self, room_id);
+	if (done || room == NULL)
+	{
+		/* walked before (or gone): nothing to mark again */
+		walk->room++;
+		walk->before = G_MAXINT64;
+		g_hash_table_remove_all(walk->edits);
+		history_next(g_steal_pointer(&task));
+		return;
+	}
+	encryptor = matrix_client_get_encryptor(self);
 	n = g_strv_length(rows);
-
 	/* Newest first, so edits come before what they edit. */
 	for (i = n; i > 0; i--)
 	{
@@ -332,19 +503,43 @@ history_step(
 			 * in-room verification messages. */
 			matrix_encryptor_process_event(encryptor, room, event, FALSE);
 		}
-		if (!index_stored(self, walk, event, &error))
-		{
-			walk->source = 0;
-			g_task_return_error(task, error);
-			return G_SOURCE_REMOVE;
-		}
+		index_stored(self, walk, event);
 	}
-
 	if (n < MATRIX_EVENT_INDEXER_CHUNK)
-		next_room(self, walk, TRUE);
+		room_finished(task);
 	else
 		walk->before = oldest;
-	return G_SOURCE_CONTINUE;
+	history_next(g_steal_pointer(&task));
+}
+
+/* Takes @task: asks the index's thread for the next chunk, or finishes. */
+static void
+history_next(
+	GTask *task
+){
+	MatrixClient *self = g_task_get_source_object(task);
+	HistoryWalk *walk = g_task_get_task_data(task);
+	MatrixIndexWorker *worker = matrix_client_get_index_worker_internal(self);
+	g_autofree gchar *key = NULL;
+	const gchar *room_id;
+
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (walk->room >= walk->room_ids->len || worker == NULL || !matrix_client_get_index_events(self))
+	{
+		matrix_client_flush_event_index(self, NULL);
+		g_task_return_int(task, walk->indexed);
+		g_object_unref(task);
+		return;
+	}
+	room_id = g_ptr_array_index(walk->room_ids, walk->room);
+	/* the first read of a room says whether it was walked before */
+	key = walk->before == G_MAXINT64 && !walk->force ? done_key(room_id) : NULL;
+	matrix_index_worker_read_async_internal(worker, room_id, walk->before, MATRIX_EVENT_INDEXER_CHUNK, key,
+	                                        g_task_get_cancellable(task), on_chunk_read, task);
 }
 
 /**
@@ -362,11 +557,13 @@ history_step(
  * matrix_client_get_index_encrypted() is %TRUE); messages whose keys are
  * missing are skipped and indexed later, when a timeline decrypts them.
  *
- * The walk runs on the main loop at low priority, one chunk of
- * %MATRIX_EVENT_INDEXER_CHUNK events per iteration.  Every room walked to
- * the end is remembered, so later calls with %NULL skip it.  Naming a
- * room walks it again from scratch: its rows are removed first, then
- * rebuilt.
+ * The store is read on the index's thread, %MATRIX_EVENT_INDEXER_CHUNK
+ * events at a time; each chunk is decrypted on the main loop between
+ * reads and its rows written on the index's thread, so the main loop is
+ * never blocked on the disk.  Every room walked to the end is
+ * remembered, so later calls with %NULL skip it (until its rows are
+ * purged).  Naming a room walks it again from scratch: its rows are
+ * removed first, then rebuilt.
  */
 void
 matrix_client_index_history_async(
@@ -376,19 +573,17 @@ matrix_client_index_history_async(
 	GAsyncReadyCallback  callback,
 	gpointer             user_data
 ){
-	g_autoptr(GTask) task = NULL;
+	GTask *task;
 	HistoryWalk *walk;
-	MatrixStore *store;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 
 	task = g_task_new(self, cancellable, callback, user_data);
 	g_task_set_source_tag(task, matrix_client_index_history_async);
-	store = matrix_client_get_store(self);
-	if (store == NULL || !matrix_client_get_index_events(self))
+	if (matrix_client_get_store(self) == NULL || !matrix_client_get_index_events(self))
 	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
-		                        "The event index is turned off");
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The event index is turned off");
+		g_object_unref(task);
 		return;
 	}
 
@@ -400,18 +595,14 @@ matrix_client_index_history_async(
 
 	if (room_id != NULL)
 	{
-		g_autoptr(GError) error = NULL;
-
 		if (matrix_client_get_room(self, room_id) == NULL)
 		{
 			g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Unknown room");
+			g_object_unref(task);
 			return;
 		}
-		if (!matrix_store_purge_index(store, room_id, FALSE, &error))
-		{
-			g_task_return_error(task, g_steal_pointer(&error));
-			return;
-		}
+		/* its rows go first (on the thread, before the reads) */
+		matrix_client_index_purge_internal(self, room_id, FALSE);
 		walk->force = TRUE;
 		g_ptr_array_add(walk->room_ids, g_strdup(room_id));
 	}
@@ -430,7 +621,7 @@ matrix_client_index_history_async(
 			g_ptr_array_add(walk->room_ids, g_strdup(matrix_room_get_room_id(room)));
 		}
 	}
-	walk->source = g_idle_add_full(G_PRIORITY_LOW, history_step, g_object_ref(task), g_object_unref);
+	history_next(task);
 }
 
 /**
