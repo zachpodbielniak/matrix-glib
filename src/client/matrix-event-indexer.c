@@ -266,6 +266,24 @@ matrix_client_query_events(
 	return matrix_store_query_index(store, query, error);
 }
 
+/* The index thread answered: hand the rows to the caller's task. */
+static void
+on_index_queried(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	GError *error = NULL;
+	GPtrArray *rows;
+
+	rows = matrix_index_worker_query_finish_internal(result, &error);
+	if (rows == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, rows, (GDestroyNotify)g_ptr_array_unref);
+}
+
 /**
  * matrix_client_query_events_async:
  * @self: a #MatrixClient
@@ -289,6 +307,7 @@ matrix_client_query_events_async(
 	gpointer            user_data
 ){
 	MatrixIndexWorker *worker;
+	GTask *task;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	g_return_if_fail(query != NULL);
@@ -300,7 +319,12 @@ matrix_client_query_events_async(
 		                        MATRIX_ERROR_NOT_SUPPORTED, "The client has no store");
 		return;
 	}
-	matrix_index_worker_query_async_internal(worker, query, cancellable, callback, user_data);
+	/* The caller's task has the client as its source and lives on the
+	 * main loop; the worker's own has none (a task the index thread
+	 * frees must not hold the client: its dispose joins that thread). */
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_query_events_async);
+	matrix_index_worker_query_async_internal(worker, query, cancellable, on_index_queried, task);
 }
 
 /**
@@ -319,9 +343,8 @@ matrix_client_query_events_finish(
 	GError      **error
 ){
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
-	if (g_async_result_is_tagged(result, matrix_client_query_events_async))
-		return g_task_propagate_pointer(G_TASK(result), error);
-	return matrix_index_worker_query_finish_internal(result, error);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /* ── Stored history ──────────────────────────────────────────────────── */

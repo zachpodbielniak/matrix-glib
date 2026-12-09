@@ -642,6 +642,8 @@ on_int64(
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	/* the answer names the client it came from */
+	g_assert_true(MATRIX_IS_CLIENT(source));
 	*(GAsyncResult **)user_data = g_object_ref(result);
 }
 
