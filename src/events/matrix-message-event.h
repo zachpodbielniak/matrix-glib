@@ -81,6 +81,11 @@ matrix_message_event_get_formatted_body(
 	MatrixMessageEvent *self
 );
 
+const gchar *
+matrix_message_event_get_caption(
+	MatrixMessageEvent *self
+);
+
 MatrixMediaInfo *
 matrix_message_event_get_media_info(
 	MatrixMessageEvent *self

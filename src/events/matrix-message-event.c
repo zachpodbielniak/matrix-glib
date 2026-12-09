@@ -203,6 +203,45 @@ matrix_message_event_get_media_info(
 }
 
 /**
+ * matrix_message_event_get_caption:
+ * @self: a #MatrixMessageEvent
+ *
+ * The caption of an image, file, audio or video message (spec v1.10,
+ * "Media captions"): its `body` when the content has a `filename` that
+ * differs from the body.  Otherwise the body is only the file's name and
+ * there is no caption.  matrix_message_event_get_formatted_body() is
+ * then the formatted caption.
+ *
+ * Returns: (nullable): the caption, or %NULL
+ */
+const gchar *
+matrix_message_event_get_caption(
+	MatrixMessageEvent *self
+){
+	JsonObject *content;
+	const gchar *body;
+	const gchar *filename;
+
+	g_return_val_if_fail(MATRIX_IS_MESSAGE_EVENT(self), NULL);
+	switch (matrix_message_event_get_msg_type(self))
+	{
+	case MATRIX_MSG_TYPE_IMAGE:
+	case MATRIX_MSG_TYPE_FILE:
+	case MATRIX_MSG_TYPE_AUDIO:
+	case MATRIX_MSG_TYPE_VIDEO:
+		break;
+	default:
+		return NULL;
+	}
+	content = effective(self);
+	body = matrix_json_object_get_string(content, "body");
+	filename = matrix_json_object_get_string(content, "filename");
+	if (body == NULL || filename == NULL || *body == '\0' || strcmp(body, filename) == 0)
+		return NULL;
+	return body;
+}
+
+/**
  * matrix_message_event_get_geo_uri:
  * @self: a #MatrixMessageEvent
  *

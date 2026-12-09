@@ -3336,6 +3336,65 @@ matrix_room_send_media(
 }
 
 /**
+ * matrix_room_send_media_with_caption:
+ * @self: a #MatrixRoom
+ * @msg_type: %MATRIX_MSG_TYPE_IMAGE, _FILE, _AUDIO or _VIDEO
+ * @info: the uploaded media (plain or encrypted), with its file name
+ *   (matrix_media_info_set_filename())
+ * @caption: the caption, plain text (not empty)
+ * @formatted_caption: (nullable): the caption as HTML
+ *   (`org.matrix.custom.html`)
+ * @error: return location for a #GError
+ *
+ * Sends a media message with a caption (spec v1.10, "Media captions"):
+ * `body` is the caption, `filename` the file's name, and
+ * `format`/`formatted_body` the formatted caption.  A client that knows
+ * no captions shows the caption as the file's name.  The checks of
+ * matrix_room_send_media() apply; %MATRIX_ERROR_INVALID_ARGUMENT when
+ * @info has no file name or the caption is empty.
+ *
+ * Returns: (transfer full) (nullable): the local echo
+ */
+MatrixEvent *
+matrix_room_send_media_with_caption(
+	MatrixRoom      *self,
+	MatrixMsgType    msg_type,
+	MatrixMediaInfo *info,
+	const gchar     *caption,
+	const gchar     *formatted_caption,
+	GError         **error
+){
+	JsonObject *content;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	g_return_val_if_fail(info != NULL, NULL);
+	g_return_val_if_fail(caption != NULL, NULL);
+
+	if (msg_type != MATRIX_MSG_TYPE_IMAGE && msg_type != MATRIX_MSG_TYPE_FILE &&
+	    msg_type != MATRIX_MSG_TYPE_AUDIO && msg_type != MATRIX_MSG_TYPE_VIDEO)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not a media message type");
+		return NULL;
+	}
+	/* without a file name the caption would be read as the name */
+	if (matrix_media_info_get_filename(info) == NULL || *caption == '\0')
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "A caption needs a file name and some text");
+		return NULL;
+	}
+	if (self->encrypted && !matrix_media_info_is_encrypted(info))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                    "Refusing to send an unencrypted attachment to an encrypted room");
+		return NULL;
+	}
+	content = text_content(matrix_msg_type_to_string(msg_type), caption, formatted_caption);
+	matrix_media_info_write_to_content(info, content);
+	return send_content(self, "m.room.message", content, error);
+}
+
+/**
  * matrix_room_send_voice_message:
  * @self: a #MatrixRoom
  * @info: the uploaded recording (plain or encrypted); its mimetype must

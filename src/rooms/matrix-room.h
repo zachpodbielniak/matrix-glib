@@ -444,6 +444,16 @@ matrix_room_send_media(
 );
 
 MatrixEvent *
+matrix_room_send_media_with_caption(
+	MatrixRoom       *self,
+	MatrixMsgType     msg_type,
+	MatrixMediaInfo  *info,
+	const gchar      *caption,
+	const gchar      *formatted_caption,
+	GError          **error
+);
+
+MatrixEvent *
 matrix_room_send_voice_message(
 	MatrixRoom       *self,
 	MatrixMediaInfo  *info,

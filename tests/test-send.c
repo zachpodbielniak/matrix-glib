@@ -830,6 +830,65 @@ test_own_receipt_applied(void)
 	teardown(&f);
 }
 
+/*
+ * Media captions (spec v1.10): body is the caption, filename the name,
+ * format/formatted_body the formatted caption; a plain attachment (body
+ * = file name) has no caption; a caption needs a file name.
+ */
+static void
+test_media_caption(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixMediaInfo) info = NULL;
+	g_autoptr(MatrixMediaInfo) nameless = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(MatrixEvent) plain = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	const gchar *body;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$cap\"}", NULL, NULL);
+	info = matrix_media_info_new("mxc://example.org/pic", "image/png", &error);
+	g_assert_no_error(error);
+	nameless = matrix_media_info_new("mxc://example.org/pic", "image/png", &error);
+
+	/* no file name: refused, nothing sent */
+	g_assert_null(matrix_room_send_media_with_caption(f.room, MATRIX_MSG_TYPE_IMAGE, nameless, "look", NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	matrix_media_info_set_filename(info, "pic.png");
+	g_assert_null(matrix_room_send_media_with_caption(f.room, MATRIX_MSG_TYPE_IMAGE, info, "", NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_null(matrix_room_send_media_with_caption(f.room, MATRIX_MSG_TYPE_TEXT, info, "look", NULL, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+
+	echo = matrix_room_send_media_with_caption(f.room, MATRIX_MSG_TYPE_IMAGE, info, "Look at *this*",
+	                                           "Look at <em>this</em>", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_message_event_get_caption(MATRIX_MESSAGE_EVENT(echo)), ==, "Look at *this*");
+	g_assert_cmpstr(matrix_message_event_get_formatted_body(MATRIX_MESSAGE_EVENT(echo)), ==, "Look at <em>this</em>");
+	wait_state(echo, MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 1);
+	body = ((MockRequest *)g_ptr_array_index(puts, 0))->body;
+	g_assert_nonnull(strstr(body, "\"body\":\"Look at *this*\""));
+	g_assert_nonnull(strstr(body, "\"filename\":\"pic.png\""));
+	g_assert_nonnull(strstr(body, "\"format\":\"org.matrix.custom.html\""));
+	g_assert_nonnull(strstr(body, "\"formatted_body\":\"Look at <em>this</em>\""));
+	g_assert_nonnull(strstr(body, "\"msgtype\":\"m.image\""));
+	g_assert_nonnull(strstr(body, "\"url\":\"mxc://example.org/pic\""));
+
+	/* the body is just the name: no caption */
+	plain = matrix_room_send_media(f.room, MATRIX_MSG_TYPE_IMAGE, "pic.png", info, &error);
+	g_assert_no_error(error);
+	g_assert_null(matrix_message_event_get_caption(MATRIX_MESSAGE_EVENT(plain)));
+	wait_state(plain, MATRIX_SEND_STATE_SENT);
+	teardown(&f);
+}
+
 static void
 test_room_actions(void)
 {
@@ -1639,5 +1698,6 @@ main(
 	g_test_add_func("/send/session-homeserver-mismatch", test_session_homeserver_mismatch);
 	g_test_add_func("/send/media-cache-key", test_media_cache_key);
 	g_test_add_func("/send/own-receipt-applied", test_own_receipt_applied);
+	g_test_add_func("/send/media-caption", test_media_caption);
 	return g_test_run();
 }
