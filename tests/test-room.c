@@ -499,6 +499,94 @@ test_pagination(void)
 	teardown(&f);
 }
 
+/* A restored client with the same session over @store. */
+static MatrixClient *
+restore_client(
+	RoomFixture *f
+){
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixClient *restored;
+
+	http = mock_http_new(f->mock);
+	restored = matrix_client_new(http, NULL, f->store);
+	session = matrix_session_new(mock_homeserver_get_url(f->mock), "@alice:example.org", "DEV", "tok");
+	g_assert_true(matrix_client_set_session(restored, session, NULL));
+	g_assert_true(matrix_client_load_from_store(restored, &error));
+	g_assert_no_error(error);
+	return restored;
+}
+
+#define BOB_MSG(id, ts) "{\"type\":\"m.room.message\",\"event_id\":\"" id "\",\"sender\":\"@bob:example.org\"," \
+	"\"origin_server_ts\":" ts ",\"content\":{\"msgtype\":\"m.text\",\"body\":\"hi\"}}"
+
+/*
+ * Our own read receipts survive a restart: an incremental sync never
+ * sends an old receipt again, and an encrypted room counts its unread
+ * messages locally from the receipt.  Without it, every message in the
+ * restored timeline came back unread.  The receipt is stored as soon as
+ * the server takes it (the user may quit before the next sync) and when
+ * a sync brings one; other users' receipts are not stored.
+ */
+static void
+test_own_receipts_restored(void)
+{
+	RoomFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixClient) first = NULL;
+	g_autoptr(MatrixClient) second = NULL;
+	MatrixRoom *r;
+	guint notifications = 99;
+
+	setup(&f, NULL);
+	feed(&f, "{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	         "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$c\",\"sender\":\"@alice:example.org\","
+	         "\"origin_server_ts\":1,\"content\":{\"room_version\":\"11\"}},"
+	         "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$enc\",\"sender\":\"@alice:example.org\","
+	         "\"origin_server_ts\":1,\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]},"
+	         "\"timeline\":{\"events\":[" BOB_MSG("$b1", "2") "," BOB_MSG("$b2", "3") "]},"
+	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{\"$b1\":{\"m.read\":{"
+	         "\"@bob:example.org\":{\"ts\":5}}}}}]}}}}}");
+	r = matrix_client_get_room(f.client, ROOM);
+	g_assert_true(matrix_room_is_encrypted(r));
+	g_assert_true(matrix_room_compute_unread_counts(r, NULL, &notifications, NULL) == FALSE);
+	g_assert_cmpuint(notifications, ==, 2);
+
+	/* 1. the read markers the server took: stored before any sync */
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/rooms/" ROOM "/read_markers", 200, "{}",
+	                             NULL, NULL);
+	matrix_room_set_fully_read_async(r, "$b2", "$b2", MATRIX_RECEIPT_TYPE_READ_PRIVATE, NULL, mock_store_result,
+	                                 &result);
+	mock_await(&result);
+	g_assert_true(matrix_room_set_fully_read_finish(r, result, &error));
+	g_assert_no_error(error);
+	first = restore_client(&f);
+	r = matrix_client_get_room(first, ROOM);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ_PRIVATE), ==,
+	                "$b2");
+	notifications = 99;
+	g_assert_true(matrix_room_compute_unread_counts(r, NULL, &notifications, NULL));
+	g_assert_cmpuint(notifications, ==, 0);
+	/* other users' receipts are not kept */
+	g_assert_null(matrix_room_get_user_receipt(r, "@bob:example.org", MATRIX_RECEIPT_TYPE_READ));
+
+	/* 2. a receipt a sync brings (read on another device) is stored too;
+	 *    what came after it is still unread after a restart */
+	feed(&f, "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	         "\"timeline\":{\"events\":[" BOB_MSG("$b3", "6") "," BOB_MSG("$b4", "7") "]},"
+	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{\"$b3\":{\"m.read\":{"
+	         "\"@alice:example.org\":{\"ts\":8}}}}}]}}}}}");
+	second = restore_client(&f);
+	r = matrix_client_get_room(second, ROOM);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b3");
+	notifications = 99;
+	g_assert_true(matrix_room_compute_unread_counts(r, NULL, &notifications, NULL));
+	g_assert_cmpuint(notifications, ==, 1);
+	teardown(&f);
+}
+
 /* Restored history beyond the first page is read from the store. */
 static void
 test_pagination_from_store(void)
@@ -625,5 +713,6 @@ main(
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
+	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
 	return g_test_run();
 }

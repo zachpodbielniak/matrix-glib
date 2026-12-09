@@ -1638,10 +1638,82 @@ set_to_array(
 }
 
 /*
+ * own_receipts_content:
+ *
+ * Our own read receipts, shaped as an m.receipt event's content
+ * ({event_id: {type: {user_id: {ts, thread_id}}}}), so restoring them is
+ * apply_receipts().  An incremental sync never sends an old receipt
+ * again, so without them a restart forgets where the user read up to,
+ * and the local unread counts of an encrypted room
+ * (matrix_room_compute_unread_counts()) start from the beginning of the
+ * loaded timeline.  Only ours: other users' receipts are many (a large
+ * room has thousands) and come back as they move.
+ *
+ * Returns: (transfer full) (nullable): the content, NULL with none
+ */
+static JsonObject *
+own_receipts_content(
+	MatrixRoom *self
+){
+	JsonObject *content = NULL;
+	GHashTableIter iter;
+	gpointer value;
+	const gchar *user_id;
+
+	user_id = matrix_room_get_own_user_id_internal(self);
+	if (user_id == NULL)
+		return NULL;
+	g_hash_table_iter_init(&iter, self->receipts);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		MatrixReceipt *receipt = value;
+		const gchar *type_name;
+		JsonObject *by_type;
+		JsonObject *users;
+		JsonObject *data;
+
+		if (g_strcmp0(matrix_receipt_get_user_id(receipt), user_id) != 0)
+			continue;
+		switch (matrix_receipt_get_receipt_type(receipt))
+		{
+		case MATRIX_RECEIPT_TYPE_READ:         type_name = "m.read"; break;
+		case MATRIX_RECEIPT_TYPE_READ_PRIVATE: type_name = "m.read.private"; break;
+		default:                               continue;
+		}
+		if (content == NULL)
+			content = json_object_new();
+		by_type = matrix_json_get_object(content, matrix_receipt_get_event_id(receipt));
+		if (by_type == NULL)
+		{
+			by_type = json_object_new();
+			json_object_set_object_member(content, matrix_receipt_get_event_id(receipt), by_type);
+		}
+		users = matrix_json_get_object(by_type, type_name);
+		if (users == NULL)
+		{
+			users = json_object_new();
+			json_object_set_object_member(by_type, type_name, users);
+		}
+		data = json_object_new();
+		json_object_set_int_member(data, "ts", matrix_receipt_get_ts(receipt));
+		if (matrix_receipt_get_thread_id(receipt) != NULL)
+			json_object_set_string_member(data, "thread_id", matrix_receipt_get_thread_id(receipt));
+		/* one per user and type in a content: a threaded receipt and an
+		 * unthreaded one on the same event keep the unthreaded one,
+		 * which covers more */
+		if (!json_object_has_member(users, user_id) || matrix_receipt_get_thread_id(receipt) == NULL)
+			json_object_set_object_member(users, user_id, data);
+		else
+			json_object_unref(data);
+	}
+	return content;
+}
+
+/*
  * save_summary:
  * The room's non-event state (membership, sticky encryption, counts,
- * heroes, the state and account-data types to reload, stripped state)
- * as one store value.
+ * heroes, our own read receipts, the state and account-data types to
+ * reload, stripped state) as one store value.
  */
 static gboolean
 save_summary(
@@ -1681,6 +1753,12 @@ save_summary(
 	json_object_set_array_member(summary, "account_data_types", set_to_array(account_types));
 	if (self->stripped != NULL)
 		json_object_set_array_member(summary, "stripped_state", json_array_ref(self->stripped));
+	{
+		JsonObject *receipts = own_receipts_content(self);
+
+		if (receipts != NULL)
+			json_object_set_object_member(summary, "own_receipts", receipts);
+	}
 
 	json = matrix_json_object_to_string(summary);
 	key = g_strconcat(MATRIX_STORE_KEY_ROOM_PREFIX, self->room_id, NULL);
@@ -2082,6 +2160,10 @@ matrix_room_restore_internal(
 		self->heroes = matrix_json_array_to_id_strv(matrix_json_get_array(summary, "heroes"),
 		                                            matrix_id_is_valid_user_id, MATRIX_ROOM_MAX_HEROES);
 	self->membership = matrix_membership_from_string(matrix_json_object_get_string(summary, "membership"));
+	/* our own read receipts (own_receipts_content()), validated as a
+	 * sync's are */
+	if (matrix_json_get_object(summary, "own_receipts") != NULL)
+		apply_receipts(self, matrix_json_get_object(summary, "own_receipts"));
 
 	/* State events, by type. */
 	types = matrix_json_get_array(summary, "state_types");
@@ -4042,6 +4124,13 @@ on_receipt_done(
 		return;
 	}
 	apply_own_receipt(MATRIX_ROOM(g_task_get_source_object(task)), g_task_get_task_data(task));
+	/* stored now, not at the next sync: the user may quit before it */
+	{
+		g_autoptr(GError) save_error = NULL;
+
+		if (!save_summary(MATRIX_ROOM(g_task_get_source_object(task)), &save_error) && save_error != NULL)
+			g_warning("Could not store the read receipt: %s", save_error->message);
+	}
 	g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
 }
 
