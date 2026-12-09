@@ -839,6 +839,7 @@ process_key(
 		warn(self, MATRIX_ERROR_KEY, "Refused a media key the keyring would not take");
 		return VERDICT_REJECTED;
 	}
+	g_debug("MatrixRTC: media key %" G_GINT64_FORMAT " from %s's device %s", index, sender, device_id);
 	g_signal_emit(self, signals[SIGNAL_KEY_RECEIVED], 0, matrix_rtc_membership_get_livekit_identity(membership),
 	              (guint)index);
 	return VERDICT_ACCEPTED;

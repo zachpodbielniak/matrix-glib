@@ -495,6 +495,73 @@ test_reject_cleartext(void)
 	call_teardown(&c);
 }
 
+/* The SFU token request: records whether the call already listens for
+ * media keys, then refuses (the test needs no SFU). */
+typedef struct
+{
+	MatrixRtcCall *call;
+	gboolean       asked;
+	gboolean       listening;
+} TokenProbe;
+
+static void
+h_token_probe(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	TokenProbe *probe;
+
+	(void)mock;
+	(void)request;
+	probe = user_data;
+	probe->asked = TRUE;
+	probe->listening = matrix_rtc_key_exchange_is_running(matrix_rtc_call_get_key_exchange(probe->call));
+	soup_server_message_set_status(msg, 503, NULL);
+}
+
+/*
+ * An encrypted call listens for media keys from the moment its membership
+ * is published, before the SFU token: the others send their keys as soon
+ * as they see the membership, and a key that arrived before the exchange
+ * ran was dropped (Element Call's, in about one join in five: no picture
+ * or sound from that member for the whole call).
+ */
+static void
+test_listen_before_token(void)
+{
+	Call c;
+	MockHomeserver *jwt;
+	TokenProbe probe = { 0 };
+	g_autofree gchar *transports = NULL;
+	gint64 deadline;
+
+	call_setup(&c, FALSE, FALSE);
+	jwt = mock_homeserver_new();
+	transports = g_strdup_printf("{\"transports\":[{\"type\":\"livekit\",\"livekit_service_url\":\"%s/jwt\"}]}",
+	                             mock_homeserver_get_url(jwt));
+	mock_homeserver_add_response(c.server->mock, "GET", "/_matrix/client/v1/rtc/transports", 200, transports, NULL,
+	                             NULL);
+	mock_homeserver_add_response(c.server->mock, "POST", "/_matrix/client/v3/user/" E2EE_USER_A "/openid/request_token",
+		200, "{\"access_token\":\"o\",\"token_type\":\"Bearer\",\"matrix_server_name\":\"example.org\","
+		"\"expires_in\":60}", NULL, NULL);
+	probe.call = matrix_rtc_call_new(c.alice.device->client,
+	                                 matrix_client_get_room(c.alice.device->client, E2EE_ROOM),
+	                                 c.alice.device->machine);
+	matrix_rtc_call_set_media_enabled(probe.call, FALSE);
+	mock_homeserver_add_handler(jwt, "POST", "/jwt/sfu/get", h_token_probe, &probe);
+	matrix_rtc_call_join_async(probe.call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, NULL, NULL);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!probe.asked && g_get_monotonic_time() < deadline)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_true(probe.asked);
+	g_assert_true(probe.listening);
+	g_clear_object(&probe.call);
+	mock_homeserver_free(jwt);
+	call_teardown(&c);
+}
+
 /* A call's media keys follow the crypto machine's room-key policy:
  * verified, cross-signed or every device; without a machine the key
  * exchange keeps its own default.  An explicit setting still wins. */
@@ -772,6 +839,7 @@ main(
 	g_test_add_func("/rtc/keys/cleartext-rejected", test_reject_cleartext);
 	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
 	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
+	g_test_add_func("/rtc/keys/listen-before-token", test_listen_before_token);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
 	g_test_add_func("/rtc/keys/rotate-on-join", test_rotate_on_join);
 	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);

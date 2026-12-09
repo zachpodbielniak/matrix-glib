@@ -1112,6 +1112,16 @@ on_session_joined(
 		g_object_unref(self);
 		return;
 	}
+	/* Listen for media keys now, not after the SFU token: the others send
+	 * theirs as soon as they see our membership, and a key that arrived
+	 * before the exchange ran was dropped (Element Call's, in about one
+	 * join in five: no picture or sound from that member for the call). */
+	if (self->encrypted && !matrix_rtc_key_exchange_start(self->keys, &error))
+	{
+		fail(self, error);
+		g_object_unref(self);
+		return;
+	}
 	matrix_rtc_get_sfu_credentials_async(self->session, transport, self->cancellable, on_credentials, self);
 }
 
