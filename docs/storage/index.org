@@ -20,12 +20,50 @@ Calls are *synchronous* (a local, encrypted database). Run them on a worker thre
 
 Rules:
 
-- A batch is for *synchronous* work: open, write, commit or roll back without returning to the main loop. Anything else that runs while a batch is open shares it, and a rollback would undo that unrelated write too. matrix-glib's sync processing opens and closes one batch per chunk inside one dispatch (see [[file:../sync/index.org][sync]]).
+- A batch is for *synchronous* work: open, write, commit or roll back without returning to the main loop. (With the store's thread, "commit" means "queued as one job"; see below.) Anything else that runs while a batch is open shares it, and a rollback would undo that unrelated write too. matrix-glib's sync processing opens and closes one batch per chunk inside one dispatch (see [[file:../sync/index.org][sync]]).
 - Batches do not nest: a second =begin_batch= fails with =MATRIX_ERROR_INVALID_ARGUMENT=, as does a commit with no batch open; a rollback with no batch open does nothing.
 - A batch still open when the store is disposed is rolled back.
 - The vfuncs are optional and appended to =MatrixStoreInterface=. A store without =begin_batch= (=MatrixStoreMemory=, which has no transactions) fails it with =MATRIX_ERROR_NOT_SUPPORTED=; callers then write without one.
 
 The database runs in write-ahead logging (=PRAGMA journal_mode = WAL=) with =synchronous= =FULL=. Every commit still syncs the log before it returns, so a power loss never drops committed state, crypto pickles included. Write-ahead logging lets the event index's thread read and write through its own connection without blocking the main loop's sync writes, and the other way round. Write transactions (batches, a timeline insert) start =BEGIN IMMEDIATE=: they take the write lock before they read, so two connections never collide on a stale snapshot. Instead, the second waits its turn (=busy_timeout= 5 s, normally a few milliseconds). The log file (=store.db-wal=, and =store.db-shm=) is encrypted by SQLCipher like the database and created with its mode. Deleted rows are overwritten (=secure_delete=); their old pages can stay in the encrypted log until the next checkpoint.
+
+* The store's thread: nothing waits for the disk on the main loop
+
+=MatrixStoreSql= writes through a thread of its own (=src/store/matrix-store-writer.c=). Its calls return at once; the main loop never waits for a commit (a sync of the write-ahead log: a few milliseconds on a fast disk, far more on a slow or busy one).
+
+** Writes
+
+- Every write call (=set_value=, =set_account_data=, =set_state_event=, =add_timeline_event=, =set_pagination_token=, =set_pickle=) is recorded on the main loop. A batch becomes one job at its commit; a write outside a batch is a job of its own.
+- The thread runs the jobs in order, each in one =BEGIN IMMEDIATE= transaction on its own connection (=matrix_store_open_thread_handle()=). A batch is still all or nothing; a rolled-back batch never reaches the thread.
+- If a job fails (disk full, I/O error), nothing after it is written: a later sync position must never be on disk without the data before it. The first error is kept and logged; every later write, batch and flush reports it (=MATRIX_ERROR_STORE=, "An earlier store write failed").
+- Disposing the store writes everything queued, then stops the thread. An open batch is rolled back, as before.
+- =matrix_store_add_timeline_event()= with a =position= to fill: the position is known only outside a batch, and asking waits for the write (=MATRIX_ERROR_NOT_SUPPORTED= inside a batch). matrix-glib never asks.
+
+** Reads see what is queued
+
+The main loop must read what it just wrote. An overlay holds the newest queued value of every keyed item (a kv value, account data, a state event, a pagination token, a pickle) until the thread has written it, and reads answer from it first. A queued deletion hides what is on disk. Lists merge it: =get_state_events()= (ordered by type and state key) and =list_pickle_ids()=. A batch's own writes read back inside it. A timeline read (=get_timeline()=) on the main loop waits for that room's queued writes; matrix-glib's own timeline reads run on the thread (below), so this waits only for a direct caller. Entries leave the overlay once their job is done.
+
+** Reads on the thread
+
+Reads that are slow because they are many run on the store's thread, after every write queued before them, and are applied on the main loop:
+
+- the start-up restore (=matrix_client_load_from_store_async()=): global account data, the room index and, for every room, its summary, state events, account data and newest timeline events; the rooms are then applied a few milliseconds at a time (=MATRIX_CLIENT_LOAD_CHUNK_US=, 8 ms), each with =room-added=, so the room list fills while the window paints;
+- back-pagination from the store (=matrix_timeline_paginate_backwards_async()= while the store has older events).
+
+The event index's thread reads through a connection of its own; its reads (the history walk, queries) first wait for the store's writes queued before them.
+
+** Flushing and durability
+
+=matrix_store_flush_async()= completes once everything written before it is on disk (=matrix_store_flush()= blocks: for programs about to exit and tests). Two places wait for it, without blocking the main loop:
+
+- A sync batch completes only once it is on disk. The provider's next request acknowledges the batch (the server then deletes its to-device messages), so the room keys and Olm sessions it brought must be stored first.
+- Every crypto request that changes something (=matrix_crypto_machine_request_internal()=: key uploads, to-device messages, cross-signing, key backup) leaves only once everything saved before it is on disk: keys whose private halves could be lost in a crash are never published. The request body is deep-copied while it waits (callers wipe secrets as soon as they return).
+
+The in-memory store has no thread: its calls apply at once, =flush= completes at once, and thread work runs from an idle on the main loop.
+
+** Tests
+
+=tests/test-store-thread.c= holds the thread on a gate (a job that waits until the test opens it) and checks what the main loop does meanwhile: =/store-thread/writes= (a batch committed at once, every kind of read answered from the queue, nothing on disk; a rolled-back batch leaves no trace; a queued deletion hides the disk; closing writes what is queued), =/store-thread/restore= (no room appears until the thread runs; then the room with its name and newest messages; back-pagination from the store reads there too; the synchronous load still works), =/store-thread/sync-waits-for-disk= (a sync batch is applied but not done until it is on disk).
 
 * Thread handles
 

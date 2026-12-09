@@ -121,6 +121,7 @@ out_message_free(
 	OutMessage *message = data;
 
 	g_free(message->event_type);
+	matrix_e2ee_json_wipe_object(message->content);
 	json_object_unref(message->content);
 	g_free(message);
 }
@@ -555,7 +556,9 @@ send_message(
 		return;
 	message = g_new0(OutMessage, 1);
 	message->event_type = g_strdup(event_type);
-	message->content = json_object_ref(content);
+	/* a copy: callers wipe what they passed (a QR secret) once this
+	 * returns, and the message may wait behind an earlier one */
+	message->content = matrix_e2ee_json_deep_copy(content);
 	g_queue_push_tail(&self->outbox, message);
 	outbox_pump(self);
 }

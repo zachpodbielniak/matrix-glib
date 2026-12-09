@@ -68,7 +68,7 @@ The token of a batch is committed *only together with the last of the data it co
 
 ** Initial restore
 
-=matrix_client_start_sync()= first calls =matrix_client_load_from_store()=, so rooms (with their sticky encryption flag, state, account data and newest timeline events) are on screen before the first network answer.
+=matrix_client_start_sync()= starts =matrix_client_load_from_store_async()= and the provider together: the store is read on its own thread while the first request is out, the rooms (with their sticky encryption flag, state, account data and newest timeline events) are applied a few at a time, and a sync response waits for the load before it is applied. A sync batch completes only once it is on disk, so the next request never acknowledges data that could still be lost (see [[file:../storage/index.org][storage]]).
 
 ** Room sections
 

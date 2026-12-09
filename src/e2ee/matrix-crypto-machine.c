@@ -481,7 +481,25 @@ typedef struct
 	MatrixCryptoMachine *self;
 	GAsyncReadyCallback  callback;
 	gpointer             user_data;
+	gchar               *method;    /* held while the store flushes */
+	gchar               *path;
+	GHashTable          *query;
+	JsonNode            *body;
 } RequestData;
+
+static void
+request_data_free(
+	RequestData *rd
+){
+	g_object_unref(rd->self);
+	g_free(rd->method);
+	g_free(rd->path);
+	g_clear_pointer(&rd->query, g_hash_table_unref);
+	if (rd->body != NULL && JSON_NODE_HOLDS_OBJECT(rd->body))
+		matrix_e2ee_json_wipe_object(json_node_get_object(rd->body));
+	g_clear_pointer(&rd->body, json_node_unref);
+	g_free(rd);
+}
 
 static void
 on_request_done(
@@ -494,8 +512,74 @@ on_request_done(
 	rd = user_data;
 	rd->callback(G_OBJECT(rd->self), result, rd->user_data);
 	matrix_crypto_machine_op_end_internal(rd->self);
-	g_object_unref(rd->self);
-	g_free(rd);
+	request_data_free(rd);
+}
+
+/* A copy sharing nothing with @node (json_node_copy() shares objects). */
+static JsonNode *
+deep_copy_node(
+	JsonNode *node
+){
+	JsonNode *copy;
+
+	if (JSON_NODE_HOLDS_OBJECT(node))
+	{
+		g_autoptr(JsonObject) object = matrix_e2ee_json_deep_copy(json_node_get_object(node));
+
+		copy = json_node_new(JSON_NODE_OBJECT);
+		json_node_set_object(copy, object);
+		return copy;
+	}
+	{
+		g_autofree gchar *text = json_to_string(node, FALSE);
+
+		copy = json_from_string(text, NULL);
+		return copy != NULL ? copy : json_node_new(JSON_NODE_NULL);
+	}
+}
+
+static GHashTable *
+copy_query(
+	GHashTable *query
+){
+	GHashTable *copy = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, query);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		g_hash_table_replace(copy, g_strdup(key), g_strdup(value));
+	return copy;
+}
+
+/* What was saved before the request is on disk: send it now. */
+static void
+on_saved_send(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	RequestData *rd = user_data;
+	GError *error = NULL;
+
+	if (!matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+	{
+		/* nothing may leave that the store could not keep (published
+		 * keys whose private halves are lost) */
+		GTask *failed = g_task_new(rd->self, NULL, NULL, NULL);
+
+		g_warning("E2EE: not sending %s %s: %s", rd->method, rd->path, error->message);
+		g_task_set_source_tag(failed, matrix_crypto_machine_request_internal);
+		g_task_return_error(failed, error);
+		rd->callback(G_OBJECT(rd->self), G_ASYNC_RESULT(failed), rd->user_data);
+		g_object_unref(failed);
+		matrix_crypto_machine_op_end_internal(rd->self);
+		request_data_free(rd);
+		return;
+	}
+	matrix_http_request_async(rd->self->http, rd->method, rd->path, rd->query, rd->body, MATRIX_HTTP_FLAG_NONE,
+	                          rd->self->cancellable, on_request_done, rd);
 }
 
 /* Sends an authenticated request on the client's transport.  @callback
@@ -513,11 +597,30 @@ matrix_crypto_machine_request_internal(
 ){
 	RequestData *rd;
 
+	MatrixStore *store;
+
 	rd = g_new0(RequestData, 1);
 	rd->self = g_object_ref(self);
 	rd->callback = callback;
 	rd->user_data = user_data;
 	matrix_crypto_machine_op_begin_internal(self);
+	store = matrix_crypto_machine_get_store_internal(self);
+	if (store != NULL && g_strcmp0(method, "GET") != 0)
+	{
+		/* Everything saved before a request that changes something is on
+		 * disk before it leaves: keys whose private halves (an account,
+		 * a session) could be lost in a crash are never published.  The
+		 * store writes on its own thread; this waits without blocking. */
+		rd->method = g_strdup(method);
+		rd->path = g_strdup(path);
+		/* copies: callers wipe or reuse what they passed once this
+		 * returns (a QR secret, a key), as they could when it was sent
+		 * at once */
+		rd->query = query != NULL ? copy_query(query) : NULL;
+		rd->body = body != NULL ? deep_copy_node(body) : NULL;
+		matrix_store_flush_async(store, NULL, on_saved_send, rd);
+		return;
+	}
 	matrix_http_request_async(self->http, method, path, query, body, MATRIX_HTTP_FLAG_NONE, self->cancellable,
 	                          on_request_done, rd);
 }
@@ -530,6 +633,9 @@ matrix_crypto_machine_request_finish_internal(
 	GAsyncResult        *result,
 	GError             **error
 ){
+	/* a request the store could not make safe never left */
+	if (g_async_result_is_tagged(result, matrix_crypto_machine_request_internal))
+		return g_task_propagate_pointer(G_TASK(result), error);
 	return matrix_http_request_finish(self->http, result, NULL, error);
 }
 

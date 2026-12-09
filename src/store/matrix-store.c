@@ -10,6 +10,7 @@
  */
 
 #include "matrix-glib.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -392,8 +393,6 @@ matrix_store_add_timeline_event(
 	gint64      *position,
 	GError     **error
 ){
-	gint64 dummy;
-
 	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
 	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
 
@@ -407,8 +406,10 @@ matrix_store_add_timeline_event(
 	if (!check_value(event, error))
 		return FALSE;
 	GET_IFACE_OR_FAIL(self, add_timeline_event, error, FALSE);
-	return MATRIX_STORE_GET_IFACE(self)->add_timeline_event(self, room_id, event_id, event, prepend,
-	                                                        position != NULL ? position : &dummy, error);
+	/* @position NULL: the caller does not need it (a store with a
+	 * thread of its own then need not wait for the write) */
+	return MATRIX_STORE_GET_IFACE(self)->add_timeline_event(self, room_id, event_id, event, prepend, position,
+	                                                        error);
 }
 
 /**
@@ -856,4 +857,264 @@ matrix_store_open_thread_handle(
 
 	GET_IFACE_OR_FAIL(self, open_thread_handle, error, NULL);
 	return MATRIX_STORE_GET_IFACE(self)->open_thread_handle(self, error);
+}
+
+/* ── The store's thread ──────────────────────────────────────────────── */
+
+/* The thread of @self, or NULL (the in-memory store, a thread handle). */
+static MatrixStoreWriter *
+writer_of(
+	MatrixStore *self
+){
+	return MATRIX_IS_STORE_SQL(self) ? matrix_store_sql_get_writer_internal(MATRIX_STORE_SQL(self)) : NULL;
+}
+
+/* A failed write, as matrix_store_flush() reports it. */
+static gpointer
+flush_check(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	return GINT_TO_POINTER(1);
+}
+
+/**
+ * matrix_store_flush:
+ * @self: a #MatrixStore
+ * @error: return location for a #GError
+ *
+ * Waits until every write made so far is on disk.  The SQL store writes
+ * through a thread of its own and returns from its calls at once; this
+ * blocks, so call it only where waiting is fine (a program about to
+ * exit, a test).  Applications use matrix_store_flush_async().
+ *
+ * Returns: %FALSE if a write failed (nothing after it was written)
+ */
+gboolean
+matrix_store_flush(
+	MatrixStore *self,
+	GError     **error
+){
+	MatrixStoreWriter *writer;
+	g_autoptr(GError) failed = NULL;
+
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	writer = writer_of(self);
+	if (writer == NULL)
+		return TRUE;
+	matrix_store_writer_wait_internal(writer, matrix_store_writer_get_seq_internal(writer));
+	/* a batch that was never opened reports an earlier failure */
+	if (matrix_store_writer_in_batch_internal(writer))
+		return TRUE;
+	if (!matrix_store_writer_begin_internal(writer, &failed))
+	{
+		g_propagate_error(error, g_steal_pointer(&failed));
+		return FALSE;
+	}
+	matrix_store_writer_rollback_internal(writer);
+	return TRUE;
+}
+
+static void
+on_flushed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	GError *error = NULL;
+
+	matrix_store_writer_run_finish_internal(result, &error);
+	/* everything before is written: only a failure is left to report */
+	if (error == NULL)
+		matrix_store_flush(g_task_get_source_object(task), &error);
+	if (error != NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_store_flush_async:
+ * @self: a #MatrixStore
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when every write made so far is on disk
+ * @user_data: data for @callback
+ *
+ * Like matrix_store_flush(), without waiting.
+ */
+void
+matrix_store_flush_async(
+	MatrixStore        *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	MatrixStoreWriter *writer;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_STORE(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_store_flush_async);
+	writer = writer_of(self);
+	if (writer == NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	/* the task with the store as its source stays on this thread; the
+	 * store's own has none (its dispose joins that thread) */
+	matrix_store_writer_run_async_internal(writer, flush_check, NULL, NULL, NULL, cancellable, on_flushed, task);
+}
+
+/**
+ * matrix_store_flush_finish:
+ * @self: a #MatrixStore
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %FALSE if a write failed
+ */
+gboolean
+matrix_store_flush_finish(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+typedef struct
+{
+	MatrixStoreThreadFunc func;
+	gpointer              data;
+	GDestroyNotify        data_free;
+	GDestroyNotify        result_free;
+} InlineRun;
+
+static void
+inline_run_free(
+	InlineRun *run
+){
+	if (run->data != NULL && run->data_free != NULL)
+		run->data_free(run->data);
+	g_free(run);
+}
+
+static gboolean
+run_inline(
+	gpointer user_data
+){
+	GTask *task = G_TASK(user_data);
+	InlineRun *run = g_task_get_task_data(task);
+	GError *error = NULL;
+	gpointer result;
+
+	if (g_task_return_error_if_cancelled(task))
+		return G_SOURCE_REMOVE;
+	result = run->func(g_task_get_source_object(task), run->data, g_task_get_cancellable(task), &error);
+	if (error != NULL)
+	{
+		if (result != NULL && run->result_free != NULL)
+			run->result_free(result);
+		g_task_return_error(task, error);
+	}
+	else
+		g_task_return_pointer(task, result, run->result_free);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+on_ran(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	GDestroyNotify result_free = g_task_get_task_data(task);
+	GError *error = NULL;
+	gpointer value;
+
+	value = matrix_store_writer_run_finish_internal(result, &error);
+	if (error != NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, value, result_free);
+}
+
+/*
+ * matrix_store_run_async_internal:
+ *
+ * Runs @func with a handle on the store, off the main loop when the
+ * store has a thread (after every write queued before), else (the
+ * in-memory store) on the main loop from an idle.  @data is freed with
+ * @data_free wherever the work ran.
+ */
+void
+matrix_store_run_async_internal(
+	MatrixStore          *self,
+	MatrixStoreThreadFunc func,
+	gpointer              data,
+	GDestroyNotify        data_free,
+	GDestroyNotify        result_free,
+	GCancellable         *cancellable,
+	GAsyncReadyCallback   callback,
+	gpointer              user_data
+){
+	MatrixStoreWriter *writer;
+	GTask *task;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_store_run_async_internal);
+	writer = writer_of(self);
+	if (writer == NULL)
+	{
+		InlineRun *run = g_new0(InlineRun, 1);
+
+		run->func = func;
+		run->data = data;
+		run->data_free = data_free;
+		run->result_free = result_free;
+		g_task_set_task_data(task, run, (GDestroyNotify)inline_run_free);
+		g_idle_add_full(G_PRIORITY_DEFAULT, run_inline, task, g_object_unref);
+		return;
+	}
+	g_task_set_task_data(task, (gpointer)result_free, NULL);
+	matrix_store_writer_run_async_internal(writer, func, data, data_free, NULL, cancellable, on_ran, task);
+}
+
+gpointer
+matrix_store_run_finish_internal(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/* The last write queued, for matrix_store_wait_written_internal(). */
+guint64
+matrix_store_get_write_seq_internal(
+	MatrixStore *self
+){
+	MatrixStoreWriter *writer = writer_of(self);
+
+	return writer != NULL ? matrix_store_writer_get_seq_internal(writer) : 0;
+}
+
+/* Blocks until write @seq is on disk (any thread but the store's). */
+void
+matrix_store_wait_written_internal(
+	MatrixStore *self,
+	guint64      seq
+){
+	MatrixStoreWriter *writer = writer_of(self);
+
+	if (writer != NULL && seq > 0)
+		matrix_store_writer_wait_internal(writer, seq);
 }

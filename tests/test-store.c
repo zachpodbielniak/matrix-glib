@@ -293,9 +293,15 @@ test_sql_batch(void)
 	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
 	g_assert_no_error(error);
 	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "rolled back", &error));
-	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, &position,
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, NULL,
 	                                              &error));
 	g_assert_no_error(error);
+	/* the store writes on its own thread: a position is not known
+	 * inside a batch */
+	g_assert_false(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$z", "{\"z\":1}", FALSE, &position,
+	                                               &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
 	/* inside the batch the writes read back */
 	value = matrix_store_get_value(MATRIX_STORE(store), "k", NULL);
 	g_assert_cmpstr(value, ==, "rolled back");
@@ -312,12 +318,17 @@ test_sql_batch(void)
 	/* committed: both persist, and survive a reopen */
 	g_assert_true(matrix_store_begin_batch(MATRIX_STORE(store), &error));
 	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "kept", &error));
-	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, &position,
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, NULL,
 	                                              &error));
-	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$b", "{\"b\":2}", FALSE, &position,
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$b", "{\"b\":2}", FALSE, NULL,
 	                                              &error));
 	g_assert_true(matrix_store_commit_batch(MATRIX_STORE(store), &error));
 	g_assert_no_error(error);
+	/* outside a batch the position is known (once written) */
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$b", "{\"b\":3}", FALSE, &position,
+	                                              &error));
+	g_assert_no_error(error);
+	g_assert_cmpint(position, ==, 1);
 	g_clear_object(&store);
 	store = matrix_store_sql_new(path, key, &error);
 	g_assert_no_error(error);

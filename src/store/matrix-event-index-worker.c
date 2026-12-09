@@ -23,6 +23,7 @@
 
 #include "matrix-glib.h"
 #include "store/matrix-event-index-worker-private.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -49,6 +50,7 @@ typedef struct
 	gint64            before;       /* JOB_READ */
 	guint             limit;
 	GTask            *task;         /* JOB_QUERY, JOB_READ */
+	guint64           written;      /* the store's writes queued before this job */
 } Job;
 
 struct _MatrixIndexWorker
@@ -243,6 +245,10 @@ worker_main(
 		Job *job = g_async_queue_pop(self->jobs);
 		gboolean stop = job->kind == JOB_STOP;
 
+		/* reads see the store's writes queued before them: the store
+		 * writes through a thread of its own, on another connection */
+		if (job->kind == JOB_READ || job->kind == JOB_QUERY)
+			matrix_store_wait_written_internal(self->store, job->written);
 		run_job(self->handle, job);
 		job_free(job);
 		if (stop)
@@ -259,6 +265,7 @@ submit(
 ){
 	if (self->thread != NULL)
 	{
+		job->written = matrix_store_get_write_seq_internal(self->store);
 		g_async_queue_push(self->jobs, job);
 		return;
 	}

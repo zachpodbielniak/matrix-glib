@@ -43,7 +43,7 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 
 ** Sync and rooms
 
-=load_from_store()= (idempotent; =start_sync()= calls it), =start_sync()=, =stop_sync()=, =get_sync_state()=, =get_room(id)=, =get_rooms()= (a =GListModel=, the =MatrixRoomList=). Signals: =sync-state-changed=, =room-added=, =room-removed=. =set_sync_mode()= / =get_sync_mode()= and the =sync-provider= property choose between sync v2 and simplified sliding sync (default: sliding sync when the server advertises it), see [[file:../sync/index.org][sync]].
+=load_from_store_async()= (reads on the store's thread, applies rooms a few at a time; idempotent; =start_sync()= starts it), =load_from_store()= (the same, waiting: programs and tests), =start_sync()=, =stop_sync()=, =get_sync_state()=, =get_room(id)=, =get_rooms()= (a =GListModel=, the =MatrixRoomList=). Signals: =sync-state-changed=, =room-added=, =room-removed=. =set_sync_mode()= / =get_sync_mode()= and the =sync-provider= property choose between sync v2 and simplified sliding sync (default: sliding sync when the server advertises it), see [[file:../sync/index.org][sync]].
 
 ** Account data, profile, presence
 

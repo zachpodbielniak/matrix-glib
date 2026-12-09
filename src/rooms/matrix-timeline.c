@@ -35,6 +35,7 @@
 
 #include "matrix-glib.h"
 #include "rooms/matrix-room-private.h"
+#include "store/matrix-store-writer-private.h"
 #include "events/matrix-event-private.h"
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
@@ -1069,35 +1070,71 @@ matrix_timeline_drop_ignored_internal(
 }
 
 /*
- * read_store:
- * Reads up to @limit older events from the store into the front of the
- * list.  Stops at a gap marker (whose token then drives pagination);
- * when the store runs out without a gap, history continues from the
- * room's stored pagination token.
+ * matrix_timeline_read_stored_internal:
+ *
+ * Reads up to @limit stored events of @room_id older than @before (and
+ * the room's pagination token when that is all of them).  Only store
+ * calls: runs on the store's thread, with its handle.
+ *
+ * Returns: (transfer full) (nullable): what was read, or %NULL on error
  */
-static gboolean
-read_store(
-	MatrixTimeline *self,
-	guint           limit,
-	GError        **error
+MatrixStoredTimeline *
+matrix_timeline_read_stored_internal(
+	MatrixStore *store,
+	const gchar *room_id,
+	gint64       before,
+	guint        limit,
+	GError     **error
 ){
-	g_auto(GStrv) rows = NULL;
-	g_autoptr(GPtrArray) batch = NULL;
-	MatrixStore *store;
+	MatrixStoredTimeline *stored;
+	gchar **rows;
 	gint64 oldest;
+
+	rows = matrix_store_get_timeline(store, room_id, before, limit, &oldest, error);
+	if (rows == NULL)
+		return NULL;
+	stored = g_new0(MatrixStoredTimeline, 1);
+	stored->rows = rows;
+	stored->before = before;
+	stored->oldest = oldest;
+	stored->limit = limit;
+	if (g_strv_length(rows) < limit)
+		stored->token = matrix_store_get_pagination_token(store, room_id, NULL);
+	return stored;
+}
+
+void
+matrix_stored_timeline_free_internal(
+	MatrixStoredTimeline *stored
+){
+	if (stored == NULL)
+		return;
+	g_strfreev(stored->rows);
+	g_free(stored->token);
+	g_free(stored);
+}
+
+/*
+ * matrix_timeline_apply_stored_internal:
+ *
+ * Puts what matrix_timeline_read_stored_internal() read in front of the
+ * timeline (on the main loop).  A read that no longer continues the
+ * timeline (another read went first) is dropped.
+ */
+void
+matrix_timeline_apply_stored_internal(
+	MatrixTimeline       *self,
+	MatrixStoredTimeline *stored
+){
+	g_autoptr(GPtrArray) batch = NULL;
+	gchar **rows;
 	guint n;
 	guint i;
 	gboolean hit_gap;
 
-	store = timeline_store(self);
-	if (store == NULL)
-	{
-		self->store_state = STORE_CONTIGUOUS;
-		return TRUE;
-	}
-	rows = matrix_store_get_timeline(store, self->room_id, self->store_before, limit, &oldest, error);
-	if (rows == NULL)
-		return FALSE;
+	if (self->store_state != STORE_READING || stored->before != self->store_before)
+		return;
+	rows = stored->rows;
 	n = g_strv_length(rows);
 
 	/* Walk newest to oldest, stopping at a gap marker. */
@@ -1140,22 +1177,49 @@ read_store(
 
 	if (hit_gap)
 		self->store_state = STORE_BLOCKED;
-	else if (n < limit)
+	else if (n < stored->limit)
 	{
-		g_autoptr(GError) local_error = NULL;
-		g_autofree gchar *token = NULL;
-
 		self->store_state = STORE_CONTIGUOUS;
-		token = matrix_store_get_pagination_token(store, self->room_id, &local_error);
 		if (self->prev_batch == NULL)
-			self->prev_batch = g_steal_pointer(&token);
+			self->prev_batch = g_strdup(stored->token);
 	}
 	else
-		self->store_before = oldest;
+		self->store_before = stored->oldest;
 
 	prepend_batch(self, batch);
 	notify_can_paginate(self);
+}
+
+/* Reads and applies at once (on the main loop: the synchronous API). */
+static gboolean
+read_store(
+	MatrixTimeline *self,
+	guint           limit,
+	GError        **error
+){
+	MatrixStoredTimeline *stored;
+	MatrixStore *store;
+
+	store = timeline_store(self);
+	if (store == NULL)
+	{
+		self->store_state = STORE_CONTIGUOUS;
+		return TRUE;
+	}
+	stored = matrix_timeline_read_stored_internal(store, self->room_id, self->store_before, limit, error);
+	if (stored == NULL)
+		return FALSE;
+	matrix_timeline_apply_stored_internal(self, stored);
+	matrix_stored_timeline_free_internal(stored);
 	return TRUE;
+}
+
+/* The fresh timeline's cursor: what a restore reads before. */
+gint64
+matrix_timeline_get_store_before_internal(
+	MatrixTimeline *self
+){
+	return self->store_before;
 }
 
 gboolean
@@ -1405,6 +1469,59 @@ on_messages(
 	g_task_return_boolean(task, TRUE);
 }
 
+/* One back-pagination from the store, on its thread. */
+typedef struct
+{
+	gchar  *room_id;
+	gint64  before;
+	guint   limit;
+} StoreRead;
+
+static void
+store_read_free(
+	gpointer data
+){
+	StoreRead *read = data;
+
+	g_free(read->room_id);
+	g_free(read);
+}
+
+static gpointer
+read_stored_on_thread(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	StoreRead *read = data;
+
+	return matrix_timeline_read_stored_internal(handle, read->room_id, read->before, read->limit, error);
+}
+
+static void
+on_store_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	MatrixTimeline *self = g_task_get_source_object(task);
+	MatrixStoredTimeline *stored;
+	GError *error = NULL;
+
+	self->paginating = FALSE;
+	stored = matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error);
+	if (stored == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	matrix_timeline_apply_stored_internal(self, stored);
+	matrix_stored_timeline_free_internal(stored);
+	g_task_return_boolean(task, TRUE);
+}
+
 /**
  * matrix_timeline_paginate_backwards_async:
  * @self: a #MatrixTimeline
@@ -1434,7 +1551,6 @@ matrix_timeline_paginate_backwards_async(
 	g_autofree gchar *limit_str = NULL;
 	PaginateData *pd;
 	MatrixClient *client;
-	GError *error;
 
 	g_return_if_fail(MATRIX_IS_TIMELINE(self));
 
@@ -1449,14 +1565,27 @@ matrix_timeline_paginate_backwards_async(
 		return;
 	}
 
-	/* The store first, as long as it is contiguous with what we show. */
+	/* The store first, as long as it is contiguous with what we show:
+	 * read on the store's thread, applied here. */
 	if (self->store_state == STORE_READING)
 	{
-		error = NULL;
-		if (!read_store(self, limit, &error))
-			g_task_return_error(task, error);
-		else
+		MatrixStore *store = timeline_store(self);
+		StoreRead *read;
+
+		if (store == NULL)
+		{
+			self->store_state = STORE_CONTIGUOUS;
 			g_task_return_boolean(task, TRUE);
+			return;
+		}
+		read = g_new0(StoreRead, 1);
+		read->room_id = g_strdup(self->room_id);
+		read->before = self->store_before;
+		read->limit = limit;
+		self->paginating = TRUE;
+		matrix_store_run_async_internal(store, read_stored_on_thread, read, store_read_free,
+		                                (GDestroyNotify)matrix_stored_timeline_free_internal, cancellable,
+		                                on_store_read, g_steal_pointer(&task));
 		return;
 	}
 	if (self->prev_batch == NULL)

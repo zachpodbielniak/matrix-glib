@@ -79,6 +79,45 @@ matrix_timeline_restore_internal(
 	GError        **error
 );
 
+/*
+ * MatrixStoredTimeline:
+ * Stored events read for a timeline (on the store's thread), to be
+ * applied on the main loop.
+ */
+typedef struct
+{
+	gchar  **rows;      /* oldest first */
+	gint64   before;    /* the cursor the read started from */
+	gint64   oldest;
+	guint    limit;
+	gchar   *token;     /* the room's pagination token, when the store ran out */
+} MatrixStoredTimeline;
+
+G_GNUC_INTERNAL MatrixStoredTimeline *
+matrix_timeline_read_stored_internal(
+	MatrixStore *store,
+	const gchar *room_id,
+	gint64       before,
+	guint        limit,
+	GError     **error
+);
+
+G_GNUC_INTERNAL void
+matrix_stored_timeline_free_internal(
+	MatrixStoredTimeline *stored
+);
+
+G_GNUC_INTERNAL void
+matrix_timeline_apply_stored_internal(
+	MatrixTimeline       *self,
+	MatrixStoredTimeline *stored
+);
+
+G_GNUC_INTERNAL gint64
+matrix_timeline_get_store_before_internal(
+	MatrixTimeline *self
+);
+
 G_GNUC_INTERNAL void
 matrix_timeline_add_local_echo_internal(
 	MatrixTimeline *self,
@@ -175,6 +214,42 @@ matrix_room_restore_internal(
 	GError    **error
 );
 
+/*
+ * MatrixStoredRoom:
+ * Everything a room restores from, read on the store's thread: its
+ * summary, the state events and account data the summary lists, and the
+ * newest stored timeline events.
+ */
+typedef struct
+{
+	gchar                *room_id;
+	gchar                *summary;          /* JSON, or NULL: a new room */
+	GPtrArray            *state;            /* gchar*: events, in the summary's type order */
+	GPtrArray            *account_types;    /* gchar* */
+	GPtrArray            *account_contents; /* gchar* (NULL: none), parallel to account_types */
+	MatrixStoredTimeline *timeline;         /* NULL: the read failed */
+	GError               *timeline_error;
+} MatrixStoredRoom;
+
+G_GNUC_INTERNAL MatrixStoredRoom *
+matrix_room_read_stored_internal(
+	MatrixStore *store,
+	const gchar *room_id,
+	GError     **error
+);
+
+G_GNUC_INTERNAL void
+matrix_stored_room_free_internal(
+	MatrixStoredRoom *stored
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_room_apply_stored_internal(
+	MatrixRoom       *self,
+	MatrixStoredRoom *stored,
+	GError          **error
+);
+
 G_GNUC_INTERNAL void
 matrix_room_set_direct_internal(
 	MatrixRoom *self,
@@ -216,6 +291,8 @@ matrix_client_process_sync_internal(
 /* How long one chunk of matrix_client_process_sync_async_internal() may
  * apply rooms before it commits and yields to the main loop (µs). */
 #define MATRIX_CLIENT_SYNC_CHUNK_US (20 * 1000)
+/* How long one step of a start-up restore applies rooms before it yields. */
+#define MATRIX_CLIENT_LOAD_CHUNK_US (8 * 1000)
 
 G_GNUC_INTERNAL void
 matrix_client_process_sync_async_internal(

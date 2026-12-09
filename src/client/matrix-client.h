@@ -280,6 +280,21 @@ matrix_client_load_from_store(
 );
 
 void
+matrix_client_load_from_store_async(
+	MatrixClient        *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_client_load_from_store_finish(
+	MatrixClient  *self,
+	GAsyncResult  *result,
+	GError       **error
+);
+
+void
 matrix_client_start_sync(
 	MatrixClient *self
 );

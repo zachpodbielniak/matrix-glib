@@ -27,6 +27,7 @@
 #include "util/matrix-util-private.h"
 #include "client/matrix-client-private.h"
 #include "store/matrix-event-index-worker-private.h"
+#include "store/matrix-store-writer-private.h"
 #include "sync/matrix-sync-private.h"
 #include "notifications/matrix-push-private.h"
 
@@ -55,6 +56,7 @@ struct _MatrixClient
 	GHashTable         *account_data;   /* type -> JsonObject* */
 	GHashTable         *presence;       /* user id -> JsonObject* */
 	gboolean            loaded;
+	GPtrArray          *load_waiters;   /* GTask*: matrix_client_load_from_store_async() callers */
 	gboolean            refreshing;
 	gboolean            resume_sync;
 	gulong              token_invalid_id;
@@ -2224,6 +2226,21 @@ process_data_free(
 	g_free(data);
 }
 
+static void
+on_sync_flushed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	GError *error = NULL;
+
+	if (!matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
 /*
  * process_chunk:
  * Applies rooms for about the chunk budget (MATRIX_CLIENT_SYNC_CHUNK_US
@@ -2286,7 +2303,11 @@ process_chunk(
 	g_debug("sync batch applied: %u rooms in %u chunks, %.1f ms on the main loop", data->entries->len,
 	        data->chunks, data->busy_us / 1000.0);
 	g_clear_pointer(&data->source, g_source_unref);
-	g_task_return_boolean(task, TRUE);
+	/* done when it is on disk: the provider's next request acknowledges
+	 * this batch (to-device messages are then gone from the server), so
+	 * the keys it brought must be stored first.  The store writes on its
+	 * own thread; this waits without blocking the main loop. */
+	matrix_store_flush_async(self->store, g_task_get_cancellable(task), on_sync_flushed, g_object_ref(task));
 	return G_SOURCE_REMOVE;
 
 failed:
@@ -2296,6 +2317,39 @@ failed_unbatched:
 	g_clear_pointer(&data->source, g_source_unref);
 	g_task_return_error(task, error);
 	return G_SOURCE_REMOVE;
+}
+
+/* Applies the response in chunks from idles (the store is loaded). */
+static void
+start_chunks(
+	GTask *task
+){
+	ProcessData *data = g_task_get_task_data(task);
+
+	/* Below the redraw priority, so the UI paints between chunks. */
+	data->source = g_idle_source_new();
+	g_source_set_priority(data->source, G_PRIORITY_DEFAULT_IDLE);
+	g_source_set_callback(data->source, process_chunk, g_object_ref(task), g_object_unref);
+	g_source_attach(data->source, g_task_get_context(task));
+}
+
+static void
+on_loaded_for_sync(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	GError *error = NULL;
+
+	if (!matrix_client_load_from_store_finish(MATRIX_CLIENT(source), result, &error))
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	if (g_task_return_error_if_cancelled(task))
+		return;
+	start_chunks(task);
 }
 
 /*
@@ -2322,7 +2376,6 @@ matrix_client_process_sync_async_internal(
 	gpointer             user_data
 ){
 	g_autoptr(GTask) task = NULL;
-	GError *error;
 	ProcessData *data;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
@@ -2330,23 +2383,18 @@ matrix_client_process_sync_async_internal(
 
 	task = g_task_new(self, cancellable, callback, user_data);
 	g_task_set_source_tag(task, matrix_client_process_sync_async_internal);
-	error = NULL;
-	if (!self->loaded && !matrix_client_load_from_store(self, &error))
-	{
-		g_task_return_error(task, error);
-		return;
-	}
 	data = g_new0(ProcessData, 1);
 	data->response = json_object_ref(response);
 	data->entries = collect_room_entries(response);
 	data->commit_kv = g_strdupv((gchar **)commit_kv);
 	g_task_set_task_data(task, data, process_data_free);
-
-	/* Below the redraw priority, so the UI paints between chunks. */
-	data->source = g_idle_source_new();
-	g_source_set_priority(data->source, G_PRIORITY_DEFAULT_IDLE);
-	g_source_set_callback(data->source, process_chunk, g_object_ref(task), g_object_unref);
-	g_source_attach(data->source, g_task_get_context(task));
+	if (!self->loaded)
+	{
+		/* what the store holds comes first (read on its thread) */
+		matrix_client_load_from_store_async(self, cancellable, on_loaded_for_sync, g_steal_pointer(&task));
+		return;
+	}
+	start_chunks(task);
 }
 
 /*
@@ -2378,69 +2426,103 @@ matrix_client_process_sync_finish_internal(
 	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
-/**
- * matrix_client_load_from_store:
- * @self: a #MatrixClient
- * @error: return location for a #GError
- *
- * Restores rooms (state, sticky encryption, timeline), global account
- * data from the local store, so the UI is populated before the network
- * answers.  Called by matrix_client_start_sync() if needed; calling it
- * again does nothing.
- *
- * Returns: %TRUE on success
+/* ── Restoring from the store ────────────────────────────────────────── */
+
+/*
+ * StoredClient:
+ * Everything the client restores from, read with store calls only (on
+ * the store's thread, or on the main loop for the synchronous API).
  */
-gboolean
-matrix_client_load_from_store(
-	MatrixClient *self,
+typedef struct
+{
+	GPtrArray *account_types;      /* gchar* */
+	GPtrArray *account_contents;   /* gchar* (NULL: none), parallel */
+	GPtrArray *rooms;              /* MatrixStoredRoom*, in the index's order */
+	guint      next;               /* the next room to apply */
+} StoredClient;
+
+static void
+stored_client_free(
+	gpointer data
+){
+	StoredClient *stored = data;
+
+	if (stored == NULL)
+		return;
+	g_ptr_array_unref(stored->account_types);
+	g_ptr_array_unref(stored->account_contents);
+	g_ptr_array_unref(stored->rooms);
+	g_free(stored);
+}
+
+/* A room whose summary could not be read: added, with nothing restored. */
+static MatrixStoredRoom *
+stored_room_stub(
+	const gchar *room_id,
+	GError      *error
+){
+	MatrixStoredRoom *stored = g_new0(MatrixStoredRoom, 1);
+
+	stored->room_id = g_strdup(room_id);
+	stored->state = g_ptr_array_new_with_free_func(g_free);
+	stored->account_types = g_ptr_array_new_with_free_func(g_free);
+	stored->account_contents = g_ptr_array_new_with_free_func(g_free);
+	stored->timeline_error = error;
+	return stored;
+}
+
+/*
+ * read_stored_client:
+ * Global account data and every room of the room index.  Store calls
+ * only.
+ */
+static gpointer
+read_stored_client(
+	MatrixStore  *store,
+	gpointer      data,
+	GCancellable *cancellable,
 	GError      **error
 ){
 	g_autofree gchar *rooms_json = NULL;
 	g_autofree gchar *types_json = NULL;
 	g_autoptr(JsonNode) rooms_root = NULL;
 	g_autoptr(JsonNode) types_root = NULL;
+	StoredClient *stored;
+	GError *local_error = NULL;
 
-	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
-	if (self->loaded)
-		return TRUE;
-	self->loaded = TRUE;
+	types_json = matrix_store_get_value(store, MATRIX_STORE_KEY_ACCOUNT_TYPES, &local_error);
+	if (local_error == NULL)
+		rooms_json = matrix_store_get_value(store, MATRIX_STORE_KEY_ROOMS, &local_error);
+	if (local_error != NULL)
+	{
+		g_propagate_error(error, local_error);
+		return NULL;
+	}
+	stored = g_new0(StoredClient, 1);
+	stored->account_types = g_ptr_array_new_with_free_func(g_free);
+	stored->account_contents = g_ptr_array_new_with_free_func(g_free);
+	stored->rooms = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_stored_room_free_internal);
 
 	/* Global account data. */
-	types_json = matrix_store_get_value(self->store, MATRIX_STORE_KEY_ACCOUNT_TYPES, error);
-	if (types_json == NULL && error != NULL && *error != NULL)
-		return FALSE;
 	if (types_json != NULL)
 		types_root = json_from_string(types_json, NULL);
 	if (types_root != NULL && JSON_NODE_HOLDS_ARRAY(types_root))
 	{
-		JsonArray *types;
+		JsonArray *types = json_node_get_array(types_root);
 		guint i;
 
-		types = json_node_get_array(types_root);
 		for (i = 0; i < json_array_get_length(types); i++)
 		{
-			g_autofree gchar *content = NULL;
-			g_autoptr(JsonNode) node = NULL;
-			const gchar *type;
+			const gchar *type = json_node_get_string(json_array_get_element(types, i));
 
-			type = json_node_get_string(json_array_get_element(types, i));
 			if (type == NULL)
 				continue;
-			content = matrix_store_get_account_data(self->store, NULL, type, NULL);
-			if (content != NULL)
-				node = matrix_json_parse_object(content, strlen(content), NULL);
-			if (node != NULL)
-				g_hash_table_replace(self->account_data, g_strdup(type),
-				                     json_object_ref(json_node_get_object(node)));
+			g_ptr_array_add(stored->account_types, g_strdup(type));
+			g_ptr_array_add(stored->account_contents, matrix_store_get_account_data(store, NULL, type, NULL));
 		}
 	}
-	apply_derived_account_data(self, "m.push_rules", FALSE);
-	apply_derived_account_data(self, "m.ignored_user_list", FALSE);
 
 	/* Rooms. */
-	rooms_json = matrix_store_get_value(self->store, MATRIX_STORE_KEY_ROOMS, error);
-	if (rooms_json == NULL && error != NULL && *error != NULL)
-		return FALSE;
 	if (rooms_json != NULL)
 		rooms_root = matrix_json_parse_object(rooms_json, strlen(rooms_json), NULL);
 	if (rooms_root != NULL)
@@ -2452,19 +2534,255 @@ matrix_client_load_from_store(
 		json_object_iter_init(&iter, json_node_get_object(rooms_root));
 		while (json_object_iter_next(&iter, &room_id, &value))
 		{
-			g_autoptr(GError) local_error = NULL;
-			MatrixRoom *room;
+			MatrixStoredRoom *room;
 
-			if (!matrix_id_is_valid_room_id(room_id) || matrix_room_list_lookup(self->rooms, room_id) != NULL)
+			if (!matrix_id_is_valid_room_id(room_id))
 				continue;
-			room = add_room(self, room_id);
-			if (!matrix_room_restore_internal(room, &local_error))
-				g_debug("Could not fully restore %s: %s", room_id, local_error->message);
-			g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
+			if (cancellable != NULL && g_cancellable_is_cancelled(cancellable))
+				break;
+			local_error = NULL;
+			room = matrix_room_read_stored_internal(store, room_id, &local_error);
+			g_ptr_array_add(stored->rooms, room != NULL ? room : stored_room_stub(room_id, local_error));
 		}
 	}
+	return stored;
+}
+
+/* Global account data, on the main loop. */
+static void
+apply_stored_globals(
+	MatrixClient *self,
+	StoredClient *stored
+){
+	guint i;
+
+	for (i = 0; i < stored->account_types->len; i++)
+	{
+		const gchar *content = g_ptr_array_index(stored->account_contents, i);
+		g_autoptr(JsonNode) node = NULL;
+
+		if (content != NULL)
+			node = matrix_json_parse_object(content, strlen(content), NULL);
+		if (node != NULL)
+			g_hash_table_replace(self->account_data, g_strdup(g_ptr_array_index(stored->account_types, i)),
+			                     json_object_ref(json_node_get_object(node)));
+	}
+	apply_derived_account_data(self, "m.push_rules", FALSE);
+	apply_derived_account_data(self, "m.ignored_user_list", FALSE);
+}
+
+/* One room, on the main loop (skipped if a sync already added it). */
+static void
+apply_stored_room(
+	MatrixClient     *self,
+	MatrixStoredRoom *stored
+){
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *room;
+
+	if (matrix_room_list_lookup(self->rooms, stored->room_id) != NULL)
+		return;
+	room = add_room(self, stored->room_id);
+	if (!matrix_room_apply_stored_internal(room, stored, &error))
+		g_debug("Could not fully restore %s: %s", stored->room_id, error->message);
+	g_signal_emit(self, signals[SIGNAL_ROOM_ADDED], 0, room);
+}
+
+/**
+ * matrix_client_load_from_store:
+ * @self: a #MatrixClient
+ * @error: return location for a #GError
+ *
+ * Restores rooms (state, sticky encryption, timeline), global account
+ * data from the local store, so the UI is populated before the network
+ * answers.  Reads on the calling thread and waits for the disk: for
+ * programs and tests that need it done before going on.  Applications
+ * use matrix_client_load_from_store_async() (which
+ * matrix_client_start_sync() calls).  Calling it again does nothing.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_load_from_store(
+	MatrixClient *self,
+	GError      **error
+){
+	StoredClient *stored;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	if (self->loaded)
+		return TRUE;
+	self->loaded = TRUE;
+	stored = read_stored_client(self->store, NULL, NULL, error);
+	if (stored == NULL)
+		return FALSE;
+	apply_stored_globals(self, stored);
+	for (i = 0; i < stored->rooms->len; i++)
+		apply_stored_room(self, g_ptr_array_index(stored->rooms, i));
 	apply_direct(self);
+	stored_client_free(stored);
 	return TRUE;
+}
+
+/* The load ended (@error NULL: done): every waiter learns it. */
+static void
+load_finished(
+	MatrixClient *self,
+	GError       *error
+){
+	g_autoptr(GPtrArray) waiters = g_steal_pointer(&self->load_waiters);
+	guint i;
+
+	for (i = 0; waiters != NULL && i < waiters->len; i++)
+	{
+		GTask *task = g_ptr_array_index(waiters, i);
+
+		if (error != NULL)
+			g_task_return_error(task, g_error_copy(error));
+		else
+			g_task_return_boolean(task, TRUE);
+	}
+}
+
+typedef struct
+{
+	MatrixClient *client;
+	StoredClient *stored;
+} LoadApply;
+
+/*
+ * apply_some_rooms:
+ * Applies stored rooms for a few milliseconds, then yields (the room
+ * list fills while the window stays responsive).
+ */
+static gboolean
+apply_some_rooms(
+	gpointer user_data
+){
+	LoadApply *apply = user_data;
+	MatrixClient *self = apply->client;
+	StoredClient *stored = apply->stored;
+	gint64 started = g_get_monotonic_time();
+
+	while (stored->next < stored->rooms->len)
+	{
+		apply_stored_room(self, g_ptr_array_index(stored->rooms, stored->next++));
+		if (g_get_monotonic_time() - started >= (gint64)MATRIX_CLIENT_LOAD_CHUNK_US)
+			return G_SOURCE_CONTINUE;
+	}
+	apply_direct(self);
+	self->loaded = TRUE;
+	load_finished(self, NULL);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+load_apply_free(
+	gpointer data
+){
+	LoadApply *apply = data;
+
+	g_object_unref(apply->client);
+	stored_client_free(apply->stored);
+	g_free(apply);
+}
+
+static void
+on_store_loaded(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixClient) self = user_data;
+	g_autoptr(GError) error = NULL;
+	StoredClient *stored;
+	LoadApply *apply;
+	GSource *idle;
+
+	stored = matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error);
+	if (self->loaded)
+	{
+		/* the synchronous load went first */
+		stored_client_free(stored);
+		load_finished(self, NULL);
+		return;
+	}
+	if (stored == NULL)
+	{
+		g_debug("Restoring from the store failed: %s", error->message);
+		load_finished(self, error);
+		return;
+	}
+	apply_stored_globals(self, stored);
+	apply = g_new0(LoadApply, 1);
+	apply->client = g_object_ref(self);
+	apply->stored = stored;
+	idle = g_idle_source_new();
+	/* below the redraw priority: the window paints between chunks */
+	g_source_set_priority(idle, G_PRIORITY_DEFAULT_IDLE);
+	g_source_set_callback(idle, apply_some_rooms, apply, load_apply_free);
+	g_source_attach(idle, g_main_context_get_thread_default());
+	g_source_unref(idle);
+}
+
+/**
+ * matrix_client_load_from_store_async:
+ * @self: a #MatrixClient
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when the rooms are restored
+ * @user_data: data for @callback
+ *
+ * Restores like matrix_client_load_from_store(), without waiting for
+ * the disk: the store is read on its own thread, and the rooms are
+ * applied on the main loop a few at a time (#MatrixClient::room-added
+ * for each), so the window paints while a large account loads.
+ * Calling it again, or while it runs, completes when the load does.
+ */
+void
+matrix_client_load_from_store_async(
+	MatrixClient        *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	gboolean first;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_load_from_store_async);
+	if (self->loaded)
+	{
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+		return;
+	}
+	first = self->load_waiters == NULL;
+	if (first)
+		self->load_waiters = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(self->load_waiters, task);
+	if (first)
+		matrix_store_run_async_internal(self->store, read_stored_client, NULL, NULL, stored_client_free, NULL,
+		                                on_store_loaded, g_object_ref(self));
+}
+
+/**
+ * matrix_client_load_from_store_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the rooms are restored
+ */
+gboolean
+matrix_client_load_from_store_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /**
@@ -2477,11 +2795,12 @@ void
 matrix_client_start_sync(
 	MatrixClient *self
 ){
-	g_autoptr(GError) error = NULL;
-
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
-	if (!matrix_client_load_from_store(self, &error))
-		g_debug("Restoring from the store failed: %s", error->message);
+	/* the store loads on its thread while the first request is out; a
+	 * sync response waits for it (matrix_client_process_sync_async_
+	 * internal()) */
+	if (!self->loaded)
+		matrix_client_load_from_store_async(self, NULL, NULL, NULL);
 	matrix_sync_provider_start(self->sync);
 }
 

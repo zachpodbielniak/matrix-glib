@@ -2144,119 +2144,225 @@ failed:
 }
 
 /*
+ * matrix_room_read_stored_internal:
+ *
+ * Reads what the room restores from (store calls only: runs on the
+ * store's thread with its handle, or on the main loop for the
+ * synchronous API).  A failed timeline read is kept in the result, as
+ * the synchronous restore reported it after applying the rest.
+ *
+ * Returns: (transfer full) (nullable): what was read, or %NULL when the
+ *   summary could not be read
+ */
+MatrixStoredRoom *
+matrix_room_read_stored_internal(
+	MatrixStore *store,
+	const gchar *room_id,
+	GError     **error
+){
+	g_autofree gchar *key = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	MatrixStoredRoom *stored;
+	GError *local_error = NULL;
+	JsonArray *types;
+	guint i;
+
+	key = g_strconcat(MATRIX_STORE_KEY_ROOM_PREFIX, room_id, NULL);
+	stored = g_new0(MatrixStoredRoom, 1);
+	stored->room_id = g_strdup(room_id);
+	stored->state = g_ptr_array_new_with_free_func(g_free);
+	stored->account_types = g_ptr_array_new_with_free_func(g_free);
+	stored->account_contents = g_ptr_array_new_with_free_func(g_free);
+	stored->summary = matrix_store_get_value(store, key, &local_error);
+	if (local_error != NULL)
+	{
+		g_propagate_error(error, local_error);
+		matrix_stored_room_free_internal(stored);
+		return NULL;
+	}
+	if (stored->summary != NULL)
+		root = matrix_json_parse_object(stored->summary, strlen(stored->summary), NULL);
+	if (root != NULL)
+	{
+		JsonObject *summary = json_node_get_object(root);
+
+		/* State events, by type. */
+		types = matrix_json_get_array(summary, "state_types");
+		for (i = 0; types != NULL && i < json_array_get_length(types); i++)
+		{
+			g_auto(GStrv) rows = NULL;
+			const gchar *type;
+			guint j;
+
+			type = json_node_get_string(json_array_get_element(types, i));
+			if (type == NULL)
+				continue;
+			rows = matrix_store_get_state_events(store, room_id, type, NULL);
+			for (j = 0; rows != NULL && rows[j] != NULL; j++)
+				g_ptr_array_add(stored->state, g_strdup(rows[j]));
+		}
+
+		/* Room account data. */
+		types = matrix_json_get_array(summary, "account_data_types");
+		for (i = 0; types != NULL && i < json_array_get_length(types); i++)
+		{
+			const gchar *type;
+
+			type = json_node_get_string(json_array_get_element(types, i));
+			if (type == NULL)
+				continue;
+			g_ptr_array_add(stored->account_types, g_strdup(type));
+			g_ptr_array_add(stored->account_contents, matrix_store_get_account_data(store, room_id, type, NULL));
+		}
+	}
+	else
+		g_clear_pointer(&stored->summary, g_free);
+	stored->timeline = matrix_timeline_read_stored_internal(store, room_id, G_MAXINT64,
+	                                                        MATRIX_TIMELINE_RESTORE_LIMIT, &stored->timeline_error);
+	return stored;
+}
+
+void
+matrix_stored_room_free_internal(
+	MatrixStoredRoom *stored
+){
+	if (stored == NULL)
+		return;
+	g_free(stored->room_id);
+	g_free(stored->summary);
+	g_ptr_array_unref(stored->state);
+	g_ptr_array_unref(stored->account_types);
+	g_ptr_array_unref(stored->account_contents);
+	matrix_stored_timeline_free_internal(stored->timeline);
+	g_clear_error(&stored->timeline_error);
+	g_free(stored);
+}
+
+/*
+ * matrix_room_apply_stored_internal:
+ * Rebuilds the room from what was read (main loop): summary (with the
+ * sticky encryption flag), state events, account data, stripped state
+ * and the newest timeline events.
+ */
+gboolean
+matrix_room_apply_stored_internal(
+	MatrixRoom       *self,
+	MatrixStoredRoom *stored,
+	GError          **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *summary;
+	const gchar *algorithm;
+	gint64 value;
+	guint i;
+
+	if (stored->summary != NULL)
+		root = matrix_json_parse_object(stored->summary, strlen(stored->summary), NULL);
+	if (root != NULL)
+	{
+		summary = json_node_get_object(root);
+		self->restoring = TRUE;
+		g_object_freeze_notify(G_OBJECT(self));
+
+		/* Sticky encryption first: nothing restored after it can undo it. */
+		algorithm = matrix_json_object_get_string(summary, "algorithm");
+		if (matrix_json_get_bool(summary, "encrypted", FALSE))
+		{
+			self->encrypted = TRUE;
+			set_string(self, &self->encryption_algorithm,
+			           algorithm != NULL ? algorithm : MATRIX_ROOM_DEFAULT_ENCRYPTION_ALGORITHM, PROP_0);
+		}
+		if (matrix_json_object_get_int(summary, "notification_count", &value) && value >= 0)
+			self->notification_count = (guint)MIN(value, (gint64)G_MAXUINT);
+		if (matrix_json_object_get_int(summary, "highlight_count", &value) && value >= 0)
+			self->highlight_count = (guint)MIN(value, (gint64)G_MAXUINT);
+		if (matrix_json_object_get_int(summary, "joined", &value))
+			self->joined_count = value;
+		if (matrix_json_object_get_int(summary, "invited", &value))
+			self->invited_count = value;
+		if (matrix_json_get_array(summary, "heroes") != NULL)
+			self->heroes = matrix_json_array_to_id_strv(matrix_json_get_array(summary, "heroes"),
+			                                            matrix_id_is_valid_user_id, MATRIX_ROOM_MAX_HEROES);
+		self->membership = matrix_membership_from_string(matrix_json_object_get_string(summary, "membership"));
+		/* our own read receipts (own_receipts_content()), validated as a
+		 * sync's are */
+		if (matrix_json_get_object(summary, "own_receipts") != NULL)
+			apply_receipts(self, matrix_json_get_object(summary, "own_receipts"));
+
+		/* State events. */
+		for (i = 0; i < stored->state->len; i++)
+		{
+			g_autoptr(MatrixEvent) event = NULL;
+
+			event = matrix_event_new_from_string(g_ptr_array_index(stored->state, i), self->room_id, NULL);
+			if (event != NULL && matrix_event_is_state(event))
+				apply_state_event(self, event, NULL);
+		}
+
+		/* Room account data. */
+		for (i = 0; i < stored->account_types->len; i++)
+		{
+			const gchar *content_json = g_ptr_array_index(stored->account_contents, i);
+			g_autoptr(JsonNode) content = NULL;
+
+			if (content_json == NULL)
+				continue;
+			content = matrix_json_parse_object(content_json, strlen(content_json), NULL);
+			if (content != NULL)
+				apply_account_data(self, g_ptr_array_index(stored->account_types, i), json_node_get_object(content));
+		}
+
+		/* Stripped state of an invite or knock. */
+		if (matrix_json_get_array(summary, "stripped_state") != NULL)
+		{
+			self->stripped = json_array_ref(matrix_json_get_array(summary, "stripped_state"));
+			apply_stripped_state(self, self->stripped);
+		}
+
+		self->restoring = FALSE;
+		finish_batch(self);
+		g_object_thaw_notify(G_OBJECT(self));
+	}
+
+	/* The newest stored timeline events. */
+	if (stored->timeline == NULL)
+	{
+		if (stored->timeline_error != NULL)
+		{
+			g_propagate_error(error, g_steal_pointer(&stored->timeline_error));
+			return FALSE;
+		}
+		return TRUE;
+	}
+	matrix_timeline_apply_stored_internal(self->timeline, stored->timeline);
+	return TRUE;
+}
+
+/*
  * matrix_room_restore_internal:
- * Rebuilds the room from the store: summary (with the sticky
- * encryption flag), state events, account data, stripped state and the
- * newest timeline events.
+ * Rebuilds the room from the store at once (reads on the main loop: for
+ * a room that appears during a sync, and the synchronous API).  The
+ * client restores at start-up with matrix_client_load_from_store_async(),
+ * which reads on the store's thread.
  */
 gboolean
 matrix_room_restore_internal(
 	MatrixRoom *self,
 	GError    **error
 ){
-	g_autofree gchar *key = NULL;
-	g_autofree gchar *json = NULL;
-	g_autoptr(JsonNode) root = NULL;
-	JsonObject *summary;
-	JsonArray *types;
+	MatrixStoredRoom *stored;
 	MatrixStore *store;
-	const gchar *algorithm;
-	gint64 value;
-	guint i;
+	gboolean ok;
 
 	store = room_store(self);
 	if (store == NULL)
 		return TRUE;
-	key = g_strconcat(MATRIX_STORE_KEY_ROOM_PREFIX, self->room_id, NULL);
-	json = matrix_store_get_value(store, key, error);
-	if (json == NULL && error != NULL && *error != NULL)
+	stored = matrix_room_read_stored_internal(store, self->room_id, error);
+	if (stored == NULL)
 		return FALSE;
-	if (json != NULL)
-		root = matrix_json_parse_object(json, strlen(json), NULL);
-	if (root == NULL)   /* a new room: only the (empty) timeline */
-		return matrix_timeline_restore_internal(self->timeline, MATRIX_TIMELINE_RESTORE_LIMIT, error);
-	summary = json_node_get_object(root);
-
-	self->restoring = TRUE;
-	g_object_freeze_notify(G_OBJECT(self));
-
-	/* Sticky encryption first: nothing restored after it can undo it. */
-	algorithm = matrix_json_object_get_string(summary, "algorithm");
-	if (matrix_json_get_bool(summary, "encrypted", FALSE))
-	{
-		self->encrypted = TRUE;
-		set_string(self, &self->encryption_algorithm,
-		           algorithm != NULL ? algorithm : MATRIX_ROOM_DEFAULT_ENCRYPTION_ALGORITHM, PROP_0);
-	}
-	if (matrix_json_object_get_int(summary, "notification_count", &value) && value >= 0)
-		self->notification_count = (guint)MIN(value, (gint64)G_MAXUINT);
-	if (matrix_json_object_get_int(summary, "highlight_count", &value) && value >= 0)
-		self->highlight_count = (guint)MIN(value, (gint64)G_MAXUINT);
-	if (matrix_json_object_get_int(summary, "joined", &value))
-		self->joined_count = value;
-	if (matrix_json_object_get_int(summary, "invited", &value))
-		self->invited_count = value;
-	if (matrix_json_get_array(summary, "heroes") != NULL)
-		self->heroes = matrix_json_array_to_id_strv(matrix_json_get_array(summary, "heroes"),
-		                                            matrix_id_is_valid_user_id, MATRIX_ROOM_MAX_HEROES);
-	self->membership = matrix_membership_from_string(matrix_json_object_get_string(summary, "membership"));
-	/* our own read receipts (own_receipts_content()), validated as a
-	 * sync's are */
-	if (matrix_json_get_object(summary, "own_receipts") != NULL)
-		apply_receipts(self, matrix_json_get_object(summary, "own_receipts"));
-
-	/* State events, by type. */
-	types = matrix_json_get_array(summary, "state_types");
-	for (i = 0; types != NULL && i < json_array_get_length(types); i++)
-	{
-		g_auto(GStrv) rows = NULL;
-		const gchar *type;
-		guint j;
-
-		type = json_node_get_string(json_array_get_element(types, i));
-		if (type == NULL)
-			continue;
-		rows = matrix_store_get_state_events(store, self->room_id, type, NULL);
-		for (j = 0; rows != NULL && rows[j] != NULL; j++)
-		{
-			g_autoptr(MatrixEvent) event = NULL;
-
-			event = matrix_event_new_from_string(rows[j], self->room_id, NULL);
-			if (event != NULL && matrix_event_is_state(event))
-				apply_state_event(self, event, NULL);
-		}
-	}
-
-	/* Room account data. */
-	types = matrix_json_get_array(summary, "account_data_types");
-	for (i = 0; types != NULL && i < json_array_get_length(types); i++)
-	{
-		g_autofree gchar *content_json = NULL;
-		g_autoptr(JsonNode) content = NULL;
-		const gchar *type;
-
-		type = json_node_get_string(json_array_get_element(types, i));
-		if (type == NULL)
-			continue;
-		content_json = matrix_store_get_account_data(store, self->room_id, type, NULL);
-		if (content_json == NULL)
-			continue;
-		content = matrix_json_parse_object(content_json, strlen(content_json), NULL);
-		if (content != NULL)
-			apply_account_data(self, type, json_node_get_object(content));
-	}
-
-	/* Stripped state of an invite or knock. */
-	if (matrix_json_get_array(summary, "stripped_state") != NULL)
-	{
-		self->stripped = json_array_ref(matrix_json_get_array(summary, "stripped_state"));
-		apply_stripped_state(self, self->stripped);
-	}
-
-	self->restoring = FALSE;
-	finish_batch(self);
-	g_object_thaw_notify(G_OBJECT(self));
-	return matrix_timeline_restore_internal(self->timeline, MATRIX_TIMELINE_RESTORE_LIMIT, error);
+	ok = matrix_room_apply_stored_internal(self, stored, error);
+	matrix_stored_room_free_internal(stored);
+	return ok;
 }
 
 /* ── Public accessors ────────────────────────────────────────────────── */

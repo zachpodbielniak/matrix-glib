@@ -1,0 +1,187 @@
+/* matrix-store-writer-private.h - the SQL store's own thread
+ *
+ * Copyright (C) 2026 Zach Podbielniak
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * Not installed; everything here is G_GNUC_INTERNAL.
+ */
+
+#ifndef MATRIX_STORE_WRITER_PRIVATE_H
+#define MATRIX_STORE_WRITER_PRIVATE_H
+
+#include "matrix-glib.h"
+
+G_BEGIN_DECLS
+
+typedef struct _MatrixStoreWriter MatrixStoreWriter;
+
+/*
+ * MatrixStoreOpKind:
+ * What one queued write does (the arguments are the store call's).
+ */
+typedef enum
+{
+	MATRIX_STORE_OP_VALUE,          /* a: key, b: value (NULL: delete) */
+	MATRIX_STORE_OP_ACCOUNT_DATA,   /* a: room id (NULL: global), b: type, c: content */
+	MATRIX_STORE_OP_STATE,          /* a: room id, b: type, c: state key, d: event */
+	MATRIX_STORE_OP_TIMELINE,       /* a: room id, b: event id, c: event, prepend */
+	MATRIX_STORE_OP_TOKEN,          /* a: room id, b: token */
+	MATRIX_STORE_OP_PICKLE          /* a: kind, b: id, c: pickle (NULL: delete) */
+} MatrixStoreOpKind;
+
+/*
+ * MatrixStoreThreadFunc:
+ * @handle: the thread's own connection to the store
+ * @data: the caller's data
+ * @cancellable: (nullable): the caller's cancellable
+ * @error: return location for a #GError
+ *
+ * Work run on the store's thread, after every write queued before it.
+ *
+ * Returns: the result (NULL with @error set on failure)
+ */
+typedef gpointer (*MatrixStoreThreadFunc)(MatrixStore  *handle,
+                                          gpointer      data,
+                                          GCancellable *cancellable,
+                                          GError      **error);
+
+G_GNUC_INTERNAL MatrixStoreWriter *
+matrix_store_writer_new_internal(
+	MatrixStore *handle
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_free_internal(
+	MatrixStoreWriter *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_store_writer_begin_internal(
+	MatrixStoreWriter *self,
+	GError           **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_store_writer_in_batch_internal(
+	MatrixStoreWriter *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_store_writer_record_internal(
+	MatrixStoreWriter *self,
+	MatrixStoreOpKind  kind,
+	const gchar       *a,
+	const gchar       *b,
+	const gchar       *c,
+	const gchar       *d,
+	gboolean           prepend,
+	GError           **error
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_store_writer_commit_internal(
+	MatrixStoreWriter *self,
+	GError           **error
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_rollback_internal(
+	MatrixStoreWriter *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_store_writer_lookup_internal(
+	MatrixStoreWriter *self,
+	const gchar       *key,
+	gchar            **value
+);
+
+G_GNUC_INTERNAL GHashTable *
+matrix_store_writer_collect_internal(
+	MatrixStoreWriter *self,
+	const gchar       *prefix
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_wait_room_internal(
+	MatrixStoreWriter *self,
+	const gchar       *room_id
+);
+
+G_GNUC_INTERNAL guint64
+matrix_store_writer_get_seq_internal(
+	MatrixStoreWriter *self
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_wait_internal(
+	MatrixStoreWriter *self,
+	guint64            seq
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_run_async_internal(
+	MatrixStoreWriter    *self,
+	MatrixStoreThreadFunc func,
+	gpointer              data,
+	GDestroyNotify        data_free,
+	GDestroyNotify        result_free,
+	GCancellable         *cancellable,
+	GAsyncReadyCallback   callback,
+	gpointer              user_data
+);
+
+G_GNUC_INTERNAL gpointer
+matrix_store_writer_run_finish_internal(
+	GAsyncResult *result,
+	GError      **error
+);
+
+G_GNUC_INTERNAL MatrixStoreWriter *
+matrix_store_sql_get_writer_internal(
+	MatrixStoreSql *self
+);
+
+/* Overlay keys: one per stored item the queue may hold a newer copy of. */
+G_GNUC_INTERNAL gchar *
+matrix_store_writer_key_internal(
+	MatrixStoreOpKind kind,
+	const gchar      *a,
+	const gchar      *b,
+	const gchar      *c
+);
+
+/* The generic side (matrix-store.c): any store. */
+G_GNUC_INTERNAL void
+matrix_store_run_async_internal(
+	MatrixStore          *self,
+	MatrixStoreThreadFunc func,
+	gpointer              data,
+	GDestroyNotify        data_free,
+	GDestroyNotify        result_free,
+	GCancellable         *cancellable,
+	GAsyncReadyCallback   callback,
+	gpointer              user_data
+);
+
+G_GNUC_INTERNAL gpointer
+matrix_store_run_finish_internal(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
+G_GNUC_INTERNAL guint64
+matrix_store_get_write_seq_internal(
+	MatrixStore *self
+);
+
+G_GNUC_INTERNAL void
+matrix_store_wait_written_internal(
+	MatrixStore *self,
+	guint64      seq
+);
+
+G_END_DECLS
+
+#endif /* MATRIX_STORE_WRITER_PRIVATE_H */

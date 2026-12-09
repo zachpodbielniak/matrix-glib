@@ -81,6 +81,7 @@ LIB_SOURCES = \
 	src/store/matrix-store.c \
 	src/store/matrix-store-memory.c \
 	src/store/matrix-store-sql.c \
+	src/store/matrix-store-writer.c \
 	src/crypto/matrix-crypto-provider.c \
 	src/crypto/matrix-olm-account.c \
 	src/crypto/matrix-olm-session.c \

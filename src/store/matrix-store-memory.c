@@ -309,6 +309,10 @@ memory_add_timeline_event(
 	Timeline *timeline;
 	gint64 *existing;
 	gint64 *key;
+	gint64 where;
+
+	if (position == NULL)
+		position = &where;
 
 	self = MATRIX_STORE_MEMORY(store);
 	timeline = g_hash_table_lookup(self->timelines, room_id);

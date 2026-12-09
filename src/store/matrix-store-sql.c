@@ -21,6 +21,8 @@
 #include <glib/gstdio.h>
 #include <orm.h>
 
+#include "store/matrix-store-writer-private.h"
+
 /**
  * MatrixStoreSql:
  *
@@ -35,9 +37,11 @@ struct _MatrixStoreSql
 	OrmConnection  *connection;
 	gboolean        batch;      /* a matrix_store_begin_batch() is open */
 	gboolean        handle;     /* a thread handle: shares the engine, owns no key */
+	MatrixStoreWriter *writer;  /* the store's thread (never a handle's): every write goes there */
 };
 
 static void matrix_store_sql_iface_init(MatrixStoreInterface *iface);
+static MatrixStore *sql_open_thread_handle(MatrixStore *store, GError **error);
 
 G_DEFINE_FINAL_TYPE_WITH_CODE(MatrixStoreSql, matrix_store_sql, G_TYPE_OBJECT,
                               G_IMPLEMENT_INTERFACE(MATRIX_TYPE_STORE, matrix_store_sql_iface_init))
@@ -300,6 +304,8 @@ matrix_store_sql_dispose(
 	MatrixStoreSql *self;
 
 	self = MATRIX_STORE_SQL(object);
+	/* everything queued is written first (an open batch is not) */
+	g_clear_pointer(&self->writer, matrix_store_writer_free_internal);
 	/* An unfinished batch is not committed: closing rolls it back. */
 	if (self->batch)
 	{
@@ -498,6 +504,16 @@ matrix_store_sql_new(
 		store_error(error, local_error, "schema migration");
 		return NULL;
 	}
+
+	/* Writes go through the store's own thread (matrix-store-writer.c):
+	 * the main loop never waits for a commit. */
+	{
+		MatrixStore *handle = sql_open_thread_handle(MATRIX_STORE(self), error);
+
+		if (handle == NULL)
+			return NULL;
+		self->writer = matrix_store_writer_new_internal(handle);
+	}
 	return g_steal_pointer(&self);
 }
 
@@ -539,6 +555,38 @@ matrix_store_sql_get_schema_version(
 	return version;
 }
 
+/*
+ * matrix_store_sql_get_writer_internal:
+ *
+ * The store's thread, or NULL (a thread handle).
+ */
+MatrixStoreWriter *
+matrix_store_sql_get_writer_internal(
+	MatrixStoreSql *self
+){
+	return self->writer;
+}
+
+/* The queued value of an item, if a write of it is queued (*@value then
+ * answers, NULL for deleted). */
+static gboolean
+queued(
+	MatrixStore      *store,
+	MatrixStoreOpKind kind,
+	const gchar      *a,
+	const gchar      *b,
+	const gchar      *c,
+	gchar           **value
+){
+	MatrixStoreWriter *writer = MATRIX_STORE_SQL(store)->writer;
+	g_autofree gchar *key = NULL;
+
+	if (writer == NULL)
+		return FALSE;
+	key = matrix_store_writer_key_internal(kind, a, b, c);
+	return matrix_store_writer_lookup_internal(writer, key, value);
+}
+
 /* ── MatrixStore ─────────────────────────────────────────────────────── */
 
 static gchar *
@@ -547,6 +595,10 @@ sql_get_value(
 	const gchar *key,
 	GError     **error
 ){
+	gchar *value;
+
+	if (queued(store, MATRIX_STORE_OP_VALUE, key, NULL, NULL, &value))
+		return value;
 	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT value FROM kv WHERE key = ?",
 	                        param_str(NULL, key), "read", error);
 }
@@ -558,6 +610,9 @@ sql_set_value(
 	const gchar *value,
 	GError     **error
 ){
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		return matrix_store_writer_record_internal(MATRIX_STORE_SQL(store)->writer, MATRIX_STORE_OP_VALUE, key,
+		                                           value, NULL, NULL, FALSE, error);
 	if (value == NULL)
 		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM kv WHERE key = ?",
 		                param_str(NULL, key), "write", error);
@@ -574,6 +629,10 @@ sql_get_account_data(
 	const gchar *type,
 	GError     **error
 ){
+	gchar *value;
+
+	if (queued(store, MATRIX_STORE_OP_ACCOUNT_DATA, room_id, type, NULL, &value))
+		return value;
 	return sql_query_string(MATRIX_STORE_SQL(store),
 	                        "SELECT content FROM account_data WHERE room_id = ? AND type = ?",
 	                        param_str(param_str(NULL, room_id), type), "read", error);
@@ -589,6 +648,9 @@ sql_set_account_data(
 ){
 	GList *params;
 
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		return matrix_store_writer_record_internal(MATRIX_STORE_SQL(store)->writer, MATRIX_STORE_OP_ACCOUNT_DATA,
+		                                           room_id, type, content, NULL, FALSE, error);
 	params = param_str(param_str(NULL, room_id), type);
 	if (content == NULL)
 		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM account_data WHERE room_id = ? AND type = ?",
@@ -607,6 +669,10 @@ sql_get_state_event(
 	const gchar *state_key,
 	GError     **error
 ){
+	gchar *value;
+
+	if (queued(store, MATRIX_STORE_OP_STATE, room_id, type, state_key, &value))
+		return value;
 	return sql_query_string(MATRIX_STORE_SQL(store),
 	                        "SELECT event FROM state_events WHERE room_id = ? AND type = ? AND state_key = ?",
 	                        param_str(param_str(param_str(NULL, room_id), type), state_key), "read", error);
@@ -623,6 +689,9 @@ sql_set_state_event(
 ){
 	GList *params;
 
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		return matrix_store_writer_record_internal(MATRIX_STORE_SQL(store)->writer, MATRIX_STORE_OP_STATE, room_id,
+		                                           type, state_key, event, FALSE, error);
 	params = param_str(param_str(param_str(NULL, room_id), type), state_key);
 	if (event == NULL)
 		return sql_exec(MATRIX_STORE_SQL(store),
@@ -634,6 +703,32 @@ sql_set_state_event(
 	                param_str(params, event), "write", error);
 }
 
+static gint
+compare_ids(
+	gconstpointer a,
+	gconstpointer b,
+	gpointer      data
+){
+	return g_strcmp0(a, b);
+}
+
+/* The rows of a GTree (key order) as a NULL-terminated array. */
+static gboolean
+tree_value_to_array(
+	gpointer key,
+	gpointer value,
+	gpointer data
+){
+	g_ptr_array_add(data, g_strdup(value));
+	return FALSE;
+}
+
+/*
+ * sql_get_state_events:
+ *
+ * A room's state events (of @type, or all), ordered by type and state
+ * key, with queued writes merged in.
+ */
 static gchar **
 sql_get_state_events(
 	MatrixStore *store,
@@ -641,13 +736,67 @@ sql_get_state_events(
 	const gchar *type,
 	GError     **error
 ){
-	if (type == NULL)
-		return sql_query_strv(MATRIX_STORE_SQL(store),
-		                      "SELECT event FROM state_events WHERE room_id = ? ORDER BY type, state_key",
-		                      param_str(NULL, room_id), "read", error);
-	return sql_query_strv(MATRIX_STORE_SQL(store),
-	                      "SELECT event FROM state_events WHERE room_id = ? AND type = ? ORDER BY state_key",
-	                      param_str(param_str(NULL, room_id), type), "read", error);
+	MatrixStoreSql *self = MATRIX_STORE_SQL(store);
+	g_autoptr(GHashTable) pending = NULL;
+	g_autoptr(GTree) rows = NULL;
+	g_autoptr(OrmResult) result = NULL;
+	g_autofree gchar *prefix = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	GPtrArray *out;
+
+	if (self->writer != NULL)
+	{
+		prefix = g_strconcat("s\x1f", room_id, "\x1f", type != NULL ? type : "", type != NULL ? "\x1f" : "", NULL);
+		pending = matrix_store_writer_collect_internal(self->writer, prefix);
+	}
+	if (pending == NULL || g_hash_table_size(pending) == 0)
+	{
+		if (type == NULL)
+			return sql_query_strv(self, "SELECT event FROM state_events WHERE room_id = ? ORDER BY type, state_key",
+			                      param_str(NULL, room_id), "read", error);
+		return sql_query_strv(self,
+		                      "SELECT event FROM state_events WHERE room_id = ? AND type = ? ORDER BY state_key",
+		                      param_str(param_str(NULL, room_id), type), "read", error);
+	}
+
+	/* type U+001F state key -> event, in the database's order */
+	rows = g_tree_new_full(compare_ids, NULL, g_free, g_free);
+	result = type == NULL
+	         ? sql_query(self, "SELECT type, state_key, event FROM state_events WHERE room_id = ?",
+	                     param_str(NULL, room_id), "read", error)
+	         : sql_query(self, "SELECT type, state_key, event FROM state_events WHERE room_id = ? AND type = ?",
+	                     param_str(param_str(NULL, room_id), type), "read", error);
+	if (result == NULL)
+		return NULL;
+	while (orm_result_next(result))
+	{
+		OrmRow *row = orm_result_get_row(result);
+
+		if (row == NULL || orm_row_is_null(row, 2))
+			continue;
+		g_tree_replace(rows, g_strconcat(orm_row_get_string(row, 0), "\x1f", orm_row_get_string(row, 1), NULL),
+		               g_strdup(orm_row_get_string(row, 2)));
+	}
+	g_hash_table_iter_init(&iter, pending);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		/* with a type, the pending key is the state key alone */
+		gchar *full = type != NULL ? g_strconcat(type, "\x1f", key, NULL) : g_strdup(key);
+
+		if (value == NULL)
+		{
+			g_tree_remove(rows, full);
+			g_free(full);
+		}
+		else
+			g_tree_replace(rows, full, g_strdup(value));
+	}
+	out = g_ptr_array_new();
+	g_tree_foreach(rows, tree_value_to_array, out);
+	g_ptr_array_add(out, NULL);
+	return (gchar **)g_ptr_array_free(out, FALSE);
 }
 
 /* Position lookup helper: first column as an integer; FALSE if no row. */
@@ -695,9 +844,38 @@ sql_add_timeline_event(
 	gboolean failed;
 	gboolean ok;
 	gint64 edge;
+	gint64 where;
 
 	self = MATRIX_STORE_SQL(store);
 	local_error = NULL;
+
+	if (self->writer != NULL)
+	{
+		if (!matrix_store_writer_record_internal(self->writer, MATRIX_STORE_OP_TIMELINE, room_id, event_id, event,
+		                                         NULL, prepend, error))
+			return FALSE;
+		if (position == NULL)
+			return TRUE;
+		/* the caller wants the place: only outside a batch, once written */
+		if (matrix_store_writer_in_batch_internal(self->writer))
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+			                    "A timeline position is not known inside a batch");
+			return FALSE;
+		}
+		matrix_store_writer_wait_internal(self->writer, matrix_store_writer_get_seq_internal(self->writer));
+		if (!sql_query_int(self, "SELECT position FROM timeline WHERE room_id = ? AND event_id = ?",
+		                   param_str(param_str(NULL, room_id), event_id), position, &failed, error))
+		{
+			if (!failed)
+				g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "The event was not written");
+			return FALSE;
+		}
+		return TRUE;
+	}
+
+	if (position == NULL)
+		position = &where;
 
 	/* Read the edge and insert atomically: in the open batch if there is
 	 * one (its commit or rollback covers this event too), else in a
@@ -761,6 +939,10 @@ sql_get_timeline(
 	guint i;
 
 	*oldest_position = before;
+	/* the room's queued writes first (the store's own reads run on its
+	 * thread, after them; this waits only for a direct caller) */
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		matrix_store_writer_wait_room_internal(MATRIX_STORE_SQL(store)->writer, room_id);
 	result = sql_query(MATRIX_STORE_SQL(store),
 	                   "SELECT event, position FROM timeline WHERE room_id = ? AND position < ? "
 	                   "ORDER BY position DESC LIMIT ?",
@@ -799,6 +981,10 @@ sql_get_pagination_token(
 	const gchar *room_id,
 	GError     **error
 ){
+	gchar *value;
+
+	if (queued(store, MATRIX_STORE_OP_TOKEN, room_id, NULL, NULL, &value))
+		return value;
 	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT prev_batch FROM room_tokens WHERE room_id = ?",
 	                        param_str(NULL, room_id), "read", error);
 }
@@ -810,6 +996,9 @@ sql_set_pagination_token(
 	const gchar *token,
 	GError     **error
 ){
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		return matrix_store_writer_record_internal(MATRIX_STORE_SQL(store)->writer, MATRIX_STORE_OP_TOKEN, room_id,
+		                                           token, NULL, NULL, FALSE, error);
 	if (token == NULL)
 		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM room_tokens WHERE room_id = ?",
 		                param_str(NULL, room_id), "write", error);
@@ -826,6 +1015,10 @@ sql_get_pickle(
 	const gchar *id,
 	GError     **error
 ){
+	gchar *value;
+
+	if (queued(store, MATRIX_STORE_OP_PICKLE, kind, id, NULL, &value))
+		return value;
 	return sql_query_string(MATRIX_STORE_SQL(store), "SELECT pickle FROM pickles WHERE kind = ? AND id = ?",
 	                        param_str(param_str(NULL, kind), id), "read", error);
 }
@@ -840,6 +1033,9 @@ sql_set_pickle(
 ){
 	GList *params;
 
+	if (MATRIX_STORE_SQL(store)->writer != NULL)
+		return matrix_store_writer_record_internal(MATRIX_STORE_SQL(store)->writer, MATRIX_STORE_OP_PICKLE, kind, id,
+		                                           pickle, NULL, FALSE, error);
 	params = param_str(param_str(NULL, kind), id);
 	if (pickle == NULL)
 		return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM pickles WHERE kind = ? AND id = ?",
@@ -850,14 +1046,57 @@ sql_set_pickle(
 	                param_str(params, pickle), "write", error);
 }
 
+static gboolean
+tree_key_to_array(
+	gpointer key,
+	gpointer value,
+	gpointer data
+){
+	g_ptr_array_add(data, g_strdup(key));
+	return FALSE;
+}
+
+/* The ids of every pickle of @kind, in order, with queued writes merged. */
 static gchar **
 sql_list_pickle_ids(
 	MatrixStore *store,
 	const gchar *kind,
 	GError     **error
 ){
-	return sql_query_strv(MATRIX_STORE_SQL(store), "SELECT id FROM pickles WHERE kind = ? ORDER BY id",
-	                      param_str(NULL, kind), "read", error);
+	MatrixStoreSql *self = MATRIX_STORE_SQL(store);
+	g_autoptr(GHashTable) pending = NULL;
+	g_autoptr(GTree) ids = NULL;
+	g_auto(GStrv) stored = NULL;
+	g_autofree gchar *prefix = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	GPtrArray *out;
+	guint i;
+
+	stored = sql_query_strv(self, "SELECT id FROM pickles WHERE kind = ? ORDER BY id",
+	                        param_str(NULL, kind), "read", error);
+	if (stored == NULL || self->writer == NULL)
+		return g_steal_pointer(&stored);
+	prefix = g_strconcat("p\x1f", kind, "\x1f", NULL);
+	pending = matrix_store_writer_collect_internal(self->writer, prefix);
+	if (g_hash_table_size(pending) == 0)
+		return g_steal_pointer(&stored);
+	ids = g_tree_new_full(compare_ids, NULL, g_free, NULL);
+	for (i = 0; stored[i] != NULL; i++)
+		g_tree_insert(ids, g_strdup(stored[i]), GINT_TO_POINTER(1));
+	g_hash_table_iter_init(&iter, pending);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		if (value == NULL)
+			g_tree_remove(ids, key);
+		else
+			g_tree_insert(ids, g_strdup(key), GINT_TO_POINTER(1));
+	}
+	out = g_ptr_array_new();
+	g_tree_foreach(ids, tree_key_to_array, out);
+	g_ptr_array_add(out, NULL);
+	return (gchar **)g_ptr_array_free(out, FALSE);
 }
 
 /* ── Batches ─────────────────────────────────────────────────────────── */
@@ -871,6 +1110,8 @@ sql_begin_batch(
 	GError *local_error;
 
 	self = MATRIX_STORE_SQL(store);
+	if (self->writer != NULL)
+		return matrix_store_writer_begin_internal(self->writer, error);
 	if (self->batch || orm_connection_in_transaction(self->connection))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
@@ -896,6 +1137,8 @@ sql_commit_batch(
 	GError *local_error;
 
 	self = MATRIX_STORE_SQL(store);
+	if (self->writer != NULL)
+		return matrix_store_writer_commit_internal(self->writer, error);
 	if (!self->batch)
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "No store batch is open");
@@ -918,6 +1161,11 @@ sql_rollback_batch(
 	MatrixStoreSql *self;
 
 	self = MATRIX_STORE_SQL(store);
+	if (self->writer != NULL)
+	{
+		matrix_store_writer_rollback_internal(self->writer);
+		return;
+	}
 	if (!self->batch)
 		return;
 	self->batch = FALSE;

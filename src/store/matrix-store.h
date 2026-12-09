@@ -329,6 +329,27 @@ matrix_store_open_thread_handle(
 	GError     **error
 );
 
+gboolean
+matrix_store_flush(
+	MatrixStore *self,
+	GError     **error
+);
+
+void
+matrix_store_flush_async(
+	MatrixStore        *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_store_flush_finish(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_STORE_H */
