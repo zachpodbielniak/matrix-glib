@@ -208,4 +208,5 @@ The provider starts with one list, =all= (=MATRIX_SLIDING_SYNC_DEFAULT_LIST=): r
 | =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
 | =/sync/stop-cancels= | stop during the initial request commits nothing |
 | =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |
+| =/sync/request-waits-for-refresh= | an ordinary request that hits the expired token waits for the refresh and succeeds with the new token; a failed refresh fails it with its own =M_UNKNOWN_TOKEN= and invalidates the session |
 | =/sync/hard-logout= | =M_UNKNOWN_TOKEN=: =ERROR= and =session-invalidated= |

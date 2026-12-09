@@ -418,7 +418,9 @@ on_retry_timeout(
 	return G_SOURCE_REMOVE;
 }
 
-/* Transient: no response, 429 or 5xx (or a rate-limit errcode). */
+/* Transient: no response (MatrixHttp reports a failed connection or
+ * read as MATRIX_ERROR_HTTP with no status), 429 or 5xx (or a
+ * rate-limit errcode). */
 static gboolean
 is_retryable(
 	const GError *error,

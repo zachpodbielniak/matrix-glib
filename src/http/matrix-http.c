@@ -51,6 +51,8 @@ struct _MatrixHttp
 	GProxyResolver *resolver;      /* what the session uses */
 	guint        timeout;          /* seconds per ordinary request; 0: none */
 	GPtrArray   *retired;          /* sessions replaced by a proxy change */
+	gboolean     refreshing;       /* the client is refreshing the access token */
+	GPtrArray   *parked;           /* GTask: requests waiting for the new token */
 };
 
 enum
@@ -273,6 +275,7 @@ matrix_http_finalize(
 	self = MATRIX_HTTP(object);
 	g_clear_object(&self->session);
 	g_clear_pointer(&self->retired, g_ptr_array_unref);
+	g_clear_pointer(&self->parked, g_ptr_array_unref);
 	g_clear_object(&self->resolver);
 	g_clear_pointer(&self->proxy, g_free);
 	g_clear_pointer(&self->homeserver, g_free);
@@ -1081,6 +1084,8 @@ typedef struct
 	GCancellable    *outer;       /* the caller's cancellable */
 	gulong           outer_handler;
 	gboolean         timed_out;
+	gboolean         token_retried; /* sent again once with a refreshed token */
+	GError          *parked_error;  /* its M_UNKNOWN_TOKEN, while it waits for the refresh */
 } RequestData;
 
 static void
@@ -1139,6 +1144,7 @@ request_data_free(
 	g_clear_pointer(&data->response_content_type, g_free);
 	g_clear_object(&data->msg);
 	g_clear_object(&data->stream);
+	g_clear_error(&data->parked_error);
 	g_free(data);
 }
 
@@ -1545,9 +1551,88 @@ finish_parsed(
 		return;
 	}
 
-	return_http_error(task, error_from_response(data, root));
+	{
+		GError *error = error_from_response(data, root);
+
+		/* An expired token while the client refreshes it (its
+		 * ::token-invalid handler, run inside error_from_response(),
+		 * started that): the request waits and goes out again with the
+		 * new token, once (matrix_http_end_token_refresh_internal()). */
+		if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_UNKNOWN_TOKEN) && data->token != NULL &&
+		    !data->token_retried && data->self->refreshing)
+		{
+			g_debug("%s %s: the access token expired; waiting for the refresh", data->method,
+			        g_uri_get_path(data->uri));
+			request_data_reset_buffer(data);
+			data->parked_error = error;
+			if (data->self->parked == NULL)
+				data->self->parked = g_ptr_array_new();
+			g_ptr_array_add(data->self->parked, task);
+		}
+		else
+			return_http_error(task, error);
+	}
 	if (root != NULL)
 		matrix_json_wipe(root);
+}
+
+/**
+ * matrix_http_begin_token_refresh_internal:
+ * @self: a #MatrixHttp
+ *
+ * The client is refreshing the access token: requests that fail with
+ * M_UNKNOWN_TOKEN from now on wait for it instead of failing.
+ */
+void
+matrix_http_begin_token_refresh_internal(
+	MatrixHttp *self
+){
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	self->refreshing = TRUE;
+}
+
+/**
+ * matrix_http_end_token_refresh_internal:
+ * @self: a #MatrixHttp
+ * @refreshed: whether a new access token is set
+ *
+ * The refresh is over.  Refreshed, every request that waited goes out
+ * again with the new token (once: a second M_UNKNOWN_TOKEN fails it);
+ * otherwise each fails with the M_UNKNOWN_TOKEN it got.
+ */
+void
+matrix_http_end_token_refresh_internal(
+	MatrixHttp *self,
+	gboolean    refreshed
+){
+	g_autoptr(GPtrArray) parked = NULL;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	self->refreshing = FALSE;
+	parked = g_steal_pointer(&self->parked);
+	for (i = 0; parked != NULL && i < parked->len; i++)
+	{
+		GTask *task = g_ptr_array_index(parked, i);
+		RequestData *data = g_task_get_task_data(task);
+
+		if (refreshed && self->access_token != NULL && !g_cancellable_is_cancelled(g_task_get_cancellable(task)))
+		{
+			g_clear_pointer(&data->token, matrix_secure_free_string);
+			data->token = g_strdup(self->access_token);
+			data->token_retried = TRUE;
+			g_clear_error(&data->parked_error);
+			if (data->deadline_source != NULL)
+			{
+				g_source_destroy(data->deadline_source);
+				g_clear_pointer(&data->deadline_source, g_source_unref);
+			}
+			request_data_clear_sources(data);
+			start_attempt(task);
+		}
+		else
+			return_http_error(task, g_steal_pointer(&data->parked_error));
+	}
 }
 
 static void

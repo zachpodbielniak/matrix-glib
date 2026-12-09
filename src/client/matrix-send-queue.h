@@ -19,9 +19,10 @@ G_BEGIN_DECLS
 /**
  * MATRIX_SEND_QUEUE_DEFAULT_MAX_RETRIES:
  *
- * Default number of automatic retries after a transient send failure.
+ * Default number of automatic retries after a transient send failure: with
+ * the default back-off they wait 1, 2, 4 and 8 seconds.
  */
-#define MATRIX_SEND_QUEUE_DEFAULT_MAX_RETRIES (3)
+#define MATRIX_SEND_QUEUE_DEFAULT_MAX_RETRIES (4)
 
 /**
  * MATRIX_SEND_QUEUE_DEFAULT_BACKOFF_MS:

@@ -324,6 +324,61 @@ count_failed(
 	(*(guint *)user_data)++;
 }
 
+/* The first two sends of a message are cut off (the connection closes
+ * without an answer), the third is answered. */
+static void
+drop_twice(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	guint *calls = user_data;
+	GIOStream *io;
+
+	(void)mock;
+	(void)request;
+	if ((*calls)++ < 2)
+	{
+		io = soup_server_message_steal_connection(msg);
+		g_io_stream_close(io, NULL, NULL);
+		g_object_unref(io);
+		return;
+	}
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, "{\"event_id\":\"$net\"}",
+	                                 strlen("{\"event_id\":\"$net\"}"));
+}
+
+/*
+ * A dropped connection is transient: the send backs off (1, 2, 4, 8 s by
+ * default, MATRIX_SEND_QUEUE_DEFAULT_MAX_RETRIES of them) and goes out
+ * again instead of failing at once.
+ */
+static void
+test_retry_dropped_connection(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) event = NULL;
+	MatrixSendQueue *queue;
+	guint calls = 0;
+	guint failed = 0;
+
+	setup(&f);
+	queue = matrix_client_get_send_queue(f.client);
+	g_assert_cmpuint(matrix_send_queue_get_max_retries(queue), ==, 4);
+	g_signal_connect(queue, "failed", G_CALLBACK(count_failed), &failed);
+	mock_homeserver_add_handler(f.mock, "PUT", SEND_MSG "*", drop_twice, &calls);
+	event = matrix_room_send_text(f.room, "through a flaky network", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(event, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpuint(calls, >=, 3);
+	g_assert_cmpuint(failed, ==, 0);
+	g_assert_cmpstr(matrix_event_get_event_id(event), ==, "$net");
+	teardown(&f);
+}
+
 static void
 test_retry_and_failure(void)
 {
@@ -1732,6 +1787,7 @@ main(
 	g_test_add_func("/send/reaction-real-id", test_reaction_real_id);
 	g_test_add_func("/send/remote-echo-first", test_remote_echo_first);
 	g_test_add_func("/send/retry-and-failure", test_retry_and_failure);
+	g_test_add_func("/send/retry-dropped-connection", test_retry_dropped_connection);
 	g_test_add_func("/send/permanent-failure-and-cancel", test_permanent_failure_and_cancel);
 	g_test_add_func("/send/encrypted-refused-without-encryptor", test_encrypted_refused_without_encryptor);
 	g_test_add_func("/send/encrypted-with-encryptor", test_encrypted_with_encryptor);

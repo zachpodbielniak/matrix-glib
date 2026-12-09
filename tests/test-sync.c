@@ -681,6 +681,76 @@ test_sync_soft_logout_refresh(void)
 	fixture_teardown(&f);
 }
 
+#define WHOAMI_PATH "/_matrix/client/v3/account/whoami"
+
+/*
+ * An ordinary request that hits an expired access token does not fail:
+ * it waits for the refresh and goes out again with the new token (once).
+ * When the refresh fails it fails with the M_UNKNOWN_TOKEN it got, and
+ * the application is told.  It used to fail at once (the app showed
+ * "Access token has expired" and the user pressed Retry).
+ */
+static void
+test_request_waits_for_refresh(void)
+{
+	SyncFixture f;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	MatrixHttp *http;
+
+	/* 1. refreshed: the request succeeds with the new token */
+	fixture_setup(&f, NULL);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	matrix_client_set_session(f.client, session, NULL);
+	mock_homeserver_add_response(f.mock, "GET", WHOAMI_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Access token has expired\","
+	                             "\"soft_logout\":true}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/refresh", 200,
+	                             "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"expires_in_ms\":60000}",
+	                             NULL, NULL);
+	mock_homeserver_add_response(f.mock, "GET", WHOAMI_PATH, 200, "{\"user_id\":\"@alice:example.org\"}", NULL,
+	                             NULL);
+	http = matrix_client_get_http(f.client);
+	matrix_http_request_async(http, "GET", WHOAMI_PATH, NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, mock_store_result,
+	                          &result);
+	mock_await(&result);
+	root = matrix_http_request_finish(http, result, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(root);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, WHOAMI_PATH), ==, 2);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, WHOAMI_PATH)->authorization, ==, "Bearer fresh");
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	fixture_teardown(&f);
+	g_clear_pointer(&session, matrix_session_free);
+	g_clear_object(&result);
+	g_clear_pointer(&root, json_node_unref);
+
+	/* 2. the refresh fails: the request fails with its own error */
+	fixture_setup(&f, NULL);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	matrix_client_set_session(f.client, session, NULL);
+	mock_homeserver_add_response(f.mock, "GET", WHOAMI_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"Access token has expired\","
+	                             "\"soft_logout\":true}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/refresh", 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"refresh token gone\"}", NULL, NULL);
+	http = matrix_client_get_http(f.client);
+	matrix_http_request_async(http, "GET", WHOAMI_PATH, NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, mock_store_result,
+	                          &result);
+	mock_await(&result);
+	root = matrix_http_request_finish(http, result, NULL, &error);
+	g_assert_null(root);
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_UNKNOWN_TOKEN);
+	g_assert_nonnull(strstr(error->message, "Access token has expired"));
+	g_assert_cmpuint(mock_homeserver_count(f.mock, WHOAMI_PATH), ==, 1);
+	g_assert_cmpuint(f.invalidated, ==, 1);
+	fixture_teardown(&f);
+}
+
 /*
  * An OAuth 2.0 session that soft-logs-out refreshes at its issuer's token
  * endpoint (never /refresh), then sync resumes with the new token; a
@@ -783,6 +853,7 @@ main(
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);
+	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
 	g_test_add_func("/sync/hard-logout", test_sync_hard_logout);

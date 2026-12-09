@@ -1387,10 +1387,13 @@ refreshed_with(
 	{
 		g_debug("Token refresh failed: %s", local_error != NULL ? local_error->message : "no session");
 		self->refreshing = FALSE;
+		matrix_http_end_token_refresh_internal(self->http, FALSE);
 		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
 		g_object_unref(self);
 		return;
 	}
+	/* the waiting requests go out with the new token */
+	matrix_http_end_token_refresh_internal(self->http, TRUE);
 	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
 	save_session(self, task);
 	g_object_unref(self);
@@ -1465,10 +1468,13 @@ on_refreshed(
 	{
 		g_debug("Token refresh failed: %s", error->message);
 		self->refreshing = FALSE;
+		matrix_http_end_token_refresh_internal(self->http, FALSE);
 		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
 		g_object_unref(self);
 		return;
 	}
+	/* the waiting requests go out with the new token */
+	matrix_http_end_token_refresh_internal(self->http, TRUE);
 	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
 	save_session(self, task);
 	g_object_unref(self);
@@ -1497,6 +1503,8 @@ on_token_invalid(
 	{
 		self->refreshing = TRUE;
 		self->resume_sync = was_syncing;
+		/* the requests that hit the expired token wait for the new one */
+		matrix_http_begin_token_refresh_internal(self->http);
 		/* an OAuth 2.0 session refreshes at its issuer's token endpoint */
 		if (matrix_session_get_oidc_issuer(self->session) != NULL)
 		{

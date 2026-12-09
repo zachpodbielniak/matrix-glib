@@ -97,6 +97,17 @@ matrix_http_host_is_loopback(
 	const gchar *host
 );
 
+G_GNUC_INTERNAL void
+matrix_http_begin_token_refresh_internal(
+	MatrixHttp *self
+);
+
+G_GNUC_INTERNAL void
+matrix_http_end_token_refresh_internal(
+	MatrixHttp *self,
+	gboolean    refreshed
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_HTTP_PRIVATE_H */
