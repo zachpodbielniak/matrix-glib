@@ -667,3 +667,168 @@ matrix_store_rollback_batch(
 	}
 	MATRIX_STORE_GET_IFACE(self)->rollback_batch(self);
 }
+
+/* ── The event index ─────────────────────────────────────────────────── */
+
+/* A row's text fields are bounded like every other store value. */
+static gboolean
+check_indexed_event(
+	MatrixIndexedEvent *event,
+	GError            **error
+){
+	const gchar *texts[7];
+	guint i;
+
+	if (!check_id(matrix_indexed_event_get_room_id(event), FALSE, "room id", error) ||
+	    !check_id(matrix_indexed_event_get_event_id(event), FALSE, "event id", error) ||
+	    !check_id(matrix_indexed_event_get_sender(event), FALSE, "sender", error) ||
+	    !check_id(matrix_indexed_event_get_event_type(event), FALSE, "event type", error))
+		return FALSE;
+	texts[0] = matrix_indexed_event_get_msgtype(event);
+	texts[1] = matrix_indexed_event_get_body(event);
+	texts[2] = matrix_indexed_event_get_url(event);
+	texts[3] = matrix_indexed_event_get_mimetype(event);
+	texts[4] = matrix_indexed_event_get_filename(event);
+	texts[5] = matrix_indexed_event_get_thread_root(event);
+	texts[6] = matrix_indexed_event_get_reply_to(event);
+	for (i = 0; i < G_N_ELEMENTS(texts); i++)
+		if (!check_value(texts[i], error))
+			return FALSE;
+	return TRUE;
+}
+
+/**
+ * matrix_store_index_event:
+ * @self: a #MatrixStore
+ * @event: the row (see matrix_indexed_event_new_from_event())
+ * @error: return location for a #GError
+ *
+ * Adds @event to the event index, or replaces the row with the same room
+ * and event id (an edit, or a late decryption).
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_store_index_event(
+	MatrixStore        *self,
+	MatrixIndexedEvent *event,
+	GError            **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(event != NULL, FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	if (!check_indexed_event(event, error))
+		return FALSE;
+	GET_IFACE_OR_FAIL(self, index_event, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->index_event(self, event, error);
+}
+
+/**
+ * matrix_store_unindex_event:
+ * @self: a #MatrixStore
+ * @room_id: the room
+ * @event_id: the event
+ * @error: return location for a #GError
+ *
+ * Removes one row from the event index (a redaction).  A missing row is
+ * no error.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_store_unindex_event(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	if (!check_id(room_id, FALSE, "room id", error) || !check_id(event_id, FALSE, "event id", error))
+		return FALSE;
+	GET_IFACE_OR_FAIL(self, unindex_event, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->unindex_event(self, room_id, event_id, error);
+}
+
+/**
+ * matrix_store_query_index:
+ * @self: a #MatrixStore
+ * @query: the question
+ * @error: return location for a #GError
+ *
+ * Answers @query from the event index: every row matching all of its
+ * filters (matrix_event_query_matches()), in its order (ties broken by
+ * room id then event id), at most matrix_event_query_get_limit() rows.
+ *
+ * Returns: (transfer full) (element-type MatrixIndexedEvent) (nullable):
+ *   the rows, or %NULL on error
+ */
+GPtrArray *
+matrix_store_query_index(
+	MatrixStore      *self,
+	MatrixEventQuery *query,
+	GError          **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), NULL);
+	g_return_val_if_fail(query != NULL, NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+
+	GET_IFACE_OR_FAIL(self, query_index, error, NULL);
+	return MATRIX_STORE_GET_IFACE(self)->query_index(self, query, error);
+}
+
+/**
+ * matrix_store_purge_index:
+ * @self: a #MatrixStore
+ * @room_id: (nullable): one room, or %NULL for every room
+ * @encrypted_only: remove only rows of encrypted messages
+ * @error: return location for a #GError
+ *
+ * Removes rows from the event index: when a room is left or forgotten,
+ * when indexing is turned off, or when encrypted messages may no longer
+ * be indexed.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_store_purge_index(
+	MatrixStore *self,
+	const gchar *room_id,
+	gboolean     encrypted_only,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	if (room_id != NULL && !check_id(room_id, FALSE, "room id", error))
+		return FALSE;
+	GET_IFACE_OR_FAIL(self, purge_index, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->purge_index(self, room_id, encrypted_only, error);
+}
+
+/**
+ * matrix_store_count_index:
+ * @self: a #MatrixStore
+ * @room_id: (nullable): one room, or %NULL for every room
+ * @error: return location for a #GError
+ *
+ * Counts the rows of the event index.
+ *
+ * Returns: the number of rows, or -1 on error
+ */
+gint64
+matrix_store_count_index(
+	MatrixStore *self,
+	const gchar *room_id,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), -1);
+	g_return_val_if_fail(error == NULL || *error == NULL, -1);
+
+	if (room_id != NULL && !check_id(room_id, FALSE, "room id", error))
+		return -1;
+	GET_IFACE_OR_FAIL(self, count_index, error, -1);
+	return MATRIX_STORE_GET_IFACE(self)->count_index(self, room_id, error);
+}

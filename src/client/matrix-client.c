@@ -57,6 +57,8 @@ struct _MatrixClient
 	gboolean            refreshing;
 	gboolean            resume_sync;
 	gulong              token_invalid_id;
+	gboolean            index_events;    /* keep the event index (off by default) */
+	gboolean            index_encrypted; /* index decrypted messages too */
 };
 
 enum
@@ -498,6 +500,89 @@ matrix_client_get_http(
 ){
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	return self->http;
+}
+
+/**
+ * matrix_client_set_index_events:
+ * @self: a #MatrixClient
+ * @enabled: whether to keep the event index
+ *
+ * Turns the event index on or off (it is off until turned on).  While
+ * on, every readable message that enters a timeline (live, restored or
+ * paginated) gets a row in the store's event index, so
+ * matrix_client_query_events() can search history across rooms.
+ * Turning it off removes every row.
+ */
+void
+matrix_client_set_index_events(
+	MatrixClient *self,
+	gboolean      enabled
+){
+	g_autoptr(GError) error = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	enabled = enabled != FALSE;
+	if (self->index_events == enabled)
+		return;
+	self->index_events = enabled;
+	if (!enabled && self->store != NULL && !matrix_store_purge_index(self->store, NULL, FALSE, &error) &&
+	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
+		g_warning("Could not clear the event index: %s", error->message);
+}
+
+/**
+ * matrix_client_get_index_events:
+ * @self: a #MatrixClient
+ *
+ * Returns: whether the event index is kept
+ */
+gboolean
+matrix_client_get_index_events(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	return self->index_events;
+}
+
+/**
+ * matrix_client_set_index_encrypted:
+ * @self: a #MatrixClient
+ * @enabled: whether decrypted messages may be indexed
+ *
+ * Whether the event index takes the plaintext of encrypted messages
+ * (off until turned on).  The index lives only in the encrypted store,
+ * but some users want no second copy of their plaintext at all: turning
+ * this off removes every encrypted row.
+ */
+void
+matrix_client_set_index_encrypted(
+	MatrixClient *self,
+	gboolean      enabled
+){
+	g_autoptr(GError) error = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	enabled = enabled != FALSE;
+	if (self->index_encrypted == enabled)
+		return;
+	self->index_encrypted = enabled;
+	if (!enabled && self->store != NULL && !matrix_store_purge_index(self->store, NULL, TRUE, &error) &&
+	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
+		g_warning("Could not remove encrypted messages from the event index: %s", error->message);
+}
+
+/**
+ * matrix_client_get_index_encrypted:
+ * @self: a #MatrixClient
+ *
+ * Returns: whether decrypted messages are indexed
+ */
+gboolean
+matrix_client_get_index_encrypted(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	return self->index_encrypted;
 }
 
 /**
@@ -1561,6 +1646,21 @@ add_room(
 	return room;   /* the list holds the reference */
 }
 
+/* A room we left or forgot leaves the event index with it. */
+static void
+purge_room_index(
+	MatrixClient *self,
+	MatrixRoom   *room
+){
+	g_autoptr(GError) error = NULL;
+
+	if (self->store == NULL)
+		return;
+	if (!matrix_store_purge_index(self->store, matrix_room_get_room_id(room), FALSE, &error) &&
+	    !g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
+		g_debug("Could not purge a left room from the event index: %s", error->message);
+}
+
 void
 matrix_client_room_left_internal(
 	MatrixClient *self,
@@ -1573,6 +1673,7 @@ matrix_client_room_left_internal(
 		return;
 	keep = g_object_ref(room);
 	matrix_room_list_remove_internal(self->rooms, room);
+	purge_room_index(self, room);
 	g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
 	if (!save_room_index(self, &error))
 		g_debug("Could not save the room index: %s", error->message);
@@ -1845,6 +1946,7 @@ process_room_entry(
 
 		keep = g_object_ref(room);
 		matrix_room_list_remove_internal(self->rooms, room);
+		purge_room_index(self, room);
 		g_signal_emit(self, signals[SIGNAL_ROOM_REMOVED], 0, room);
 		*index_changed = TRUE;
 	}

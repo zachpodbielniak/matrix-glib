@@ -1182,3 +1182,82 @@ matrix_room_get_event_context_finish(
 		*end = dup_token(response, "end");
 	return G_LIST_MODEL(g_steal_pointer(&store));
 }
+
+/* ── The full member list ────────────────────────────────────────────── */
+
+/**
+ * matrix_room_load_members_async:
+ * @self: a #MatrixRoom
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Fetches every current member of the room (joined and invited, not
+ * those who left) via `GET /rooms/{roomId}/members`.  With lazy-loaded
+ * members a sync only brings the members who spoke recently; @-mention
+ * completion, member lists and read receipts want everyone.  Members
+ * already known are kept as they are.
+ */
+void
+matrix_room_load_members_async(
+	MatrixRoom         *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	path = room_path(self, "/_matrix/client/v3/rooms/", "/members");
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(query, (gpointer)"not_membership", (gpointer)"leave");
+	room_get(self, matrix_room_load_members_async, path, query, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_room_load_members_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: how many members were added (0 when all were known), or -1 on
+ *   error
+ */
+gint
+matrix_room_load_members_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GPtrArray) events = NULL;
+	JsonArray *chunk;
+	guint n;
+	guint i;
+
+	root = room_finish_node(self, result, error);
+	if (root == NULL)
+		return -1;
+	chunk = matrix_json_get_array(json_node_get_object(root), "chunk");
+	if (chunk == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Members response has no chunk");
+		return -1;
+	}
+	n = MIN(json_array_get_length(chunk), (guint)MATRIX_ROOM_MAX_MEMBERS_LOADED);
+	events = g_ptr_array_new_with_free_func(g_object_unref);
+	for (i = 0; i < n; i++)
+	{
+		MatrixEvent *event;
+
+		/* Hostile or malformed entries are skipped, never fatal. */
+		event = matrix_event_new_from_json(json_array_get_element(chunk, i), matrix_room_get_room_id(self), NULL);
+		if (event != NULL && g_strcmp0(matrix_event_get_event_type(event), "m.room.member") == 0 &&
+		    matrix_event_get_state_key(event) != NULL)
+			g_ptr_array_add(events, event);
+		else if (event != NULL)
+			g_object_unref(event);
+	}
+	return (gint)matrix_room_apply_members_internal(self, events);
+}

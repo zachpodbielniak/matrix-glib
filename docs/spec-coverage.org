@@ -55,6 +55,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Sync v2 | =/sync= | 2 | DONE | DONE | DONE |
 | Filters | =/user/{userId}/filter= | 2 | DONE | DONE | DONE |
 | Lazy-loading room members | =lazy_load_members= | 2 | DONE | DONE | DONE |
+| Full member list | =GET /rooms/{roomId}/members= (=matrix_room_load_members_async()=) | 2 | DONE | DONE | DONE |
 | Simplified sliding sync | MSC4186: lists, filters, subscriptions, required state (=$LAZY=, =$ME=), extensions (to-device, e2ee, account data, receipts, typing, MSC4308 thread subscriptions), =M_UNKNOWN_POS=; auto-selected from =/versions= | 2 | DONE | DONE | DONE |
 | Timeline, back-pagination, context | =/messages=, =/context= | 2 | DONE | DONE | DONE |
 | Relations | client-side aggregation; =/relations= with =recurse= | 2 | DONE | DONE | DONE |
@@ -78,6 +79,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Typing notifications | =m.typing= | 3 | DONE | DONE | DONE |
 | Presence | =m.presence= | 3 | DONE | DONE | DONE |
 | Server-side search | =/search= | 3 | TODO | TODO | TODO |
+| Local message search (not in the spec) | the event index: =MatrixEventQuery=, =matrix_client_query_events()=, stored-history indexing, backfill; works in encrypted rooms | — | DONE | DONE | DONE |
 
 * Media
 

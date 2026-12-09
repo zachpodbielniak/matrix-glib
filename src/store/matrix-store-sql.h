@@ -27,7 +27,7 @@ G_BEGIN_DECLS
  *
  * The schema version (highest migration) this build creates.
  */
-#define MATRIX_STORE_SQL_SCHEMA_VERSION (6)
+#define MATRIX_STORE_SQL_SCHEMA_VERSION (11)
 
 #define MATRIX_TYPE_STORE_SQL (matrix_store_sql_get_type ())
 

@@ -38,6 +38,7 @@ The journal mode stays SQLite's default (rollback journal) with =synchronous= =F
 | room state | (room, type, state key) | =matrix_store_get_state_event()= / =set_state_event()=, =get_state_events(room, type or NULL)= |
 | timeline | (room, position), unique event id | =matrix_store_add_timeline_event()=, =get_timeline()= |
 | back-pagination token | room | =matrix_store_get_pagination_token()= / =set_pagination_token()= |
+| event index | (room, event id) | =matrix_store_index_event()=, =query_index()=, =unindex_event()=, =purge_index()=, =count_index()=; see [[file:event-index.org][event index]] |
 | crypto pickles | (kind, id) | =matrix_store_get_pickle()= / =set_pickle()=, =list_pickle_ids(kind)= |
 
 Values are text (event JSON, account data content, tokens, pickles). Setters take =NULL= to delete. Getters return =NULL= without an error when the entry is absent. Lists are =NULL=-terminated arrays (empty, not =NULL=, when there is nothing).

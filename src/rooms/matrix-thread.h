@@ -186,6 +186,29 @@ matrix_room_get_event_context_finish(
 	GError      **error
 );
 
+/**
+ * MATRIX_ROOM_MAX_MEMBERS_LOADED:
+ *
+ * The most member events matrix_room_load_members_async() takes from
+ * one answer.
+ */
+#define MATRIX_ROOM_MAX_MEMBERS_LOADED (100000)
+
+void
+matrix_room_load_members_async(
+	MatrixRoom         *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gint
+matrix_room_load_members_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_THREAD_H */

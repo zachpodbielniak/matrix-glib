@@ -76,6 +76,28 @@ static const struct
 	  "CREATE TABLE pickles (kind TEXT NOT NULL, id TEXT NOT NULL, pickle TEXT NOT NULL, "
 	  "PRIMARY KEY (kind, id))",
 	  "DROP TABLE pickles" },
+	/* The event index (matrix-event-index.c): one row per readable
+	 * message, plaintext included, so only ever inside this encrypted
+	 * database. */
+	{ 7, "event_index",
+	  "CREATE TABLE event_index (room_id TEXT NOT NULL, event_id TEXT NOT NULL, sender TEXT NOT NULL, "
+	  "ts INTEGER NOT NULL, type TEXT NOT NULL, msgtype TEXT, body TEXT, url TEXT, mimetype TEXT, "
+	  "filename TEXT, size INTEGER, thread_root TEXT, reply_to TEXT, edited INTEGER NOT NULL DEFAULT 0, "
+	  "encrypted INTEGER NOT NULL DEFAULT 0, search_text TEXT NOT NULL DEFAULT '', "
+	  "PRIMARY KEY (room_id, event_id))",
+	  "DROP TABLE event_index" },
+	{ 8, "event_index_ts",
+	  "CREATE INDEX event_index_ts ON event_index (ts)",
+	  "DROP INDEX event_index_ts" },
+	{ 9, "event_index_room_ts",
+	  "CREATE INDEX event_index_room_ts ON event_index (room_id, ts)",
+	  "DROP INDEX event_index_room_ts" },
+	{ 10, "event_index_sender_ts",
+	  "CREATE INDEX event_index_sender_ts ON event_index (sender, ts)",
+	  "DROP INDEX event_index_sender_ts" },
+	{ 11, "event_index_mimetype",
+	  "CREATE INDEX event_index_mimetype ON event_index (mimetype)",
+	  "DROP INDEX event_index_mimetype" },
 };
 
 G_STATIC_ASSERT(G_N_ELEMENTS(schema) == MATRIX_STORE_SQL_SCHEMA_VERSION);
@@ -124,6 +146,15 @@ param_str(
 	const gchar *value
 ){
 	return g_list_append(params, orm_value_new_string(value));
+}
+
+/* A string or SQL NULL. */
+static GList *
+param_opt(
+	GList       *params,
+	const gchar *value
+){
+	return g_list_append(params, value != NULL ? orm_value_new_string(value) : orm_value_new_null());
 }
 
 static GList *
@@ -824,6 +855,215 @@ sql_rollback_batch(
 		orm_transaction_rollback(batch, NULL);
 }
 
+/* ── The event index ─────────────────────────────────────────────────── */
+
+#define INDEX_COLUMNS \
+	"room_id, event_id, sender, ts, type, msgtype, body, url, mimetype, filename, size, " \
+	"thread_root, reply_to, edited, encrypted"
+
+static gboolean
+sql_index_event(
+	MatrixStore        *store,
+	MatrixIndexedEvent *event,
+	GError            **error
+){
+	g_autofree gchar *search = NULL;
+	GList *params;
+	gint64 size;
+
+	search = matrix_indexed_event_get_search_text(event);
+	size = matrix_indexed_event_get_size(event);
+	params = param_str(NULL, matrix_indexed_event_get_room_id(event));
+	params = param_str(params, matrix_indexed_event_get_event_id(event));
+	params = param_str(params, matrix_indexed_event_get_sender(event));
+	params = param_int(params, matrix_indexed_event_get_origin_server_ts(event));
+	params = param_str(params, matrix_indexed_event_get_event_type(event));
+	params = param_opt(params, matrix_indexed_event_get_msgtype(event));
+	params = param_opt(params, matrix_indexed_event_get_body(event));
+	params = param_opt(params, matrix_indexed_event_get_url(event));
+	params = param_opt(params, matrix_indexed_event_get_mimetype(event));
+	params = param_opt(params, matrix_indexed_event_get_filename(event));
+	params = g_list_append(params, size >= 0 ? orm_value_new_integer(size) : orm_value_new_null());
+	params = param_opt(params, matrix_indexed_event_get_thread_root(event));
+	params = param_opt(params, matrix_indexed_event_get_reply_to(event));
+	params = param_int(params, matrix_indexed_event_get_edited(event) ? 1 : 0);
+	params = param_int(params, matrix_indexed_event_get_encrypted(event) ? 1 : 0);
+	params = param_str(params, search);
+	return sql_exec(MATRIX_STORE_SQL(store),
+	                "INSERT OR REPLACE INTO event_index (" INDEX_COLUMNS ", search_text) "
+	                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+	                params, "index", error);
+}
+
+static gboolean
+sql_unindex_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	return sql_exec(MATRIX_STORE_SQL(store), "DELETE FROM event_index WHERE room_id = ? AND event_id = ?",
+	                param_str(param_str(NULL, room_id), event_id), "index", error);
+}
+
+/* Appends "AND column IN (?, ...)" for a non-empty term list. */
+static GList *
+where_in(
+	GString             *sql,
+	GList               *params,
+	const gchar         *column,
+	const gchar * const *terms
+){
+	guint i;
+
+	if (terms == NULL || terms[0] == NULL)
+		return params;
+	g_string_append_printf(sql, " AND %s IN (", column);
+	for (i = 0; terms[i] != NULL; i++)
+	{
+		g_string_append(sql, i == 0 ? "?" : ", ?");
+		params = param_str(params, terms[i]);
+	}
+	g_string_append_c(sql, ')');
+	return params;
+}
+
+/* Reads one result row in INDEX_COLUMNS order. */
+static MatrixIndexedEvent *
+row_to_event(
+	OrmRow *row
+){
+	MatrixIndexedEvent *event;
+
+#define COL(i) (orm_row_is_null(row, (i)) ? NULL : orm_row_get_string(row, (i)))
+	event = matrix_indexed_event_new(COL(0), COL(1), COL(2), orm_row_get_integer(row, 3), COL(4));
+	matrix_indexed_event_set_msgtype(event, COL(5));
+	matrix_indexed_event_set_body(event, COL(6));
+	matrix_indexed_event_set_media(event, COL(7), COL(8), COL(9),
+	                               orm_row_is_null(row, 10) ? -1 : orm_row_get_integer(row, 10));
+	matrix_indexed_event_set_relations(event, COL(11), COL(12));
+	matrix_indexed_event_set_edited(event, orm_row_get_integer(row, 13) != 0);
+	matrix_indexed_event_set_encrypted(event, orm_row_get_integer(row, 14) != 0);
+#undef COL
+	return event;
+}
+
+/*
+ * sql_query_index:
+ *
+ * Builds one parameterised SELECT reproducing
+ * matrix_event_query_matches(): only placeholders carry the query's
+ * values; column names and operators are fixed strings.
+ */
+static GPtrArray *
+sql_query_index(
+	MatrixStore      *store,
+	MatrixEventQuery *query,
+	GError          **error
+){
+	g_autoptr(GString) sql = NULL;
+	g_autoptr(OrmResult) result = NULL;
+	GPtrArray *out;
+	GList *params;
+	const gchar *mimetype;
+	const gchar *text;
+	const gchar *dir;
+	gboolean prefix;
+
+	sql = g_string_new("SELECT " INDEX_COLUMNS " FROM event_index WHERE 1");
+	params = NULL;
+	params = where_in(sql, params, "room_id", matrix_event_query_get_rooms(query));
+	params = where_in(sql, params, "sender", matrix_event_query_get_senders(query));
+	params = where_in(sql, params, "type", matrix_event_query_get_event_types(query));
+	params = where_in(sql, params, "msgtype", matrix_event_query_get_msgtypes(query));
+	if (matrix_event_query_get_since(query) != G_MININT64)
+	{
+		g_string_append(sql, " AND ts >= ?");
+		params = param_int(params, matrix_event_query_get_since(query));
+	}
+	if (matrix_event_query_get_until(query) != G_MAXINT64)
+	{
+		g_string_append(sql, " AND ts < ?");
+		params = param_int(params, matrix_event_query_get_until(query));
+	}
+	if (matrix_event_query_get_media_only(query))
+		g_string_append(sql, " AND (url IS NOT NULL OR mimetype IS NOT NULL)");
+	mimetype = matrix_event_query_get_mimetype(query, &prefix);
+	if (mimetype != NULL && prefix)
+	{
+		/* substr() rather than LIKE: no wildcard in the value can widen
+		 * the match.  SQLite counts characters, so pass a char count. */
+		g_string_append(sql, " AND substr(mimetype, 1, ?) = ?");
+		params = param_int(params, g_utf8_strlen(mimetype, -1));
+		params = param_str(params, mimetype);
+	}
+	else if (mimetype != NULL)
+	{
+		g_string_append(sql, " AND mimetype = ?");
+		params = param_str(params, mimetype);
+	}
+	text = matrix_event_query_get_text(query);
+	if (text != NULL)
+	{
+		g_string_append(sql, " AND instr(search_text, ?) > 0");
+		params = param_str(params, text);
+	}
+	dir = matrix_event_query_get_newest_first(query) ? "DESC" : "ASC";
+	g_string_append_printf(sql, " ORDER BY ts %s, room_id %s, event_id %s LIMIT ?", dir, dir, dir);
+	params = param_int(params, matrix_event_query_get_limit(query));
+
+	result = sql_query(MATRIX_STORE_SQL(store), sql->str, params, "index query", error);
+	if (result == NULL)
+		return NULL;
+	out = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_indexed_event_unref);
+	while (orm_result_next(result))
+	{
+		OrmRow *row;
+
+		row = orm_result_get_row(result);
+		if (row != NULL)
+			g_ptr_array_add(out, row_to_event(row));
+	}
+	return out;
+}
+
+static gboolean
+sql_purge_index(
+	MatrixStore *store,
+	const gchar *room_id,
+	gboolean     encrypted_only,
+	GError     **error
+){
+	const gchar *sql;
+
+	if (room_id != NULL)
+	{
+		sql = encrypted_only ? "DELETE FROM event_index WHERE room_id = ? AND encrypted = 1"
+		                     : "DELETE FROM event_index WHERE room_id = ?";
+		return sql_exec(MATRIX_STORE_SQL(store), sql, param_str(NULL, room_id), "index purge", error);
+	}
+	sql = encrypted_only ? "DELETE FROM event_index WHERE encrypted = 1" : "DELETE FROM event_index";
+	return sql_exec(MATRIX_STORE_SQL(store), sql, NULL, "index purge", error);
+}
+
+static gint64
+sql_count_index(
+	MatrixStore *store,
+	const gchar *room_id,
+	GError     **error
+){
+	gboolean failed;
+	gint64 n;
+
+	n = 0;
+	if (room_id != NULL)
+		sql_query_int(MATRIX_STORE_SQL(store), "SELECT COUNT(*) FROM event_index WHERE room_id = ?",
+		              param_str(NULL, room_id), &n, &failed, error);
+	else
+		sql_query_int(MATRIX_STORE_SQL(store), "SELECT COUNT(*) FROM event_index", NULL, &n, &failed, error);
+	return failed ? -1 : n;
+}
+
 static void
 matrix_store_sql_iface_init(
 	MatrixStoreInterface *iface
@@ -845,4 +1085,9 @@ matrix_store_sql_iface_init(
 	iface->begin_batch = sql_begin_batch;
 	iface->commit_batch = sql_commit_batch;
 	iface->rollback_batch = sql_rollback_batch;
+	iface->index_event = sql_index_event;
+	iface->unindex_event = sql_unindex_event;
+	iface->query_index = sql_query_index;
+	iface->purge_index = sql_purge_index;
+	iface->count_index = sql_count_index;
 }

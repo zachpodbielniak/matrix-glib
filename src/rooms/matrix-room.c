@@ -1406,6 +1406,46 @@ matrix_room_apply_lazy_member_internal(
 	recompute_display_name(self);
 }
 
+/*
+ * matrix_room_apply_members_internal:
+ * Adds the members of a full member list (m.room.member events, the
+ * answer of /members) that lazy loading left out, then recomputes names
+ * once (not once per member: a big room has thousands).  Members already
+ * known keep their state, which is as current as the list.
+ * Returns how many members were added.
+ */
+guint
+matrix_room_apply_members_internal(
+	MatrixRoom *self,
+	GPtrArray  *events
+){
+	guint added;
+	guint i;
+
+	added = 0;
+	for (i = 0; i < events->len; i++)
+	{
+		MatrixEvent *event;
+		const gchar *user_id;
+
+		event = g_ptr_array_index(events, i);
+		if (g_strcmp0(matrix_event_get_event_type(event), "m.room.member") != 0)
+			continue;
+		user_id = matrix_event_get_state_key(event);
+		if (user_id == NULL || g_hash_table_contains(self->members, user_id))
+			continue;
+		apply_state(self, "m.room.member", user_id, matrix_event_get_sender(event),
+		            matrix_event_get_content(event), event);
+		added++;
+	}
+	if (added > 0)
+	{
+		recompute_member_names(self);
+		recompute_display_name(self);
+	}
+	return added;
+}
+
 void
 matrix_room_set_membership_internal(
 	MatrixRoom      *self,

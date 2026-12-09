@@ -1,0 +1,124 @@
+#+title: Event index
+#+description: The searchable index of timeline messages: what it holds, how rows get in and out, querying across rooms, the client's policy, stored history and backfill
+#+authors: Zach Podbielniak
+#+created: 2026-12-09
+#+updated: 2026-12-09
+
+* Overview
+
+The event index is a table in the local store with one row per readable message: the room, the event id, the sender, the time, the event and message types, the text after the latest edit, the attachment (URI, MIME type, file name, size), the thread and the reply. It answers questions across every room at once, without touching the homeserver:
+
+#+begin_src c
+g_autoptr(MatrixEventQuery) query = matrix_event_query_new();
+g_autoptr(GPtrArray) rows = NULL;
+
+matrix_event_query_add_sender(query, "@alice:example.org");
+matrix_event_query_set_mimetype(query, "image/", TRUE);       /* any image */
+matrix_event_query_set_since(query, now_ms - 30 * G_TIME_SPAN_DAY / 1000);
+rows = matrix_client_query_events(client, query, &error);     /* MatrixIndexedEvent*, newest first */
+#+end_src
+
+The raw timeline (=timeline= table) cannot do this: it is one JSON blob per event, per room, and encrypted messages are stored as ciphertext. The index is the decrypted, typed, cross-room view of it.
+
+| Piece | Header | Role |
+|-------+--------+------|
+| =MatrixIndexedEvent= | =src/store/matrix-event-index.h= | one row (boxed, ref-counted) |
+| =MatrixEventQuery= | =src/store/matrix-event-index.h= | a question: filters, order, limit (boxed) |
+| =matrix_store_index_event()= and friends | =src/store/matrix-store.h= | storage, in both store backends |
+| =matrix_client_index_event()=, =matrix_client_query_events()=, history, backfill | =src/client/matrix-event-indexer.h= | the client's policy and the ways rows get in |
+
+* Policy: off until turned on
+
+Nothing is indexed until the application asks:
+
+| Call | Default | Turning it off |
+|------+---------+----------------|
+| =matrix_client_set_index_events(client, TRUE)= | off | removes every row |
+| =matrix_client_set_index_encrypted(client, TRUE)= | off | removes every row of an encrypted message |
+
+Encrypted messages are a separate switch because the index is a second copy of their plaintext. It is only ever written into the SQLCipher store (the same key, the same 0600 file, =secure_delete= on), but a user may still want none.
+
+* What is a row
+
+=matrix_indexed_event_new_from_event()= decides, for any timeline event:
+
+- =m.room.message= and =m.sticker= become rows; for an encrypted event, its decrypted form, marked =encrypted=.
+- The text and message type are those of the latest valid edit (=matrix_event_get_effective_content()=), and the row is marked =edited=.
+- An attachment comes from =url= or =file= (=MatrixMediaInfo=). A file without =filename= takes its body as the name, as the spec says.
+- Not rows: state events, reactions, redactions, the edit events themselves, local echoes, redacted events, and encrypted events that are not decrypted yet.
+
+* How rows get in and out
+
+** Timelines
+
+Every place a timeline learns something calls =matrix_client_index_event()= (=src/rooms/matrix-timeline.c=, =search_index()=):
+
+| Moment | Effect on the index |
+|--------+--------------------|
+| live sync batch | new rows |
+| restored from the store, or paginated | rows (an upsert, harmless if already there) |
+| an encrypted event decrypts, now or when its key arrives | its row appears |
+| a valid edit is applied (same sender, same type) | the target's row gets the new text |
+| a redaction is applied | the row is removed |
+| leaving or forgetting a room | every row of the room is removed |
+
+** Stored history
+
+=matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It runs on the main loop at low priority, =MATRIX_EVENT_INDEXER_CHUNK= (100) events per iteration, because the crypto machine and the store are main-thread objects.
+
+- It reads each room newest first, so an edit is seen before the message it edits; the newest edit from the message's own sender is applied.
+- Encrypted messages are decrypted with the keys this device holds (=matrix_encryptor_process_event()=, not live: in-room verification messages are never acted on). Messages whose keys are missing are skipped; they get their row later, when a timeline decrypts them.
+- A room walked to the end is marked in the store (=matrix.index.history.<room id>=) and skipped next time.
+- Passing a room id walks that room again from scratch: its rows are removed first, then rebuilt.
+
+** Backfill
+
+=matrix_client_backfill_room_async(client, room_id, since_ms, max_pages, ...)= pages a room's history back from the homeserver, 100 events per page with a pause of =MATRIX_EVENT_INDEXER_PAGE_DELAY_MS= (500 ms) between pages, until the oldest loaded message is older than =since_ms=, the room's history ends, or =max_pages= pages were fetched. Fetched events enter the timeline and the store as if the user had scrolled up, and the timeline indexes them.
+
+* Querying
+
+A =MatrixEventQuery= holds filters that must all hold; each list filter matches any of its values:
+
+| Setter | Meaning |
+|--------+---------|
+| =add_room=, =add_sender=, =add_event_type=, =add_msgtype= | any of these values (up to =MATRIX_EVENT_QUERY_MAX_TERMS=, 256, each) |
+| =set_since= / =set_until= | =since <= ts < until=, milliseconds |
+| =set_media_only= | only messages with an attachment |
+| =set_mimetype(type, prefix)= | exact MIME type, or a prefix such as =image/= |
+| =set_text= | the body or file name contains it, case- and normalisation-insensitive |
+| =set_newest_first= | the order (default newest first); ties by room id, then event id |
+| =set_limit= | at most this many rows; 0 or more than =MATRIX_EVENT_QUERY_MAX_LIMIT= (100 000) means that maximum |
+
+Text matching: both a row's text and the query's text are NFKC-normalised and case-folded (=g_utf8_normalize()=, =g_utf8_casefold()=), then matched as a substring. "STRASSE" finds "Straße".
+
+The definition of a match is =matrix_event_query_matches()=. =MatrixStoreMemory= runs it row by row; =MatrixStoreSql= builds one parameterised SELECT that reproduces it exactly (the tests run the same queries on both). In SQL, prefixes use =substr()= and text uses =instr()= on a stored folded column, never =LIKE=, so =%= or =_= in a value is a literal and cannot widen the match.
+
+* Schema
+
+Migrations 7 to 11 of =MatrixStoreSql= (=MATRIX_STORE_SQL_SCHEMA_VERSION= is 11):
+
+#+begin_src sql
+CREATE TABLE event_index (room_id TEXT NOT NULL, event_id TEXT NOT NULL, sender TEXT NOT NULL,
+  ts INTEGER NOT NULL, type TEXT NOT NULL, msgtype TEXT, body TEXT, url TEXT, mimetype TEXT,
+  filename TEXT, size INTEGER, thread_root TEXT, reply_to TEXT, edited INTEGER NOT NULL DEFAULT 0,
+  encrypted INTEGER NOT NULL DEFAULT 0, search_text TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (room_id, event_id));
+CREATE INDEX event_index_ts ON event_index (ts);
+CREATE INDEX event_index_room_ts ON event_index (room_id, ts);
+CREATE INDEX event_index_sender_ts ON event_index (sender, ts);
+CREATE INDEX event_index_mimetype ON event_index (mimetype);
+#+end_src
+
+Text search scans the folded column within the rows the other filters leave. A full-text index (FTS5) is possible later as a new migration; it is not needed for a personal history of a few hundred thousand messages.
+
+* Security
+
+- The index holds plaintext, so it exists only in the encrypted store, behind both switches above.
+- A redaction removes the row; with =secure_delete= the bytes are overwritten, not left in free pages.
+- Every value reaches SQL as a parameter; the wrappers bound identifiers, values and query terms (=MATRIX_STORE_MAX_KEY=, =MATRIX_STORE_MAX_VALUE=, =MATRIX_EVENT_QUERY_MAX_TEXT=).
+- Stored history is decrypted not live, so a replayed verification request in old history does nothing.
+- See [[file:../security/threat-model.org][the threat model]].
+
+* Tests
+
+=tests/test-event-index.c=: every filter, the order and the limit on both stores (with injection-shaped values), persistence and that the plaintext is not readable in the file, input validation, rows from events, the client's policy through live timelines (edits, impostor edits, redactions, leaving a room, the encrypted switch), stored history (several chunks, an edit, a redaction, done-once, a forced room), and backfill against the mock homeserver.

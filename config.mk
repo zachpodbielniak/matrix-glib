@@ -10,8 +10,8 @@
 # ── Project ────────────────────────────────────────────────────────────
 PROJECT_NAME  = matrix-glib
 VERSION_MAJOR = 0
-VERSION_MINOR = 10
-VERSION_MICRO = 13
+VERSION_MINOR = 11
+VERSION_MICRO = 0
 VERSION       = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
 # API generation: the soname, pkg-config name and GIR namespace version.

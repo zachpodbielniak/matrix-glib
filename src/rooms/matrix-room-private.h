@@ -193,6 +193,12 @@ matrix_room_apply_lazy_member_internal(
 	MatrixEvent *event
 );
 
+G_GNUC_INTERNAL guint
+matrix_room_apply_members_internal(
+	MatrixRoom *self,
+	GPtrArray  *events
+);
+
 G_GNUC_INTERNAL void
 matrix_room_detach_internal(
 	MatrixRoom *self

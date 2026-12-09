@@ -12,6 +12,7 @@
 #endif
 
 #include <glib-object.h>
+#include "store/matrix-event-index.h"
 
 G_BEGIN_DECLS
 
@@ -69,6 +70,11 @@ G_DECLARE_INTERFACE(MatrixStore, matrix_store, MATRIX, STORE, GObject)
  * @begin_batch: implements matrix_store_begin_batch() (optional)
  * @commit_batch: implements matrix_store_commit_batch() (optional)
  * @rollback_batch: implements matrix_store_rollback_batch() (optional)
+ * @index_event: implements matrix_store_index_event() (optional)
+ * @unindex_event: implements matrix_store_unindex_event() (optional)
+ * @query_index: implements matrix_store_query_index() (optional)
+ * @purge_index: implements matrix_store_purge_index() (optional)
+ * @count_index: implements matrix_store_count_index() (optional)
  *
  * Persistent client state.  Calls are synchronous (a local, encrypted
  * database); run them on a worker thread if latency matters.  The
@@ -109,6 +115,11 @@ struct _MatrixStoreInterface
 	gboolean (*begin_batch)(MatrixStore *self, GError **error);
 	gboolean (*commit_batch)(MatrixStore *self, GError **error);
 	void (*rollback_batch)(MatrixStore *self);
+	gboolean (*index_event)(MatrixStore *self, MatrixIndexedEvent *event, GError **error);
+	gboolean (*unindex_event)(MatrixStore *self, const gchar *room_id, const gchar *event_id, GError **error);
+	GPtrArray *(*query_index)(MatrixStore *self, MatrixEventQuery *query, GError **error);
+	gboolean (*purge_index)(MatrixStore *self, const gchar *room_id, gboolean encrypted_only, GError **error);
+	gint64 (*count_index)(MatrixStore *self, const gchar *room_id, GError **error);
 };
 
 gchar *
@@ -271,6 +282,43 @@ matrix_store_commit_batch(
 void
 matrix_store_rollback_batch(
 	MatrixStore *self
+);
+
+gboolean
+matrix_store_index_event(
+	MatrixStore        *self,
+	MatrixIndexedEvent *event,
+	GError            **error
+);
+
+gboolean
+matrix_store_unindex_event(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+);
+
+GPtrArray *
+matrix_store_query_index(
+	MatrixStore      *self,
+	MatrixEventQuery *query,
+	GError          **error
+);
+
+gboolean
+matrix_store_purge_index(
+	MatrixStore *self,
+	const gchar *room_id,
+	gboolean     encrypted_only,
+	GError     **error
+);
+
+gint64
+matrix_store_count_index(
+	MatrixStore *self,
+	const gchar *room_id,
+	GError     **error
 );
 
 G_END_DECLS

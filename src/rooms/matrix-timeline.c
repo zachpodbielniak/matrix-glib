@@ -273,6 +273,28 @@ effective(
 	return event;
 }
 
+/*
+ * search_index:
+ *
+ * Brings the client's event index up to date for @event (a new row, a
+ * late decryption, an edit, a redaction); the client's policy decides
+ * whether anything is written (matrix_client_index_event()).
+ */
+static void
+search_index(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	MatrixClient *client;
+	g_autoptr(GError) error = NULL;
+
+	client = self->room != NULL ? matrix_room_get_client_internal(self->room) : NULL;
+	if (client == NULL || !matrix_client_get_index_events(client))
+		return;
+	if (!matrix_client_index_event(client, event, &error))
+		g_debug("Could not update the event index: %s", error->message);
+}
+
 /* An m.replace on a message: an edit, aggregated, not listed. */
 static gboolean
 is_edit(
@@ -437,6 +459,7 @@ recompute_replacement(
 	{
 		matrix_event_set_replacement_internal(effective(target), best);
 		item_changed(self, target);
+		search_index(self, target);
 	}
 }
 
@@ -551,6 +574,7 @@ apply_redaction(
 		}
 	}
 	item_changed(self, target);
+	search_index(self, target);
 
 	/* Persist the stripped form so a restart does not resurrect it. */
 	store = timeline_store(self);
@@ -664,6 +688,7 @@ on_item_decrypted(
 		/* A target decrypting late: move any edit onto the readable event. */
 		recompute_replacement(self, event);
 		g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
+		search_index(self, event);
 		return;
 	}
 
@@ -974,6 +999,7 @@ matrix_timeline_append_live_internal(
 		apply_relation(self, event);
 		if (self->room != NULL)
 			matrix_room_note_thread_event_internal(self->room, event, TRUE);
+		search_index(self, event);
 	}
 	return TRUE;
 }
@@ -1014,6 +1040,7 @@ prepend_batch(
 		apply_relation(self, event);
 		if (self->room != NULL)
 			matrix_room_note_thread_event_internal(self->room, event, FALSE);
+		search_index(self, event);
 	}
 }
 

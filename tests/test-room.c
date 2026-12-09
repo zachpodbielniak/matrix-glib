@@ -699,6 +699,58 @@ test_sticky_events(void)
 	teardown(&f);
 }
 
+/*
+ * The full member list: lazy loading brought only the members who spoke;
+ * /members adds the rest (joined and invited), keeps the known ones as
+ * they are, and skips malformed entries.
+ */
+static void
+test_load_members(void)
+{
+	RoomFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	const MockRequest *request;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL, MEMBER("@alice:example.org", NAMED("Alice"), "join", "$ma") ","
+	                    MEMBER("@bob:example.org", NAMED("Bob"), "join", "$mb"),
+	          MSG("$m", "@bob:example.org", "5", TEXT("hi")));
+	r = room(&f);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_room_get_members(r)), ==, 2);
+	g_assert_null(matrix_room_get_member(r, "@quiet:example.org"));
+
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/rooms/" ROOM "/members", 200,
+		"{\"chunk\":["
+		MEMBER("@bob:example.org", NAMED("Bobby Renamed Old"), "join", "$old") ","
+		MEMBER("@quiet:example.org", NAMED("Quiet Person"), "join", "$mq") ","
+		MEMBER("@guest:example.org", NAMED("Guest"), "invite", "$mg") ","
+		"{\"type\":\"m.room.member\",\"event_id\":\"$bad\"},"
+		"{\"type\":\"m.room.message\",\"event_id\":\"$x\",\"sender\":\"@z:example.org\",\"origin_server_ts\":1,\"content\":{}}"
+		"]}", NULL, NULL);
+	matrix_room_load_members_async(r, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_cmpint(matrix_room_load_members_finish(r, result, &error), ==, 2);
+	g_assert_no_error(error);
+	request = mock_homeserver_last(f.mock, "/_matrix/client/v3/rooms/" ROOM "/members");
+	g_assert_nonnull(strstr(request->query, "not_membership=leave"));
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@quiet:example.org")), ==,
+	                "Quiet Person");
+	g_assert_nonnull(matrix_room_get_member(r, "@guest:example.org"));
+	/* the known member keeps its current state */
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@bob:example.org")), ==, "Bob");
+	g_clear_object(&result);
+
+	/* a broken answer is an error, nothing changes */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/rooms/" ROOM "/members", 200, "{}", NULL, NULL);
+	matrix_room_load_members_async(r, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_cmpint(matrix_room_load_members_finish(r, result, &error), ==, -1);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -714,5 +766,6 @@ main(
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
+	g_test_add_func("/room/load-members", test_load_members);
 	return g_test_run();
 }

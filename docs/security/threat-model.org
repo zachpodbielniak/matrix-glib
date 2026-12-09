@@ -57,6 +57,7 @@ Out of scope: an attacker with code execution as the user (they can read the key
 | Key recovery from freed memory | =matrix_secure_wipe()=, wipe-on-free =GBytes=, zeroing shim frees | done |
 | Timing attacks on MAC/tag comparison | =matrix_secure_equal()=; vodozemac constant-time MAC verify | done |
 | Weak randomness | =matrix_secure_random()= only; no =g_random_*= | done |
+| Plaintext of encrypted messages copied to disk by the event index | off by default, a separate switch for encrypted messages (turning it off purges them), written only into the SQLCipher store with =secure_delete=, redactions remove rows; see [[file:../storage/event-index.org][event index]] | done |
 | Secrets in logs or error messages | rule + key-free =mvz_last_error()= | done (rule enforced in review) |
 | Encryption downgrade by removing =m.room.encryption= | never accepted | enforced, see [[file:stricter-than-spec.org][stricter-than-spec.org]] |
 | Megolm replay under a new event id | (session, index) -> event id tracking, =MATRIX_ERROR_REPLAY= | enforced (invariant 2) |

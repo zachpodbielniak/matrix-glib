@@ -59,6 +59,7 @@ LIB_SOURCES = \
 	src/sync/matrix-sync-v2.c \
 	src/sync/matrix-sliding-sync.c \
 	src/client/matrix-client.c \
+	src/client/matrix-event-indexer.c \
 	src/client/matrix-create-room-options.c \
 	src/notifications/matrix-push-rules.c \
 	src/notifications/matrix-pushers.c \
@@ -75,6 +76,7 @@ LIB_SOURCES = \
 	src/secret/matrix-secret-store-memory.c \
 	src/secret/matrix-secret-store-libsecret.c \
 	src/secret/matrix-secret-store-passphrase.c \
+	src/store/matrix-event-index.c \
 	src/store/matrix-store.c \
 	src/store/matrix-store-memory.c \
 	src/store/matrix-store-sql.c \
@@ -143,6 +145,7 @@ PUBLIC_HEADERS = \
 	src/sync/matrix-sync-v2.h \
 	src/sync/matrix-sliding-sync.h \
 	src/client/matrix-client.h \
+	src/client/matrix-event-indexer.h \
 	src/client/matrix-create-room-options.h \
 	src/notifications/matrix-push-rules.h \
 	src/notifications/matrix-pushers.h \
@@ -158,6 +161,7 @@ PUBLIC_HEADERS = \
 	src/secret/matrix-secret-store-memory.h \
 	src/secret/matrix-secret-store-libsecret.h \
 	src/secret/matrix-secret-store-passphrase.h \
+	src/store/matrix-event-index.h \
 	src/store/matrix-store.h \
 	src/store/matrix-store-memory.h \
 	src/store/matrix-store-sql.h \

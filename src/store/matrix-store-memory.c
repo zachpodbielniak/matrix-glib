@@ -24,6 +24,7 @@ struct _MatrixStoreMemory
 	GHashTable *timelines;     /* room id -> Timeline */
 	GHashTable *tokens;        /* room id -> token */
 	GHashTable *pickles;       /* kind -> GTree (id -> pickle) */
+	GHashTable *index;         /* composite room/event key -> MatrixIndexedEvent */
 };
 
 typedef struct
@@ -474,6 +475,150 @@ memory_list_pickle_ids(
 	return (gchar **)g_ptr_array_free(out, FALSE);
 }
 
+/* ── The event index ─────────────────────────────────────────────────── */
+
+/* A private copy, so a caller changing its row later cannot change ours. */
+static MatrixIndexedEvent *
+copy_row(
+	MatrixIndexedEvent *event
+){
+	MatrixIndexedEvent *copy;
+
+	copy = matrix_indexed_event_new(matrix_indexed_event_get_room_id(event),
+	                                matrix_indexed_event_get_event_id(event),
+	                                matrix_indexed_event_get_sender(event),
+	                                matrix_indexed_event_get_origin_server_ts(event),
+	                                matrix_indexed_event_get_event_type(event));
+	matrix_indexed_event_set_msgtype(copy, matrix_indexed_event_get_msgtype(event));
+	matrix_indexed_event_set_body(copy, matrix_indexed_event_get_body(event));
+	matrix_indexed_event_set_media(copy, matrix_indexed_event_get_url(event), matrix_indexed_event_get_mimetype(event),
+	                               matrix_indexed_event_get_filename(event), matrix_indexed_event_get_size(event));
+	matrix_indexed_event_set_relations(copy, matrix_indexed_event_get_thread_root(event),
+	                                   matrix_indexed_event_get_reply_to(event));
+	matrix_indexed_event_set_edited(copy, matrix_indexed_event_get_edited(event));
+	matrix_indexed_event_set_encrypted(copy, matrix_indexed_event_get_encrypted(event));
+	return copy;
+}
+
+static gboolean
+memory_index_event(
+	MatrixStore        *store,
+	MatrixIndexedEvent *event,
+	GError            **error
+){
+	(void)error;
+	g_hash_table_replace(MATRIX_STORE_MEMORY(store)->index,
+	                     composite_key(matrix_indexed_event_get_room_id(event), matrix_indexed_event_get_event_id(event)),
+	                     copy_row(event));
+	return TRUE;
+}
+
+static gboolean
+memory_unindex_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	g_autofree gchar *key = NULL;
+
+	(void)error;
+	key = composite_key(room_id, event_id);
+	g_hash_table_remove(MATRIX_STORE_MEMORY(store)->index, key);
+	return TRUE;
+}
+
+static gint
+compare_rows(
+	gconstpointer a,
+	gconstpointer b
+){
+	return matrix_indexed_event_compare(*(MatrixIndexedEvent * const *)a, *(MatrixIndexedEvent * const *)b);
+}
+
+/* A linear scan through matrix_event_query_matches(): the reference
+ * semantics the SQL store reproduces. */
+static GPtrArray *
+memory_query_index(
+	MatrixStore      *store,
+	MatrixEventQuery *query,
+	GError          **error
+){
+	GHashTableIter iter;
+	gpointer value;
+	GPtrArray *out;
+	guint limit;
+
+	(void)error;
+	out = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_indexed_event_unref);
+	g_hash_table_iter_init(&iter, MATRIX_STORE_MEMORY(store)->index);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (matrix_event_query_matches(query, value))
+			g_ptr_array_add(out, copy_row(value));
+	g_ptr_array_sort(out, compare_rows);
+	if (matrix_event_query_get_newest_first(query))
+	{
+		guint i;
+
+		for (i = 0; i < out->len / 2; i++)
+		{
+			gpointer tmp;
+
+			tmp = out->pdata[i];
+			out->pdata[i] = out->pdata[out->len - 1 - i];
+			out->pdata[out->len - 1 - i] = tmp;
+		}
+	}
+	limit = matrix_event_query_get_limit(query);
+	if (out->len > limit)
+		g_ptr_array_set_size(out, limit);
+	return out;
+}
+
+static gboolean
+memory_purge_index(
+	MatrixStore *store,
+	const gchar *room_id,
+	gboolean     encrypted_only,
+	GError     **error
+){
+	GHashTableIter iter;
+	gpointer value;
+
+	(void)error;
+	g_hash_table_iter_init(&iter, MATRIX_STORE_MEMORY(store)->index);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		if (room_id != NULL && g_strcmp0(matrix_indexed_event_get_room_id(value), room_id) != 0)
+			continue;
+		if (encrypted_only && !matrix_indexed_event_get_encrypted(value))
+			continue;
+		g_hash_table_iter_remove(&iter);
+	}
+	return TRUE;
+}
+
+static gint64
+memory_count_index(
+	MatrixStore *store,
+	const gchar *room_id,
+	GError     **error
+){
+	GHashTableIter iter;
+	gpointer value;
+	gint64 n;
+
+	(void)error;
+	if (room_id == NULL)
+		return g_hash_table_size(MATRIX_STORE_MEMORY(store)->index);
+	n = 0;
+	g_hash_table_iter_init(&iter, MATRIX_STORE_MEMORY(store)->index);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (g_strcmp0(matrix_indexed_event_get_room_id(value), room_id) == 0)
+			n++;
+	return n;
+}
+
 static void
 matrix_store_memory_iface_init(
 	MatrixStoreInterface *iface
@@ -492,6 +637,11 @@ matrix_store_memory_iface_init(
 	iface->get_pickle = memory_get_pickle;
 	iface->set_pickle = memory_set_pickle;
 	iface->list_pickle_ids = memory_list_pickle_ids;
+	iface->index_event = memory_index_event;
+	iface->unindex_event = memory_unindex_event;
+	iface->query_index = memory_query_index;
+	iface->purge_index = memory_purge_index;
+	iface->count_index = memory_count_index;
 }
 
 static void
@@ -507,6 +657,7 @@ matrix_store_memory_finalize(
 	g_hash_table_unref(self->timelines);
 	g_hash_table_unref(self->tokens);
 	g_hash_table_unref(self->pickles);
+	g_hash_table_unref(self->index);
 	G_OBJECT_CLASS(matrix_store_memory_parent_class)->finalize(object);
 }
 
@@ -527,6 +678,7 @@ matrix_store_memory_init(
 	self->timelines = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, timeline_free);
 	self->tokens = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->pickles = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_tree_unref);
+	self->index = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)matrix_indexed_event_unref);
 }
 
 /**
