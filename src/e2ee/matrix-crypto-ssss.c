@@ -407,7 +407,19 @@ on_secret_fetched(
 	text = g_strndup(g_bytes_get_data(secret, NULL), g_bytes_get_size(secret));
 	g_clear_error(&error);
 	if (import_secret(self, name, text, &error))
+	{
 		ud->imported++;
+		/* the self-signing key signs this device, as the gossip path does
+		 * (#273: without it the session stayed unverified to others) */
+		if (strcmp(name, MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING) == 0)
+		{
+			/* a new key: the repair may look again (when this device's
+			 * keys are not known yet, signing here does nothing and the
+			 * next keys query signs it) */
+			self->own_device_repaired = FALSE;
+			matrix_crypto_machine_sign_own_device_internal(self, self->device_id);
+		}
+	}
 	else
 	{
 		g_autofree gchar *msg = NULL;

@@ -263,6 +263,7 @@ struct _MatrixCryptoMachine
 	GBytes               *master_seed;
 	GBytes               *self_signing_seed;
 	GBytes               *user_signing_seed;
+	gboolean              own_device_repaired; /* repair_own_device tried this run */
 
 	/* Secret storage (the default key, once created or unlocked). */
 	GBytes               *ssss_key;      /* wipe-on-free */
@@ -833,6 +834,11 @@ G_GNUC_INTERNAL void
 matrix_crypto_machine_sign_own_device_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *device_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_repair_own_device_internal(
+	MatrixCryptoMachine *self
 );
 
 G_GNUC_INTERNAL void

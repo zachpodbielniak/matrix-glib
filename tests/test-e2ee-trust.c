@@ -240,6 +240,7 @@ test_ssss_machine(void)
 	guint8 raw[32];
 	JsonObject *data;
 	guint warnings;
+	guint uploads;
 
 	server = mock_e2ee_new();
 	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
@@ -268,12 +269,26 @@ test_ssss_machine(void)
 	matrix_secure_free_string(typo);
 	g_assert_false(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
 
-	/* The right key imports the cross-signing keys. */
+	/* The right key imports the cross-signing keys, and the unlock itself
+	 * uploads this device's signature (not a later keys query's repair). */
+	uploads = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload");
 	g_assert_true(unlock_ssss(alice2, recovery, NULL, &error));
+	while (mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload") == uploads &&
+	       g_main_context_iteration(NULL, FALSE))
+		;
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload"), >, uploads);
 	g_assert_no_error(error);
 	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
 	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(alice2->machine,
 	                                                                                       E2EE_USER_A)));
+	/* ... and signs this device with the self-signing key (#273: it did
+	 * not, so to everyone else the session stayed unverified) */
+	e2ee_settle_one(alice2);
+	requery(alice, E2EE_USER_A);
+	g_assert_true(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
+	                                                                                "ALICE2")));
+	g_assert_true(matrix_device_is_cross_signing_trusted(matrix_crypto_machine_get_device(alice->machine,
+	                                                                                      E2EE_USER_A, "ALICE2")));
 	matrix_secure_free_string(recovery);
 
 	/* A tampered secret is refused (MAC first), the others still load. */
@@ -548,6 +563,64 @@ test_key_backup(void)
 	mock_e2ee_free(server);
 }
 
+/*
+ * A session that holds the self-signing key but whose own device was
+ * never signed with it (it unlocked secret storage under matrix-glib
+ * 0.10.12 or earlier, #273) signs it when it next reads its own keys,
+ * once; a self-signing key that is not the published one (cross-signing
+ * was reset elsewhere) signs nothing.
+ */
+static void
+test_own_device_repair(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *alice3;
+	guint8 raw[32];
+	guint uploads;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+
+	/* the state an old unlock left: the key, an unsigned device */
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	requery(alice, E2EE_USER_A);
+	g_assert_false(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
+	                                                                                 "ALICE2")));
+	alice2->machine->self_signing_seed = g_bytes_ref(alice->machine->self_signing_seed);
+
+	/* reading its own keys repairs it */
+	requery(alice2, E2EE_USER_A);
+	e2ee_settle_one(alice2);
+	requery(alice, E2EE_USER_A);
+	g_assert_true(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
+	                                                                                "ALICE2")));
+	/* signed now: another read uploads nothing */
+	uploads = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload");
+	requery(alice2, E2EE_USER_A);
+	e2ee_settle_one(alice2);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload"), ==, uploads);
+
+	/* a stale self-signing key: no signature */
+	alice3 = e2ee_device_new(server, E2EE_USER_A, "ALICE3");
+	g_assert_true(matrix_secure_random(raw, sizeof(raw), NULL));
+	alice3->machine->self_signing_seed = g_bytes_new(raw, sizeof(raw));
+	uploads = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload");
+	requery(alice3, E2EE_USER_A);
+	e2ee_settle_one(alice3);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload"), ==, uploads);
+	requery(alice, E2EE_USER_A);
+	g_assert_false(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
+	                                                                                 "ALICE3")));
+
+	e2ee_device_free(alice3);
+	e2ee_device_free(alice2);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 int
 main(
 	int   argc,
@@ -557,6 +630,7 @@ main(
 	g_test_add_func("/e2ee/cross-signing/trust-matrix", test_cross_signing_trust);
 	g_test_add_func("/e2ee/cross-signing/identity-reset", test_identity_reset);
 	g_test_add_func("/e2ee/ssss/machine", test_ssss_machine);
+	g_test_add_func("/e2ee/own-device-repair", test_own_device_repair);
 	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);
 	g_test_add_func("/e2ee/backup/create-upload-restore-untrusted", test_key_backup);
 	return g_test_run();

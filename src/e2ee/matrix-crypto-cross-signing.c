@@ -369,6 +369,49 @@ matrix_crypto_machine_sign_own_device_internal(
 	upload_signature(self, self->user_id, device_id, keys, task);
 }
 
+/*
+ * matrix_crypto_machine_repair_own_device_internal:
+ *
+ * A session that holds the self-signing key but whose own device
+ * carries no signature from it signs the device (once per run).  Before
+ * matrix-glib 0.10.13 unlocking secret storage imported the key without
+ * signing (#273): such a session believed itself trusted while everyone
+ * else saw an unverified device and withheld room keys from it.  The key
+ * must be the published one: after a cross-signing reset elsewhere a
+ * stale key signs nothing.  Called after every keys query.
+ */
+void
+matrix_crypto_machine_repair_own_device_internal(
+	MatrixCryptoMachine *self
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *ssk_pub = NULL;
+	MatrixUserIdentity *identity;
+	MatrixDevice *device;
+
+	if (self->own_device_repaired || self->self_signing_seed == NULL || self->device_id == NULL)
+		return;
+	device = matrix_crypto_machine_get_device(self, self->user_id, self->device_id);
+	identity = matrix_crypto_machine_get_user_identity(self, self->user_id);
+	if (device == NULL || device->keys == NULL || identity == NULL || identity->self_signing_key == NULL)
+		return;
+	if (matrix_device_is_signed_by_owner(device))
+	{
+		self->own_device_repaired = TRUE;
+		return;
+	}
+	ssk_pub = matrix_crypto_provider_ed25519_public_key(self->provider, self->self_signing_seed, &error);
+	if (ssk_pub == NULL || g_strcmp0(ssk_pub, identity->self_signing_key) != 0)
+	{
+		g_debug("E2EE: own device unsigned, but the self-signing key held is not the published one");
+		self->own_device_repaired = TRUE;
+		return;
+	}
+	g_info("E2EE: own device %s was not signed by its self-signing key: signing it", self->device_id);
+	self->own_device_repaired = TRUE;
+	matrix_crypto_machine_sign_own_device_internal(self, self->device_id);
+}
+
 /* ── Bootstrap ───────────────────────────────────────────────────────── */
 
 typedef struct

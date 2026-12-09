@@ -979,6 +979,8 @@ on_keys_queried(
 
 	/* Held to-device payloads may now be checkable. */
 	matrix_crypto_machine_process_pending_to_device_internal(self);
+	/* an own device left unsigned by an older unlock: signed now */
+	matrix_crypto_machine_repair_own_device_internal(self);
 	g_task_return_boolean(task, TRUE);
 }
 
