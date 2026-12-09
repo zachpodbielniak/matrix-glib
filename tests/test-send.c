@@ -709,6 +709,128 @@ assert_request(
 }
 
 static void
+count_signal(
+	gpointer instance,
+	gpointer user_data
+){
+	(void)instance;
+	(*(guint *)user_data)++;
+}
+
+/* One room's sync with @timeline events and the server's counts. */
+static gchar *
+counts_sync(
+	const gchar *timeline,
+	guint        notifications,
+	guint        highlights,
+	const gchar *thread_counts
+){
+	return g_strdup_printf("{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	                       "\"timeline\":{\"events\":[%s]},"
+	                       "\"unread_notifications\":{\"notification_count\":%u,\"highlight_count\":%u}"
+	                       "%s%s}}}}", timeline, notifications, highlights,
+	                       thread_counts != NULL ? ",\"unread_thread_notifications\":" : "",
+	                       thread_counts != NULL ? thread_counts : "");
+}
+
+#define BOB_EVENT(id) "{\"type\":\"m.room.message\",\"event_id\":\"" id "\",\"sender\":\"@bob:example.org\"," \
+	"\"origin_server_ts\":3,\"content\":{\"msgtype\":\"m.text\",\"body\":\"more\"}}"
+#define OWN_EVENT(id) "{\"type\":\"m.room.message\",\"event_id\":\"" id "\",\"sender\":\"@alice:example.org\"," \
+	"\"origin_server_ts\":4,\"content\":{\"msgtype\":\"m.text\",\"body\":\"mine\"}}"
+
+/*
+ * A receipt the server accepted applies at once, without waiting for
+ * /sync to bring it back: the receipt and the fully-read marker are the
+ * room's, and the server's counts it clears are zero.  Never backwards,
+ * never when the request failed, and never while someone else's event
+ * came after it.
+ */
+static void
+test_own_receipt_applied(void)
+{
+	SendFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *sync1 = NULL;
+	g_autofree gchar *sync2 = NULL;
+	g_autofree gchar *sync3 = NULL;
+	guint changed = 0;
+	guint thread_n = 0;
+	MatrixRoom *r;
+
+	setup(&f);
+	r = f.room;
+	g_signal_connect(r, "receipts-changed", G_CALLBACK(count_signal), &changed);
+	sync1 = counts_sync(BOB_EVENT("$b2"), 3, 1, "{\"$root\":{\"notification_count\":2,\"highlight_count\":0}}");
+	feed(&f, sync1);
+	g_assert_cmpuint(matrix_room_get_notification_count(r), ==, 3);
+	matrix_room_get_thread_notification_counts(r, "$root", &thread_n, NULL);
+	g_assert_cmpuint(thread_n, ==, 2);
+
+	/* 1. a receipt on an older event with bob's after it: stored, the
+	 *    counts stay (the server still counts $b2) */
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/receipt/m.read/$bobmsg", 200, "{}", NULL, NULL);
+	matrix_room_send_read_receipt_async(r, "$bobmsg", MATRIX_RECEIPT_TYPE_READ, NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_send_read_receipt_finish);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$bobmsg");
+	g_assert_cmpuint(changed, ==, 1);
+	g_assert_cmpuint(matrix_room_get_notification_count(r), ==, 3);
+
+	/* 2. the read markers on the newest event: everything is read now */
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/read_markers", 200, "{}", NULL, NULL);
+	matrix_room_set_fully_read_async(r, "$b2", "$b2", MATRIX_RECEIPT_TYPE_READ, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_set_fully_read_finish);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b2");
+	g_assert_cmpstr(matrix_room_get_fully_read(r), ==, "$b2");
+	g_assert_cmpuint(changed, ==, 2);
+	g_assert_cmpuint(matrix_room_get_notification_count(r), ==, 0);
+	g_assert_cmpuint(matrix_room_get_highlight_count(r), ==, 0);
+	matrix_room_get_thread_notification_counts(r, "$root", &thread_n, NULL);
+	g_assert_cmpuint(thread_n, ==, 0);
+
+	/* 3. never backwards: a receipt on $bobmsg (before $b2) is not stored */
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/receipt/m.read/$bobmsg", 200, "{}", NULL, NULL);
+	matrix_room_send_read_receipt_async(r, "$bobmsg", MATRIX_RECEIPT_TYPE_READ, NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_send_read_receipt_finish);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b2");
+	g_assert_cmpuint(changed, ==, 2);
+
+	/* 4. a failed request changes nothing */
+	sync2 = counts_sync(BOB_EVENT("$b3"), 1, 0, NULL);
+	feed(&f, sync2);
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/receipt/m.read/$b3", 500,
+	                             "{\"errcode\":\"M_UNKNOWN\",\"error\":\"no\"}", NULL, NULL);
+	matrix_room_send_read_receipt_async(r, "$b3", MATRIX_RECEIPT_TYPE_READ, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_room_send_read_receipt_finish(r, result, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b2");
+	g_assert_cmpuint(matrix_room_get_notification_count(r), ==, 1);
+
+	/* 5. only our own events after the receipt: the room is read; a
+	 *    private receipt is its own kind */
+	sync3 = counts_sync(OWN_EVENT("$mine"), 1, 0, NULL);
+	feed(&f, sync3);
+	mock_homeserver_add_response(f.mock, "POST", ROOM_PATH "/receipt/m.read.private/$b3", 200, "{}", NULL, NULL);
+	matrix_room_send_read_receipt_async(r, "$b3", MATRIX_RECEIPT_TYPE_READ_PRIVATE, NULL, NULL, mock_store_result, &result);
+	finish_ok(r, &result, (BoolFinish)matrix_room_send_read_receipt_finish);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ_PRIVATE), ==, "$b3");
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b2");
+	g_assert_cmpuint(matrix_room_get_notification_count(r), ==, 0);
+
+	/* the local unread computation agrees */
+	{
+		guint notifications = 99;
+
+		matrix_room_compute_unread_counts(r, NULL, &notifications, NULL);
+		g_assert_cmpuint(notifications, ==, 0);
+	}
+	teardown(&f);
+}
+
+static void
 test_room_actions(void)
 {
 	SendFixture f;
@@ -1516,5 +1638,6 @@ main(
 	g_test_add_func("/send/login-and-restore", test_login_and_restore);
 	g_test_add_func("/send/session-homeserver-mismatch", test_session_homeserver_mismatch);
 	g_test_add_func("/send/media-cache-key", test_media_cache_key);
+	g_test_add_func("/send/own-receipt-applied", test_own_receipt_applied);
 	return g_test_run();
 }

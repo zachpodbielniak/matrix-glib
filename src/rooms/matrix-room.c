@@ -3675,9 +3675,50 @@ on_action_done(
 }
 
 /*
- * room_request:
+ * room_request_full:
  * Sends @method @path with @body (consumed, may be NULL) for an action
- * tagged @tag.  Fails at once when the client is gone.
+ * tagged @tag; @done (on_action_done() or a variant of it) completes the
+ * task, which carries @task_data (freed with @task_data_free; both may
+ * be NULL).  Fails at once when the client is gone.
+ */
+static void
+room_request_full(
+	MatrixRoom         *self,
+	gpointer            tag,
+	const gchar        *method,
+	const gchar        *path,
+	JsonObject         *body,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback done,
+	gpointer            task_data,
+	GDestroyNotify      task_data_free,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(JsonNode) node = NULL;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, tag);
+	if (task_data != NULL)
+		g_task_set_task_data(task, task_data, task_data_free);
+	if (body != NULL)
+	{
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(node, body);
+	}
+	if (self->client == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The room's client is gone");
+		return;
+	}
+	matrix_http_request_async(matrix_client_get_http(self->client), method, path, NULL, node,
+	                          MATRIX_HTTP_FLAG_NONE, cancellable, done, g_steal_pointer(&task));
+}
+
+/*
+ * room_request:
+ * room_request_full() completed by on_action_done(), without task data.
  */
 static void
 room_request(
@@ -3690,23 +3731,196 @@ room_request(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
-	g_autoptr(GTask) task = NULL;
-	g_autoptr(JsonNode) node = NULL;
+	room_request_full(self, tag, method, path, body, cancellable, on_action_done, NULL, NULL, callback, user_data);
+}
 
-	task = g_task_new(self, cancellable, callback, user_data);
-	g_task_set_source_tag(task, tag);
-	if (body != NULL)
+/* ── Our own read receipts ───────────────────────────────────────────── */
+
+/*
+ * What the server accepted from matrix_room_send_read_receipt_async() or
+ * matrix_room_set_fully_read_async(): the receipt (event, kind, thread)
+ * and, for the read markers, the fully-read marker.
+ */
+typedef struct
+{
+	gchar             *event_id;     /* the receipt's event, or NULL */
+	MatrixReceiptType  type;
+	gchar             *thread_id;    /* NULL: unthreaded */
+	gchar             *fully_read;   /* the new m.fully_read, or NULL */
+} OwnReceipt;
+
+static void
+own_receipt_free(
+	gpointer data
+){
+	OwnReceipt *receipt;
+
+	receipt = data;
+	g_free(receipt->event_id);
+	g_free(receipt->thread_id);
+	g_free(receipt->fully_read);
+	g_free(receipt);
+}
+
+/* The position of @event_id in the loaded timeline, or -1. */
+static gint64
+timeline_position(
+	MatrixRoom  *self,
+	const gchar *event_id
+){
+	guint i;
+
+	if (event_id == NULL || self->timeline == NULL)
+		return -1;
+	for (i = g_list_model_get_n_items(G_LIST_MODEL(self->timeline)); i > 0; i--)
 	{
-		node = json_node_new(JSON_NODE_OBJECT);
-		json_node_take_object(node, body);
+		g_autoptr(MatrixEvent) item = NULL;
+
+		item = g_list_model_get_item(G_LIST_MODEL(self->timeline), i - 1);
+		if (g_strcmp0(matrix_event_get_event_id(item), event_id) == 0)
+			return (gint64)(i - 1);
 	}
-	if (self->client == NULL)
+	return -1;
+}
+
+/* Whether anyone but @user_id sent an event after @position (local
+ * echoes are ours and do not count). */
+static gboolean
+newer_from_others(
+	MatrixRoom  *self,
+	gint64       position,
+	const gchar *user_id
+){
+	guint n;
+	guint i;
+
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->timeline));
+	for (i = (guint)(position + 1); i < n; i++)
 	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The room's client is gone");
+		g_autoptr(MatrixEvent) item = NULL;
+
+		item = g_list_model_get_item(G_LIST_MODEL(self->timeline), i);
+		if (!matrix_event_is_local_echo(item) && g_strcmp0(matrix_event_get_sender(item), user_id) != 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * apply_own_receipt:
+ *
+ * The server accepted our receipt: apply it here at once instead of
+ * waiting for /sync to bring it back, which can take long (sliding sync
+ * sends a room again only when something else in it changes), so a room
+ * just read kept its unread badge.
+ *
+ * 1. The receipt goes into the room's receipts, as a sync would put it,
+ *    but never backwards: a receipt already on a later loaded event
+ *    stays (servers ignore a receipt older than the current one).
+ * 2. When nothing from anyone else came after the receipt's event in the
+ *    loaded timeline, the server's counts for what the receipt covers
+ *    are zero, and are set so: the room's notification and highlight
+ *    counts for an unthreaded or main-timeline receipt, every thread's
+ *    for an unthreaded one, the thread's own for a thread receipt.  An
+ *    event the timeline does not hold leaves the counts to the server.
+ * 3. The fully-read marker the read markers moved.
+ *
+ * The next sync still replaces all of it with what the server says.
+ */
+static void
+apply_own_receipt(
+	MatrixRoom       *self,
+	const OwnReceipt *receipt
+){
+	const gchar *user_id;
+	gint64 position;
+
+	user_id = matrix_room_get_own_user_id_internal(self);
+	if (user_id == NULL)
+		return;
+	if (receipt->fully_read != NULL)
+		set_string(self, &self->fully_read, receipt->fully_read, PROP_FULLY_READ);
+	if (receipt->event_id == NULL)
+		return;
+	position = timeline_position(self, receipt->event_id);
+
+	/* 1. the receipt, never backwards */
+	{
+		g_autofree gchar *key = NULL;
+		MatrixReceipt *existing;
+		gboolean store;
+
+		key = g_strdup_printf("%s" STATE_KEY_SEP "%d" STATE_KEY_SEP "%s", user_id, (gint)receipt->type,
+		                      receipt->thread_id != NULL ? receipt->thread_id : "");
+		existing = g_hash_table_lookup(self->receipts, key);
+		store = TRUE;
+		if (existing != NULL)
+		{
+			gint64 old;
+
+			if (g_strcmp0(matrix_receipt_get_event_id(existing), receipt->event_id) == 0)
+				store = FALSE;
+			else
+			{
+				old = timeline_position(self, matrix_receipt_get_event_id(existing));
+				if (old >= 0 && position < old)
+					return;
+			}
+		}
+		else if (g_hash_table_size(self->receipts) >= MAX_RECEIPTS)
+			store = FALSE;
+		if (store)
+		{
+			g_hash_table_replace(self->receipts, g_steal_pointer(&key),
+			                     matrix_receipt_new(user_id, receipt->event_id, receipt->type,
+			                                        g_get_real_time() / 1000, receipt->thread_id));
+			g_signal_emit(self, signals[SIGNAL_RECEIPTS_CHANGED], 0);
+		}
+	}
+
+	/* 2. the counts it clears */
+	if (position < 0 || newer_from_others(self, position, user_id))
+		return;
+	if (receipt->thread_id == NULL || strcmp(receipt->thread_id, "main") == 0)
+	{
+		if (self->notification_count != 0)
+		{
+			self->notification_count = 0;
+			g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_NOTIFICATION_COUNT]);
+		}
+		if (self->highlight_count != 0)
+		{
+			self->highlight_count = 0;
+			g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_HIGHLIGHT_COUNT]);
+		}
+	}
+	if (receipt->thread_id == NULL)
+		g_hash_table_remove_all(self->thread_counts);
+	else if (strcmp(receipt->thread_id, "main") != 0)
+		g_hash_table_remove(self->thread_counts, receipt->thread_id);
+}
+
+/* on_action_done() for a receipt: applies it locally once accepted. */
+static void
+on_receipt_done(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	JsonNode *root;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
 		return;
 	}
-	matrix_http_request_async(matrix_client_get_http(self->client), method, path, NULL, node,
-	                          MATRIX_HTTP_FLAG_NONE, cancellable, on_action_done, g_steal_pointer(&task));
+	apply_own_receipt(MATRIX_ROOM(g_task_get_source_object(task)), g_task_get_task_data(task));
+	g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
 }
 
 /* Fails an action before any request is sent. */
@@ -3844,6 +4058,7 @@ matrix_room_send_read_receipt_async(
 ){
 	g_autofree gchar *path = NULL;
 	JsonObject *body;
+	OwnReceipt *own;
 	GError *error;
 
 	g_return_if_fail(MATRIX_IS_ROOM(self));
@@ -3858,7 +4073,12 @@ matrix_room_send_read_receipt_async(
 	body = json_object_new();
 	if (thread_id != NULL)
 		json_object_set_string_member(body, "thread_id", thread_id);
-	room_request(self, matrix_room_send_read_receipt_async, "POST", path, body, cancellable, callback, user_data);
+	own = g_new0(OwnReceipt, 1);
+	own->event_id = g_strdup(event_id);
+	own->type = receipt_type;
+	own->thread_id = g_strdup(thread_id);
+	room_request_full(self, matrix_room_send_read_receipt_async, "POST", path, body, cancellable,
+	                  on_receipt_done, own, own_receipt_free, callback, user_data);
 }
 
 /**
@@ -3902,6 +4122,7 @@ matrix_room_set_fully_read_async(
 ){
 	g_autofree gchar *path = NULL;
 	JsonObject *body;
+	OwnReceipt *own;
 	GError *error;
 
 	g_return_if_fail(MATRIX_IS_ROOM(self));
@@ -3917,7 +4138,12 @@ matrix_room_set_fully_read_async(
 	if (read_receipt != NULL)
 		json_object_set_string_member(body, receipt_type == MATRIX_RECEIPT_TYPE_READ_PRIVATE
 		                              ? "m.read.private" : "m.read", read_receipt);
-	room_request(self, matrix_room_set_fully_read_async, "POST", path, body, cancellable, callback, user_data);
+	own = g_new0(OwnReceipt, 1);
+	own->event_id = g_strdup(read_receipt);
+	own->type = receipt_type;
+	own->fully_read = g_strdup(fully_read);
+	room_request_full(self, matrix_room_set_fully_read_async, "POST", path, body, cancellable,
+	                  on_receipt_done, own, own_receipt_free, callback, user_data);
 }
 
 /**
