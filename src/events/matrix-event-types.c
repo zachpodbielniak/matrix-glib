@@ -217,20 +217,22 @@ matrix_json_object_to_string(
 
 static JsonNode *json_node_deep_copy(JsonNode *node);
 
-/* A copy of @object down to its strings: no node, value or string shared. */
+/* A copy of @object down to its strings, members in the same order: no
+ * node, value or string shared. */
 static JsonObject *
 json_object_deep_copy(
 	JsonObject *object
 ){
 	JsonObject *copy;
-	JsonObjectIter iter;
-	const gchar *name;
-	JsonNode *member;
+	g_autoptr(GList) names = NULL;
+	GList *l;
 
+	/* json_object_get_members() is in insertion order (an iterator is
+	 * not): the copy keeps the members' order */
 	copy = json_object_new();
-	json_object_iter_init(&iter, object);
-	while (json_object_iter_next(&iter, &name, &member))
-		json_object_set_member(copy, name, json_node_deep_copy(member));
+	names = json_object_get_members(object);
+	for (l = names; l != NULL; l = l->next)
+		json_object_set_member(copy, l->data, json_node_deep_copy(json_object_get_member(object, l->data)));
 	return copy;
 }
 
