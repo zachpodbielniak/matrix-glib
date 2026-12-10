@@ -1301,6 +1301,45 @@ test_media_info_content_outlives_info(void)
 	g_assert_cmpstr(matrix_media_info_get_url(parsed), ==, "mxc://example.org/enc1");
 }
 
+/* A copied event content keeps its members in their order (a client that
+ * compares the text of what it wrote with what came back must see the
+ * same text). */
+static void
+test_media_info_copy_keeps_order(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixMediaInfo) info = NULL;
+	g_autoptr(JsonObject) content = json_object_new();
+	g_autoptr(JsonParser) parser = json_parser_new();
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	g_autofree gchar *text = NULL;
+	static const gchar file[] =
+		"{\"v\":\"v2\",\"url\":\"mxc://example.org/enc1\",\"key\":{\"kty\":\"oct\",\"key_ops\":[\"encrypt\",\"decrypt\"],"
+		"\"alg\":\"A256CTR\",\"k\":\"qcHVMSgYg-71CauWBezXI5qkaRb0LuIy-Wx5kIaHMIA\",\"ext\":true},"
+		"\"iv\":\"X85+XgHN+HEAAAAAAAAAAA\",\"hashes\":{\"sha256\":\"0gDNhmz5wDiIqqcNdbP9JvtXyNcO4yTLv6jF2cm7Pag\"}}";
+
+	g_assert_true(json_parser_load_from_data(parser, file, -1, &error));
+	info = matrix_media_info_new_encrypted(json_node_get_object(json_parser_get_root(parser)), "image/png", &error);
+	g_assert_no_error(error);
+	matrix_media_info_write_to_content(info, content);
+	json_node_set_object(node, json_object_get_object_member(content, "file"));
+	text = json_to_string(node, FALSE);
+	/* the order matrix_encrypted_file_to_json() writes, kept by the copy */
+	{
+		g_autoptr(JsonObject) direct = NULL;
+		g_autoptr(JsonNode) direct_node = json_node_new(JSON_NODE_OBJECT);
+		g_autofree gchar *expected = NULL;
+		g_autoptr(MatrixEncryptedFile) parsed = NULL;
+
+		parsed = matrix_encrypted_file_new_from_json(json_node_get_object(json_parser_get_root(parser)), &error);
+		g_assert_no_error(error);
+		direct = matrix_encrypted_file_to_json(parsed);
+		json_node_set_object(direct_node, direct);
+		expected = json_to_string(direct_node, FALSE);
+		g_assert_cmpstr(text, ==, expected);
+	}
+}
+
 int
 main(
 	int    argc,
@@ -1327,6 +1366,7 @@ main(
 	g_test_add_func("/media/url-preview/parse", test_url_preview_parse);
 	g_test_add_func("/media/url-preview/async", test_url_preview_async);
 	g_test_add_func("/media/info/content-outlives-info", test_media_info_content_outlives_info);
+	g_test_add_func("/media/info/copy-keeps-order", test_media_info_copy_keeps_order);
 
 	return g_test_run();
 }
