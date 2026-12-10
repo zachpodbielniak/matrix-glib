@@ -215,18 +215,98 @@ matrix_json_object_to_string(
 	return json_to_string(node, FALSE);
 }
 
-/* A deep copy of @object (json-glib objects share nodes otherwise). */
+static JsonNode *json_node_deep_copy(JsonNode *node);
+
+/* A copy of @object down to its strings: no node, value or string shared. */
+static JsonObject *
+json_object_deep_copy(
+	JsonObject *object
+){
+	JsonObject *copy;
+	JsonObjectIter iter;
+	const gchar *name;
+	JsonNode *member;
+
+	copy = json_object_new();
+	json_object_iter_init(&iter, object);
+	while (json_object_iter_next(&iter, &name, &member))
+		json_object_set_member(copy, name, json_node_deep_copy(member));
+	return copy;
+}
+
+/*
+ * json_node_deep_copy:
+ * json_node_copy() only takes references on objects, arrays and values,
+ * so a "copy" made with it shares every string with the original, and
+ * wiping one (matrix_json_wipe(), as key material is wiped) empties the
+ * other.  This one rebuilds the whole tree.
+ */
+static JsonNode *
+json_node_deep_copy(
+	JsonNode *node
+){
+	JsonNode *copy;
+
+	switch (json_node_get_node_type(node))
+	{
+	case JSON_NODE_OBJECT:
+		copy = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(copy, json_object_deep_copy(json_node_get_object(node)));
+		return copy;
+	case JSON_NODE_ARRAY:
+		{
+			JsonArray *array;
+			JsonArray *out;
+			guint i;
+			guint n;
+
+			array = json_node_get_array(node);
+			n = json_array_get_length(array);
+			out = json_array_sized_new(n);
+			for (i = 0; i < n; i++)
+				json_array_add_element(out, json_node_deep_copy(json_array_get_element(array, i)));
+			copy = json_node_new(JSON_NODE_ARRAY);
+			json_node_take_array(copy, out);
+			return copy;
+		}
+	case JSON_NODE_VALUE:
+		copy = json_node_new(JSON_NODE_VALUE);
+		switch (json_node_get_value_type(node))
+		{
+		case G_TYPE_STRING:
+			json_node_set_string(copy, json_node_get_string(node));
+			break;
+		case G_TYPE_INT64:
+			json_node_set_int(copy, json_node_get_int(node));
+			break;
+		case G_TYPE_DOUBLE:
+			json_node_set_double(copy, json_node_get_double(node));
+			break;
+		case G_TYPE_BOOLEAN:
+			json_node_set_boolean(copy, json_node_get_boolean(node));
+			break;
+		default:
+			/* json-glib holds no other value type */
+			json_node_free(copy);
+			return json_node_new(JSON_NODE_NULL);
+		}
+		return copy;
+	case JSON_NODE_NULL:
+	default:
+		return json_node_new(JSON_NODE_NULL);
+	}
+}
+
+/*
+ * matrix_json_object_copy:
+ * A deep copy of @object: nothing is shared with it, so wiping either
+ * (an attachment's key, a secret) leaves the other intact.
+ */
 JsonObject *
 matrix_json_object_copy(
 	JsonObject *object
 ){
-	g_autoptr(JsonNode) node = NULL;
-	g_autoptr(JsonNode) copy = NULL;
-
-	node = json_node_new(JSON_NODE_OBJECT);
-	json_node_set_object(node, object);
-	copy = json_node_copy(node);
-	return json_object_ref(json_node_get_object(copy));
+	return json_object_deep_copy(object);
 }
 
 /*

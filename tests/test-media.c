@@ -1255,6 +1255,52 @@ test_url_preview_async(void)
 	mock_homeserver_free(mock);
 }
 
+/*
+ * The content an encrypted attachment's info writes keeps its file
+ * (url, key, iv, hashes) after the info is dropped: dropping it wipes the
+ * info's own copy of the key, never the content's.  The content is sent
+ * later, encrypted only when the room's session is ready, so a shared
+ * copy went out emptied ("url":"", "iv":"") and showed as a blank image.
+ */
+static void
+test_media_info_content_outlives_info(void)
+{
+	g_autoptr(GBytes) plain = g_bytes_new_static("attachment bytes", 16);
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(JsonObject) json = NULL;
+	g_autoptr(JsonObject) content = json_object_new();
+	g_autoptr(MatrixMediaInfo) parsed = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixMediaInfo *info;
+	JsonObject *written;
+	g_autofree gchar *iv = NULL;
+	g_autofree gchar *k = NULL;
+
+	file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/enc1", &error));
+	json = matrix_encrypted_file_to_json(file);
+	iv = g_strdup(json_object_get_string_member(json, "iv"));
+	k = g_strdup(json_object_get_string_member(json_object_get_object_member(json, "key"), "k"));
+	info = matrix_media_info_new_encrypted(json, "image/png", &error);
+	g_assert_no_error(error);
+	matrix_media_info_set_size(info, 16);
+	matrix_media_info_write_to_content(info, content);
+	json_object_set_string_member(content, "msgtype", "m.image");
+	json_object_set_string_member(content, "body", "a.png");
+	matrix_media_info_unref(info);
+
+	written = json_object_get_object_member(content, "file");
+	g_assert_nonnull(written);
+	g_assert_cmpstr(json_object_get_string_member(written, "url"), ==, "mxc://example.org/enc1");
+	g_assert_cmpstr(json_object_get_string_member(written, "iv"), ==, iv);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(written, "key"), "k"), ==, k);
+	parsed = matrix_media_info_new_from_content(content, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_media_info_get_url(parsed), ==, "mxc://example.org/enc1");
+}
+
 int
 main(
 	int    argc,
@@ -1280,6 +1326,7 @@ main(
 
 	g_test_add_func("/media/url-preview/parse", test_url_preview_parse);
 	g_test_add_func("/media/url-preview/async", test_url_preview_async);
+	g_test_add_func("/media/info/content-outlives-info", test_media_info_content_outlives_info);
 
 	return g_test_run();
 }
