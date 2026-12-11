@@ -1,0 +1,68 @@
+#+title: Game primitives
+#+description: Salted commitments, CSPRNG shuffles and the SRA commutative cipher for games played over Matrix events
+#+authors: Zach Podbielniak
+#+created: 2026-12-10
+
+* Why games need crypto
+
+Clients can play games over Matrix by sending custom events; the homeserver relays them without understanding them, and in an encrypted room it sees only =m.room.encrypted=. There is no referee, so each client checks the other's moves itself. That is enough for games with open information (chess, go). Games with hidden information need more: a Battleship board must be fixed before the first shot, and in a card game nobody may know the order of the deck, yet each player must be able to read their own cards and, at the end, check that nobody cheated. =matrix-game-crypto.h= gives clients the two primitives that make this possible without trusting the other side.
+
+The header lives in matrix-glib rather than in a client because matrix-glib is where all of the project's cryptography lives (=AGENTS.md=, "Crypto primitives"). It is a small OpenSSL wrapper like the media and RTC ones: SHA-256 comes through =matrix_sym_sha256()=, randomness through =matrix_secure_random()=, and the only direct libcrypto calls are the BIGNUM operations of the SRA cipher.
+
+* Commitments
+
+=matrix_game_commit()= takes a value (at most =MATRIX_GAME_COMMITMENT_MAX_VALUE=, 64 KiB) and returns a commitment and a nonce, both unpadded base64. The commitment is SHA-256 over a domain string (=matrix-glib game commitment v1= plus its NUL), the 32-byte random nonce and the value. Publish the commitment; keep the nonce and the value secret; reveal both later.
+
+=matrix_game_commitment_verify()= checks a revealed value and nonce against a commitment. The digests are compared in constant time. Errors:
+
+| Condition | Error |
+|-----------+-------|
+| missing, non-base64 or wrong-length commitment or nonce | =MATRIX_ERROR_DECODE= (or =MATRIX_ERROR_TOO_LARGE= for an over-long base64 string) |
+| value over 64 KiB | =MATRIX_ERROR_TOO_LARGE= |
+| the value or nonce does not open the commitment | =MATRIX_ERROR_SIGNATURE= |
+
+The random nonce matters: a Battleship board or a single card comes from a small set, and without it anyone could hash every candidate and compare.
+
+* Shuffles
+
+=matrix_game_random_permutation()= returns a uniformly random permutation of 0 .. n-1 (n from 1 to =MATRIX_GAME_MAX_PERMUTATION=), drawn by Fisher-Yates over the CSPRNG with rejection sampling, so there is no modulo bias. =test-game-crypto= checks the shape and a coarse uniformity bound.
+
+* The SRA cipher (mental poker)
+
+** The group
+
+p is the RFC 3526 2048-bit safe prime (=BN_get_rfc3526_prime_2048()=), p = 2q + 1 with q prime. The quadratic residues modulo p form the subgroup of order q. A key is a pair (e, d) with e d = 1 (mod q): e is a random odd 256-bit number (which is below q, hence invertible because q is prime) and d its inverse. Encryption is x^e mod p, decryption x^d mod p, both in constant time (=BN_mod_exp_mont_consttime()=, =BN_FLG_CONSTTIME=). Because (x^a)^b = (x^b)^a, layers added by several players come off in any order.
+
+** Elements
+
+An element is a number modulo p, sent as unpadded base64 of exactly =MATRIX_GAME_SRA_ELEMENT_LEN= (256) big-endian bytes. Every element read from the wire is checked: the right length, 1 < x < p - 1, and x^q = 1 (mod p), i.e. a member of the order-q subgroup. Plain SRA leaks the Legendre symbol of a card; encoding every card as a quadratic residue and refusing anything outside the subgroup removes that leak and keeps every operation a permutation of the subgroup.
+
+Card i (0 <= i < =MATRIX_GAME_SRA_MAX_CARDS=) is (i + 2)^2: =matrix_game_sra_encode_card()= produces it and =matrix_game_sra_decode_card()= maps a fully decrypted element back, failing with =MATRIX_ERROR_KEY= when the element is not a card of the deck (a layer is still on it, or a wrong key was used). =matrix_game_sra_element_is_valid()= checks a whole deck received from another player before work starts.
+
+** Keys
+
+| Function | Purpose |
+|----------+---------|
+| =matrix_game_sra_key_new()= | a fresh random key (=MatrixGameSraKey=) |
+| =matrix_game_sra_key_encrypt()= | add this key's layer to an element |
+| =matrix_game_sra_key_decrypt()= | remove this key's layer |
+| =matrix_game_sra_key_export_secret()= | the decryption exponent d as base64, to reveal a card to someone; free with =matrix_secure_free_string()= |
+| =matrix_game_sra_key_new_from_secret()= | rebuild a revealed key; d must be in 1 < d < q (=MATRIX_ERROR_KEY=) and exactly 256 bytes (=MATRIX_ERROR_DECODE=) |
+
+e follows from d, so exporting a key reveals both halves: export a key only when its card may be read. Keys are immutable and safe to use from several threads; both exponents are cleared on finalize (=BN_clear_free()=).
+
+** The protocol a client builds on top
+
+The library provides the primitives; a client runs the protocol. For n players and a deck of m cards:
+
+1. Everyone computes the plaintext deck with =matrix_game_sra_encode_card()= (it is never sent).
+2. Shuffle pass: each player in turn checks the deck it received (=matrix_game_sra_element_is_valid()=), encrypts every card with a deck key, permutes the deck with =matrix_game_random_permutation()= and publishes it.
+3. Lock pass: each player in turn removes their deck-key layer from every card and adds a fresh per-position key (=matrix_game_sra_key_new()= m times), then publishes the deck. Now every position carries one independent layer per player.
+4. Dealing position k privately to player P: every other player publishes their key for k (=matrix_game_sra_key_export_secret()=); P removes those layers and their own, then decodes the card. Opening a card publicly: everyone publishes their key for k.
+5. Audit: at the end of a hand every player publishes every key, and every client replays the whole deal and checks each published deck against it.
+
+A 52-card, two-player deal (=/game/sra/two-player-deal=) takes about a second of CPU, so callers on a main loop run these functions on a worker thread.
+
+* Tests
+
+=tests/test-game-crypto.c= covers commitment round trips and tampering (changed value, appended byte, changed commitment, changed nonce, swapped fields), malformed input (NULL, non-alphabet, truncated, over-long, oversized values), permutation shape and uniformity, card encoding, commutativity, export and import, hostile secrets (0, 1, q, short, non-base64, NULL), hostile elements (0, 1, p - 1, the non-residue p - 4, p, all-ones, short, long) and a full 52-card two-player deal in which every card comes out exactly once.

@@ -83,6 +83,7 @@
 #include "e2ee/matrix-verification-request.h"
 #include "e2ee/matrix-crypto-machine.h"
 #include "e2ee/matrix-qr-login.h"
+#include "games/matrix-game-crypto.h"
 
 #undef MATRIX_INSIDE
 

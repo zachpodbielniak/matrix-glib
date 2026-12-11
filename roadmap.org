@@ -181,3 +181,7 @@ Protobuf field numbers and the frame cryptor were written from the published def
 =MatrixCryptoNative=: Olm, Megolm, SAS, PK and Ed25519 in C over OpenSSL, wire-compatible with vodozemac and cross-checked against it in both directions ([[file:docs/e2ee/native-provider.org][native-provider.org]]). Built always, selected only explicitly.
 ** TODO Independent audit of the native provider
 Required before it could ever become the default; also: strict Ed25519 verification parity, dehydrated-device pickles and the MSC4388 secure channel (OpenSSL HPKE).
+
+* Phase 11 — Games over events
+** DONE Game primitives
+Salted SHA-256 commitments, CSPRNG permutations and the SRA commutative cipher over the RFC 3526 2048-bit safe prime (quadratic-residue subgroup, constant time) for games with hidden information: Battleship boards, mental-poker card decks ([[file:docs/games/index.org][games/index.org]], =matrix-game-crypto.h=). The game protocols themselves are lattice's.
