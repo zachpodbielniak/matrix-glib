@@ -1816,6 +1816,145 @@ test_reaction_real_id(void)
 	teardown(&f);
 }
 
+/* ── Delayed events (MSC4140) ────────────────────────────────────────── */
+
+static void
+on_delayed_result(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	*(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/* The last request whose path starts with @prefix (fails without one). */
+static const MockRequest *
+last_with_prefix(
+	SendFixture *f,
+	const gchar *prefix
+){
+	g_autoptr(GPtrArray) all = requests_with_prefix(f, prefix);
+
+	if (all->len == 0)
+		g_error("no request to %s", prefix);
+	return g_ptr_array_index(all, all->len - 1);
+}
+
+/* Send later: the delay goes as org.matrix.msc4140.delay on the normal
+ * send endpoint, the delay_id comes back; actions and the list use the
+ * unstable endpoints; an encrypted room sends ciphertext only; bad input
+ * and a missing delay_id are refused. */
+static void
+test_delayed_events(void)
+{
+	SendFixture f;
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *delay_id = NULL;
+	g_auto(GStrv) pending = NULL;
+	const MockRequest *request;
+
+	setup(&f);
+	content = json_object_new();
+	json_object_set_string_member(content, "msgtype", "m.text");
+	json_object_set_string_member(content, "body", "good morning");
+
+	/* not advertised: the client says so */
+	g_assert_false(matrix_client_supports_delayed_events(f.client));
+
+	/* 1. a plain room */
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.room.message/*", 200, "{\"delay_id\":\"syd_abc\"}",
+	                             NULL, NULL);
+	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 60000, NULL, on_delayed_result,
+	                                       &result);
+	mock_await(&result);
+	delay_id = matrix_client_send_delayed_event_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(delay_id, ==, "syd_abc");
+	g_clear_object(&result);
+	request = last_with_prefix(&f, ROOM_PATH "/send/m.room.message/");
+	g_assert_nonnull(request);
+	g_assert_cmpstr(request->query, ==, "org.matrix.msc4140.delay=60000");
+	g_assert_nonnull(strstr(request->body, "good morning"));
+
+	/* 2. cancel, restart, send now */
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/syd_abc",
+	                             200, "{}", NULL, NULL);
+	matrix_client_update_delayed_event_async(f.client, "syd_abc", MATRIX_DELAYED_ACTION_SEND, NULL, on_delayed_result,
+	                                         &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_update_delayed_event_finish(f.client, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	request = last_with_prefix(&f, "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/syd_abc");
+	g_assert_nonnull(strstr(request->body, "\"action\":\"send\""));
+
+	/* 3. the list: delay ids only, bad ones dropped */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events", 200,
+	                             "{\"delayed_events\":[{\"delay_id\":\"syd_1\"},{\"delay_id\":\"bad id\"},{\"x\":1},"
+	                             "{\"delay_id\":\"syd_2\"}]}", NULL, NULL);
+	matrix_client_get_delayed_events_async(f.client, NULL, on_delayed_result, &result);
+	mock_await(&result);
+	pending = matrix_client_get_delayed_events_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(pending), ==, 2);
+	g_assert_cmpstr(pending[0], ==, "syd_1");
+	g_assert_cmpstr(pending[1], ==, "syd_2");
+	g_clear_object(&result);
+
+	/* 4. bad input never leaves */
+	matrix_client_send_delayed_event_async(f.client, "!nope:example.org", "m.room.message", content, 1000, NULL,
+	                                       on_delayed_result, &result);
+	mock_await(&result);
+	g_assert_null(matrix_client_send_delayed_event_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 0, NULL, on_delayed_result,
+	                                       &result);
+	mock_await(&result);
+	g_assert_null(matrix_client_send_delayed_event_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	/* 5. encrypted: refused without an encryptor, ciphertext with one */
+	make_encrypted(&f);
+	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 1000, NULL, on_delayed_result,
+	                                       &result);
+	mock_await(&result);
+	g_assert_null(matrix_client_send_delayed_event_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(g_object_new(TEST_TYPE_ENCRYPTOR, NULL)));
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.room.encrypted/*", 200,
+	                             "{\"delay_id\":\"syd_enc\"}", NULL, NULL);
+	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 1000, NULL, on_delayed_result,
+	                                       &result);
+	mock_await(&result);
+	g_clear_pointer(&delay_id, g_free);
+	delay_id = matrix_client_send_delayed_event_finish(f.client, result, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(delay_id, ==, "syd_enc");
+	g_clear_object(&result);
+	request = last_with_prefix(&f, ROOM_PATH "/send/m.room.encrypted/");
+	g_assert_nonnull(request);
+	g_assert_null(strstr(request->body, "good morning"));
+	g_assert_nonnull(strstr(request->body, "ciphertext"));
+
+	/* 6. an answer without a delay_id is a protocol error */
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.room.encrypted/*", 200, "{\"event_id\":\"$x\"}",
+	                             NULL, NULL);
+	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 1000, NULL, on_delayed_result,
+	                                       &result);
+	mock_await(&result);
+	g_assert_null(matrix_client_send_delayed_event_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1840,5 +1979,6 @@ main(
 	g_test_add_func("/send/media-cache-key", test_media_cache_key);
 	g_test_add_func("/send/own-receipt-applied", test_own_receipt_applied);
 	g_test_add_func("/send/media-caption", test_media_caption);
+	g_test_add_func("/send/delayed-events", test_delayed_events);
 	return g_test_run();
 }

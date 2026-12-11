@@ -166,6 +166,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Legacy call memberships (=org.matrix.msc3401.call.member= state, publish/refresh/leave) | MSC3401 / Element Call | 9 | DONE | DONE | DONE |
 | Sticky call memberships (=m.rtc.member=, =msc4354_sticky= sync section) | MSC4143, MSC4354 | 9 | DONE | DONE | DONE |
 | Delayed leave (schedule, restart, cancel, re-publish when fired) | MSC4140 | 9 | DONE | DONE | DONE |
+| Delayed room events ("send later": send, cancel, restart, send now, list; encrypted rooms send ciphertext) | MSC4140 | 9 | DONE | DONE | DONE |
 | SFU tokens: OpenID + =/sfu/get=, homeserver =get_token= with hashed identities | MSC4195 | 9 | DONE | DONE | DONE |
 | Call notifications (ring/notify) and declines | MSC4075, MSC4310 | 9 | DONE | DONE | DONE |
 | Media key exchange over Olm (members only, rotation) | MSC4143 | 9 | DONE | DONE | DONE |

@@ -60,6 +60,7 @@ LIB_SOURCES = \
 	src/sync/matrix-sliding-sync.c \
 	src/client/matrix-client.c \
 	src/client/matrix-event-indexer.c \
+	src/client/matrix-delayed-events.c \
 	src/client/matrix-create-room-options.c \
 	src/notifications/matrix-push-rules.c \
 	src/notifications/matrix-pushers.c \
@@ -149,6 +150,7 @@ PUBLIC_HEADERS = \
 	src/sync/matrix-sliding-sync.h \
 	src/client/matrix-client.h \
 	src/client/matrix-event-indexer.h \
+	src/client/matrix-delayed-events.h \
 	src/client/matrix-create-room-options.h \
 	src/notifications/matrix-push-rules.h \
 	src/notifications/matrix-pushers.h \

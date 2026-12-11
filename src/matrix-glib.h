@@ -60,6 +60,7 @@
 #include "sync/matrix-sync-progress.h"
 #include "client/matrix-client.h"
 #include "client/matrix-event-indexer.h"
+#include "client/matrix-delayed-events.h"
 #include "client/matrix-create-room-options.h"
 #include "sync/matrix-sync-v2.h"
 #include "sync/matrix-sliding-sync.h"
