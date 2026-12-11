@@ -32,6 +32,12 @@ matrix_client_request_internal(
 	gpointer            user_data
 );
 
+/* The set_presence value /sync carries, or NULL (matrix_client_set_sync_presence()). */
+G_GNUC_INTERNAL const gchar *
+matrix_client_get_sync_presence_param_internal(
+	MatrixClient *self
+);
+
 /* The response node of a task started by matrix_client_request_internal(). */
 G_GNUC_INTERNAL JsonNode *
 matrix_client_finish_node_internal(

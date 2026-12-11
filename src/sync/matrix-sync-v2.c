@@ -23,6 +23,7 @@
  */
 
 #include "matrix-glib.h"
+#include "client/matrix-client-private.h"
 #include "http/matrix-http-private.h"
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
@@ -627,6 +628,10 @@ request_sync(
 	/* The first sync returns at once; later ones long-poll. */
 	timeout = g_strdup_printf("%u", self->since != NULL ? self->timeout_ms : 0);
 	g_hash_table_insert(query, (gpointer)"timeout", timeout);
+	/* what the server is told about our presence (matrix_client_set_sync_presence()) */
+	if (matrix_client_get_sync_presence_param_internal(self->client) != NULL)
+		g_hash_table_insert(query, (gpointer)"set_presence",
+		                    (gpointer)matrix_client_get_sync_presence_param_internal(self->client));
 	if (self->full_state)
 	{
 		g_hash_table_insert(query, (gpointer)"full_state", (gpointer)"true");

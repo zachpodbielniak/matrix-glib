@@ -51,6 +51,14 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 
 =set_account_data_async(type, content)= (=PUT /user/{userId}/account_data/{type}=): once the server accepts, =get_account_data(type)= returns the new content, derived state follows (=m.direct= and the rest) and =::account-data-changed= is emitted, without waiting for sync (from 0.10.9); the sync then stores it as usual. Test: =/send/room-actions=.
 
+*** Presence (0.17.0)
+
+- =matrix_client_get_user_presence(client, user_id, &presence, &last_active_ms, &currently_active, &status_msg)= reads the last presence seen (sync's =presence= section, or a fetch) safely: an unknown =presence= value is =MATRIX_PRESENCE_OFFLINE=, a negative or absurd =last_active_ago= is -1, =currently_active= must be a boolean, and the status has control and bidirectional-override characters replaced and is cut to =MATRIX_CLIENT_STATUS_MSG_MAX= (256) characters. =FALSE= when nothing is known.
+- =matrix_client_set_sync_presence(client, presence)=: every =/sync= (v2) request carries =set_presence== that value from then on. Without it a server marks a syncing user online, so a client that must not publish presence sets =MATRIX_PRESENCE_OFFLINE=. Simplified sliding sync has no such parameter.
+- =matrix_client_fetch_presence_async(client, user_id, ...)= (=GET /presence/{userId}/status=) keeps the answer like a sync update and emits =presence-changed=; for servers that send no presence through sync (simplified sliding sync).
+- At most =MATRIX_CLIENT_PRESENCE_MAX= (5000) users are kept; updates about others are dropped.
+- Tests: =/send/presence= (sync updates read safely, an invalid sender ignored, a fetch kept), =/sync/full= (no =set_presence= by default, =set_presence=offline= once chosen).
+
 ** Push: pushers, notifications, push rules
 
 Public on =MatrixClient= since v0.5.0 (declared in =matrix-pushers.h= and =matrix-push-rules.h=, documented in [[file:../notifications/index.org][notifications]]): =matrix_client_get_pushers_async()= / =_finish()= (=GET /pushers=, a =GListModel= of =MatrixPusher=), =matrix_client_set_pusher_async(pusher, append)= / =_finish()= (=POST /pushers/set=; the gateway URL is re-checked), =matrix_client_remove_pusher_async(app_id, pushkey)= / =_finish()= (=POST /pushers/set= with =kind: null=), =matrix_client_get_notifications_async()= / =_finish()=, and the push-rule editors (=set_push_rule_enabled=, =set_push_rule_actions=, =add_push_rule=, =delete_push_rule=, keywords, =set_room_muted=, =set_user_muted=). Test: =/push-rules/pushers=.
