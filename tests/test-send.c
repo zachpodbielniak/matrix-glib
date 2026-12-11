@@ -1959,6 +1959,77 @@ test_delayed_events(void)
 	teardown(&f);
 }
 
+/* ── Presence ────────────────────────────────────────────────────────── */
+
+static void
+count_presence(
+	MatrixClient *client,
+	const gchar  *user_id,
+	gpointer      user_data
+){
+	(void)client;
+	(void)user_id;
+	(*(guint *)user_data)++;
+}
+
+/* Presence from sync read safely (unknown states, bad times, control
+ * characters), and fetched with GET /presence/{user}/status. */
+static void
+test_presence(void)
+{
+	SendFixture f;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *status = NULL;
+	MatrixPresence presence;
+	gint64 ago;
+	gboolean active;
+	guint changes = 0;
+
+	setup(&f);
+	g_signal_connect(f.client, "presence-changed", G_CALLBACK(count_presence), &changes);
+	g_assert_false(matrix_client_get_user_presence(f.client, "@bob:example.org", &presence, NULL, NULL, NULL));
+	g_assert_cmpint(presence, ==, MATRIX_PRESENCE_OFFLINE);
+	feed(&f, "{\"next_batch\":\"p\",\"presence\":{\"events\":["
+	         "{\"type\":\"m.presence\",\"sender\":\"@bob:example.org\",\"content\":{\"presence\":\"online\","
+	         "\"last_active_ago\":2000,\"currently_active\":true,\"status_msg\":\"at lunch\\u202e\\u0007 back soon\"}},"
+	         "{\"type\":\"m.presence\",\"sender\":\"@eve:example.org\",\"content\":{\"presence\":\"plotting\","
+	         "\"last_active_ago\":-5}},"
+	         "{\"type\":\"m.presence\",\"sender\":\"not a user\",\"content\":{\"presence\":\"online\"}}]}}");
+	g_assert_cmpuint(changes, ==, 2);
+	g_assert_true(matrix_client_get_user_presence(f.client, "@bob:example.org", &presence, &ago, &active, &status));
+	g_assert_cmpint(presence, ==, MATRIX_PRESENCE_ONLINE);
+	g_assert_cmpint(ago, ==, 2000);
+	g_assert_true(active);
+	g_assert_cmpstr(status, ==, "at lunch   back soon");
+	g_clear_pointer(&status, g_free);
+	g_assert_true(matrix_client_get_user_presence(f.client, "@eve:example.org", &presence, &ago, &active, &status));
+	g_assert_cmpint(presence, ==, MATRIX_PRESENCE_OFFLINE);
+	g_assert_cmpint(ago, ==, -1);
+	g_assert_false(active);
+	g_assert_null(status);
+
+	/* fetched: kept like one from sync */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/presence/@carol:example.org/status", 200,
+	                             "{\"presence\":\"unavailable\",\"status_msg\":\"in a meeting\"}", NULL, NULL);
+	matrix_client_fetch_presence_async(f.client, "@carol:example.org", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_fetch_presence_finish(f.client, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+	g_assert_cmpuint(changes, ==, 3);
+	g_assert_true(matrix_client_get_user_presence(f.client, "@carol:example.org", &presence, NULL, NULL, &status));
+	g_assert_cmpint(presence, ==, MATRIX_PRESENCE_UNAVAILABLE);
+	g_assert_cmpstr(status, ==, "in a meeting");
+
+	/* refused before a request */
+	matrix_client_fetch_presence_async(f.client, "carol", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_client_fetch_presence_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1984,5 +2055,6 @@ main(
 	g_test_add_func("/send/own-receipt-applied", test_own_receipt_applied);
 	g_test_add_func("/send/media-caption", test_media_caption);
 	g_test_add_func("/send/delayed-events", test_delayed_events);
+	g_test_add_func("/send/presence", test_presence);
 	return g_test_run();
 }

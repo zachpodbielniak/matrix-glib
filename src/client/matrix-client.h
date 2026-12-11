@@ -351,6 +351,54 @@ matrix_client_get_presence(
 	const gchar  *user_id
 );
 
+/**
+ * MATRIX_CLIENT_PRESENCE_MAX:
+ *
+ * The most users whose presence a client keeps; updates about others are
+ * dropped.
+ */
+#define MATRIX_CLIENT_PRESENCE_MAX (5000)
+
+/**
+ * MATRIX_CLIENT_STATUS_MSG_MAX:
+ *
+ * The most characters of a status message matrix_client_get_user_presence()
+ * returns.
+ */
+#define MATRIX_CLIENT_STATUS_MSG_MAX (256)
+
+gboolean
+matrix_client_get_user_presence(
+	MatrixClient   *self,
+	const gchar    *user_id,
+	MatrixPresence *presence,
+	gint64         *last_active_ms,
+	gboolean       *currently_active,
+	gchar         **status_msg
+);
+
+void
+matrix_client_set_sync_presence(
+	MatrixClient   *self,
+	MatrixPresence  presence
+);
+
+void
+matrix_client_fetch_presence_async(
+	MatrixClient        *self,
+	const gchar         *user_id,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_client_fetch_presence_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
 void
 matrix_client_set_account_data_async(
 	MatrixClient        *self,

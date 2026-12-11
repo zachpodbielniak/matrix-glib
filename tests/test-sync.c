@@ -467,6 +467,8 @@ test_sync_full(void)
 	g_assert_nonnull(strstr(request->query, "timeout=0"));
 	g_assert_nonnull(strstr(request->query, "filter=f1"));
 	g_assert_null(strstr(request->query, "since="));
+	/* no presence chosen: the server's default, nothing sent */
+	g_assert_null(strstr(request->query, "set_presence="));
 	g_assert_cmpstr(request->authorization, ==, "Bearer tok");
 	token = matrix_store_get_sync_token(f.store, NULL);
 	g_assert_cmpstr(token, ==, "s1");
@@ -476,10 +478,13 @@ test_sync_full(void)
 	dm = matrix_client_get_room(f.client, "!dm:example.org");
 	g_signal_connect(dm, "security-warning", G_CALLBACK(count_warning), NULL);
 	f.synced = 0;
+	/* a client that must not publish its presence */
+	matrix_client_set_sync_presence(f.client, MATRIX_PRESENCE_OFFLINE);
 	matrix_client_start_sync(f.client);
 	run_until_stopped(&f);
 	g_assert_cmpuint(f.synced, ==, 1);
 	request = mock_homeserver_last(f.mock, SYNC_PATH);
+	g_assert_nonnull(strstr(request->query, "set_presence=offline"));
 	g_assert_nonnull(strstr(request->query, "since=s1"));
 	g_assert_nonnull(strstr(request->query, "timeout=30000"));
 	g_assert_cmpuint(mock_homeserver_count(f.mock, FILTER_PATH), ==, 1);

@@ -55,6 +55,7 @@ struct _MatrixClient
 	GHashTable         *ignored;        /* set of ignored user ids */
 	GHashTable         *account_data;   /* type -> JsonObject* */
 	GHashTable         *presence;       /* user id -> JsonObject* */
+	gint                sync_presence;  /* MatrixPresence sent with /sync, or -1 (the server's default) */
 	gboolean            loaded;
 	GPtrArray          *load_waiters;   /* GTask*: matrix_client_load_from_store_async() callers */
 	gboolean            refreshing;
@@ -416,6 +417,7 @@ matrix_client_init(
 ){
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+	self->sync_presence = -1;
 	self->ignored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->rooms = matrix_room_list_new_internal();
 	self->sync_progress = matrix_sync_progress_new_internal();
@@ -1935,6 +1937,9 @@ process_presence(
 		if (g_strcmp0(matrix_json_object_get_string(object, "type"), "m.presence") != 0 ||
 		    !matrix_id_is_valid_user_id(sender) || content == NULL)
 			continue;
+		if (g_hash_table_size(self->presence) >= MATRIX_CLIENT_PRESENCE_MAX &&
+		    !g_hash_table_contains(self->presence, sender))
+			continue;
 		g_hash_table_replace(self->presence, g_strdup(sender), matrix_json_object_copy(content));
 		g_signal_emit(self, signals[SIGNAL_PRESENCE_CHANGED], 0, sender);
 	}
@@ -2989,6 +2994,231 @@ matrix_client_get_presence(
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	g_return_val_if_fail(user_id != NULL, NULL);
 	return g_hash_table_lookup(self->presence, user_id);
+}
+
+static gboolean check_logged_in(MatrixClient *self, gpointer tag, GAsyncReadyCallback callback, gpointer user_data);
+static gchar *user_path(MatrixClient *self, const gchar *prefix, const gchar *user_id, const gchar *suffix);
+
+/**
+ * matrix_client_get_user_presence:
+ * @self: a #MatrixClient
+ * @user_id: a user id
+ * @presence: (out) (optional): online, unavailable or offline
+ * @last_active_ms: (out) (optional): how long ago the user was last active,
+ *   as of when the update arrived, in milliseconds, or -1 when not said
+ * @currently_active: (out) (optional): whether the server says the user is
+ *   active right now
+ * @status_msg: (out) (optional) (transfer full) (nullable): the status the
+ *   user set: printable text, at most %MATRIX_CLIENT_STATUS_MSG_MAX
+ *   characters, or %NULL
+ *
+ * The last presence seen for @user_id (from sync, or
+ * matrix_client_fetch_presence_async()), read safely: an unknown
+ * `presence` value is offline, a negative or absurd `last_active_ago` is
+ * dropped, control characters are removed from the status.
+ *
+ * |[<!-- language="C" -->
+ * MatrixPresence presence;
+ * g_autofree gchar *status = NULL;
+ *
+ * if (matrix_client_get_user_presence (client, "@bob:example.org", &presence, NULL, NULL, &status))
+ *   g_print ("%s %s\n", presence == MATRIX_PRESENCE_ONLINE ? "online" : "away", status ? status : "");
+ * ]|
+ *
+ * Returns: %TRUE when a presence is known for @user_id
+ */
+gboolean
+matrix_client_get_user_presence(
+	MatrixClient   *self,
+	const gchar    *user_id,
+	MatrixPresence *presence,
+	gint64         *last_active_ms,
+	gboolean       *currently_active,
+	gchar         **status_msg
+){
+	JsonObject *content;
+	const gchar *state;
+	const gchar *status;
+	gint64 ago;
+
+	if (presence != NULL)
+		*presence = MATRIX_PRESENCE_OFFLINE;
+	if (last_active_ms != NULL)
+		*last_active_ms = -1;
+	if (currently_active != NULL)
+		*currently_active = FALSE;
+	if (status_msg != NULL)
+		*status_msg = NULL;
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	content = user_id != NULL ? g_hash_table_lookup(self->presence, user_id) : NULL;
+	if (content == NULL)
+		return FALSE;
+	state = matrix_json_object_get_string(content, "presence");
+	if (presence != NULL)
+		*presence = g_strcmp0(state, "online") == 0 ? MATRIX_PRESENCE_ONLINE
+		          : g_strcmp0(state, "unavailable") == 0 ? MATRIX_PRESENCE_UNAVAILABLE : MATRIX_PRESENCE_OFFLINE;
+	if (last_active_ms != NULL && matrix_json_object_get_int(content, "last_active_ago", &ago) && ago >= 0 &&
+	    ago < G_GINT64_CONSTANT(100) * 365 * 24 * 3600 * 1000)
+		*last_active_ms = ago;
+	if (currently_active != NULL)
+	{
+		JsonNode *node = json_object_get_member(content, "currently_active");
+
+		*currently_active = node != NULL && JSON_NODE_HOLDS_VALUE(node) &&
+		                    json_node_get_value_type(node) == G_TYPE_BOOLEAN && json_node_get_boolean(node);
+	}
+	status = matrix_json_object_get_string(content, "status_msg");
+	if (status_msg != NULL && status != NULL && *status != '\0' && g_utf8_validate(status, -1, NULL))
+	{
+		GString *clean = g_string_new(NULL);
+		const gchar *p;
+		guint n = 0;
+
+		for (p = status; *p != '\0' && n < MATRIX_CLIENT_STATUS_MSG_MAX; p = g_utf8_next_char(p), n++)
+		{
+			gunichar c = g_utf8_get_char(p);
+
+			if (g_unichar_iscntrl(c) || c == 0x202e || c == 0x202d || c == 0x2066 || c == 0x2067 ||
+			    c == 0x2068 || c == 0x2069)
+				g_string_append_c(clean, ' ');
+			else
+				g_string_append_unichar(clean, c);
+		}
+		g_strstrip(clean->str);
+		if (*clean->str != '\0')
+			*status_msg = g_string_free(clean, FALSE);
+		else
+			g_string_free(clean, TRUE);
+	}
+	return TRUE;
+}
+
+/**
+ * matrix_client_set_sync_presence:
+ * @self: a #MatrixClient
+ * @presence: what /sync tells the server about us (`set_presence`)
+ *
+ * Every `/sync` (v2) request carries `set_presence=` this value from now
+ * on.  Without it a homeserver marks a syncing user online; a client that
+ * must not publish its user's presence sets %MATRIX_PRESENCE_OFFLINE.
+ * Simplified sliding sync (MSC4186) has no such parameter: a server may
+ * still mark its users online while they sync that way.
+ */
+void
+matrix_client_set_sync_presence(
+	MatrixClient   *self,
+	MatrixPresence  presence
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	self->sync_presence = (gint)presence;
+}
+
+/* The `set_presence` value for /sync, or NULL (matrix-client-private.h). */
+const gchar *
+matrix_client_get_sync_presence_param_internal(
+	MatrixClient *self
+){
+	switch (self->sync_presence)
+	{
+	case MATRIX_PRESENCE_ONLINE:
+		return "online";
+	case MATRIX_PRESENCE_OFFLINE:
+		return "offline";
+	case MATRIX_PRESENCE_UNAVAILABLE:
+		return "unavailable";
+	default:
+		return NULL;
+	}
+}
+
+static void
+on_presence_fetched(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	MatrixClient *self = g_task_get_source_object(task);
+	const gchar *user_id = g_task_get_task_data(task);
+	g_autoptr(JsonNode) root = NULL;
+	GError *error = NULL;
+
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	if (root == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	if (!JSON_NODE_HOLDS_OBJECT(root) || matrix_json_object_get_string(json_node_get_object(root), "presence") == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Malformed presence");
+		return;
+	}
+	if (g_hash_table_size(self->presence) < MATRIX_CLIENT_PRESENCE_MAX || g_hash_table_contains(self->presence, user_id))
+	{
+		g_hash_table_replace(self->presence, g_strdup(user_id), matrix_json_object_copy(json_node_get_object(root)));
+		g_signal_emit(self, signals[SIGNAL_PRESENCE_CHANGED], 0, user_id);
+	}
+	g_task_return_boolean(task, TRUE);
+}
+
+/**
+ * matrix_client_fetch_presence_async:
+ * @self: a #MatrixClient
+ * @user_id: a user id
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Asks the server for @user_id's presence (`GET /presence/{userId}/status`)
+ * and keeps it like one from sync (#MatrixClient::presence-changed, then
+ * matrix_client_get_user_presence()).  For servers that do not send
+ * presence through sync, such as with simplified sliding sync.
+ */
+void
+matrix_client_fetch_presence_async(
+	MatrixClient        *self,
+	const gchar         *user_id,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!check_logged_in(self, matrix_client_fetch_presence_async, callback, user_data))
+		return;
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_fetch_presence_async);
+	if (!matrix_id_is_valid_user_id(user_id))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id");
+		g_object_unref(task);
+		return;
+	}
+	g_task_set_task_data(task, g_strdup(user_id), g_free);
+	path = user_path(self, "/_matrix/client/v3/presence/", user_id, "/status");
+	matrix_http_request_async(self->http, "GET", path, NULL, NULL, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                          on_presence_fetched, task);
+}
+
+/**
+ * matrix_client_fetch_presence_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the presence was fetched and kept
+ */
+gboolean
+matrix_client_fetch_presence_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /* Completes a client task from an HTTP response, keeping the body. */
