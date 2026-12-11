@@ -1928,7 +1928,11 @@ test_delayed_events(void)
 	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
 	g_clear_error(&error);
 	g_clear_object(&result);
-	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(g_object_new(TEST_TYPE_ENCRYPTOR, NULL)));
+	{
+		g_autoptr(GObject) encryptor = g_object_new(TEST_TYPE_ENCRYPTOR, NULL);
+
+		matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	}
 	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.room.encrypted/*", 200,
 	                             "{\"delay_id\":\"syd_enc\"}", NULL, NULL);
 	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 1000, NULL, on_delayed_result,
