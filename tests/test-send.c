@@ -1543,6 +1543,45 @@ test_client_actions(void)
 	g_assert_cmpstr(request->query, ==, "server=matrix.org");
 	g_assert_nonnull(strstr(request->body, "\"generic_search_term\":\"steak\""));
 
+	/* Server-side message search: the term, keys, order, room filter
+	 * and the page token go where the spec says; bad input never leaves. */
+	{
+		const gchar *rooms[] = { "!grill:example.org", NULL };
+		const gchar *bad_rooms[] = { "not-a-room", NULL };
+
+		mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/search", 200,
+		                             "{\"search_categories\":{\"room_events\":{\"results\":[],\"count\":0}}}",
+		                             NULL, NULL);
+		matrix_client_search_messages_async(f.client, "brisket", rooms, 20, "page2", NULL, mock_store_result,
+		                                    &result);
+		mock_await(&result);
+		node = matrix_client_search_messages_finish(f.client, result, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(node);
+		g_clear_object(&result);
+		g_clear_pointer(&node, json_node_unref);
+		request = mock_homeserver_last(f.mock, "/_matrix/client/v3/search");
+		g_assert_cmpstr(request->query, ==, "next_batch=page2");
+		g_assert_nonnull(strstr(request->body, "\"search_term\":\"brisket\""));
+		g_assert_nonnull(strstr(request->body, "\"keys\":[\"content.body\"]"));
+		g_assert_nonnull(strstr(request->body, "\"order_by\":\"recent\""));
+		g_assert_nonnull(strstr(request->body, "\"rooms\":[\"!grill:example.org\"]"));
+		g_assert_nonnull(strstr(request->body, "\"limit\":20"));
+
+		matrix_client_search_messages_async(f.client, "", NULL, 0, NULL, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_null(matrix_client_search_messages_finish(f.client, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		g_clear_object(&result);
+		matrix_client_search_messages_async(f.client, "x", bad_rooms, 0, NULL, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_null(matrix_client_search_messages_finish(f.client, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		g_clear_object(&result);
+	}
+
 	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v1/rooms/!space:example.org/hierarchy", 200, "{\"rooms\":[]}", NULL, NULL);
 	matrix_client_get_space_hierarchy_async(f.client, "!space:example.org", NULL, 5, NULL, mock_store_result, &result);
 	mock_await(&result);

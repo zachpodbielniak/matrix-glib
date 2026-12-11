@@ -53,6 +53,8 @@ enum
 	SIGNAL_ROOM_KEY_RECEIVED,
 	SIGNAL_SECURITY_WARNING,
 	SIGNAL_TO_DEVICE_DECRYPTED,
+	SIGNAL_BACKUP_LOOKUP_CHANGED,
+	SIGNAL_BACKUP_KEY_RECEIVED,
 	N_SIGNALS
 };
 
@@ -80,6 +82,30 @@ matrix_key_backup_state_get_type(void)
 
 	if (g_once_init_enter(&type_id))
 		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixKeyBackupState"), values));
+	return (GType)type_id;
+}
+
+/**
+ * matrix_backup_lookup_get_type:
+ *
+ * Registers #MatrixBackupLookup.
+ *
+ * Returns: the #GType of #MatrixBackupLookup
+ */
+GType
+matrix_backup_lookup_get_type(void)
+{
+	static gsize type_id = 0;
+	static const GEnumValue values[] = {
+		{ MATRIX_BACKUP_LOOKUP_NONE, "MATRIX_BACKUP_LOOKUP_NONE", "none" },
+		{ MATRIX_BACKUP_LOOKUP_PENDING, "MATRIX_BACKUP_LOOKUP_PENDING", "pending" },
+		{ MATRIX_BACKUP_LOOKUP_NOT_FOUND, "MATRIX_BACKUP_LOOKUP_NOT_FOUND", "not-found" },
+		{ MATRIX_BACKUP_LOOKUP_FAILED, "MATRIX_BACKUP_LOOKUP_FAILED", "failed" },
+		{ 0, NULL, NULL }
+	};
+
+	if (g_once_init_enter(&type_id))
+		g_once_init_leave(&type_id, g_enum_register_static(g_intern_static_string("MatrixBackupLookup"), values));
 	return (GType)type_id;
 }
 
@@ -178,6 +204,8 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->members_loaded, g_hash_table_unref);
 	g_clear_pointer(&self->key_requests, g_hash_table_unref);
 	g_clear_pointer(&self->requested, g_hash_table_unref);
+	g_clear_pointer(&self->pending_backup_key, g_bytes_unref);
+	g_clear_pointer(&self->backup_lookups, g_hash_table_unref);
 	g_clear_pointer(&self->master_seed, g_bytes_unref);
 	g_clear_pointer(&self->self_signing_seed, g_bytes_unref);
 	g_clear_pointer(&self->user_signing_seed, g_bytes_unref);
@@ -253,6 +281,7 @@ matrix_crypto_machine_init(
 	                                             (GDestroyNotify)g_hash_table_unref);
 	self->key_requests = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_key_request_free);
 	self->requested = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	self->backup_lookups = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->secret_requests = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->verifications = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	self->backup_state = MATRIX_KEY_BACKUP_STATE_UNKNOWN;
@@ -376,6 +405,40 @@ matrix_crypto_machine_class_init(
 		g_signal_new("to-device-decrypted", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		             NULL, NULL, NULL, G_TYPE_NONE, 4, G_TYPE_STRING, MATRIX_TYPE_DEVICE, G_TYPE_STRING,
 		             JSON_TYPE_OBJECT);
+
+	/**
+	 * MatrixCryptoMachine::backup-lookup-changed:
+	 * @self: the machine
+	 * @room_id: the room of the session
+	 * @session_id: the Megolm session asked for
+	 *
+	 * Emitted when the per-session key backup lookup for an undecryptable
+	 * message changes (matrix_crypto_machine_get_backup_lookup()): it
+	 * started, the backup does not hold the session, or it failed.  When
+	 * the session was found, #MatrixCryptoMachine::room-key-received is
+	 * emitted as well and the waiting messages decrypt by themselves.
+	 * Frontends use it to update what they say about the message ("Looking
+	 * in your key backup", "Not in your key backup").
+	 */
+	signals[SIGNAL_BACKUP_LOOKUP_CHANGED] =
+		g_signal_new("backup-lookup-changed", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+		             NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_STRING, G_TYPE_STRING);
+
+	/**
+	 * MatrixCryptoMachine::backup-key-received:
+	 * @self: the machine
+	 *
+	 * Emitted when this device starts holding the key backup's decryption
+	 * key it did not hold before: unlocked from secret storage, or sent by
+	 * another of the user's verified sessions after verification.  An
+	 * application typically restores the backup then
+	 * (matrix_crypto_machine_restore_key_backup_with_progress_async() with
+	 * a %NULL recovery key), so messages from before this device can be
+	 * read.  Not emitted again for the same key.
+	 */
+	signals[SIGNAL_BACKUP_KEY_RECEIVED] =
+		g_signal_new("backup-key-received", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+		             NULL, NULL, NULL, G_TYPE_NONE, 0);
 }
 
 /**
@@ -2132,6 +2195,24 @@ matrix_crypto_machine_emit_identity_changed_internal(
 	gboolean             was_verified
 ){
 	g_signal_emit(self, signals[SIGNAL_IDENTITY_CHANGED], 0, user_id, was_verified);
+}
+
+/* Announces a change of a per-session key backup lookup. */
+void
+matrix_crypto_machine_backup_lookup_changed_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+){
+	g_signal_emit(self, signals[SIGNAL_BACKUP_LOOKUP_CHANGED], 0, room_id, session_id);
+}
+
+/* Announces a backup decryption key this device did not hold before. */
+void
+matrix_crypto_machine_backup_key_received_internal(
+	MatrixCryptoMachine *self
+){
+	g_signal_emit(self, signals[SIGNAL_BACKUP_KEY_RECEIVED], 0);
 }
 
 void

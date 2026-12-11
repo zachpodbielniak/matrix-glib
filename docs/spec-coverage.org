@@ -78,7 +78,7 @@ Values: =DONE=, =TODO=, or =n/a=. A row is complete only when all three are =DON
 | Receipts and read markers | =m.read=, =m.read.private=, =m.fully_read= | 3 | DONE | DONE | DONE |
 | Typing notifications | =m.typing= | 3 | DONE | DONE | DONE |
 | Presence | =m.presence= | 3 | DONE | DONE | DONE |
-| Server-side search | =/search= | 3 | TODO | TODO | TODO |
+| Server-side search | =/search= (=room_events=: =matrix_client_search_messages_async()=; result groups, highlights and context are not parsed) | 3 | DONE | DONE | DONE |
 | Local message search (not in the spec) | the event index: =MatrixEventQuery=, =matrix_client_query_events()=, stored-history indexing, backfill; works in encrypted rooms | — | DONE | DONE | DONE |
 
 * Media

@@ -87,6 +87,46 @@ matrix_key_backup_state_get_type(void) G_GNUC_CONST;
 #define MATRIX_BACKUP_RESTORE_MAX_SESSIONS (500000)
 
 /**
+ * MatrixBackupLookup:
+ * @MATRIX_BACKUP_LOOKUP_NONE: nothing asked: the session was never
+ *   missing, this device holds no backup key, or the lookup was dropped
+ * @MATRIX_BACKUP_LOOKUP_PENDING: the backup is being asked for the session
+ * @MATRIX_BACKUP_LOOKUP_NOT_FOUND: the backup does not hold the session
+ *   (it is not asked again until matrix_crypto_machine_retry_backup_lookup())
+ * @MATRIX_BACKUP_LOOKUP_FAILED: the lookup failed (network, server, or the
+ *   backed-up key did not open); it is asked again the next time the
+ *   message is decrypted
+ *
+ * Where the per-session key backup lookup for an undecryptable message is
+ * (matrix_crypto_machine_get_backup_lookup()).  When a message cannot be
+ * decrypted because its Megolm session is missing (or starts after the
+ * message), and this device holds the backup decryption key, the machine
+ * asks the backup for that one session (`GET
+ * /room_keys/keys/{roomId}/{sessionId}`).  A found session is imported
+ * like a restored one and the message decrypts by itself.
+ */
+typedef enum
+{
+	MATRIX_BACKUP_LOOKUP_NONE,
+	MATRIX_BACKUP_LOOKUP_PENDING,
+	MATRIX_BACKUP_LOOKUP_NOT_FOUND,
+	MATRIX_BACKUP_LOOKUP_FAILED
+} MatrixBackupLookup;
+
+GType
+matrix_backup_lookup_get_type(void) G_GNUC_CONST;
+#define MATRIX_TYPE_BACKUP_LOOKUP (matrix_backup_lookup_get_type ())
+
+/**
+ * MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT:
+ *
+ * The most per-session key backup lookups in flight at once.  A message
+ * that needs one while this many are running is looked up the next time
+ * it is decrypted.
+ */
+#define MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT (8)
+
+/**
  * MatrixBackupRestoreStage:
  * @MATRIX_BACKUP_RESTORE_STAGE_CHECKING: reading the backup version and
  *   checking that the key opens it
@@ -524,6 +564,25 @@ matrix_crypto_machine_restore_key_backup_with_progress_finish(
 	MatrixCryptoMachine *self,
 	GAsyncResult        *result,
 	GError             **error
+);
+
+MatrixBackupLookup
+matrix_crypto_machine_get_backup_lookup(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+gboolean
+matrix_crypto_machine_retry_backup_lookup(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+gboolean
+matrix_crypto_machine_has_backup_key(
+	MatrixCryptoMachine *self
 );
 
 /* ── Dehydrated device (MSC3814) ─────────────────────────────────────── */
