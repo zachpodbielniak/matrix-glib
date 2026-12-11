@@ -317,7 +317,9 @@ matrix_client_send_delayed_event_finish(
  *
  * `POST /delayed_events/{delay_id}` with the action.  A delayed event the
  * homeserver already sent (or that never existed) fails with
- * `M_NOT_FOUND` (a #MATRIX_SERVER_ERROR).
+ * %MATRIX_SERVER_ERROR_NOT_FOUND, also when the server answers a bare
+ * HTTP 404.  Rate-limited requests are retried; an empty success body
+ * is a success.
  */
 void
 matrix_client_update_delayed_event_async(
@@ -328,9 +330,54 @@ matrix_client_update_delayed_event_async(
 	GAsyncReadyCallback  callback,
 	gpointer             user_data
 ){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	matrix_client_update_delayed_event_internal(self, delay_id, action, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                                            callback, user_data);
+}
+
+/* The management action answered: a 404 is the event gone (it was sent,
+ * cancelled, or never existed), whatever the body says. */
+static void
+on_delayed_updated(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	g_autoptr(JsonNode) root = NULL;
+	GError *error = NULL;
+	guint status = 0;
+
+	root = matrix_http_request_finish(MATRIX_HTTP(source), result, &status, &error);
+	if (root != NULL)
+	{
+		g_task_return_boolean(task, TRUE);
+		return;
+	}
+	if (status == 404 && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		g_clear_error(&error);
+		g_set_error_literal(&error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND,
+		                    "The homeserver holds no such delayed event");
+	}
+	g_task_return_error(task, error);
+}
+
+void
+matrix_client_update_delayed_event_internal(
+	MatrixClient        *self,
+	const gchar         *delay_id,
+	MatrixDelayedAction  action,
+	MatrixHttpFlags      flags,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
 	g_autofree gchar *id = NULL;
 	g_autofree gchar *path = NULL;
-	JsonObject *body;
+	g_autoptr(JsonObject) object = NULL;
+	g_autoptr(JsonNode) body = NULL;
+	GTask *task;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	if (!matrix_client_check_logged_in_internal(self, matrix_client_update_delayed_event_async, callback,
@@ -343,13 +390,18 @@ matrix_client_update_delayed_event_async(
 		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid delayed event action");
 		return;
 	}
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_update_delayed_event_async);
 	id = matrix_http_escape_path_segment(delay_id);
 	path = g_strconcat(DELAYED_PREFIX "/delayed_events/", id, NULL);
-	body = json_object_new();
-	json_object_set_string_member(body, "action", action == MATRIX_DELAYED_ACTION_CANCEL ? "cancel"
-	                                              : action == MATRIX_DELAYED_ACTION_RESTART ? "restart" : "send");
-	matrix_client_request_internal(self, matrix_client_update_delayed_event_async, "POST", path, NULL, body,
-	                               cancellable, callback, user_data);
+	object = json_object_new();
+	json_object_set_string_member(object, "action", action == MATRIX_DELAYED_ACTION_CANCEL ? "cancel"
+	                                                : action == MATRIX_DELAYED_ACTION_RESTART ? "restart" : "send");
+	body = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(body, object);
+	/* an empty 200 is a success too: servers differ */
+	matrix_http_request_async(matrix_client_get_http(self), "POST", path, NULL, body,
+	                          flags | MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY, cancellable, on_delayed_updated, task);
 }
 
 /**
@@ -366,7 +418,9 @@ matrix_client_update_delayed_event_finish(
 	GAsyncResult  *result,
 	GError       **error
 ){
-	return matrix_client_finish_boolean_internal(self, result, error);
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /* ── Listing ─────────────────────────────────────────────────────────── */

@@ -1890,6 +1890,25 @@ test_delayed_events(void)
 	request = last_with_prefix(&f, "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/syd_abc");
 	g_assert_nonnull(strstr(request->body, "\"action\":\"send\""));
 
+	/* 2b. gone: a bare 404 (no errcode) and an empty 200 */
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/syd_gone",
+	                             404, "", NULL, NULL);
+	matrix_client_update_delayed_event_async(f.client, "syd_gone", MATRIX_DELAYED_ACTION_CANCEL, NULL,
+	                                         on_delayed_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_client_update_delayed_event_finish(f.client, result, &error));
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+	g_clear_object(&result);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events/syd_abc",
+	                             200, "", NULL, NULL);
+	matrix_client_update_delayed_event_async(f.client, "syd_abc", MATRIX_DELAYED_ACTION_RESTART, NULL,
+	                                         on_delayed_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_update_delayed_event_finish(f.client, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+
 	/* 3. the list: delay ids only, bad ones dropped */
 	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/unstable/org.matrix.msc4140/delayed_events", 200,
 	                             "{\"delayed_events\":[{\"delay_id\":\"syd_1\"},{\"delay_id\":\"bad id\"},{\"x\":1},"

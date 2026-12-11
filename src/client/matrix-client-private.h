@@ -87,6 +87,20 @@ matrix_client_index_purge_internal(
 	gboolean      encrypted_only
 );
 
+/*
+ * matrix_client_update_delayed_event_internal:
+ *
+ * matrix_client_update_delayed_event_async() with the HTTP flags given
+ * (the RTC session's upkeep passes %MATRIX_HTTP_FLAG_NO_RETRY: a
+ * restart every few seconds must not queue behind a rate limit).  An
+ * HTTP 404 fails with %MATRIX_SERVER_ERROR_NOT_FOUND even without an
+ * `errcode`.  Finish with matrix_client_update_delayed_event_finish().
+ */
+void matrix_client_update_delayed_event_internal(MatrixClient *self, const gchar *delay_id,
+                                                 MatrixDelayedAction action, MatrixHttpFlags flags,
+                                                 GCancellable *cancellable, GAsyncReadyCallback callback,
+                                                 gpointer user_data);
+
 G_END_DECLS
 
 #endif /* MATRIX_CLIENT_PRIVATE_H */
