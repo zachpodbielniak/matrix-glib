@@ -109,6 +109,33 @@ UIA calls take a =MatrixUiaStageFunc= (see [[file:../auth/index.org][authenticat
 
 =get_media_manager()= creates the =MatrixMediaManager= on first use (see [[file:../media/index.org][media]]). =enable_media_cache_async(directory, max_bytes)= turns on its encrypted on-disk cache with this account's cache key, kept in the secret store under =MATRIX_CLIENT_MEDIA_CACHE_SECRET= and generated (CSPRNG, 32 bytes) on first use.
 
+* Delayed events: send later (=matrix-delayed-events.h=, MSC4140)
+
+A delayed event is a room event the homeserver holds and sends by itself once its delay is over, even while every client of the user is offline. Lattice's "send later" uses it when the server supports it.
+
+| Call | Endpoint |
+|------+----------|
+| =matrix_client_supports_delayed_events(client)= | =unstable_features= has =org.matrix.msc4140= (=MATRIX_DELAYED_EVENTS_FEATURE=) in =/versions= |
+| =matrix_client_send_delayed_event_async(client, room_id, type, content, delay_ms, ...)= → =_finish()= returns the =delay_id= | =PUT /rooms/{roomId}/send/{type}/{txnId}?org.matrix.msc4140.delay=<ms>= |
+| =matrix_client_update_delayed_event_async(client, delay_id, action, ...)= | =POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}= with ={"action": "cancel" / "restart" / "send"}= (=MatrixDelayedAction=) |
+| =matrix_client_get_delayed_events_async(client, ...)= → =_finish()= returns the =delay_id=s the server still holds (at most 1000) | =GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events= |
+
+#+begin_src c
+g_autoptr(JsonObject) content = json_object_new ();
+json_object_set_string_member (content, "msgtype", "m.text");
+json_object_set_string_member (content, "body", "good morning");
+if (matrix_client_supports_delayed_events (client))
+	matrix_client_send_delayed_event_async (client, room_id, "m.room.message", content,
+	                                        8 * 60 * 60 * 1000, NULL, on_scheduled, self);
+#+end_src
+
+- *Encrypted rooms*: the content is encrypted now, through the client's =MatrixEncryptor=, with the room's current Megolm session; the homeserver only ever holds ciphertext. Without an encryptor the call fails with =MATRIX_ERROR_UNTRUSTED= and nothing is sent. People who join before the event goes out cannot read it, as with any message sent before they joined.
+- *Bounds*: the room must be joined, the type non-empty and at most 255 bytes, the delay between 1 ms and =MATRIX_DELAYED_EVENTS_MAX_DELAY_MS= (30 days); anything else is =MATRIX_ERROR_INVALID_ARGUMENT= before a request. A server may allow less and answers =M_MAX_DELAY_EXCEEDED=; one that does not support MSC4140 answers an error too. A reply without a printable =delay_id= of at most 255 bytes is =MATRIX_ERROR_PROTOCOL=.
+- The event enters no timeline until the homeserver sends it; then it arrives through sync like any message.
+- =/send/delayed-events= (=tests/test-send.c=) checks the query parameter, the =delay_id=, the three actions, the list (bad ids dropped), the refusals, and that an encrypted room's request carries ciphertext and no plaintext.
+
+The MatrixRTC delayed leave ([[file:../rtc/index.org][rtc]]) uses the same MSC with its own state and sticky-event endpoints.
+
 * MatrixSendQueue
 
 =matrix_client_get_send_queue()=. Room send helpers (=matrix_room_send_text()= and friends) enqueue here and return the local echo.
