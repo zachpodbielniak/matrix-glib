@@ -524,6 +524,209 @@ test_restore_oversized(void)
 	mock_e2ee_free(server);
 }
 
+/* ── Per-session lookup ──────────────────────────────────────────────── */
+
+/* counts MatrixCryptoMachine::backup-lookup-changed and ::backup-key-received */
+static void
+on_lookup_changed(
+	MatrixCryptoMachine *machine,
+	const gchar         *room_id,
+	const gchar         *session_id,
+	gpointer             user_data
+){
+	(void)machine;
+	(void)room_id;
+	(void)session_id;
+	(*(guint *)user_data)++;
+}
+
+static void
+on_key_received(
+	MatrixCryptoMachine *machine,
+	gpointer             user_data
+){
+	(void)machine;
+	(*(guint *)user_data)++;
+}
+
+/* the main loop until the lookup for @session_id is no longer PENDING */
+static MatrixBackupLookup
+await_lookup(
+	E2eeDevice  *device,
+	const gchar *session_id
+){
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (matrix_crypto_machine_get_backup_lookup(device->machine, E2EE_ROOM, session_id) ==
+	       MATRIX_BACKUP_LOOKUP_PENDING)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	return matrix_crypto_machine_get_backup_lookup(device->machine, E2EE_ROOM, session_id);
+}
+
+/* An encrypted event in E2EE_ROOM for @session_id (garbage ciphertext:
+ * only the session lookup matters). */
+static MatrixEncryptedEvent *
+encrypted_event_for(
+	const gchar *session_id
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	MatrixEvent *event;
+
+	json = g_strdup_printf("{\"type\":\"m.room.encrypted\",\"event_id\":\"$utd1\",\"sender\":\"%s\","
+	                       "\"origin_server_ts\":1000,\"content\":{\"algorithm\":\"%s\",\"ciphertext\":\"AAAA\","
+	                       "\"session_id\":\"%s\",\"sender_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\","
+	                       "\"device_id\":\"OTHER\"}}",
+	                       E2EE_USER_A, MATRIX_MEGOLM_ALGORITHM, session_id);
+	node = matrix_json_parse_object(json, strlen(json), NULL);
+	g_assert_nonnull(node);
+	event = matrix_event_new_from_json(node, E2EE_ROOM, NULL);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(event));
+	return MATRIX_ENCRYPTED_EVENT(event);
+}
+
+/* An undecryptable message whose session is in the backup: decrypting it
+ * asks the backup for that one session, imports it as a backed-up key,
+ * and the lookup ends; asking again needs nothing from the server. */
+static void
+test_lookup_found(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GPtrArray) ids = NULL;
+	g_autoptr(MatrixEncryptedEvent) event = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *session_id;
+	guint changes = 0;
+
+	server = mock_e2ee_new();
+	alice = setup(server);
+	ids = add_good_sessions(server, alice, E2EE_ROOM, 1);
+	session_id = g_ptr_array_index(ids, 0);
+	g_signal_connect(alice->machine, "backup-lookup-changed", G_CALLBACK(on_lookup_changed), &changes);
+
+	event = encrypted_event_for(session_id);
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(alice->machine, event, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_assert_cmpint(matrix_crypto_machine_get_backup_lookup(alice->machine, E2EE_ROOM, session_id), ==,
+	                MATRIX_BACKUP_LOOKUP_PENDING);
+	g_assert_cmpint(await_lookup(alice, session_id), ==, MATRIX_BACKUP_LOOKUP_NONE);
+	g_assert_cmpuint(server->backup_session_gets, ==, 1);
+	g_assert_cmpuint(changes, ==, 2);
+	g_assert_nonnull(matrix_crypto_machine_lookup_inbound_internal(alice->machine, E2EE_ROOM, session_id));
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* A session the backup does not hold: asked once, remembered, not asked
+ * again by later decryptions; a retry asks again. */
+static void
+test_lookup_not_found(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(MatrixEncryptedEvent) event = NULL;
+	const gchar *session_id = "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+	guint i;
+
+	server = mock_e2ee_new();
+	alice = setup(server);
+	event = encrypted_event_for(session_id);
+	for (i = 0; i < 3; i++)
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_false(matrix_crypto_machine_decrypt_room_event(alice->machine, event, &error));
+		await_lookup(alice, session_id);
+	}
+	g_assert_cmpint(matrix_crypto_machine_get_backup_lookup(alice->machine, E2EE_ROOM, session_id), ==,
+	                MATRIX_BACKUP_LOOKUP_NOT_FOUND);
+	g_assert_cmpuint(server->backup_session_gets, ==, 1);
+	g_assert_true(matrix_crypto_machine_retry_backup_lookup(alice->machine, E2EE_ROOM, session_id));
+	g_assert_cmpint(await_lookup(alice, session_id), ==, MATRIX_BACKUP_LOOKUP_NOT_FOUND);
+	g_assert_cmpuint(server->backup_session_gets, ==, 2);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* Without the backup key nothing is asked; at most
+ * MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT lookups run at once. */
+static void
+test_lookup_bounds(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GBytes) key = NULL;
+	guint pending = 0;
+	guint i;
+
+	server = mock_e2ee_new();
+	alice = setup(server);
+	g_assert_true(matrix_crypto_machine_has_backup_key(alice->machine));
+
+	/* no key: nothing */
+	key = g_bytes_ref(alice->machine->backup_key);
+	g_clear_pointer(&alice->machine->backup_key, g_bytes_unref);
+	g_assert_false(matrix_crypto_machine_has_backup_key(alice->machine));
+	g_assert_false(matrix_crypto_machine_retry_backup_lookup(alice->machine, E2EE_ROOM, "AAAA"));
+	g_assert_cmpuint(server->backup_session_gets, ==, 0);
+	alice->machine->backup_key = g_steal_pointer(&key);
+
+	/* in flight: bounded */
+	for (i = 0; i < MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT + 4; i++)
+	{
+		g_autofree gchar *id = g_strdup_printf("S%042u", i);
+
+		if (matrix_crypto_machine_retry_backup_lookup(alice->machine, E2EE_ROOM, id))
+			pending++;
+	}
+	g_assert_cmpuint(pending, ==, MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT);
+	g_assert_cmpuint(alice->machine->backup_lookups_in_flight, ==, MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT);
+	while (alice->machine->backup_lookups_in_flight > 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(server->backup_session_gets, ==, MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* backup-key-received: once for a key this device did not hold, not for
+ * the same key again; it also forgets NOT_FOUND lookups. */
+static void
+test_backup_key_received(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *session_id = "YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYY";
+	guint received = 0;
+
+	server = mock_e2ee_new();
+	alice = setup(server);
+	g_signal_connect(alice->machine, "backup-key-received", G_CALLBACK(on_key_received), &received);
+	g_assert_true(matrix_crypto_machine_retry_backup_lookup(alice->machine, E2EE_ROOM, session_id));
+	g_assert_cmpint(await_lookup(alice, session_id), ==, MATRIX_BACKUP_LOOKUP_NOT_FOUND);
+
+	key = g_bytes_ref(alice->machine->backup_key);
+	g_assert_true(matrix_crypto_machine_import_backup_key_internal(alice->machine, key, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(received, ==, 0);
+	g_assert_cmpint(matrix_crypto_machine_get_backup_lookup(alice->machine, E2EE_ROOM, session_id), ==,
+	                MATRIX_BACKUP_LOOKUP_NOT_FOUND);
+
+	g_clear_pointer(&alice->machine->backup_key, g_bytes_unref);
+	g_assert_true(matrix_crypto_machine_import_backup_key_internal(alice->machine, key, &error));
+	g_assert_no_error(error);
+	g_assert_cmpuint(received, ==, 1);
+	g_assert_cmpint(matrix_crypto_machine_get_backup_lookup(alice->machine, E2EE_ROOM, session_id), ==,
+	                MATRIX_BACKUP_LOOKUP_NONE);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 static void
 test_progress_boxed(void)
 {
@@ -543,5 +746,9 @@ main(
 	g_test_add_func("/e2ee/backup/restore-cancel", test_restore_cancel);
 	g_test_add_func("/e2ee/backup/restore-malformed", test_restore_malformed);
 	g_test_add_func("/e2ee/backup/restore-oversized", test_restore_oversized);
+	g_test_add_func("/e2ee/backup/lookup-found", test_lookup_found);
+	g_test_add_func("/e2ee/backup/lookup-not-found", test_lookup_not_found);
+	g_test_add_func("/e2ee/backup/lookup-bounds", test_lookup_bounds);
+	g_test_add_func("/e2ee/backup/key-received", test_backup_key_received);
 	return g_test_run();
 }

@@ -768,6 +768,7 @@ matrix_crypto_machine_decrypt_room_event(
 			return fail_event(event, g_error_new(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
 			                                     "The sender withheld the key (%s)", withheld), error);
 		request_room_key(self, room_id, session_id, matrix_encrypted_event_get_sender_key(event));
+		matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
 		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_KEY,
 		                                             "The room key for this message is not available"), error);
 	}
@@ -780,6 +781,7 @@ matrix_crypto_machine_decrypt_room_event(
 		{
 			remember_utd(self, event, session_id);
 			request_room_key(self, room_id, session_id, entry->sender_key);
+			matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
 		}
 		return fail_event(event, local_error, error);
 	}

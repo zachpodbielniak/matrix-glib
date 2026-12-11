@@ -106,6 +106,7 @@ matrix_crypto_machine_import_backup_key_internal(
 	GError             **error
 ){
 	g_autofree gchar *pub = NULL;
+	gboolean is_new;
 
 	pub = public_key_of(self, key, error);
 	if (pub == NULL)
@@ -116,6 +117,7 @@ matrix_crypto_machine_import_backup_key_internal(
 		                    "The backup key does not match the current key backup");
 		return FALSE;
 	}
+	is_new = self->backup_key == NULL || !g_bytes_equal(self->backup_key, key);
 	g_clear_pointer(&self->backup_key, g_bytes_unref);
 	self->backup_key = matrix_secure_bytes_new(g_bytes_get_data(key, NULL), g_bytes_get_size(key));
 	matrix_crypto_machine_store_secret_internal(self, MATRIX_E2EE_SECRET_BACKUP, key);
@@ -123,6 +125,14 @@ matrix_crypto_machine_import_backup_key_internal(
 	    self->backup_state == MATRIX_KEY_BACKUP_STATE_UNTRUSTED)
 		matrix_crypto_machine_set_backup_state_internal(self, MATRIX_KEY_BACKUP_STATE_ENABLED);
 	save_backup_record(self);
+	/* a key we did not hold: sessions missing until now may be in the
+	 * backup (lookups that found nothing could not have opened them),
+	 * and the application may want to restore it */
+	if (is_new)
+	{
+		g_hash_table_remove_all(self->backup_lookups);
+		matrix_crypto_machine_backup_key_received_internal(self);
+	}
 	return TRUE;
 }
 
@@ -1126,6 +1136,235 @@ restore_session(
 	return ok;
 }
 
+
+/* ── Per-session lookup ──────────────────────────────────────────────── */
+
+/*
+ * When a message cannot be decrypted for want of its Megolm session, the
+ * backup is asked for that one session, so history from before this
+ * device (or a session no other device forwarded) becomes readable
+ * without a full restore.  Each "session|room" pair is asked once at a
+ * time and at most MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT pairs at once; a
+ * session the backup does not hold is remembered (NOT_FOUND) and not
+ * asked again until matrix_crypto_machine_retry_backup_lookup() or a new
+ * backup key.  The table is bounded by MATRIX_E2EE_MAX_UTD.  What comes
+ * back is checked and imported exactly like a restored session
+ * (restore_session(): it must decrypt with our backup key and carry the
+ * session id it is asked under), so a hostile server can only withhold.
+ */
+
+typedef struct
+{
+	gchar *room_id;
+	gchar *session_id;
+	gchar *pair;
+} LookupData;
+
+static void
+lookup_data_free(
+	LookupData *ld
+){
+	g_free(ld->room_id);
+	g_free(ld->session_id);
+	g_free(ld->pair);
+	g_free(ld);
+}
+
+/* Records @state for the pair (NONE forgets it) and announces it. */
+static void
+lookup_set(
+	MatrixCryptoMachine *self,
+	const gchar         *pair,
+	const gchar         *room_id,
+	const gchar         *session_id,
+	MatrixBackupLookup   state
+){
+	if (state == MATRIX_BACKUP_LOOKUP_NONE)
+		g_hash_table_remove(self->backup_lookups, pair);
+	else
+		g_hash_table_replace(self->backup_lookups, g_strdup(pair), GINT_TO_POINTER(state));
+	matrix_crypto_machine_backup_lookup_changed_internal(self, room_id, session_id);
+}
+
+static void
+on_backup_session(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self = MATRIX_CRYPTO_MACHINE(source);
+	LookupData *ld = user_data;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixPkDecryption) decryption = NULL;
+
+	if (self->backup_lookups_in_flight > 0)
+		self->backup_lookups_in_flight--;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+
+	/* 1. Not in the backup: remembered, so it is not asked again. */
+	if (root == NULL && g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		lookup_set(self, ld->pair, ld->room_id, ld->session_id, MATRIX_BACKUP_LOOKUP_NOT_FOUND);
+		lookup_data_free(ld);
+		return;
+	}
+	/* 2. Any other failure, or the key went away meanwhile. */
+	if (root == NULL || self->backup_key == NULL)
+	{
+		if (error != NULL)
+			g_debug("E2EE: key backup lookup for a session failed: %s", error->message);
+		lookup_set(self, ld->pair, ld->room_id, ld->session_id, MATRIX_BACKUP_LOOKUP_FAILED);
+		lookup_data_free(ld);
+		return;
+	}
+	/* 3. Decrypt and import like a restored session: the add retries the
+	 *    waiting messages and emits room-key-received. */
+	decryption = matrix_crypto_provider_create_pk_decryption(self->provider, self->backup_key, &error);
+	if (decryption == NULL ||
+	    !restore_session(self, decryption, ld->room_id, ld->session_id, json_node_get_object(root)))
+		lookup_set(self, ld->pair, ld->room_id, ld->session_id, MATRIX_BACKUP_LOOKUP_FAILED);
+	else
+		lookup_set(self, ld->pair, ld->room_id, ld->session_id, MATRIX_BACKUP_LOOKUP_NONE);
+	if (JSON_NODE_HOLDS_OBJECT(root))
+		matrix_e2ee_json_wipe_object(json_node_get_object(root));
+	lookup_data_free(ld);
+}
+
+/* Asks the backup for one missing session, if it can and should. */
+void
+matrix_crypto_machine_lookup_backup_session_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+){
+	g_autoptr(GHashTable) query = NULL;
+	g_autofree gchar *room = NULL;
+	g_autofree gchar *session = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *pair = NULL;
+	gpointer state;
+	LookupData *ld;
+
+	/* 1. Only with a trusted backup whose key this device holds. */
+	if (self->backup_key == NULL || self->backup_version == NULL ||
+	    self->backup_state != MATRIX_KEY_BACKUP_STATE_ENABLED ||
+	    !matrix_id_is_valid_room_id(room_id) || session_id == NULL || *session_id == '\0')
+		return;
+
+	/* 2. Once per pair at a time; never again after NOT_FOUND; bounded. */
+	pair = matrix_e2ee_pair_key(session_id, room_id);
+	if (g_hash_table_lookup_extended(self->backup_lookups, pair, NULL, &state) &&
+	    GPOINTER_TO_INT(state) != MATRIX_BACKUP_LOOKUP_FAILED)
+		return;
+	if (self->backup_lookups_in_flight >= MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT ||
+	    g_hash_table_size(self->backup_lookups) >= MATRIX_E2EE_MAX_UTD)
+		return;
+
+	/* 3. GET /room_keys/keys/{roomId}/{sessionId}?version= */
+	room = matrix_http_escape_path_segment(room_id);
+	session = matrix_http_escape_path_segment(session_id);
+	path = g_strconcat("/_matrix/client/v3/room_keys/keys/", room, "/", session, NULL);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	g_hash_table_insert(query, (gpointer)"version", self->backup_version);
+	ld = g_new0(LookupData, 1);
+	ld->room_id = g_strdup(room_id);
+	ld->session_id = g_strdup(session_id);
+	ld->pair = g_strdup(pair);
+	self->backup_lookups_in_flight++;
+	lookup_set(self, pair, room_id, session_id, MATRIX_BACKUP_LOOKUP_PENDING);
+	matrix_crypto_machine_request_internal(self, "GET", path, query, NULL, on_backup_session, ld);
+}
+
+/**
+ * matrix_crypto_machine_get_backup_lookup:
+ * @self: a #MatrixCryptoMachine
+ * @room_id: the room of an undecryptable message
+ * @session_id: its Megolm session id
+ *
+ * Where the key backup lookup for the session of an undecryptable message
+ * is.  A frontend shows it beside "Unable to decrypt":
+ *
+ * |[<!-- language="C" -->
+ * switch (matrix_crypto_machine_get_backup_lookup (machine, room_id, session_id))
+ *   {
+ *   case MATRIX_BACKUP_LOOKUP_PENDING:   detail = "Looking in your key backup…"; break;
+ *   case MATRIX_BACKUP_LOOKUP_NOT_FOUND: detail = "Not in your key backup"; break;
+ *   default: break;
+ *   }
+ * ]|
+ *
+ * Returns: the #MatrixBackupLookup (%MATRIX_BACKUP_LOOKUP_NONE when
+ *   nothing was asked)
+ */
+MatrixBackupLookup
+matrix_crypto_machine_get_backup_lookup(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+){
+	g_autofree gchar *pair = NULL;
+	gpointer state;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), MATRIX_BACKUP_LOOKUP_NONE);
+	if (room_id == NULL || session_id == NULL)
+		return MATRIX_BACKUP_LOOKUP_NONE;
+	pair = matrix_e2ee_pair_key(session_id, room_id);
+	if (!g_hash_table_lookup_extended(self->backup_lookups, pair, NULL, &state))
+		return MATRIX_BACKUP_LOOKUP_NONE;
+	return (MatrixBackupLookup)GPOINTER_TO_INT(state);
+}
+
+/**
+ * matrix_crypto_machine_retry_backup_lookup:
+ * @self: a #MatrixCryptoMachine
+ * @room_id: the room of an undecryptable message
+ * @session_id: its Megolm session id
+ *
+ * Asks the key backup for the session again, even when it did not hold
+ * it last time (a "Retry decryption" action: another session may have
+ * backed it up since).  Nothing is asked when this device holds no backup
+ * key, a lookup for the session is already running, or the in-flight
+ * bound (%MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT) is reached.
+ *
+ * Returns: %TRUE if a lookup was started
+ */
+gboolean
+matrix_crypto_machine_retry_backup_lookup(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+){
+	g_autofree gchar *pair = NULL;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	if (room_id == NULL || session_id == NULL)
+		return FALSE;
+	pair = matrix_e2ee_pair_key(session_id, room_id);
+	if (matrix_crypto_machine_get_backup_lookup(self, room_id, session_id) == MATRIX_BACKUP_LOOKUP_PENDING)
+		return FALSE;
+	g_hash_table_remove(self->backup_lookups, pair);
+	matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
+	return matrix_crypto_machine_get_backup_lookup(self, room_id, session_id) == MATRIX_BACKUP_LOOKUP_PENDING;
+}
+
+/**
+ * matrix_crypto_machine_has_backup_key:
+ * @self: a #MatrixCryptoMachine
+ *
+ * Whether this device holds the decryption key of the current key backup
+ * (so it can restore it, and look sessions up in it, without a recovery
+ * key).
+ *
+ * Returns: %TRUE if the key is held
+ */
+gboolean
+matrix_crypto_machine_has_backup_key(
+	MatrixCryptoMachine *self
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	return self->backup_key != NULL;
+}
 
 /* Flattens the downloaded `rooms` object into rd->entries.  A room whose
  * value is not an object with a `sessions` object counts as one entry

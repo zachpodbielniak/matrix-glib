@@ -83,6 +83,10 @@ Every place a timeline learns something calls =matrix_client_index_event()= (=sr
 - A room walked to the end is marked in the store (=matrix.index.history.<room id>=) and skipped next time. A purge (a room left, a switch turned off) removes the marks of the rooms it emptied, so the next walk indexes them again.
 - Passing a room id walks that room again from scratch: its rows are removed first, then rebuilt.
 
+** After many keys arrive
+
+The history walk skips messages it cannot decrypt and marks the room done. When keys for many of them arrive at once (a key backup restored on a new device), =matrix_client_reindex_encrypted_history_async(client, ...)= walks every joined encrypted room again, also rooms marked done, without removing anything: rows are written with =INSERT OR REPLACE=, so what was indexed stays, nothing is doubled, and what became readable is added. It does nothing (returns 0) while =matrix_client_get_index_encrypted()= is =FALSE=. =/event-index/reindex-encrypted= covers it.
+
 ** Backfill
 
 =matrix_client_backfill_room_async(client, room_id, since_ms, max_pages, ...)= pages a room's history back from the homeserver, 100 events per page with a pause of =MATRIX_EVENT_INDEXER_PAGE_DELAY_MS= (500 ms) between pages, until the oldest loaded message is older than =since_ms=, the room's history ends, or =max_pages= pages were fetched. Fetched events enter the timeline and the store as if the user had scrolled up, and the timeline indexes them.

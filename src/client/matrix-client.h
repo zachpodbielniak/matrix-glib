@@ -563,6 +563,32 @@ matrix_client_query_public_rooms_finish(
 	GError       **error
 );
 
+/**
+ * MATRIX_CLIENT_SEARCH_MAX_ROOMS:
+ *
+ * The most rooms one matrix_client_search_messages_async() may name.
+ */
+#define MATRIX_CLIENT_SEARCH_MAX_ROOMS (100)
+
+void
+matrix_client_search_messages_async(
+	MatrixClient        *self,
+	const gchar         *term,
+	const gchar * const *room_ids,
+	guint                limit,
+	const gchar         *next_batch,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+JsonNode *
+matrix_client_search_messages_finish(
+	MatrixClient  *self,
+	GAsyncResult  *result,
+	GError       **error
+);
+
 void
 matrix_client_get_space_hierarchy_async(
 	MatrixClient        *self,

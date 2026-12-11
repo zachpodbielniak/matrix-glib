@@ -718,6 +718,61 @@ test_history(void)
 	client_teardown(&f);
 }
 
+static gint64
+run_reindex(
+	ClientFixture *f
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 n;
+
+	matrix_client_reindex_encrypted_history_async(f->client, NULL, on_int64, &result);
+	mock_await(&result);
+	n = matrix_client_reindex_encrypted_history_finish(f->client, result, &error);
+	g_assert_no_error(error);
+	return n;
+}
+
+/* The re-index after many keys arrived: only encrypted rooms, even ones
+ * walked before, and nothing removed or doubled; nothing at all while
+ * encrypted messages are not indexed. */
+static void
+test_reindex_encrypted(void)
+{
+	ClientFixture f;
+	g_autofree gchar *json = NULL;
+
+	client_setup(&f);
+	json = g_strdup_printf("{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	                       "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$enc\","
+	                       "\"sender\":\"@bob:example.org\",\"origin_server_ts\":1,"
+	                       "\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]},"
+	                       "\"timeline\":{\"events\":[%s,%s]}}}}}",
+	                       MSG("$e1", "@bob:example.org", "10", TEXT("brisket")),
+	                       MSG("$e2", "@bob:example.org", "11", TEXT("tallow")));
+	feed(&f, json);
+	feed_timeline(&f, ROOM2, MSG("$p1", "@bob:example.org", "12", TEXT("plain")));
+	matrix_client_set_index_events(f.client, TRUE);
+	g_assert_true(matrix_room_is_encrypted(matrix_client_get_room(f.client, ROOM)));
+
+	/* walked once: both rooms marked done */
+	g_assert_cmpint(run_history(&f, NULL), ==, 3);
+	g_assert_cmpint(run_history(&f, NULL), ==, 0);
+
+	/* encrypted messages not indexed: no walk */
+	g_assert_cmpint(run_reindex(&f), ==, 0);
+
+	/* indexed: the encrypted room again, the plain one not; no duplicates */
+	matrix_client_set_index_encrypted(f.client, TRUE);
+	g_assert_cmpint(run_history(&f, NULL), >=, 0);
+	g_assert_cmpint(run_reindex(&f), ==, 2);
+	g_assert_cmpint(matrix_store_count_index(f.store, ROOM, NULL), ==, 2);
+	g_assert_cmpint(matrix_store_count_index(f.store, ROOM2, NULL), ==, 1);
+	g_assert_cmpint(run_reindex(&f), ==, 2);
+	g_assert_cmpint(matrix_store_count_index(f.store, ROOM, NULL), ==, 2);
+	client_teardown(&f);
+}
+
 #define MESSAGES_PATH "/_matrix/client/v3/rooms/" ROOM "/messages"
 
 /* Backfill pages history in until the cutoff, and the index follows. */
@@ -868,6 +923,7 @@ main(
 	g_test_add_func("/event-index/from-event", test_from_event);
 	g_test_add_func("/event-index/timeline-policy", test_timeline_policy);
 	g_test_add_func("/event-index/history", test_history);
+	g_test_add_func("/event-index/reindex-encrypted", test_reindex_encrypted);
 	g_test_add_func("/event-index/backfill", test_backfill);
 	g_test_add_func("/event-index/threaded", test_threaded);
 	return g_test_run();

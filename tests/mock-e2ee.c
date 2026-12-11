@@ -42,6 +42,7 @@ typedef struct
 	JsonObject     *account_data;  /* user -> {type -> content} */
 	JsonObject     *backup;        /* current version info, or NULL */
 	JsonObject     *backup_keys;   /* {rooms: ...} */
+	guint           backup_session_gets; /* GET /room_keys/keys/{room}/{session} served */
 	guint           next_event;
 	guint           next_backup;
 	gboolean        require_uia;
@@ -674,7 +675,62 @@ h_backup_version(
 	e2ee_reply_text(msg, 200, reply);
 }
 
-G_GNUC_UNUSED static void
+G_GNUC_UNUSED /* GET /room_keys/keys/{roomId}/{sessionId}: one backed-up session.  Room
+ * ids hold no '/', so the first segment is the room and the rest (a
+ * base64 session id may hold '/') the session. */
+static void
+h_backup_session(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	MockE2ee *server;
+	g_autofree gchar *expected = NULL;
+	g_autofree gchar *room = NULL;
+	const gchar *rest;
+	const gchar *slash;
+	JsonObject *sessions;
+
+	(void)mock;
+	server = user_data;
+	server->backup_session_gets++;
+	if (server->backup == NULL)
+	{
+		e2ee_reply_text(msg, 404, "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"no backup\"}");
+		return;
+	}
+	expected = g_strconcat("version=", json_object_get_string_member(server->backup, "version"), NULL);
+	if (g_strcmp0(request->query, expected) != 0)
+	{
+		e2ee_reply_text(msg, 403, "{\"errcode\":\"M_WRONG_ROOM_KEYS_VERSION\",\"error\":\"wrong version\"}");
+		return;
+	}
+	rest = request->path + strlen("/_matrix/client/v3/room_keys/keys/");
+	slash = strchr(rest, '/');
+	if (slash == NULL)
+	{
+		e2ee_reply_text(msg, 400, "{\"errcode\":\"M_UNRECOGNIZED\",\"error\":\"bad path\"}");
+		return;
+	}
+	room = g_strndup(rest, (gsize)(slash - rest));
+	sessions = NULL;
+	if (server->backup_keys != NULL && json_object_has_member(server->backup_keys, "rooms"))
+	{
+		JsonObject *rooms = json_object_get_object_member(server->backup_keys, "rooms");
+
+		if (json_object_has_member(rooms, room))
+			sessions = json_object_get_object_member(json_object_get_object_member(rooms, room), "sessions");
+	}
+	if (sessions == NULL || !json_object_has_member(sessions, slash + 1))
+	{
+		e2ee_reply_text(msg, 404, "{\"errcode\":\"M_NOT_FOUND\",\"error\":\"no such session\"}");
+		return;
+	}
+	e2ee_reply(msg, 200, json_object_get_object_member(sessions, slash + 1));
+}
+
+static void
 h_backup_keys(
 	MockHomeserver    *mock,
 	SoupServerMessage *msg,
@@ -924,6 +980,8 @@ mock_e2ee_new(void)
 	                            server);
 	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/room_keys/keys", h_backup_keys, server);
 	mock_homeserver_add_handler(server->mock, "GET", "/_matrix/client/v3/room_keys/keys", h_backup_keys, server);
+	mock_homeserver_add_handler(server->mock, "GET", "/_matrix/client/v3/room_keys/keys/*", h_backup_session,
+	                            server);
 	return server;
 }
 

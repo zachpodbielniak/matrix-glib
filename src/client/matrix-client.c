@@ -4140,6 +4140,120 @@ matrix_client_query_public_rooms_finish(
 }
 
 /**
+ * matrix_client_search_messages_async:
+ * @self: a #MatrixClient
+ * @term: the words to search for (1 to 1024 bytes of UTF-8)
+ * @room_ids: (nullable) (array zero-terminated=1): only these rooms (at
+ *   most %MATRIX_CLIENT_SEARCH_MAX_ROOMS), or %NULL for every room
+ * @limit: the page size (0 for the server default, at most 100)
+ * @next_batch: (nullable): the `next_batch` of a previous page
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Searches message bodies on the homeserver with `POST /search`
+ * (`room_events`, key `content.body`, newest first).  The homeserver
+ * searches only what it can read: encrypted rooms never match.  Use it
+ * for history this device never synced; the term leaves the device, so a
+ * frontend should say so before calling it.  Nothing is stored.
+ *
+ * |[<!-- language="C" -->
+ * const gchar *rooms[] = { "!abc:example.org", NULL };
+ * matrix_client_search_messages_async (client, "release notes", rooms, 20, NULL,
+ *                                      NULL, on_searched, self);
+ * ]|
+ */
+void
+matrix_client_search_messages_async(
+	MatrixClient        *self,
+	const gchar         *term,
+	const gchar * const *room_ids,
+	guint                limit,
+	const gchar         *next_batch,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GHashTable) query = NULL;
+	JsonObject *body;
+	JsonObject *categories;
+	JsonObject *room_events;
+	JsonObject *filter;
+	JsonArray *keys;
+	guint n;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	if (!check_logged_in(self, matrix_client_search_messages_async, callback, user_data))
+		return;
+
+	/* 1. The arguments: a bounded term, valid room ids, a bounded page. */
+	n = room_ids != NULL ? g_strv_length((gchar **)room_ids) : 0;
+	if (term == NULL || *term == '\0' || strlen(term) > 1024 || !g_utf8_validate(term, -1, NULL) ||
+	    n > MATRIX_CLIENT_SEARCH_MAX_ROOMS || limit > 100)
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_search_messages_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid search");
+		return;
+	}
+	for (i = 0; i < n; i++)
+		if (!matrix_id_is_valid_room_id(room_ids[i]))
+		{
+			g_task_report_new_error(self, callback, user_data, matrix_client_search_messages_async, MATRIX_ERROR,
+			                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid room id");
+			return;
+		}
+
+	/* 2. The body: search_categories.room_events. */
+	room_events = json_object_new();
+	json_object_set_string_member(room_events, "search_term", term);
+	keys = json_array_new();
+	json_array_add_string_element(keys, "content.body");
+	json_object_set_array_member(room_events, "keys", keys);
+	json_object_set_string_member(room_events, "order_by", "recent");
+	filter = json_object_new();
+	if (limit > 0)
+		json_object_set_int_member(filter, "limit", limit);
+	if (n > 0)
+	{
+		JsonArray *rooms = json_array_new();
+
+		for (i = 0; i < n; i++)
+			json_array_add_string_element(rooms, room_ids[i]);
+		json_object_set_array_member(filter, "rooms", rooms);
+	}
+	json_object_set_object_member(room_events, "filter", filter);
+	categories = json_object_new();
+	json_object_set_object_member(categories, "room_events", room_events);
+	body = json_object_new();
+	json_object_set_object_member(body, "search_categories", categories);
+	query = g_hash_table_new(g_str_hash, g_str_equal);
+	if (next_batch != NULL)
+		g_hash_table_insert(query, (gpointer)"next_batch", (gpointer)next_batch);
+	client_request(self, matrix_client_search_messages_async, "POST", "/_matrix/client/v3/search", query, body,
+	               cancellable, callback, user_data);
+}
+
+/**
+ * matrix_client_search_messages_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable): the response
+ *   (`search_categories.room_events` with `results[].result` events,
+ *   `count` and `next_batch`); its fields are untrusted
+ */
+JsonNode *
+matrix_client_search_messages_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_node(self, result, error);
+}
+
+/**
  * matrix_client_get_space_hierarchy_async:
  * @self: a #MatrixClient
  * @room_id: the space

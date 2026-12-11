@@ -68,8 +68,11 @@ Public on =MatrixClient= since v0.5.0 (declared in =matrix-pushers.h= and =matri
 | =query_public_rooms_async(server, filter, limit, since)= | =POST /publicRooms= |
 | =get_space_hierarchy_async(room_id, from, limit)= | =GET /_matrix/client/v1/rooms/{roomId}/hierarchy= |
 | =search_user_directory_async(term, limit)= | =POST /user_directory/search= |
+| =search_messages_async(term, room_ids, limit, next_batch)= | =POST /search= (=room_events=, key =content.body=, newest first, =filter.rooms=, =?next_batch==) |
 
-Directory, hierarchy and user-search results are returned as the raw (untrusted) =JsonNode=.
+Directory, hierarchy, user-search and message-search results are returned as the raw (untrusted) =JsonNode=.
+
+=search_messages_async()= is the homeserver's own search, for history this device never synced. The server can only search what it can read: encrypted rooms never match. The term leaves the device, so applications should say so before calling it; nothing is stored. Bad input is refused before anything is sent (=MATRIX_ERROR_INVALID_ARGUMENT=): an empty or longer than 1024-byte term, invalid UTF-8, an invalid room id, more than =MATRIX_CLIENT_SEARCH_MAX_ROOMS= (100) rooms or a page over 100.
 
 *** Creating spaces (=MatrixCreateRoomOptions=)
 

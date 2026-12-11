@@ -280,6 +280,8 @@ struct _MatrixCryptoMachine
 	gboolean              backup_uploading;
 	guint                 backup_timer;
 	guint                 restore_max_sessions; /* tests: overrides MATRIX_BACKUP_RESTORE_MAX_SESSIONS when non-zero */
+	GHashTable           *backup_lookups; /* "session_id|room_id" -> MatrixBackupLookup (not NONE) */
+	guint                 backup_lookups_in_flight;
 
 	/* Verification. */
 	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
@@ -929,6 +931,25 @@ matrix_crypto_machine_import_backup_key_internal(
 	MatrixCryptoMachine *self,
 	GBytes              *key,
 	GError             **error
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_lookup_backup_session_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_backup_lookup_changed_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_backup_key_received_internal(
+	MatrixCryptoMachine *self
 );
 
 /* ── Verification (matrix-verification-request.c) ────────────────────── */

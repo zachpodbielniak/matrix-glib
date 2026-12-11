@@ -118,6 +118,21 @@ matrix_client_index_history_finish(
 );
 
 void
+matrix_client_reindex_encrypted_history_async(
+	MatrixClient        *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gint64
+matrix_client_reindex_encrypted_history_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
+void
 matrix_client_backfill_room_async(
 	MatrixClient        *self,
 	const gchar         *room_id,

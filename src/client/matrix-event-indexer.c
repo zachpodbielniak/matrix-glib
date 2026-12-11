@@ -15,6 +15,12 @@
  *   3. Backfill: matrix_client_backfill_room_async() pages a room's
  *      history back from the homeserver (which goes through 1).
  *
+ * A walk skips messages it cannot decrypt.  When keys arrive for many of
+ * them at once (a key backup restored on a new device),
+ * matrix_client_reindex_encrypted_history_async() walks every encrypted
+ * room again without removing anything: rows are written with INSERT OR
+ * REPLACE, so what was indexed stays and what became readable is added.
+ *
  * No disk I/O happens on the main loop.  matrix_client_index_event()
  * only builds the row and queues it; an idle (or a full queue) hands the
  * queue to the index's thread (matrix-event-index-worker.c), which
@@ -657,6 +663,99 @@ matrix_client_index_history_async(
  */
 gint64
 matrix_client_index_history_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), -1);
+	return (gint64)g_task_propagate_int(G_TASK(result), error);
+}
+
+/**
+ * matrix_client_reindex_encrypted_history_async:
+ * @self: a #MatrixClient
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Walks the stored history of every joined encrypted room again, as
+ * matrix_client_index_history_async() does, even rooms walked before,
+ * and without removing their rows: a row is replaced in place, so the
+ * messages that could not be decrypted on the earlier walk, and can be
+ * now, are added.  Call it after many keys arrived at once, typically
+ * when a key backup restore finished on a new device:
+ *
+ * |[<!-- language="C" -->
+ * static void
+ * on_restored (GObject *source, GAsyncResult *result, gpointer user_data)
+ * {
+ *   MatrixClient *client = user_data;
+ *   g_autoptr(MatrixBackupRestoreProgress) done = NULL;
+ *
+ *   done = matrix_crypto_machine_restore_key_backup_with_progress_finish (
+ *     MATRIX_CRYPTO_MACHINE (source), result, NULL);
+ *   if (done != NULL)
+ *     matrix_client_reindex_encrypted_history_async (client, NULL, NULL, NULL);
+ * }
+ * ]|
+ *
+ * Nothing happens unless encrypted messages are indexed
+ * (matrix_client_get_index_encrypted()); the task then returns 0.
+ */
+void
+matrix_client_reindex_encrypted_history_async(
+	MatrixClient        *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	HistoryWalk *walk;
+	GListModel *rooms;
+	guint n;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_reindex_encrypted_history_async);
+	if (matrix_client_get_store(self) == NULL || !matrix_client_get_index_events(self))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED, "The event index is turned off");
+		g_object_unref(task);
+		return;
+	}
+	walk = g_new0(HistoryWalk, 1);
+	walk->room_ids = g_ptr_array_new_with_free_func(g_free);
+	walk->before = G_MAXINT64;
+	walk->force = TRUE;
+	walk->edits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	g_task_set_task_data(task, walk, (GDestroyNotify)history_walk_free);
+	if (matrix_client_get_index_encrypted(self))
+	{
+		rooms = matrix_client_get_rooms(self);
+		n = g_list_model_get_n_items(rooms);
+		for (i = 0; i < n; i++)
+		{
+			g_autoptr(MatrixRoom) room = g_list_model_get_item(rooms, i);
+
+			if (matrix_room_is_encrypted(room))
+				g_ptr_array_add(walk->room_ids, g_strdup(matrix_room_get_room_id(room)));
+		}
+	}
+	history_next(task);
+}
+
+/**
+ * matrix_client_reindex_encrypted_history_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: the number of rows written, or -1 on error
+ */
+gint64
+matrix_client_reindex_encrypted_history_finish(
 	MatrixClient *self,
 	GAsyncResult *result,
 	GError      **error
