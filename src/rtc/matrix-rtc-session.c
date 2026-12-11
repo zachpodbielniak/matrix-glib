@@ -26,6 +26,7 @@
 
 #include "rtc/matrix-rtc-session.h"
 #include "rtc/matrix-rtc-private.h"
+#include "client/matrix-client-private.h"
 
 #include <string.h>
 
@@ -1245,47 +1246,36 @@ on_restarted(
 	gpointer      user_data
 ){
 	MatrixRtcSession *self;
-	g_autoptr(JsonNode) root = NULL;
 	g_autoptr(GError) error = NULL;
-	guint status;
 
-	root = matrix_http_request_finish(MATRIX_HTTP(source), result, &status, &error);
-	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+	if (matrix_client_update_delayed_event_finish(MATRIX_CLIENT(source), result, &error) ||
+	    g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
 		return;
 	self = MATRIX_RTC_SESSION(user_data);
-	if (root == NULL && status == 404)
+	if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
 	{
 		/* The delayed leave already fired: we look gone to everyone.
 		 * Publish again with a fresh delayed leave. */
 		g_clear_pointer(&self->delay_id, g_free);
 		republish(self);
 	}
-	else if (root == NULL)
+	else
 		g_debug("MatrixRTC: restarting the delayed leave failed: %s", error->message);
 }
 
-/* POSTs an MSC4140 management action for our delayed leave. */
+/* Restarts or cancels our delayed leave (the shared MSC4140 management
+ * call, matrix-delayed-events.c), never retried behind a rate limit:
+ * the upkeep timer tries again in a few seconds anyway. */
 static void
 delayed_action(
 	MatrixRtcSession    *self,
-	const gchar         *action,
+	MatrixDelayedAction  action,
 	GCancellable        *cancellable,
 	GAsyncReadyCallback  callback,
 	gpointer             user_data
 ){
-	g_autoptr(JsonObject) body_object = NULL;
-	g_autoptr(JsonNode) body = NULL;
-	g_autofree gchar *id = NULL;
-	g_autofree gchar *path = NULL;
-
-	id = matrix_http_escape_path_segment(self->delay_id);
-	path = g_strconcat(DELAYED_PREFIX "/delayed_events/", id, NULL);
-	body_object = json_object_new();
-	json_object_set_string_member(body_object, "action", action);
-	body = matrix_rtc_json_node(body_object);
-	matrix_http_request_async(matrix_client_get_http(self->client), "POST", path, NULL, body,
-	                          MATRIX_HTTP_FLAG_NO_RETRY | MATRIX_HTTP_FLAG_ALLOW_EMPTY_BODY, cancellable,
-	                          callback, user_data);
+	matrix_client_update_delayed_event_internal(self->client, self->delay_id, action, MATRIX_HTTP_FLAG_NO_RETRY,
+	                                            cancellable, callback, user_data);
 }
 
 static gboolean
@@ -1297,7 +1287,7 @@ on_restart_timer(
 	self = user_data;
 	/* Without a delayed leave (unsupported) only the refresh runs. */
 	if (self->delay_id != NULL && !self->republishing)
-		delayed_action(self, "restart", self->cancellable, on_restarted, self);
+		delayed_action(self, MATRIX_DELAYED_ACTION_RESTART, self->cancellable, on_restarted, self);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -1361,7 +1351,7 @@ on_join_published(
 	{
 		/* Our delayed leave would publish a leave anyway; cancel it. */
 		if (self->delay_id != NULL)
-			delayed_action(self, "cancel", NULL, NULL, NULL);
+			delayed_action(self, MATRIX_DELAYED_ACTION_CANCEL, NULL, NULL, NULL);
 		g_clear_pointer(&self->delay_id, g_free);
 		g_free(event_id);
 		g_task_return_error(task, error);
@@ -1589,13 +1579,11 @@ on_delay_cancelled(
 ){
 	GTask *task;
 	MatrixRtcSession *self;
-	g_autoptr(JsonNode) root = NULL;
 	g_autoptr(GError) error = NULL;
 
 	task = user_data;
 	self = g_task_get_source_object(task);
-	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
-	if (root == NULL)
+	if (!matrix_client_update_delayed_event_finish(MATRIX_CLIENT(source), result, &error))
 		g_debug("MatrixRTC: cancelling the delayed leave failed: %s", error->message);
 	publish(self, PUBLISH_LEAVE, build_leave_content(self, "leave"), g_task_get_cancellable(task),
 	        on_leave_published, task);
@@ -1634,7 +1622,7 @@ matrix_rtc_session_leave_async(
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_JOINED]);
 	if (self->delay_id != NULL)
 	{
-		delayed_action(self, "cancel", cancellable, on_delay_cancelled, task);
+		delayed_action(self, MATRIX_DELAYED_ACTION_CANCEL, cancellable, on_delay_cancelled, task);
 		g_clear_pointer(&self->delay_id, g_free);
 		return;
 	}
