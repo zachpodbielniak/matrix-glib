@@ -204,6 +204,7 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->members_loaded, g_hash_table_unref);
 	g_clear_pointer(&self->key_requests, g_hash_table_unref);
 	g_clear_pointer(&self->requested, g_hash_table_unref);
+	g_clear_pointer(&self->pending_backup_key, g_bytes_unref);
 	g_clear_pointer(&self->backup_lookups, g_hash_table_unref);
 	g_clear_pointer(&self->master_seed, g_bytes_unref);
 	g_clear_pointer(&self->self_signing_seed, g_bytes_unref);

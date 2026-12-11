@@ -727,6 +727,43 @@ test_backup_key_received(void)
 	mock_e2ee_free(server);
 }
 
+/* A backup key shared before this device checked the server's backup (a
+ * new session, verified by another): held, the backup checked, then
+ * imported, and backup-key-received emitted. */
+static void
+test_backup_key_before_check(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 deadline;
+	guint received = 0;
+
+	server = mock_e2ee_new();
+	alice = setup(server);
+	g_signal_connect(alice->machine, "backup-key-received", G_CALLBACK(on_key_received), &received);
+	key = g_bytes_ref(alice->machine->backup_key);
+	g_clear_pointer(&alice->machine->backup_key, g_bytes_unref);
+	g_clear_pointer(&alice->machine->backup_public_key, g_free);
+	g_clear_pointer(&alice->machine->backup_version, g_free);
+	alice->machine->backup_state = MATRIX_KEY_BACKUP_STATE_UNKNOWN;
+
+	g_assert_true(matrix_crypto_machine_import_backup_key_internal(alice->machine, key, &error));
+	g_assert_no_error(error);
+	g_assert_false(matrix_crypto_machine_has_backup_key(alice->machine));
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (!matrix_crypto_machine_has_backup_key(alice->machine))
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_assert_cmpuint(received, ==, 1);
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_ENABLED);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 static void
 test_progress_boxed(void)
 {
@@ -750,5 +787,6 @@ main(
 	g_test_add_func("/e2ee/backup/lookup-not-found", test_lookup_not_found);
 	g_test_add_func("/e2ee/backup/lookup-bounds", test_lookup_bounds);
 	g_test_add_func("/e2ee/backup/key-received", test_backup_key_received);
+	g_test_add_func("/e2ee/backup/key-before-check", test_backup_key_before_check);
 	return g_test_run();
 }

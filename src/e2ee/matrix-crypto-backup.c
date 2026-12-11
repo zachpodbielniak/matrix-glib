@@ -98,7 +98,37 @@ matrix_crypto_machine_load_backup_internal(
 		self->backup_state = (MatrixKeyBackupState)state;
 }
 
-/* Accepts a backup decryption key only if it matches the backup. */
+/* The backup was checked for a key that arrived before it: import it now. */
+static void
+on_pending_backup_checked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self = MATRIX_CRYPTO_MACHINE(source);
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+
+	(void)user_data;
+	(void)matrix_crypto_machine_check_key_backup_finish(self, result, &error);
+	key = g_steal_pointer(&self->pending_backup_key);
+	if (key == NULL)
+		return;
+	if (self->backup_public_key == NULL)
+	{
+		g_message("E2EE: a shared backup key was dropped: there is no key backup to use it with%s%s",
+		          error != NULL ? ": " : "", error != NULL ? error->message : "");
+		return;
+	}
+	if (!matrix_crypto_machine_import_backup_key_internal(self, key, &error))
+		g_message("E2EE: Refused the shared secret m.megolm_backup.v1: %s", error->message);
+}
+
+/* Accepts a backup decryption key only if it matches the backup.  A key
+ * that arrives before this device checked the server's backup (a new
+ * session verified by another, which shares the key at once) is held
+ * while the backup is checked, then imported if it matches: refusing it
+ * would leave the new session unable to read history from before it. */
 gboolean
 matrix_crypto_machine_import_backup_key_internal(
 	MatrixCryptoMachine *self,
@@ -111,6 +141,13 @@ matrix_crypto_machine_import_backup_key_internal(
 	pub = public_key_of(self, key, error);
 	if (pub == NULL)
 		return FALSE;
+	if (self->backup_public_key == NULL && self->ready)
+	{
+		g_clear_pointer(&self->pending_backup_key, g_bytes_unref);
+		self->pending_backup_key = matrix_secure_bytes_new(g_bytes_get_data(key, NULL), g_bytes_get_size(key));
+		matrix_crypto_machine_check_key_backup_async(self, NULL, on_pending_backup_checked, NULL);
+		return TRUE;
+	}
 	if (self->backup_public_key == NULL || strcmp(pub, self->backup_public_key) != 0)
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
