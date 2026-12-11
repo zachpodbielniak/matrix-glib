@@ -111,7 +111,8 @@ LIB_SOURCES = \
 	src/e2ee/matrix-crypto-ssss.c \
 	src/e2ee/matrix-crypto-backup.c \
 	src/e2ee/matrix-crypto-dehydrated.c \
-	src/e2ee/matrix-qr-login.c
+	src/e2ee/matrix-qr-login.c \
+	src/games/matrix-game-crypto.c
 
 PUBLIC_HEADERS = \
 	src/matrix-glib.h \
@@ -184,7 +185,8 @@ PUBLIC_HEADERS = \
 	src/e2ee/matrix-qr-code.h \
 	src/e2ee/matrix-verification-request.h \
 	src/e2ee/matrix-crypto-machine.h \
-	src/e2ee/matrix-qr-login.h
+	src/e2ee/matrix-qr-login.h \
+	src/games/matrix-game-crypto.h
 
 # MatrixRTC: the optional libmatrix-glib-rtc-1.0 (built when RTC=1).
 RTC_SOURCES = \
