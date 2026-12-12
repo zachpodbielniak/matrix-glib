@@ -1,0 +1,43 @@
+#+title: Searching messages
+#+description: Two ways to search messages: the homeserver's /search (matrix_client_search_messages_async(), unencrypted rooms, the term leaves the device) and the local event index (every readable message on this device, encrypted rooms included, nothing sent)
+#+authors: Zach Podbielniak
+#+created: 2026-12-11
+
+* Overview
+
+matrix-glib can search messages two ways, and an application usually wants both:
+
+| | The local event index | The homeserver's =/search= |
+|-+-----------------------+----------------------------|
+| What it searches | every message this device could read, encrypted rooms included | what the server can read: unencrypted rooms only |
+| What leaves the device | nothing | the search term (and the room filter) |
+| History this device never synced | no | yes |
+| API | =MatrixEventQuery= over the store ([[file:../storage/event-index.org][event index]]) | =matrix_client_search_messages_async()= |
+
+lattice searches the index first and offers the server only when the index finds little, and only when asked (its =search.server= option).
+
+* matrix_client_search_messages_async()
+
+#+begin_src c
+const gchar *rooms[] = { "!abc:example.org", NULL };
+
+matrix_client_search_messages_async (client, "brisket", rooms, 20, NULL, NULL, on_found, self);
+/* on_found: matrix_client_search_messages_finish () returns the raw (untrusted) JsonNode */
+#+end_src
+
+- =POST /_matrix/client/v3/search= with =room_events=, key =content.body=, newest first; =room_ids= becomes =filter.rooms=; =next_batch= continues a previous page (=?next_batch==).
+- The answer is returned as the raw, untrusted =JsonNode=: result groups, highlights and context are not parsed. Nothing is stored; the results never enter a timeline or the event index.
+- Refused before anything is sent (=MATRIX_ERROR_INVALID_ARGUMENT=): an empty term or one longer than 1024 bytes, invalid UTF-8, an invalid room id, more than =MATRIX_CLIENT_SEARCH_MAX_ROOMS= (100) rooms, or a page over 100.
+
+* Privacy
+
+The term leaves the device, so an application should say so before calling it, and should not offer it for an encrypted room (the server cannot find anything there; searching it would only tell the server what was looked for). lattice sends only the plain words of a quick search, never its =from:=, =in:= or =has:= filters.
+
+* The local index
+
+Messages this device decrypted are in the encrypted store's event index (since 0.11.0), searched with =MatrixEventQuery= without any request. Messages that become readable later (a key from the backup or another session) are indexed again with =matrix_client_reindex_encrypted_history_async()= (0.15.0; see [[file:../e2ee/key-backup.org][key backup]]). See [[file:../storage/event-index.org][the event index]].
+
+* Tests
+
+- =/send/client-actions= (=tests/test-send.c=): the =/search= request (term, rooms, limit, =next_batch=) and every refusal.
+- =test-event-index=: the local index, its queries, and re-indexing after late decryption.
