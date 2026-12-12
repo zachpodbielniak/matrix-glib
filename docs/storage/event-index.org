@@ -78,7 +78,7 @@ Every place a timeline learns something calls =matrix_client_index_event()= (=sr
 
 =matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It reads =MATRIX_EVENT_INDEXER_CHUNK= (100) stored events at a time on the index's thread, and decrypts and queues each chunk on the main loop between reads.
 
-- It reads each room newest first, so an edit is seen before the message it edits; the newest edit from the message's own sender is applied.
+- It reads each room newest first, so an edit is seen before the message it edits. Edits are kept per (message, sender), the newest of each by =origin_server_ts=, and only the one from the message's own sender is applied when the message comes up (an encrypted message only takes an encrypted edit, as in the timeline): a newer fake edit from another user can no longer hide the author's real edit from the index (=/event-index/history=).
 - Encrypted messages are decrypted with the keys this device holds (=matrix_encryptor_process_event()=, not live: in-room verification messages are never acted on). Messages whose keys are missing are skipped; they get their row later, when a timeline decrypts them.
 - A room walked to the end is marked in the store (=matrix.index.history.<room id>=) and skipped next time. A purge (a room left, a switch turned off) removes the marks of the rooms it emptied, so the next walk indexes them again.
 - Passing a room id walks that room again from scratch: its rows are removed first, then rebuilt.

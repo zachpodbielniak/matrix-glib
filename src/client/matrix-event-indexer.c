@@ -361,7 +361,7 @@ typedef struct
 	guint       room;       /* index into room_ids */
 	gint64      before;     /* store cursor in the current room */
 	gboolean    force;      /* walk even rooms marked done */
-	GHashTable *edits;      /* target id -> newest edit MatrixEvent (current room) */
+	GHashTable *edits;      /* "target id\x1fsender" -> newest edit MatrixEvent (current room) */
 	gint64      indexed;    /* rows queued */
 } HistoryWalk;
 
@@ -384,13 +384,41 @@ readable(
 	return event;
 }
 
+/* The walk's key for the edits of @target by @sender. */
+static gchar *
+edit_key(
+	const gchar *target,
+	const gchar *sender
+){
+	return g_strconcat(target, "\x1f", sender != NULL ? sender : "", NULL);
+}
+
+/* Whether @a is a newer edit than @b (origin_server_ts, then event id,
+ * as the timeline picks the latest edit). */
+static gboolean
+edit_is_newer(
+	MatrixEvent *a,
+	MatrixEvent *b
+){
+	gint64 ta;
+	gint64 tb;
+
+	ta = matrix_event_get_origin_server_ts(a);
+	tb = matrix_event_get_origin_server_ts(b);
+	if (ta != tb)
+		return ta > tb;
+	return g_strcmp0(matrix_event_get_event_id(a), matrix_event_get_event_id(b)) > 0;
+}
+
 /*
  * index_stored:
  *
  * Queues the row of one stored event of the walk.  The walk goes newest
- * first, so an edit is always seen before the message it edits: edits
- * are kept (the newest per target, from the target's sender) and applied
- * when their target comes up.
+ * first, so an edit is always seen before the message it edits.  Edits
+ * are kept per (target, sender), the newest of each, and only the one
+ * from the target's own sender is considered when the target comes up:
+ * keeping just the first edit seen per target let a later fake edit from
+ * another user hide the author's real edit from the index.
  */
 static void
 index_stored(
@@ -399,6 +427,7 @@ index_stored(
 	MatrixEvent  *event
 ){
 	g_autoptr(MatrixIndexedEvent) row = NULL;
+	g_autofree gchar *key = NULL;
 	MatrixEvent *eff;
 	MatrixEvent *edit;
 	const gchar *replaces;
@@ -411,8 +440,13 @@ index_stored(
 		replaces = matrix_message_event_get_replaces(MATRIX_MESSAGE_EVENT(eff));
 		if (replaces != NULL)
 		{
-			if (!g_hash_table_contains(walk->edits, replaces))
-				g_hash_table_insert(walk->edits, g_strdup(replaces), g_object_ref(event));
+			MatrixEvent *known;
+
+			/* the sender the homeserver attests, as the timeline judges it */
+			key = edit_key(replaces, matrix_event_get_sender(event));
+			known = g_hash_table_lookup(walk->edits, key);
+			if (known == NULL || edit_is_newer(event, known))
+				g_hash_table_insert(walk->edits, g_steal_pointer(&key), g_object_ref(event));
 			return;
 		}
 	}
@@ -423,9 +457,12 @@ index_stored(
 	if (matrix_indexed_event_get_encrypted(row) && !matrix_client_get_index_encrypted(self))
 		return;
 
-	/* A valid edit (same sender, same type) replaces the text. */
-	edit = g_hash_table_lookup(walk->edits, matrix_indexed_event_get_event_id(row));
+	/* A valid edit (same sender, same type; encrypted if the original
+	 * is) replaces the text. */
+	key = edit_key(matrix_indexed_event_get_event_id(row), matrix_indexed_event_get_sender(row));
+	edit = g_hash_table_lookup(walk->edits, key);
 	if (edit != NULL && readable(edit) != NULL &&
+	    (!matrix_indexed_event_get_encrypted(row) || MATRIX_IS_ENCRYPTED_EVENT(edit)) &&
 	    g_strcmp0(matrix_event_get_sender(edit), matrix_indexed_event_get_sender(row)) == 0 &&
 	    g_strcmp0(matrix_event_get_event_type(readable(edit)), matrix_indexed_event_get_event_type(row)) == 0)
 	{

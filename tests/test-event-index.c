@@ -663,7 +663,8 @@ run_history(
 	return n;
 }
 
-/* Stored history indexed after the fact, edits applied, once per room. */
+/* Stored history indexed after the fact, edits applied (only the
+ * author's, however many fakes are newer), once per room. */
 static void
 test_history(void)
 {
@@ -682,6 +683,8 @@ test_history(void)
 		                       "\"origin_server_ts\":%u,\"content\":{\"msgtype\":\"m.text\",\"body\":\"old %u\"}}",
 		                       i > 0 ? "," : "", i, 1000 + i, i);
 	g_string_append(events, "," MSG("$edit", "@bob:example.org", "5000", EDIT("$h3", "edited three")));
+	/* a later fake edit by someone else must not hide bob's real one */
+	g_string_append(events, "," MSG("$fake", "@mallory:example.org", "6000", EDIT("$h3", "forged three")));
 	g_string_append(events, ",{\"type\":\"m.room.redaction\",\"event_id\":\"$red\",\"sender\":\"@bob:example.org\","
 	                         "\"origin_server_ts\":5001,\"content\":{\"redacts\":\"$h4\"}}");
 	json = g_strdup_printf("{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{"
@@ -702,6 +705,7 @@ test_history(void)
 	/* 130 messages, one of them redacted; the second room's one. */
 	g_assert_cmpint(run_history(&f, NULL), ==, MATRIX_EVENT_INDEXER_CHUNK + 30 - 1 + 1);
 	SEARCH(&f, "three", "$h3=edited three");
+	SEARCH(&f, "forged", "");
 	SEARCH(&f, "old 4", "$h49=old 49 $h48=old 48 $h47=old 47 $h46=old 46 $h45=old 45 $h44=old 44 $h43=old 43 "
 	                    "$h42=old 42 $h41=old 41 $h40=old 40");
 	/* Done once: nothing to walk the second time. */
