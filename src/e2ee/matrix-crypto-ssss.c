@@ -648,7 +648,10 @@ on_single_written(
 	g_autoptr(GError) error = NULL;
 
 	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
-	if (root == NULL)
+	/* stopped (matrix_crypto_machine_stop()): not a failure */
+	if (root == NULL && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		g_debug("E2EE: storing a secret in secret storage was cancelled");
+	else if (root == NULL)
 		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
 }
 
