@@ -16,6 +16,7 @@
 
 #include <matrix-glib.h>
 #include "rtc/matrix-rtc-types.h"
+#include "rtc/matrix-rtc-transport.h"
 
 G_BEGIN_DECLS
 
@@ -179,11 +180,31 @@ matrix_rtc_random_hex(
 	gsize bytes
 );
 
+/* A service URL: https (wss for an SFU); http (ws) only on a loopback
+ * host and only when @allow_loopback (our own, configured or homeserver-
+ * advertised services; never a URL taken from a room event). */
 G_GNUC_INTERNAL gboolean
 matrix_rtc_check_service_url(
 	const gchar *url,
 	gboolean     websocket,
+	gboolean     allow_loopback,
 	GError     **error
+);
+
+/* Whether two service URLs name the same service (trailing '/' aside). */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_service_url_equal(
+	const gchar *a,
+	const gchar *b
+);
+
+/* matrix_rtc_transport_new_from_json() for a transport that came from a
+ * room event (another member's membership): https/wss only, never
+ * loopback. */
+G_GNUC_INTERNAL MatrixRtcTransport *
+matrix_rtc_transport_new_from_room_json_internal(
+	JsonObject *json,
+	GError    **error
 );
 
 G_END_DECLS

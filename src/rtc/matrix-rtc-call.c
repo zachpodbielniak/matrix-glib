@@ -105,6 +105,7 @@ struct _MatrixRtcCall
 	GHashTable              *pending_cids;   /* cid -> LiveKit TrackSource */
 	GHashTable              *local_tracks;   /* LiveKit TrackSource -> track sid */
 	gulong                   key_set_handler;
+	gulong                   memberships_handler;
 	GCancellable            *cancellable;
 };
 
@@ -149,6 +150,8 @@ matrix_rtc_call_dispose(
 	g_clear_handle_id(&self->reconnect_source, g_source_remove);
 	if (self->keyring != NULL)
 		g_clear_signal_handler(&self->key_set_handler, self->keyring);
+	if (self->session != NULL)
+		g_clear_signal_handler(&self->memberships_handler, self->session);
 	if (self->keys != NULL)
 		matrix_rtc_key_exchange_stop(self->keys);
 	g_clear_object(&self->keys);
@@ -426,6 +429,73 @@ refresh_encryption(
 			matrix_rtc_keyring_get_latest_index(self->keyring, identity) >= 0);
 }
 
+/*
+ * bind_membership:
+ *
+ * The SFU names its participants; only an active call membership (of a
+ * joined room member: matrix_rtc_session_get_memberships()) says which
+ * Matrix user and device an identity is.  A participant whose identity
+ * matches none is kept (its media still flows, undecryptable in an
+ * encrypted call since only members get keys) but is not a member and
+ * has no user or device.
+ */
+static void
+bind_membership(
+	MatrixRtcCall        *self,
+	MatrixRtcParticipant *p
+){
+	GListModel *memberships;
+	const gchar *identity;
+	guint i;
+	guint n;
+
+	if (matrix_rtc_participant_is_local(p))
+	{
+		matrix_rtc_participant_set_membership_internal(p, matrix_client_get_user_id(self->client),
+		                                               matrix_client_get_device_id(self->client));
+		return;
+	}
+	identity = matrix_rtc_participant_get_identity(p);
+	memberships = matrix_rtc_session_get_memberships(self->session);
+	n = g_list_model_get_n_items(memberships);
+	for (i = 0; identity != NULL && i < n; i++)
+	{
+		g_autoptr(MatrixRtcMembership) m = NULL;
+
+		m = g_list_model_get_item(memberships, i);
+		if (g_strcmp0(matrix_rtc_membership_get_livekit_identity(m), identity) == 0)
+		{
+			matrix_rtc_participant_set_membership_internal(p, matrix_rtc_membership_get_user_id(m),
+			                                               matrix_rtc_membership_get_device_id(m));
+			return;
+		}
+	}
+	matrix_rtc_participant_set_membership_internal(p, NULL, NULL);
+}
+
+/* Memberships changed: re-bind every participant (a member who left the
+ * call or the room is no longer one; one whose membership arrived after
+ * the SFU announced them becomes one). */
+static void
+on_memberships_changed(
+	MatrixRtcSession *session,
+	gpointer          user_data
+){
+	MatrixRtcCall *self;
+	guint i;
+	guint n;
+
+	self = MATRIX_RTC_CALL(user_data);
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->participants));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+
+		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+		bind_membership(self, p);
+	}
+}
+
 /* Applies one ParticipantInfo (untrusted) to the model. */
 static void
 apply_participant(
@@ -454,11 +524,13 @@ apply_participant(
 			return;
 		fresh = matrix_rtc_participant_new_internal(info->identity, FALSE);
 		matrix_rtc_participant_update_internal(fresh, info);
+		bind_membership(self, fresh);
 		refresh_encryption(self, fresh);
 		g_list_store_append(self->participants, fresh);
 		return;
 	}
 	matrix_rtc_participant_update_internal(p, info);
+	bind_membership(self, p);
 	refresh_encryption(self, p);
 }
 
@@ -820,6 +892,7 @@ on_join_response(
 	{
 		self->local = matrix_rtc_participant_new_internal(matrix_rtc_session_get_own_livekit_identity(self->session),
 		                                                  TRUE);
+		bind_membership(self, self->local);
 		g_list_store_insert(self->participants, 0, self->local);
 	}
 	matrix_rtc_participant_update_internal(self->local, join->participant);
@@ -1184,6 +1257,8 @@ matrix_rtc_call_new(
 	if (machine != NULL)
 		matrix_rtc_key_exchange_set_device_trust(self->keys, trust_of_policy(machine));
 	self->key_set_handler = g_signal_connect(self->keyring, "key-set", G_CALLBACK(on_key_set), self);
+	self->memberships_handler = g_signal_connect(self->session, "memberships-changed",
+	                                             G_CALLBACK(on_memberships_changed), self);
 	return self;
 }
 

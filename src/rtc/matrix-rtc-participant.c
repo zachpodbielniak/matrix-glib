@@ -37,6 +37,7 @@ struct _MatrixRtcParticipant
 	gboolean   speaking;
 	gdouble    level;
 	gboolean   encrypted;
+	gboolean   member;   /* matched to an active call membership */
 	GPtrArray *tracks;   /* MatrixRtcLkTrack */
 };
 
@@ -55,6 +56,7 @@ enum
 	PROP_ENCRYPTED,
 	PROP_HAS_SCREEN_SHARE,
 	PROP_SCREEN_SHARE_MUTED,
+	PROP_MEMBER,
 	N_PROPS
 };
 
@@ -102,6 +104,7 @@ matrix_rtc_participant_get_property(
 	case PROP_ENCRYPTED: g_value_set_boolean(value, self->encrypted); break;
 	case PROP_HAS_SCREEN_SHARE: g_value_set_boolean(value, self->has_screen_share); break;
 	case PROP_SCREEN_SHARE_MUTED: g_value_set_boolean(value, self->screen_share_muted); break;
+	case PROP_MEMBER: g_value_set_boolean(value, self->member); break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 	}
 }
@@ -191,6 +194,17 @@ matrix_rtc_participant_class_init(
 	 * Whether the screen share track is muted (paused).
 	 */
 	properties[PROP_SCREEN_SHARE_MUTED] = g_param_spec_boolean("screen-share-muted", NULL, NULL, FALSE, RO);
+	/**
+	 * MatrixRtcParticipant:member:
+	 *
+	 * Whether the participant's SFU identity matches an active call
+	 * membership of a joined room member (always %TRUE for ourselves).
+	 * Only then are matrix_rtc_participant_get_user_id() and
+	 * matrix_rtc_participant_get_device_id() set: the SFU alone cannot
+	 * name a participant after a Matrix user.  Applications should hide
+	 * participants that are not members, or show them as unverified.
+	 */
+	properties[PROP_MEMBER] = g_param_spec_boolean("member", NULL, NULL, FALSE, RO);
 #undef RO
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 }
@@ -202,31 +216,49 @@ matrix_rtc_participant_init(
 	self->tracks = g_ptr_array_new_with_free_func(matrix_rtc_lk_track_free);
 }
 
-/* Splits a `@user:server:DEVICE` identity (the last ':' separates). */
+static void set_bool(MatrixRtcParticipant *self, gboolean *field, gboolean value, guint prop);
+
+/*
+ * A participant as the SFU announced it.  The identity is the SFU's word
+ * only (the JWT service and the SFU choose it), so it is not split into
+ * a Matrix user and device here: the call binds the participant to the
+ * active membership with the same LiveKit identity
+ * (matrix_rtc_participant_set_membership_internal()).
+ */
 MatrixRtcParticipant *
 matrix_rtc_participant_new_internal(
 	const gchar *identity,
 	gboolean     local
 ){
 	MatrixRtcParticipant *self;
-	const gchar *colon;
 
 	self = g_object_new(MATRIX_RTC_TYPE_PARTICIPANT, NULL);
 	self->identity = g_strdup(identity);
 	self->local = local;
-	colon = identity != NULL ? strrchr(identity, ':') : NULL;
-	if (colon != NULL && identity[0] == '@')
-	{
-		g_autofree gchar *user = NULL;
-
-		user = g_strndup(identity, (gsize)(colon - identity));
-		if (matrix_id_is_valid_user_id(user) && colon[1] != '\0')
-		{
-			self->user_id = g_steal_pointer(&user);
-			self->device_id = g_strdup(colon + 1);
-		}
-	}
 	return self;
+}
+
+/* Binds (or, with NULLs, unbinds) the participant to the Matrix user and
+ * device of the call membership its identity belongs to. */
+void
+matrix_rtc_participant_set_membership_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *user_id,
+	const gchar          *device_id
+){
+	gboolean member;
+
+	member = user_id != NULL && device_id != NULL;
+	if (!member)
+		user_id = device_id = NULL;
+	if (g_strcmp0(self->user_id, user_id) != 0 || g_strcmp0(self->device_id, device_id) != 0)
+	{
+		g_free(self->user_id);
+		g_free(self->device_id);
+		self->user_id = g_strdup(user_id);
+		self->device_id = g_strdup(device_id);
+	}
+	set_bool(self, &self->member, member, PROP_MEMBER);
 }
 
 static void
@@ -449,8 +481,12 @@ matrix_rtc_participant_get_sid(
  * matrix_rtc_participant_get_user_id:
  * @self: a #MatrixRtcParticipant
  *
- * Returns: (transfer none) (nullable): the Matrix user, for `user:device`
- *   identities
+ * The Matrix user of the call membership this participant's SFU identity
+ * belongs to (see #MatrixRtcParticipant:member).  %NULL while no active
+ * membership of a joined room member matches: the SFU's identity string
+ * is never taken at its word.
+ *
+ * Returns: (transfer none) (nullable): the Matrix user
  */
 const gchar *
 matrix_rtc_participant_get_user_id(
@@ -464,8 +500,10 @@ matrix_rtc_participant_get_user_id(
  * matrix_rtc_participant_get_device_id:
  * @self: a #MatrixRtcParticipant
  *
- * Returns: (transfer none) (nullable): the Matrix device, for
- *   `user:device` identities
+ * The Matrix device of the matching call membership, like
+ * matrix_rtc_participant_get_user_id().
+ *
+ * Returns: (transfer none) (nullable): the Matrix device
  */
 const gchar *
 matrix_rtc_participant_get_device_id(
@@ -473,6 +511,25 @@ matrix_rtc_participant_get_device_id(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), NULL);
 	return self->device_id;
+}
+
+/**
+ * matrix_rtc_participant_is_member:
+ * @self: a #MatrixRtcParticipant
+ *
+ * Whether the participant matches an active call membership of a joined
+ * room member (see #MatrixRtcParticipant:member).  A participant that is
+ * not a member is someone the SFU let in on its own say: hide it, or
+ * show it as unverified, and never attribute it to a Matrix user.
+ *
+ * Returns: %TRUE for a member (and always for ourselves)
+ */
+gboolean
+matrix_rtc_participant_is_member(
+	MatrixRtcParticipant *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
+	return self->member;
 }
 
 /**

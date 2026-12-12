@@ -58,6 +58,7 @@ struct _MatrixRtcSession
 	guint                    expiry_source;
 	GCancellable            *cancellable;
 	GHashTable              *candidates;        /* senders of any membership seen */
+	GPtrArray               *trusted_services;  /* JWT service URLs the user accepted */
 	gboolean                 members_requested; /* the full member list was asked for */
 
 	/* Our own participation. */
@@ -141,6 +142,7 @@ matrix_rtc_session_finalize(
 	self = MATRIX_RTC_SESSION(object);
 	g_object_unref(self->memberships);
 	g_hash_table_unref(self->candidates);
+	g_ptr_array_unref(self->trusted_services);
 	g_clear_object(&self->own_transport);
 	g_free(self->member_id);
 	g_free(self->state_key);
@@ -311,6 +313,7 @@ matrix_rtc_session_init(
 	self->restart_ms = DEFAULT_RESTART_MS;
 	self->cancellable = g_cancellable_new();
 	self->candidates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->trusted_services = g_ptr_array_new_with_free_func(g_free);
 }
 
 /* ── Memberships ─────────────────────────────────────────────────────── */
@@ -866,12 +869,142 @@ matrix_rtc_session_get_own_transport(
 }
 
 /**
+ * matrix_rtc_session_get_proposed_transport:
+ * @self: a #MatrixRtcSession
+ *
+ * The transport the call's other members propose.  With legacy
+ * memberships this is `oldest_membership` focus selection: the first
+ * preferred transport of the oldest live member that names one
+ * (ourselves if we are the oldest).  Any room member chooses what their
+ * membership names (and can backdate it to look oldest), so this is only
+ * a proposal: matrix_rtc_session_get_active_transport() uses it only if
+ * matrix_rtc_session_is_transport_trusted() says so.  A transport from a
+ * room event is https only (never plain http, never loopback).
+ *
+ * Returns: (transfer none) (nullable): the proposed transport, or %NULL
+ *   (sticky memberships, or no member names one)
+ */
+MatrixRtcTransport *
+matrix_rtc_session_get_proposed_transport(
+	MatrixRtcSession *self
+){
+	guint i;
+	guint n;
+
+	g_return_val_if_fail(MATRIX_RTC_IS_SESSION(self), NULL);
+	if (self->kind != MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE)
+		return NULL;
+	n = g_list_model_get_n_items(G_LIST_MODEL(self->memberships));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRtcMembership) membership = NULL;
+		GPtrArray *foci;
+
+		membership = g_list_model_get_item(G_LIST_MODEL(self->memberships), i);
+		foci = matrix_rtc_membership_get_foci_preferred(membership);
+		if (matrix_rtc_membership_get_kind(membership) == MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE &&
+		    g_strcmp0(matrix_rtc_membership_get_focus_selection(membership), "multi_sfu") != 0 &&
+		    foci->len > 0 &&
+		    g_strcmp0(matrix_rtc_transport_get_transport_type(g_ptr_array_index(foci, 0)),
+		              MATRIX_RTC_TRANSPORT_LIVEKIT) == 0)
+			return g_ptr_array_index(foci, 0);   /* the membership keeps a reference */
+	}
+	return NULL;
+}
+
+/**
+ * matrix_rtc_session_is_transport_trusted:
+ * @self: a #MatrixRtcSession
+ * @transport: a transport
+ *
+ * Whether our OpenID token (legacy `livekit`) may be sent to @transport
+ * and its SFU used: it is our own transport (the one we joined with,
+ * from the application or our homeserver), names the same JWT service
+ * or SFU, or its JWT service was accepted with
+ * matrix_rtc_session_trust_transport().
+ *
+ * Returns: %TRUE if @transport is trusted
+ */
+gboolean
+matrix_rtc_session_is_transport_trusted(
+	MatrixRtcSession   *self,
+	MatrixRtcTransport *transport
+){
+	const gchar *service;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_RTC_IS_SESSION(self), FALSE);
+	g_return_val_if_fail(MATRIX_RTC_IS_TRANSPORT(transport), FALSE);
+	if (transport == self->own_transport)
+		return TRUE;
+	service = matrix_rtc_transport_get_livekit_service_url(transport);
+	if (self->own_transport != NULL)
+	{
+		if (service != NULL)
+		{
+			if (matrix_rtc_service_url_equal(service,
+			                                 matrix_rtc_transport_get_livekit_service_url(self->own_transport)))
+				return TRUE;
+		}
+		else if (matrix_rtc_service_url_equal(matrix_rtc_transport_get_url(transport),
+		                                      matrix_rtc_transport_get_url(self->own_transport)))
+			return TRUE;
+	}
+	for (i = 0; service != NULL && i < self->trusted_services->len; i++)
+		if (matrix_rtc_service_url_equal(service, g_ptr_array_index(self->trusted_services, i)))
+			return TRUE;
+	return FALSE;
+}
+
+/**
+ * matrix_rtc_session_trust_transport:
+ * @self: a #MatrixRtcSession
+ * @transport: a legacy `livekit` transport, typically
+ *   matrix_rtc_session_get_proposed_transport()
+ * @error: return location for a #GError
+ *
+ * Accepts @transport's JWT service for this session, after asking the
+ * user: joining then sends our OpenID token (which proves our Matrix id
+ * to whoever holds it) to that service and connects to the SFU it names.
+ * Only an `https://` service that is not on a loopback host can be
+ * accepted (%MATRIX_ERROR_INVALID_ARGUMENT otherwise).  Takes effect for
+ * the next join (leave and join again to move a running call).
+ *
+ * Returns: %TRUE if the service is now trusted
+ */
+gboolean
+matrix_rtc_session_trust_transport(
+	MatrixRtcSession   *self,
+	MatrixRtcTransport *transport,
+	GError            **error
+){
+	const gchar *service;
+
+	g_return_val_if_fail(MATRIX_RTC_IS_SESSION(self), FALSE);
+	g_return_val_if_fail(MATRIX_RTC_IS_TRANSPORT(transport), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+	service = matrix_rtc_transport_get_livekit_service_url(transport);
+	if (service == NULL || !matrix_rtc_check_service_url(service, FALSE, FALSE, NULL))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "Only an https JWT service on a public host can be trusted");
+		return FALSE;
+	}
+	if (!matrix_rtc_session_is_transport_trusted(self, transport))
+		g_ptr_array_add(self->trusted_services, g_strdup(service));
+	return TRUE;
+}
+
+/**
  * matrix_rtc_session_get_active_transport:
  * @self: a #MatrixRtcSession
  *
- * The SFU the call uses.  With legacy memberships the selection is
- * `oldest_membership`: the first preferred transport of the oldest live
- * member that names one (ourselves if we are the oldest).  With sticky
+ * The SFU the call uses.  With legacy memberships: the proposed transport
+ * (matrix_rtc_session_get_proposed_transport(), `oldest_membership`) when
+ * it is trusted (matrix_rtc_session_is_transport_trusted(): ours, the
+ * same service as ours, or accepted by the user), else our own.  A room
+ * member's transport is never used automatically: it would receive our
+ * OpenID token, and its SFU decides who we hear.  With sticky
  * memberships every member publishes to its own transport; this library
  * connects to ours and documents the multi-SFU subscription gap.
  *
@@ -881,29 +1014,18 @@ MatrixRtcTransport *
 matrix_rtc_session_get_active_transport(
 	MatrixRtcSession *self
 ){
-	guint i;
-	guint n;
+	MatrixRtcTransport *proposed;
 
 	g_return_val_if_fail(MATRIX_RTC_IS_SESSION(self), NULL);
-	if (self->kind == MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE)
-	{
-		n = g_list_model_get_n_items(G_LIST_MODEL(self->memberships));
-		for (i = 0; i < n; i++)
-		{
-			g_autoptr(MatrixRtcMembership) membership = NULL;
-			GPtrArray *foci;
-
-			membership = g_list_model_get_item(G_LIST_MODEL(self->memberships), i);
-			foci = matrix_rtc_membership_get_foci_preferred(membership);
-			if (matrix_rtc_membership_get_kind(membership) == MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE &&
-			    g_strcmp0(matrix_rtc_membership_get_focus_selection(membership), "multi_sfu") != 0 &&
-			    foci->len > 0 &&
-			    g_strcmp0(matrix_rtc_transport_get_transport_type(g_ptr_array_index(foci, 0)),
-			              MATRIX_RTC_TRANSPORT_LIVEKIT) == 0)
-				return g_ptr_array_index(foci, 0);
-		}
-	}
-	return self->own_transport;
+	proposed = matrix_rtc_session_get_proposed_transport(self);
+	if (proposed == NULL || !matrix_rtc_session_is_transport_trusted(self, proposed))
+		return self->own_transport;
+	/* the same service as ours: keep our own object (and its origin) */
+	if (self->own_transport != NULL &&
+	    matrix_rtc_service_url_equal(matrix_rtc_transport_get_livekit_service_url(proposed),
+	                                 matrix_rtc_transport_get_livekit_service_url(self->own_transport)))
+		return self->own_transport;
+	return proposed;
 }
 
 /**

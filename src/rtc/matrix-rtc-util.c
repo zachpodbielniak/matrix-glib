@@ -510,12 +510,16 @@ matrix_rtc_random_hex(
 	return out;
 }
 
-/* A service URL from the network: https (wss for an SFU), or http (ws)
- * on a loopback host only.  Never a URL with credentials. */
+/* A service URL: https (wss for an SFU), or http (ws) on a loopback host
+ * only, and only when @allow_loopback.  Never a URL with credentials.
+ * URLs from room events (other members' transports) pass FALSE: a room
+ * member must not be able to point our OpenID token or our media at a
+ * service on this machine. */
 gboolean
 matrix_rtc_check_service_url(
 	const gchar *url,
 	gboolean     websocket,
+	gboolean     allow_loopback,
 	GError     **error
 ){
 	g_autoptr(GUri) uri = NULL;
@@ -545,9 +549,28 @@ matrix_rtc_check_service_url(
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "The SFU URL is not a WebSocket URL");
 			return FALSE;
 		}
-		return matrix_http_check_url(as_http, TRUE, error);
+		return matrix_http_check_url(as_http, allow_loopback, error);
 	}
-	return matrix_http_check_url(url, TRUE, error);
+	return matrix_http_check_url(url, allow_loopback, error);
+}
+
+gboolean
+matrix_rtc_service_url_equal(
+	const gchar *a,
+	const gchar *b
+){
+	gsize la;
+	gsize lb;
+
+	if (a == NULL || b == NULL)
+		return FALSE;
+	la = strlen(a);
+	lb = strlen(b);
+	while (la > 0 && a[la - 1] == '/')
+		la--;
+	while (lb > 0 && b[lb - 1] == '/')
+		lb--;
+	return la == lb && strncmp(a, b, la) == 0;
 }
 
 /*

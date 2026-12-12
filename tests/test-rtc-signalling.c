@@ -676,7 +676,21 @@ test_session_memberships(void)
 	g_assert_null(matrix_rtc_session_find_membership(session, "@erin:example.org", "E"));
 	g_assert_null(matrix_rtc_session_find_membership(session, "@gina:example.org", "G"));
 	wait_requests(&f, "/_matrix/client/v3/rooms/" ROOM "/members", 1);
-	/* oldest_membership: bob's transport is the active one. */
+	/* oldest_membership: bob's transport is proposed, but it is not ours
+	 * and nobody accepted it, so it is not used (not joined: no transport
+	 * of our own either). */
+	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_proposed_transport(session)),
+	                ==, "https://bob-jwt.example.org");
+	g_assert_false(matrix_rtc_session_is_transport_trusted(session, matrix_rtc_session_get_proposed_transport(session)));
+	g_assert_null(matrix_rtc_session_get_active_transport(session));
+	/* the user accepts it: now it is the active one */
+	{
+		g_autoptr(GError) error = NULL;
+
+		g_assert_true(matrix_rtc_session_trust_transport(session, matrix_rtc_session_get_proposed_transport(session),
+		                                                 &error));
+		g_assert_no_error(error);
+	}
 	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_active_transport(session)),
 	                ==, "https://bob-jwt.example.org");
 
@@ -824,6 +838,52 @@ test_sfu_legacy(void)
 	g_assert_null(get_credentials(session, transport, &error));
 	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
 	g_clear_error(&error);
+
+	/*
+	 * Another member's JWT service never gets our OpenID token unless the
+	 * user accepted it, and a loopback service from a room event is not
+	 * even parsed: bob (joined) proposes one on this machine.
+	 */
+	{
+		g_autoptr(MatrixRtcTransport) foreign = NULL;
+		g_autoptr(MatrixRtcTransport) loopback = NULL;
+		g_autofree gchar *bob_state = NULL;
+		guint openid_before;
+		guint jwt_before;
+
+		openid_before = mock_homeserver_count(f.mock, "/_matrix/client/v3/user/" ALICE "/openid/request_token");
+		jwt_before = mock_homeserver_count(jwt, "/livekit/jwt/sfu/get");
+		foreign = matrix_rtc_transport_new_livekit("https://evil.example.org/jwt");
+		g_assert_false(matrix_rtc_session_is_transport_trusted(session, foreign));
+		g_assert_null(get_credentials(session, foreign, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+		g_clear_error(&error);
+		g_assert_cmpuint(mock_homeserver_count(f.mock, "/_matrix/client/v3/user/" ALICE "/openid/request_token"), ==,
+		                 openid_before);
+		g_assert_cmpuint(mock_homeserver_count(jwt, "/livekit/jwt/sfu/get"), ==, jwt_before);
+
+		/* our own service stays trusted (loopback is fine for ours) */
+		g_assert_true(matrix_rtc_session_is_transport_trusted(session, transport));
+		/* the user can never accept a loopback or plain-http service */
+		loopback = matrix_rtc_transport_new_livekit("http://127.0.0.1:9/jwt");
+		g_assert_false(matrix_rtc_session_trust_transport(session, loopback, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		g_assert_false(matrix_rtc_session_is_transport_trusted(session, loopback));
+
+		bob_state = g_strdup_printf(
+			JOINED(BOB) ",{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+			"\"sender\":\"" BOB "\",\"event_id\":\"$bob\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+			"\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"BOB\","
+			"\"expires\":60000,\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":"
+			"\"http://127.0.0.1:9/jwt\"}],\"focus_active\":{\"type\":\"livekit\",\"focus_selection\":"
+			"\"oldest_membership\"}}}", g_get_real_time() / 1000);
+		feed_room(&f, bob_state, NULL);
+		g_assert_nonnull(matrix_rtc_session_find_membership(session, BOB, "BOB"));
+		g_assert_cmpuint(matrix_rtc_membership_get_foci_preferred(
+			matrix_rtc_session_find_membership(session, BOB, "BOB"))->len, ==, 0);
+		g_assert_true(matrix_rtc_session_get_active_transport(session) == matrix_rtc_session_get_own_transport(session));
+	}
 	g_free(service.answer);
 	mock_homeserver_free(jwt);
 	teardown(&f);

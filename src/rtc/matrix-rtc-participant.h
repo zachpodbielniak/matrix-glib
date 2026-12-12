@@ -39,6 +39,11 @@ matrix_rtc_participant_get_device_id(
 	MatrixRtcParticipant *self
 );
 
+gboolean
+matrix_rtc_participant_is_member(
+	MatrixRtcParticipant *self
+);
+
 const gchar *
 matrix_rtc_participant_get_name(
 	MatrixRtcParticipant *self

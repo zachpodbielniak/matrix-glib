@@ -104,6 +104,24 @@ matrix_rtc_session_get_active_transport(
 	MatrixRtcSession *self
 );
 
+MatrixRtcTransport *
+matrix_rtc_session_get_proposed_transport(
+	MatrixRtcSession *self
+);
+
+gboolean
+matrix_rtc_session_is_transport_trusted(
+	MatrixRtcSession   *self,
+	MatrixRtcTransport *transport
+);
+
+gboolean
+matrix_rtc_session_trust_transport(
+	MatrixRtcSession   *self,
+	MatrixRtcTransport *transport,
+	GError            **error
+);
+
 const gchar *
 matrix_rtc_session_get_delayed_leave_id(
 	MatrixRtcSession *self

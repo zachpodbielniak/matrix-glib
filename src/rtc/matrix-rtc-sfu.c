@@ -247,6 +247,7 @@ typedef struct
 {
 	MatrixRtcTransport *transport;
 	gchar              *identity;
+	gboolean            own;        /* our own transport: loopback SFU allowed */
 } SfuData;
 
 static void
@@ -284,7 +285,8 @@ complete_with(
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "The SFU token answer has no valid jwt");
 		return;
 	}
-	if (!matrix_rtc_check_service_url(url, TRUE, &error))
+	/* a loopback SFU only from our own service (local development) */
+	if (!matrix_rtc_check_service_url(url, TRUE, s->own, &error))
 	{
 		matrix_rtc_json_wipe(body);
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "The SFU URL is not acceptable: %s",
@@ -403,7 +405,11 @@ on_openid_for_sfu(
  *
  * Obtains the SFU URL and JWT: through the legacy JWT service
  * (`/sfu/get`, with an OpenID token) for a `livekit` transport, through
- * the homeserver's MSC4195 `get_token` for an `m.livekit` one.
+ * the homeserver's MSC4195 `get_token` for an `m.livekit` one.  The
+ * OpenID token goes only to a trusted service
+ * (matrix_rtc_session_is_transport_trusted(): our own, or one the user
+ * accepted), else this fails with %MATRIX_ERROR_UNTRUSTED before any
+ * request; an SFU URL on a loopback host is accepted only from our own.
  */
 void
 matrix_rtc_get_sfu_credentials_async(
@@ -430,6 +436,9 @@ matrix_rtc_get_sfu_credentials_async(
 	}
 	s = g_new0(SfuData, 1);
 	s->transport = g_object_ref(transport);
+	s->own = matrix_rtc_session_get_own_transport(session) == transport ||
+	         (matrix_rtc_session_get_own_transport(session) != NULL &&
+	          matrix_rtc_transport_equal(matrix_rtc_session_get_own_transport(session), transport));
 	g_task_set_task_data(task, s, sfu_data_free);
 
 	if (matrix_rtc_transport_uses_hashed_identity(transport))
@@ -462,6 +471,18 @@ matrix_rtc_get_sfu_credentials_async(
 		g_object_unref(task);
 		return;
 	}
+	/* The OpenID token proves our Matrix id to whoever receives it: only
+	 * our own service, or one the user accepted for this session. */
+	if (!matrix_rtc_session_is_transport_trusted(session, transport))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The JWT service is not ours and was not accepted; not sending the OpenID token");
+		g_object_unref(task);
+		return;
+	}
+	if (!s->own && matrix_rtc_session_get_own_transport(session) != NULL)
+		s->own = matrix_rtc_service_url_equal(matrix_rtc_transport_get_livekit_service_url(transport),
+			matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_own_transport(session)));
 	s->identity = g_strconcat(matrix_client_get_user_id(client), ":", matrix_client_get_device_id(client), NULL);
 	matrix_rtc_request_openid_token_async(client, cancellable, on_openid_for_sfu, task);
 }

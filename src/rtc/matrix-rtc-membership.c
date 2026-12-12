@@ -112,7 +112,8 @@ add_transports(
 		element = json_array_get_element(array, i);
 		if (!JSON_NODE_HOLDS_OBJECT(element))
 			continue;
-		transport = matrix_rtc_transport_new_from_json(json_node_get_object(element), NULL);
+		/* another member's transport: https/wss only, never loopback */
+		transport = matrix_rtc_transport_new_from_room_json_internal(json_node_get_object(element), NULL);
 		if (transport != NULL)
 			g_ptr_array_add(self->foci, transport);
 	}

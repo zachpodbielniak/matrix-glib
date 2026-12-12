@@ -135,7 +135,7 @@ matrix_rtc_transport_new_livekit(
 	MatrixRtcTransport *self;
 
 	g_return_val_if_fail(livekit_service_url != NULL, NULL);
-	if (!matrix_rtc_check_service_url(livekit_service_url, FALSE, NULL))
+	if (!matrix_rtc_check_service_url(livekit_service_url, FALSE, TRUE, NULL))
 		return NULL;
 	self = g_object_new(MATRIX_RTC_TYPE_TRANSPORT, NULL);
 	self->type = g_strdup(MATRIX_RTC_TRANSPORT_LIVEKIT);
@@ -157,7 +157,7 @@ matrix_rtc_transport_new_m_livekit(
 	MatrixRtcTransport *self;
 
 	g_return_val_if_fail(url != NULL, NULL);
-	if (!matrix_rtc_check_service_url(url, TRUE, NULL))
+	if (!matrix_rtc_check_service_url(url, TRUE, TRUE, NULL))
 		return NULL;
 	self = g_object_new(MATRIX_RTC_TYPE_TRANSPORT, NULL);
 	self->type = g_strdup(MATRIX_RTC_TRANSPORT_M_LIVEKIT);
@@ -174,13 +174,36 @@ matrix_rtc_transport_new_m_livekit(
  * `{"type":"m.livekit","url":...}`.  A legacy entry that also names a
  * `url` keeps both.  Unknown types fail with %MATRIX_ERROR_NOT_SUPPORTED;
  * a URL that is not https/wss (or http/ws on loopback) with
- * %MATRIX_ERROR_PROTOCOL or %MATRIX_ERROR_INVALID_ARGUMENT.
+ * %MATRIX_ERROR_PROTOCOL or %MATRIX_ERROR_INVALID_ARGUMENT.  This is the
+ * parser for our own homeserver's advertised transports; transports in
+ * other members' call memberships are parsed by the library itself with
+ * a stricter policy (https/wss only, never loopback).
  *
  * Returns: (transfer full) (nullable): the transport
  */
+static MatrixRtcTransport *transport_from_json(JsonObject *json, gboolean allow_loopback, GError **error);
+
 MatrixRtcTransport *
 matrix_rtc_transport_new_from_json(
 	JsonObject *json,
+	GError    **error
+){
+	g_return_val_if_fail(json != NULL, NULL);
+	return transport_from_json(json, TRUE, error);
+}
+
+MatrixRtcTransport *
+matrix_rtc_transport_new_from_room_json_internal(
+	JsonObject *json,
+	GError    **error
+){
+	return transport_from_json(json, FALSE, error);
+}
+
+static MatrixRtcTransport *
+transport_from_json(
+	JsonObject *json,
+	gboolean    allow_loopback,
 	GError    **error
 ){
 	g_autoptr(MatrixRtcTransport) self = NULL;
@@ -188,7 +211,6 @@ matrix_rtc_transport_new_from_json(
 	const gchar *service;
 	const gchar *url;
 
-	g_return_val_if_fail(json != NULL, NULL);
 	type = matrix_rtc_json_string(json, "type");
 	service = matrix_rtc_json_string(json, "livekit_service_url");
 	url = matrix_rtc_json_string(json, "url");
@@ -201,15 +223,15 @@ matrix_rtc_transport_new_from_json(
 	self->type = g_strdup(type);
 	if (strcmp(type, MATRIX_RTC_TRANSPORT_LIVEKIT) == 0)
 	{
-		if (!matrix_rtc_check_service_url(service, FALSE, error))
+		if (!matrix_rtc_check_service_url(service, FALSE, allow_loopback, error))
 			return NULL;
 		self->livekit_service_url = g_strdup(service);
-		if (url != NULL && matrix_rtc_check_service_url(url, TRUE, NULL))
+		if (url != NULL && matrix_rtc_check_service_url(url, TRUE, allow_loopback, NULL))
 			self->url = g_strdup(url);
 	}
 	else
 	{
-		if (!matrix_rtc_check_service_url(url, TRUE, error))
+		if (!matrix_rtc_check_service_url(url, TRUE, allow_loopback, error))
 			return NULL;
 		self->url = g_strdup(url);
 	}

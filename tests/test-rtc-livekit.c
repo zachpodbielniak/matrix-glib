@@ -499,6 +499,24 @@ feed(
 	g_assert_no_error(error);
 }
 
+/* Feeds extra state events for the call room. */
+static void
+feed_state(
+	CallFixture *f,
+	const gchar *events
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	json = g_strdup_printf("{\"next_batch\":\"y\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":[%s]},"
+	                       "\"timeline\":{\"events\":[]}}}}}", events);
+	root = json_from_string(json, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_process_sync_internal(f->client, json_node_get_object(root), &error));
+	g_assert_no_error(error);
+}
+
 static void
 call_fixture_setup(
 	CallFixture *f,
@@ -619,10 +637,34 @@ test_call(void)
 	{
 		g_autoptr(MatrixRtcParticipant) bob = NULL;
 
+		g_autofree gchar *state = NULL;
+
 		bob = g_list_model_get_item(participants, 1);
-		g_assert_cmpstr(matrix_rtc_participant_get_user_id(bob), ==, "@bob:example.org");
 		g_assert_true(matrix_rtc_participant_has_audio(bob));
 		g_assert_false(matrix_rtc_participant_is_encrypted(bob));
+		g_assert_true(matrix_rtc_participant_is_member(local));
+		/* The SFU says "@bob:example.org:BOB", but nothing in the room
+		 * does yet: not a member, no Matrix user. */
+		g_assert_false(matrix_rtc_participant_is_member(bob));
+		g_assert_null(matrix_rtc_participant_get_user_id(bob));
+		g_assert_null(matrix_rtc_participant_get_device_id(bob));
+
+		/* bob's call membership alone (he is not in the room) is not enough ... */
+		state = g_strdup_printf(
+			"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+			"\"sender\":\"@bob:example.org\",\"event_id\":\"$bob-call\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+			"\"content\":{\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"BOB\","
+			"\"expires\":3600000}}", g_get_real_time() / 1000);
+		feed_state(&f, state);
+		g_assert_false(matrix_rtc_participant_is_member(bob));
+		g_assert_null(matrix_rtc_participant_get_user_id(bob));
+		/* ... once he is joined, the SFU participant is bob's device. */
+		feed_state(&f, "{\"type\":\"m.room.member\",\"state_key\":\"@bob:example.org\",\"sender\":"
+		               "\"@bob:example.org\",\"event_id\":\"$bob-join\",\"origin_server_ts\":2,"
+		               "\"content\":{\"membership\":\"join\"}}");
+		g_assert_true(matrix_rtc_participant_is_member(bob));
+		g_assert_cmpstr(matrix_rtc_participant_get_user_id(bob), ==, "@bob:example.org");
+		g_assert_cmpstr(matrix_rtc_participant_get_device_id(bob), ==, "BOB");
 	}
 
 	/* Speaking indicators. */

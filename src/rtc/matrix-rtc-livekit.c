@@ -111,7 +111,7 @@ matrix_rtc_livekit_signal_build_url(
 	g_autofree gchar *escaped = NULL;
 	gsize len;
 
-	if (!matrix_rtc_check_service_url(sfu_url, TRUE, error))
+	if (!matrix_rtc_check_service_url(sfu_url, TRUE, TRUE, error))
 		return NULL;
 	if (!matrix_rtc_is_bounded_string(jwt, MATRIX_RTC_MAX_JWT_LEN) || strchr(sfu_url, '?') != NULL ||
 	    strchr(sfu_url, '#') != NULL)

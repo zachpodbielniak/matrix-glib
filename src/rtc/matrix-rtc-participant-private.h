@@ -19,6 +19,13 @@ matrix_rtc_participant_new_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_rtc_participant_set_membership_internal(
+	MatrixRtcParticipant *self,
+	const gchar          *user_id,
+	const gchar          *device_id
+);
+
+G_GNUC_INTERNAL void
 matrix_rtc_participant_update_internal(
 	MatrixRtcParticipant         *self,
 	const MatrixRtcLkParticipant *info
