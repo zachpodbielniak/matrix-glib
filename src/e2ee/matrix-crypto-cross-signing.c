@@ -102,7 +102,13 @@ on_secret_stored(
 
 	self = user_data;
 	if (!matrix_secret_store_store_finish(MATRIX_SECRET_STORE(source), result, &error))
-		g_warning("E2EE: could not store a key in the secret store: %s", error->message);
+	{
+		/* stopped (matrix_crypto_machine_stop()): not a failure */
+		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+			g_debug("E2EE: storing a key in the secret store was cancelled");
+		else
+			g_warning("E2EE: could not store a key in the secret store: %s", error->message);
+	}
 	matrix_crypto_machine_op_end_internal(self);
 }
 

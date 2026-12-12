@@ -316,7 +316,10 @@ on_rotated(
 
 	device_id = matrix_crypto_machine_create_dehydrated_device_finish(MATRIX_CRYPTO_MACHINE(source), result,
 	                                                                  &error);
-	if (device_id == NULL)
+	/* stopped (matrix_crypto_machine_stop()): not a failure */
+	if (device_id == NULL && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		g_debug("E2EE: rotating the dehydrated device was cancelled");
+	else if (device_id == NULL)
 		g_warning("E2EE: could not rotate the dehydrated device: %s", error->message);
 }
 
