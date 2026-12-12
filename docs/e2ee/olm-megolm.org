@@ -43,7 +43,7 @@ A normal message no session can decrypt means the session is wedged: the machine
 |--------+-----+---------|
 | direct | =m.room_key= over Olm from the session's creator; the session id must match the key; bound to the Olm sender's Curve25519 and Ed25519 keys | yes |
 | forwarded | =m.forwarded_room_key= over Olm, only from our own verified device, only for a session we requested, only if the policy allows; forwarding chain extended | no |
-| backup | restored from key backup ([[file:key-backup.org][key-backup.org]]) | no |
+| backup | restored from key backup ([[file:backup.org][backup.org]]) | no |
 | own | our outbound session | yes |
 
 A key for a known session id with a *different* sender key is refused. An existing session is replaced only by a strictly better one: a lower first known index without losing trust, or more trust without losing history. Trust is never upgraded for forwarded or backup keys. New keys emit =room-key-received=, schedule a backup upload and retry remembered undecryptable events of that session.

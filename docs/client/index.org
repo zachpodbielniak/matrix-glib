@@ -119,7 +119,7 @@ UIA calls take a =MatrixUiaStageFunc= (see [[file:../auth/index.org][authenticat
 
 * Delayed events: send later (=matrix-delayed-events.h=, MSC4140)
 
-A room event the homeserver holds and sends by itself after a delay (=matrix_client_send_delayed_event_async()=, cancel/restart/send now, the list of held events; encrypted first in an encrypted room). The whole of it, with MatrixRTC's use of the same management call, is on its own page: [[file:delayed-events.org][Delayed events]].
+A room event the homeserver holds and sends by itself after a delay (=matrix_client_send_delayed_event_async()=, cancel/restart/send now, the list of held events; encrypted first in an encrypted room). The whole of it, with MatrixRTC's use of the same management call, is on its own page: [[file:../rooms/delayed-events.org][Delayed events]].
 
 * MatrixSendQueue
 
