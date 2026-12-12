@@ -1183,6 +1183,8 @@ on_whoami(
 	matrix_session_set_refresh_token(session, data->refresh_token);
 	matrix_session_set_expires_in_ms(session, data->expires_in_ms);
 	matrix_session_set_oidc(session, self->issuer, self->client_id);
+	/* the refresh token may only ever go back to this endpoint */
+	matrix_session_set_oidc_token_endpoint(session, self->token_endpoint);
 	g_task_return_pointer(task, session, (GDestroyNotify)matrix_session_free);
 }
 
@@ -1751,6 +1753,60 @@ on_refreshed(
 	g_task_return_pointer(task, fresh, (GDestroyNotify)matrix_session_free);
 }
 
+/*
+ * same_origin:
+ *
+ * Whether two URLs share scheme, host and port (RFC 6454), the default
+ * port of the scheme standing in for an absent one.
+ */
+static gboolean
+same_origin(
+	const gchar *a,
+	const gchar *b
+){
+	g_autoptr(GUri) ua = NULL;
+	g_autoptr(GUri) ub = NULL;
+	gint pa;
+	gint pb;
+
+	if (a == NULL || b == NULL)
+		return FALSE;
+	ua = g_uri_parse(a, G_URI_FLAGS_NONE, NULL);
+	ub = g_uri_parse(b, G_URI_FLAGS_NONE, NULL);
+	if (ua == NULL || ub == NULL || g_uri_get_host(ua) == NULL || g_uri_get_host(ub) == NULL ||
+	    g_ascii_strcasecmp(g_uri_get_scheme(ua), g_uri_get_scheme(ub)) != 0 ||
+	    g_ascii_strcasecmp(g_uri_get_host(ua), g_uri_get_host(ub)) != 0)
+		return FALSE;
+	pa = g_uri_get_port(ua);
+	pb = g_uri_get_port(ub);
+	if (pa < 0)
+		pa = g_ascii_strcasecmp(g_uri_get_scheme(ua), "https") == 0 ? 443 : 80;
+	if (pb < 0)
+		pb = g_ascii_strcasecmp(g_uri_get_scheme(ub), "https") == 0 ? 443 : 80;
+	return pa == pb;
+}
+
+/*
+ * token_endpoint_allowed:
+ *
+ * The refresh token goes only to the token endpoint pinned in @session
+ * at login; a session from before pinning accepts only an endpoint on
+ * the origin of the issuer it was created with.  Either way a homeserver
+ * that rewrites its OAuth 2.0 metadata cannot collect the refresh token.
+ */
+static gboolean
+token_endpoint_allowed(
+	MatrixLoginOidc     *self,
+	const MatrixSession *session
+){
+	const gchar *pinned;
+
+	pinned = matrix_session_get_oidc_token_endpoint(session);
+	if (pinned != NULL)
+		return g_strcmp0(pinned, self->token_endpoint) == 0;
+	return same_origin(self->token_endpoint, matrix_session_get_oidc_issuer(session));
+}
+
 /**
  * matrix_login_oidc_refresh_async:
  * @self: a discovered #MatrixLoginOidc
@@ -1763,6 +1819,12 @@ on_refreshed(
  * Runs the `refresh_token` grant at the token endpoint.  The client id is
  * this object's, or else the session's.  The result is a new session;
  * @session is not modified.
+ *
+ * The refresh token is sent only to the token endpoint pinned in
+ * @session (matrix_session_get_oidc_token_endpoint()); a session without
+ * one (saved by an older version) accepts only an endpoint on its
+ * issuer's origin, and the refreshed session pins it.  Anything else
+ * fails with %MATRIX_ERROR_UNTRUSTED before a request is made.
  */
 void
 matrix_login_oidc_refresh_async(
@@ -1793,9 +1855,21 @@ matrix_login_oidc_refresh_async(
 		return;
 	}
 
+	if (!token_endpoint_allowed(self, session))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The OAuth 2.0 token endpoint is not the one this session was issued by; "
+		                        "not sending the refresh token");
+		g_object_unref(task);
+		return;
+	}
+
 	data = g_new0(TokenData, 1);
 	data->http = g_object_ref(http);
 	data->base = matrix_session_copy(session);
+	/* pin it for sessions that predate pinning (the check above passed) */
+	if (matrix_session_get_oidc_token_endpoint(data->base) == NULL)
+		matrix_session_set_oidc_token_endpoint(data->base, self->token_endpoint);
 	g_task_set_task_data(task, data, token_data_free);
 
 	form = new_form();
@@ -1862,7 +1936,9 @@ on_revoked(
  * @user_data: data for @callback
  *
  * Revokes a token at the revocation endpoint (the OAuth 2.0 equivalent
- * of logging out).
+ * of logging out).  The endpoint must be on the issuer's origin (scheme,
+ * host and port), else this fails with %MATRIX_ERROR_UNTRUSTED and the
+ * token is not sent.
  */
 void
 matrix_login_oidc_revoke_async(
@@ -1887,6 +1963,14 @@ matrix_login_oidc_revoke_async(
 	{
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
 		                        "No revocation endpoint or client id");
+		g_object_unref(task);
+		return;
+	}
+	/* a token is only ever handed to the issuer's own origin */
+	if (!same_origin(self->revocation_endpoint, self->issuer))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The revocation endpoint is not on the issuer's origin");
 		g_object_unref(task);
 		return;
 	}

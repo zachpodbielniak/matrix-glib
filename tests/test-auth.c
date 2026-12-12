@@ -54,6 +54,7 @@ test_session_json_roundtrip(void)
 	matrix_session_set_refresh_token(session, "ref");
 	matrix_session_set_expires_in_ms(session, 1234);
 	matrix_session_set_oidc(session, "https://auth.example.org/", "client");
+	matrix_session_set_oidc_token_endpoint(session, "https://auth.example.org/oauth2/token");
 
 	json = matrix_session_to_json(session);
 	restored = matrix_session_new_from_json(json, &error);
@@ -66,8 +67,10 @@ test_session_json_roundtrip(void)
 	g_assert_cmpint(matrix_session_get_expires_in_ms(restored), ==, 1234);
 	g_assert_cmpstr(matrix_session_get_oidc_issuer(restored), ==, "https://auth.example.org/");
 	g_assert_cmpstr(matrix_session_get_oidc_client_id(restored), ==, "client");
+	g_assert_cmpstr(matrix_session_get_oidc_token_endpoint(restored), ==, "https://auth.example.org/oauth2/token");
 
 	copy = matrix_session_copy(restored);
+	g_assert_cmpstr(matrix_session_get_oidc_token_endpoint(copy), ==, "https://auth.example.org/oauth2/token");
 	matrix_session_set_access_token(copy, "other");
 	g_assert_cmpstr(matrix_session_get_access_token(restored), ==, "tok");
 	g_assert_cmpstr(matrix_session_get_access_token(copy), ==, "other");
@@ -82,6 +85,7 @@ test_session_json_roundtrip(void)
 	g_assert_no_error(error);
 	g_assert_null(matrix_session_get_refresh_token(restored));
 	g_assert_cmpint(matrix_session_get_expires_in_ms(restored), ==, -1);
+	g_assert_null(matrix_session_get_oidc_token_endpoint(restored));
 }
 
 static void
@@ -96,6 +100,9 @@ test_session_json_invalid(void)
 		"{\"version\":1,\"homeserver\":\"https://a.org\",\"user_id\":\"@a:a.org\",\"device_id\":\"D\",\"access_token\":5}",
 		"{\"version\":1,\"homeserver\":\"https://a.org\",\"user_id\":\"@a:a.org\",\"device_id\":\"D\",\"access_token\":\"t\",\"expires_in_ms\":-5}",
 		"{\"version\":1,\"homeserver\":\"https://a.org\",\"user_id\":\"@a:a.org\",\"device_id\":\"D\",\"access_token\":\"t\",\"refresh_token\":\"\"}",
+		/* a pinned token endpoint must be an https URL */
+		"{\"version\":1,\"homeserver\":\"https://a.org\",\"user_id\":\"@a:a.org\",\"device_id\":\"D\",\"access_token\":\"t\",\"oidc_token_endpoint\":\"http://evil.org/token\"}",
+		"{\"version\":1,\"homeserver\":\"https://a.org\",\"user_id\":\"@a:a.org\",\"device_id\":\"D\",\"access_token\":\"t\",\"oidc_token_endpoint\":5}",
 		NULL
 	};
 	guint i;
@@ -896,6 +903,13 @@ test_oidc_full_flow(void)
 	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
 	g_clear_error(&error);
 
+	/* The token endpoint is pinned in the session at login. */
+	{
+		g_autofree gchar *token_url = g_strdup_printf("%s/token", mock_homeserver_get_url(mock));
+
+		g_assert_cmpstr(matrix_session_get_oidc_token_endpoint(session), ==, token_url);
+	}
+
 	/* Refresh keeps the refresh token when none is rotated in. */
 	result = NULL;
 	matrix_login_oidc_refresh_async(oidc, http, session, NULL, mock_store_result, &result);
@@ -906,6 +920,53 @@ test_oidc_full_flow(void)
 	g_assert_cmpstr(matrix_session_get_access_token(fresh), ==, "oat_access2");
 	g_assert_cmpstr(matrix_session_get_refresh_token(fresh), ==, "oat_refresh");
 	g_assert_cmpint(matrix_session_get_expires_in_ms(fresh), ==, 600000);
+	g_assert_cmpstr(matrix_session_get_oidc_token_endpoint(fresh), ==,
+	                matrix_session_get_oidc_token_endpoint(session));
+
+	/*
+	 * The refresh token never goes to another endpoint: a session pinned
+	 * elsewhere is refused before any request, and so is an unpinned
+	 * (older) session whose issuer is on another origin.
+	 */
+	{
+		g_autoptr(MatrixSession) moved = matrix_session_copy(session);
+		g_autoptr(MatrixSession) legacy = matrix_session_copy(session);
+		g_autoptr(MatrixSession) legacy_ok = matrix_session_copy(session);
+		g_autoptr(MatrixSession) refreshed = NULL;
+		guint before;
+
+		before = mock_homeserver_count(mock, "/token");
+		matrix_session_set_oidc_token_endpoint(moved, "https://auth.example.org/token");
+		result = NULL;
+		matrix_login_oidc_refresh_async(oidc, http, moved, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_null(matrix_login_oidc_refresh_finish(oidc, result, &error));
+		g_object_unref(result);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+		g_clear_error(&error);
+
+		matrix_session_set_oidc_token_endpoint(legacy, NULL);
+		matrix_session_set_oidc(legacy, "https://auth.example.org/", "client123");
+		result = NULL;
+		matrix_login_oidc_refresh_async(oidc, http, legacy, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_null(matrix_login_oidc_refresh_finish(oidc, result, &error));
+		g_object_unref(result);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+		g_clear_error(&error);
+		g_assert_cmpuint(mock_homeserver_count(mock, "/token"), ==, before);
+
+		/* An unpinned session on the issuer's origin refreshes, and pins. */
+		matrix_session_set_oidc_token_endpoint(legacy_ok, NULL);
+		result = NULL;
+		matrix_login_oidc_refresh_async(oidc, http, legacy_ok, NULL, mock_store_result, &result);
+		mock_await(&result);
+		refreshed = matrix_login_oidc_refresh_finish(oidc, result, &error);
+		g_object_unref(result);
+		g_assert_no_error(error);
+		g_assert_cmpstr(matrix_session_get_oidc_token_endpoint(refreshed), ==,
+		                matrix_session_get_oidc_token_endpoint(session));
+	}
 
 	/* Revocation tolerates the empty RFC 7009 body. */
 	result = NULL;

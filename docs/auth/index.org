@@ -39,6 +39,7 @@ Headers: =matrix-session.h=, =matrix-auth-flow.h=, =matrix-login-password.h=, =m
 | =get_homeserver/user_id/device_id/access_token/refresh_token/expires_in_ms= | =expires_in_ms= is -1 when the token does not expire |
 | =set_access_token/refresh_token/expires_in_ms= | old tokens are wiped |
 | =get_oidc_issuer/get_oidc_client_id=, =set_oidc()= | for OAuth 2.0 sessions, needed to refresh and revoke |
+| =get_oidc_token_endpoint=, =set_oidc_token_endpoint()= | the OAuth 2.0 token endpoint pinned at login (persisted as =oidc_token_endpoint=; a stored value that is not an allowed URL fails with =MATRIX_ERROR_DECODE=); the refresh token is only ever sent there. =NULL= for sessions saved before pinning |
 | =matrix_session_to_json()= | versioned JSON (={"version":1,...}=) in a wipe-on-free =GBytes=, for a =MatrixSecretStore= |
 | =matrix_session_new_from_json(bytes, error)= | strict inverse; wrong version, invalid homeserver URL, bad fields → =MATRIX_ERROR_DECODE=; over 64 KiB → =MATRIX_ERROR_TOO_LARGE= |
 | =matrix_session_refresh_async(session, http, ...)= / =_finish= | legacy refresh: =POST /_matrix/client/v3/refresh=; returns a *new* session (a rotated refresh token replaces the old one, an absent one keeps it). OAuth 2.0 sessions refresh with =matrix_login_oidc_refresh_async()= instead; =MatrixClient= picks the right one on soft logout |
@@ -97,7 +98,7 @@ matrix_auth_flow_login_async(MATRIX_AUTH_FLOW(oidc), http, ...);           /* 5.
    - =error=...= → =MATRIX_ERROR_FAILED= with the sanitised error code;
    - no valid =code= → =MATRIX_ERROR_PROTOCOL=.
    Query and fragment response modes are both accepted. The state is single-use.
-5. *Exchange* — =POST token_endpoint= (form): =grant_type=authorization_code=, =code=, =code_verifier=, =redirect_uri=, =client_id=. Code and verifier leave the object at this point and are wiped (a second login without a new attempt fails with =MATRIX_ERROR_INVALID_ARGUMENT=). The token response must have a bounded =access_token=, =token_type= =Bearer= (case-insensitive), optionally =refresh_token= and =expires_in= (0..10 years). Then =GET /_matrix/client/v3/account/whoami= *with the new token*: =user_id= must be valid, and a returned =device_id= must equal the one we requested, else =MATRIX_ERROR_UNTRUSTED=. The session records issuer and client id.
+5. *Exchange* — =POST token_endpoint= (form): =grant_type=authorization_code=, =code=, =code_verifier=, =redirect_uri=, =client_id=. Code and verifier leave the object at this point and are wiped (a second login without a new attempt fails with =MATRIX_ERROR_INVALID_ARGUMENT=). The token response must have a bounded =access_token=, =token_type= =Bearer= (case-insensitive), optionally =refresh_token= and =expires_in= (0..10 years). Then =GET /_matrix/client/v3/account/whoami= *with the new token*: =user_id= must be valid, and a returned =device_id= must equal the one we requested, else =MATRIX_ERROR_UNTRUSTED=. The session records issuer and client id, and pins the token endpoint (=matrix_session_get_oidc_token_endpoint()=).
 
 ** Device authorization grant (RFC 8628)
 
@@ -109,8 +110,8 @@ For a device that cannot open a browser itself (sign in with QR, [[file:../e2ee/
 
 ** Refresh and revocation
 
-- =matrix_login_oidc_refresh_async(oidc, http, session, ...)= / =_finish=: =refresh_token= grant at the token endpoint; returns a new session (rotation honoured).
-- =matrix_login_oidc_revoke_async(oidc, http, token, token_type_hint, ...)= / =_finish=: RFC 7009 at the revocation endpoint (an empty 200 is success).
+- =matrix_login_oidc_refresh_async(oidc, http, session, ...)= / =_finish=: =refresh_token= grant at the token endpoint; returns a new session (rotation honoured). The metadata comes from the homeserver on every refresh, so only the issuer string matching was not enough: a hostile homeserver could keep the issuer and point =token_endpoint= at any https host to collect the refresh token. The refresh token therefore goes only to the endpoint pinned in the session at login; a session saved before pinning (no =oidc_token_endpoint=) accepts only an endpoint on its issuer's origin (scheme, host and port), and the refreshed session pins it, so existing sessions keep working and are pinned from their first refresh on. Anything else fails with =MATRIX_ERROR_UNTRUSTED= before a request; =MatrixClient= treats it as a failed refresh (=session-invalidated=, sign in again). Tests: =/auth/oidc/full-flow=, =/sync/soft-logout-oidc-token-endpoint-moved=.
+- =matrix_login_oidc_revoke_async(oidc, http, token, token_type_hint, ...)= / =_finish=: RFC 7009 at the revocation endpoint (an empty 200 is success). The revocation endpoint must be on the issuer's origin, else =MATRIX_ERROR_UNTRUSTED= and the token is not sent.
 - =matrix_login_oidc_get_account_management_uri()= exposes the server's account page for the UI.
 
 * User-interactive authentication — MatrixUia

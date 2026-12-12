@@ -1556,7 +1556,11 @@ on_oidc_refreshed(
  * OAuth 2.0 sessions refresh at the issuer's token endpoint, never with
  * /refresh.  The refresh token goes only to the issuer the session was
  * created with: a homeserver now naming another issuer is refused (as a
- * failed refresh: the application asks the user to sign in again).
+ * failed refresh: the application asks the user to sign in again).  The
+ * token endpoint itself is pinned in the session at login (or, for an
+ * older session, held to the issuer's origin);
+ * matrix_login_oidc_refresh_async() refuses any other, so metadata that
+ * keeps the issuer but moves token_endpoint elsewhere fails the same way.
  */
 static void
 on_oidc_discovered(

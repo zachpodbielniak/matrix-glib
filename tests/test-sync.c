@@ -765,25 +765,32 @@ test_request_waits_for_refresh(void)
 static void
 oidc_session_fixture(
 	SyncFixture *f,
-	const gchar *issuer_suffix
+	const gchar *issuer_suffix,
+	const gchar *token_endpoint,
+	const gchar *pinned
 ){
 	g_autoptr(MatrixSession) session = NULL;
 	g_autofree gchar *issuer = NULL;
 	g_autofree gchar *metadata = NULL;
+	g_autofree gchar *own_token = NULL;
 	const gchar *base;
 
 	fixture_setup(f, NULL);
 	base = mock_homeserver_get_url(f->mock);
 	issuer = g_strdup_printf("%s/", base);
+	own_token = g_strdup_printf("%s/token", base);
 	session = matrix_session_new(base, "@alice:example.org", "DEV", "old");
 	matrix_session_set_refresh_token(session, "r1");
 	matrix_session_set_oidc(session, issuer, "client123");
+	/* NULL: a session saved before the token endpoint was pinned */
+	matrix_session_set_oidc_token_endpoint(session, pinned);
 	matrix_client_set_session(f->client, session, NULL);
-	/* the server's metadata: its issuer, or another one */
+	/* the server's metadata: its issuer, or another one; its token
+	 * endpoint, or one elsewhere */
 	metadata = g_strdup_printf("{\"issuer\":\"%s/%s\",\"authorization_endpoint\":\"%s/authorize\","
-	                           "\"token_endpoint\":\"%s/token\",\"response_types_supported\":[\"code\"],"
+	                           "\"token_endpoint\":\"%s\",\"response_types_supported\":[\"code\"],"
 	                           "\"code_challenge_methods_supported\":[\"S256\"]}",
-	                           base, issuer_suffix, base, base);
+	                           base, issuer_suffix, base, token_endpoint != NULL ? token_endpoint : own_token);
 	mock_homeserver_add_response(f->mock, "GET", "/_matrix/client/v1/auth_metadata", 200, metadata, NULL, NULL);
 	mock_homeserver_add_response(f->mock, "POST", "/token", 200,
 	                             "{\"access_token\":\"fresh\",\"token_type\":\"Bearer\",\"refresh_token\":\"r2\","
@@ -799,7 +806,7 @@ test_sync_soft_logout_oidc(void)
 	SyncFixture f;
 	const MockRequest *request;
 
-	oidc_session_fixture(&f, "");
+	oidc_session_fixture(&f, "", NULL, NULL);
 	matrix_client_start_sync(f.client);
 	while (f.synced == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -809,8 +816,43 @@ test_sync_soft_logout_oidc(void)
 	g_assert_cmpuint(mock_homeserver_count(f.mock, "/_matrix/client/v3/refresh"), ==, 0);
 	g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(f.client)), ==, "fresh");
 	g_assert_cmpstr(matrix_session_get_refresh_token(matrix_client_get_session(f.client)), ==, "r2");
+	/* an older, unpinned session pins the endpoint it refreshed at */
+	g_assert_nonnull(matrix_session_get_oidc_token_endpoint(matrix_client_get_session(f.client)));
+	g_assert_true(g_str_has_suffix(matrix_session_get_oidc_token_endpoint(matrix_client_get_session(f.client)),
+	                               "/token"));
 	request = mock_homeserver_last(f.mock, SYNC_PATH);
 	g_assert_cmpstr(request->authorization, ==, "Bearer fresh");
+	fixture_teardown(&f);
+}
+
+/*
+ * Same issuer, but the metadata moves token_endpoint: to another origin
+ * (an unpinned session holds it to the issuer's origin), or anywhere
+ * but the endpoint pinned at login.  The refresh token is never sent.
+ */
+static void
+test_sync_soft_logout_oidc_token_endpoint_moved(void)
+{
+	SyncFixture f;
+	g_autofree gchar *pinned = NULL;
+
+	oidc_session_fixture(&f, "", "https://evil.example.org/token", NULL);
+	matrix_client_start_sync(f.client);
+	while (f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(f.invalidated, ==, 1);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/token"), ==, 0);
+	g_assert_cmpuint(f.synced, ==, 0);
+	fixture_teardown(&f);
+
+	/* pinned at login: even a same-origin move is refused */
+	pinned = g_strdup("http://127.0.0.1:1/token");
+	oidc_session_fixture(&f, "", NULL, pinned);
+	matrix_client_start_sync(f.client);
+	while (f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(f.invalidated, ==, 1);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/token"), ==, 0);
 	fixture_teardown(&f);
 }
 
@@ -819,7 +861,7 @@ test_sync_soft_logout_oidc_issuer_changed(void)
 {
 	SyncFixture f;
 
-	oidc_session_fixture(&f, "elsewhere/");
+	oidc_session_fixture(&f, "elsewhere/", NULL, NULL);
 	matrix_client_start_sync(f.client);
 	while (f.invalidated == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -861,6 +903,7 @@ main(
 	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
+	g_test_add_func("/sync/soft-logout-oidc-token-endpoint-moved", test_sync_soft_logout_oidc_token_endpoint_moved);
 	g_test_add_func("/sync/hard-logout", test_sync_hard_logout);
 	return g_test_run();
 }

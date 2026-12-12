@@ -114,6 +114,17 @@ matrix_session_set_oidc(
 	const gchar   *client_id
 );
 
+const gchar *
+matrix_session_get_oidc_token_endpoint(
+	const MatrixSession *self
+);
+
+void
+matrix_session_set_oidc_token_endpoint(
+	MatrixSession *self,
+	const gchar   *token_endpoint
+);
+
 GBytes *
 matrix_session_to_json(
 	const MatrixSession *self

@@ -17,6 +17,7 @@
 #define MAX_TOKEN_LEN          (8192)
 #define MAX_ID_LEN             (255)
 #define MAX_SESSION_JSON       (64 * 1024)
+#define MAX_URL_LEN            (2048)
 
 /**
  * MatrixSession:
@@ -36,6 +37,7 @@ struct _MatrixSession
 	gint64  expires_in_ms;
 	gchar  *oidc_issuer;
 	gchar  *oidc_client_id;
+	gchar  *oidc_token_endpoint;   /* pinned at login; NULL for older sessions */
 };
 
 G_DEFINE_BOXED_TYPE(MatrixSession, matrix_session, matrix_session_copy, matrix_session_free)
@@ -97,6 +99,7 @@ matrix_session_copy(
 	copy->expires_in_ms = self->expires_in_ms;
 	copy->oidc_issuer = g_strdup(self->oidc_issuer);
 	copy->oidc_client_id = g_strdup(self->oidc_client_id);
+	copy->oidc_token_endpoint = g_strdup(self->oidc_token_endpoint);
 	return copy;
 }
 
@@ -119,6 +122,7 @@ matrix_session_free(
 	matrix_secure_free_string(self->refresh_token);
 	g_free(self->oidc_issuer);
 	g_free(self->oidc_client_id);
+	g_free(self->oidc_token_endpoint);
 	matrix_secure_wipe(self, sizeof(*self));
 	g_free(self);
 }
@@ -328,6 +332,48 @@ matrix_session_set_oidc(
 	self->oidc_client_id = g_strdup(client_id);
 }
 
+/**
+ * matrix_session_get_oidc_token_endpoint:
+ * @self: a #MatrixSession
+ *
+ * Gets the OAuth 2.0 token endpoint this session's refresh token was
+ * issued for, pinned when #MatrixLoginOidc created the session.  A
+ * refresh is refused when the homeserver's metadata later names another
+ * endpoint, so a hostile or compromised homeserver cannot redirect the
+ * refresh token.  Sessions saved before the endpoint was pinned have
+ * none; their first refresh accepts only an endpoint on the issuer's
+ * origin and pins it.
+ *
+ * Returns: (transfer none) (nullable): the pinned token endpoint
+ */
+const gchar *
+matrix_session_get_oidc_token_endpoint(
+	const MatrixSession *self
+){
+	g_return_val_if_fail(self != NULL, NULL);
+	return self->oidc_token_endpoint;
+}
+
+/**
+ * matrix_session_set_oidc_token_endpoint:
+ * @self: a #MatrixSession
+ * @token_endpoint: (nullable): the OAuth 2.0 token endpoint
+ *
+ * Pins the token endpoint the refresh token may be sent to (see
+ * matrix_session_get_oidc_token_endpoint()).  #MatrixLoginOidc does this
+ * itself; applications only need it to build sessions by hand.
+ */
+void
+matrix_session_set_oidc_token_endpoint(
+	MatrixSession *self,
+	const gchar   *token_endpoint
+){
+	g_return_if_fail(self != NULL);
+
+	g_free(self->oidc_token_endpoint);
+	self->oidc_token_endpoint = g_strdup(token_endpoint);
+}
+
 /* Bounded, control-character-free string member, or NULL. */
 static const gchar *
 get_bounded_string(
@@ -483,6 +529,11 @@ matrix_session_to_json(
 		json_builder_set_member_name(builder, "oidc_client_id");
 		json_builder_add_string_value(builder, self->oidc_client_id);
 	}
+	if (self->oidc_token_endpoint != NULL)
+	{
+		json_builder_set_member_name(builder, "oidc_token_endpoint");
+		json_builder_add_string_value(builder, self->oidc_token_endpoint);
+	}
 	json_builder_end_object(builder);
 
 	root = json_builder_get_root(builder);
@@ -514,6 +565,7 @@ matrix_session_new_from_json(
 	const gchar *homeserver;
 	const gchar *issuer;
 	const gchar *client_id;
+	const gchar *token_endpoint;
 	gint64 version;
 	gsize len;
 	gconstpointer data;
@@ -559,6 +611,20 @@ matrix_session_new_from_json(
 	issuer = matrix_json_object_get_string(object, "oidc_issuer");
 	client_id = matrix_json_object_get_string(object, "oidc_client_id");
 	matrix_session_set_oidc(self, issuer, client_id);
+	/* A pinned endpoint must be a valid URL; absent (older sessions) is
+	 * fine, the first refresh pins one on the issuer's origin. */
+	token_endpoint = matrix_json_object_get_string(object, "oidc_token_endpoint");
+	if (json_object_has_member(object, "oidc_token_endpoint") &&
+	    (token_endpoint == NULL || strlen(token_endpoint) > MAX_URL_LEN ||
+	     !matrix_http_check_url(token_endpoint, TRUE, NULL)))
+	{
+		matrix_session_free(self);
+		matrix_json_node_free_wiped(root);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE,
+		                    "Stored session has an invalid OAuth 2.0 token endpoint");
+		return NULL;
+	}
+	matrix_session_set_oidc_token_endpoint(self, token_endpoint);
 	matrix_json_node_free_wiped(root);
 	return self;
 }
