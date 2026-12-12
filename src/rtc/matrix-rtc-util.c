@@ -549,3 +549,33 @@ matrix_rtc_check_service_url(
 	}
 	return matrix_http_check_url(url, TRUE, error);
 }
+
+/*
+ * matrix_rtc_room_user_is_joined:
+ *
+ * Call memberships (legacy state lives up to days, sticky events an
+ * hour) say nothing about whether their sender is still in the room: a
+ * user who left, was kicked or banned keeps a live-looking membership.
+ * Media keys and SFU participants are tied to the sender's *current*
+ * room membership through this check.
+ */
+gboolean
+matrix_rtc_room_user_is_joined(
+	MatrixRoom  *room,
+	const gchar *user_id
+){
+	MatrixRoomMember *member;
+
+	if (room == NULL || user_id == NULL)
+		return FALSE;
+	member = matrix_room_get_member(room, user_id);
+	return member != NULL && matrix_room_member_get_membership(member) == MATRIX_MEMBERSHIP_JOIN;
+}
+
+gboolean
+matrix_rtc_room_user_is_known(
+	MatrixRoom  *room,
+	const gchar *user_id
+){
+	return room != NULL && user_id != NULL && matrix_room_get_member(room, user_id) != NULL;
+}

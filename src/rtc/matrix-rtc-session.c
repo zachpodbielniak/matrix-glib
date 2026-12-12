@@ -57,6 +57,8 @@ struct _MatrixRtcSession
 	gulong                   timeline_handler;
 	guint                    expiry_source;
 	GCancellable            *cancellable;
+	GHashTable              *candidates;        /* senders of any membership seen */
+	gboolean                 members_requested; /* the full member list was asked for */
 
 	/* Our own participation. */
 	gboolean                 joined;
@@ -138,6 +140,7 @@ matrix_rtc_session_finalize(
 
 	self = MATRIX_RTC_SESSION(object);
 	g_object_unref(self->memberships);
+	g_hash_table_unref(self->candidates);
 	g_clear_object(&self->own_transport);
 	g_free(self->member_id);
 	g_free(self->state_key);
@@ -307,6 +310,7 @@ matrix_rtc_session_init(
 	self->delay_ms = DEFAULT_DELAY_MS;
 	self->restart_ms = DEFAULT_RESTART_MS;
 	self->cancellable = g_cancellable_new();
+	self->candidates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 }
 
 /* ── Memberships ─────────────────────────────────────────────────────── */
@@ -385,6 +389,21 @@ sticky_plaintext(
 
 static gboolean on_expiry(gpointer user_data);
 
+/* The full member list arrived (members it added emitted state-changed,
+ * which refreshed the session already). */
+static void
+on_members_loaded(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (matrix_room_load_members_finish(MATRIX_ROOM(source), result, &error) < 0 &&
+	    !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		g_debug("MatrixRTC: could not load the room's members: %s", error->message);
+}
+
 /**
  * matrix_rtc_session_refresh:
  * @self: a #MatrixRtcSession
@@ -405,12 +424,15 @@ matrix_rtc_session_refresh(
 	gint64 now;
 	gint64 next_expiry;
 	gboolean changed;
+	gboolean unknown;
 	guint i;
 	guint n;
 
 	g_return_if_fail(MATRIX_RTC_IS_SESSION(self));
 	if (self->room == NULL)
 		return;
+	unknown = FALSE;
+	g_hash_table_remove_all(self->candidates);
 	now = matrix_rtc_now_ms();
 	latest = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	latest_ts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -456,23 +478,47 @@ matrix_rtc_session_refresh(
 			consider(latest, latest_ts, membership, matrix_event_get_origin_server_ts(event));
 	}
 
-	/* Active ones in our slot, oldest first. */
+	/*
+	 * Active ones in our slot, oldest first.  A membership counts only
+	 * while its sender is joined to the room: legacy state survives a
+	 * leave, kick or ban (with an expiry of up to days), and media keys
+	 * follow this list, so a removed user would otherwise keep getting
+	 * (and sending) keys.  Members we do not know yet (lazy loading) are
+	 * left out until the full member list says otherwise.
+	 */
 	active = g_ptr_array_new_with_free_func(g_object_unref);
 	next_expiry = G_MAXINT64;
 	g_hash_table_iter_init(&iter, latest);
 	while (g_hash_table_iter_next(&iter, NULL, &value))
 	{
 		MatrixRtcMembership *membership;
+		const gchar *user;
 
 		membership = value;
+		user = matrix_rtc_membership_get_user_id(membership);
+		if (user != NULL)
+			g_hash_table_add(self->candidates, g_strdup(user));
 		if (matrix_rtc_membership_is_expired(membership, now) ||
 		    g_strcmp0(matrix_rtc_membership_get_application(membership), MATRIX_RTC_APPLICATION_CALL) != 0 ||
 		    g_strcmp0(matrix_rtc_membership_get_slot_id(membership), SLOT_ROOM) != 0)
 			continue;
+		if (!matrix_rtc_room_user_is_joined(self->room, user))
+		{
+			unknown |= !matrix_rtc_room_user_is_known(self->room, user);
+			continue;
+		}
 		next_expiry = MIN(next_expiry, matrix_rtc_membership_get_expires_ts(membership));
 		g_ptr_array_add(active, g_object_ref(membership));
 	}
 	g_ptr_array_sort(active, compare_memberships);
+
+	/* Some sender's room membership is unknown: ask for the member list
+	 * once; what it adds refreshes us through state-changed. */
+	if (unknown && !self->members_requested)
+	{
+		self->members_requested = TRUE;
+		matrix_room_load_members_async(self->room, self->cancellable, on_members_loaded, NULL);
+	}
 
 	/* Changed if the (key, event) sequence differs. */
 	n = g_list_model_get_n_items(G_LIST_MODEL(self->memberships));
@@ -518,8 +564,15 @@ on_state_changed(
 	const gchar *state_key,
 	gpointer     user_data
 ){
+	MatrixRtcSession *self;
+
+	self = MATRIX_RTC_SESSION(user_data);
 	if (g_strcmp0(event_type, MATRIX_RTC_LEGACY_MEMBER_TYPE) == 0)
-		matrix_rtc_session_refresh(MATRIX_RTC_SESSION(user_data));
+		matrix_rtc_session_refresh(self);
+	/* a call member joined, left, was kicked or banned */
+	else if (g_strcmp0(event_type, "m.room.member") == 0 && state_key != NULL &&
+	         g_hash_table_contains(self->candidates, state_key))
+		matrix_rtc_session_refresh(self);
 }
 
 static void

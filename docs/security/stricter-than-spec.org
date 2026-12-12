@@ -249,7 +249,7 @@ Media keys are sent only Olm-encrypted and accepted only from =to-device-decrypt
 
 ** 58. MatrixRTC media keys only with call members — enforced
 
-Keys go only to devices with an active call membership (never our own device), and a key is used only if its Olm sender user and device match an active membership (the claimed device of a state membership, the decryption-established device of a sticky one, plus the matching =member_id= for MSC4143), names our room and the room call, and does not claim a different device. A key arriving before its membership is held (64 at most, 60 s) and re-checked, never accepted on the user alone. Test: =/rtc/keys/only-members=.
+Keys go only to devices with an active call membership whose sender is joined to the room (never our own device), and a key is used only if its Olm sender is joined to the room and its user and device match an active membership (the claimed device of a state membership, the decryption-established device of a sticky one, plus the matching =member_id= for MSC4143), names our room and the room call, and does not claim a different device. A key arriving before its membership is held (64 at most, 60 s) and re-checked, never accepted on the user alone. Test: =/rtc/keys/only-members=.
 
 ** 59. MatrixRTC media keys only with trusted devices by default — enforced
 
@@ -257,7 +257,7 @@ The default device policy for media keys is "cross-signed by the owner, or verif
 
 ** 60. Leavers lose the media key, joiners never get the past — enforced
 
-A departure rotates our key (coalesced within the grace period) and the leaver's keys are dropped; an arrival meeting a stable key rotates, so a newcomer is never handed a key that protected earlier media. Tests: =/rtc/keys/rotate-on-leave=, =/rtc/keys/rotate-on-join=.
+A departure rotates our key (coalesced within the grace period) and the leaver's keys are dropped; an arrival meeting a stable key rotates, so a newcomer is never handed a key that protected earlier media. Leaving the room, a kick or a ban is a departure, whatever the (possibly days-long) call membership says: a membership counts only while its sender's =m.room.member= is =join=. Tests: =/rtc/keys/rotate-on-leave=, =/rtc/keys/rotate-on-kick=, =/rtc/keys/rotate-on-join=, =/rtc/session/memberships=.
 
 ** 61. No clear media from an encrypted call; no unencrypted call in an encrypted room — enforced
 

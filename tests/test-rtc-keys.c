@@ -711,6 +711,63 @@ test_rotate_on_leave(void)
 	call_teardown(&c);
 }
 
+/*
+ * A kicked (or banned, or departed) user keeps a live-looking call.member
+ * state event, which can say it expires days later.  Once their room
+ * membership is no longer "join" they are out of the call: our key
+ * rotates past them, their keys are dropped, and a key they send later
+ * is not accepted.
+ */
+static void
+test_rotate_on_kick(void)
+{
+	Call c;
+	Member *three[3];
+	g_autofree gchar *alice_id = NULL;
+	g_autofree gchar *carol_id = NULL;
+	g_autofree gchar *kick = NULL;
+
+	call_setup(&c, TRUE, TRUE);
+	three[0] = &c.alice;
+	three[1] = &c.bob;
+	three[2] = &c.carol;
+	share_memberships(&c, three, 3);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	start_keys(&c.carol);
+	sync_all(&c);
+	alice_id = identity_of(&c.alice);
+	carol_id = identity_of(&c.carol);
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(c.alice.session)), ==, 3);
+
+	/* carol is kicked; her call.member state stays as it was. */
+	spin_ms(400);
+	kick = g_strdup_printf("{\"type\":\"m.room.member\",\"state_key\":\"" E2EE_USER_C "\",\"sender\":\""
+	                       E2EE_USER_A "\",\"event_id\":\"$kick\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+	                       "\"content\":{\"membership\":\"leave\"}}", g_get_real_time() / 1000);
+	deliver_state(&c.alice, kick);
+	deliver_state(&c.bob, kick);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(c.alice.session)), ==, 2);
+	g_assert_null(matrix_rtc_session_find_membership(c.alice.session, E2EE_USER_C, "CAROL1"));
+	/* alice rotated past carol and dropped her keys ... */
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 1);
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	sync_all(&c);
+	/* ... bob gets the new key, carol never does ... */
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 1));
+	g_assert_false(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 1));
+
+	/* ... and a key carol sends after the kick is refused. */
+	matrix_rtc_key_exchange_rotate(c.carol.keys);
+	sync_all(&c);
+	spin_ms(100);
+	sync_all(&c);
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 1));
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, carol_id, 1));
+	call_teardown(&c);
+}
+
 static void
 test_rotate_on_join(void)
 {
@@ -841,6 +898,7 @@ main(
 	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
 	g_test_add_func("/rtc/keys/listen-before-token", test_listen_before_token);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
+	g_test_add_func("/rtc/keys/rotate-on-kick", test_rotate_on_kick);
 	g_test_add_func("/rtc/keys/rotate-on-join", test_rotate_on_join);
 	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);
 	g_test_add_func("/rtc/keys/index-wraparound", test_index_wraparound);

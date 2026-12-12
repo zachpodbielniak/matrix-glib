@@ -24,6 +24,11 @@
 #define LEGACY_KEY "_@alice:example.org_ALICE_m.call"
 #define STATE_PATH "/_matrix/client/v3/rooms/" ROOM "/state/org.matrix.msc3401.call.member/" LEGACY_KEY
 
+/* An m.room.member join (state) for @user. */
+#define JOINED(user) \
+	"{\"type\":\"m.room.member\",\"state_key\":\"" user "\",\"sender\":\"" user "\",\"event_id\":\"$j" user "\"," \
+	"\"origin_server_ts\":1,\"content\":{\"membership\":\"join\"}}"
+
 typedef struct
 {
 	MockHomeserver *mock;
@@ -629,8 +634,17 @@ test_session_memberships(void)
 
 	now = g_get_real_time() / 1000;
 	/* bob (joined earlier), dave (expires in 300 ms), erin (left), frank
-	 * (another call id), carol (sticky). */
+	 * (another call id), carol (sticky), all joined to the room; gina's
+	 * room membership is unknown (lazy loading), so hers does not count
+	 * until the member list (asked for once) says she is joined. */
+	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/rooms/" ROOM "/members", 200,
+		"{\"chunk\":[]}", NULL, NULL);
 	state = g_strdup_printf(
+		JOINED(BOB) "," JOINED("@dave:example.org") "," JOINED("@erin:example.org") ","
+		JOINED("@frank:example.org") "," JOINED("@carol:example.org") ","
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@gina:example.org_G_m.call\","
+		"\"sender\":\"@gina:example.org\",\"event_id\":\"$g\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+		"\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"G\",\"expires\":60000}},"
 		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
 		"\"sender\":\"" BOB "\",\"event_id\":\"$b\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
 		"\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"BOB\",\"created_ts\":%" G_GINT64_FORMAT ","
@@ -645,7 +659,7 @@ test_session_memberships(void)
 		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@frank:example.org_F_m.call\","
 		"\"sender\":\"@frank:example.org\",\"event_id\":\"$f\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
 		"\"application\":\"m.call\",\"call_id\":\"other\",\"device_id\":\"F\"}}",
-		now, now - 10000, now, now, now);
+		now, now, now - 10000, now, now, now);
 	timeline = g_strdup_printf(
 		"{\"type\":\"org.matrix.msc4143.rtc.member\",\"sender\":\"@carol:example.org\",\"event_id\":\"$c\","
 		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"msc4354_sticky\":{\"duration_ms\":60000},\"content\":{"
@@ -660,6 +674,8 @@ test_session_memberships(void)
 	g_assert_nonnull(matrix_rtc_session_find_membership(session, BOB, "BOB"));
 	g_assert_null(matrix_rtc_session_find_membership(session, BOB, "OTHER"));
 	g_assert_null(matrix_rtc_session_find_membership(session, "@erin:example.org", "E"));
+	g_assert_null(matrix_rtc_session_find_membership(session, "@gina:example.org", "G"));
+	wait_requests(&f, "/_matrix/client/v3/rooms/" ROOM "/members", 1);
 	/* oldest_membership: bob's transport is the active one. */
 	g_assert_cmpstr(matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_active_transport(session)),
 	                ==, "https://bob-jwt.example.org");
@@ -676,6 +692,18 @@ test_session_memberships(void)
 		}
 	}
 	g_assert_null(matrix_rtc_session_find_membership(session, "@dave:example.org", "D"));
+
+	/* gina's member event arrives: her membership counts now. */
+	feed_room(&f, JOINED("@gina:example.org"), NULL);
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 3);
+	g_assert_nonnull(matrix_rtc_session_find_membership(session, "@gina:example.org", "G"));
+
+	/* carol is banned: her (sticky, still live) membership stops counting
+	 * at once, and is not asked about again. */
+	feed_room(&f, "{\"type\":\"m.room.member\",\"state_key\":\"@carol:example.org\",\"sender\":\"" ALICE "\","
+	              "\"event_id\":\"$ban\",\"origin_server_ts\":50,\"content\":{\"membership\":\"ban\"}}", NULL);
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 2);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, "/_matrix/client/v3/rooms/" ROOM "/members"), ==, 1);
 
 	/* bob leaves ({} replaces his state). */
 	feed_room(&f, "{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","

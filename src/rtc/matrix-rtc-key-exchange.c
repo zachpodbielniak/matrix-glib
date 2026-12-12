@@ -382,8 +382,12 @@ remote_memberships(
 		MatrixRtcMembership *membership;
 
 		membership = g_list_model_get_item(model, i);
+		/* (the session lists only joined senders; checked again here,
+		 * as media keys must never reach someone no longer in the room) */
 		if (is_own(self, membership) || matrix_rtc_membership_get_device_id(membership) == NULL ||
-		    matrix_rtc_membership_get_livekit_identity(membership) == NULL)
+		    matrix_rtc_membership_get_livekit_identity(membership) == NULL ||
+		    !matrix_rtc_room_user_is_joined(matrix_rtc_session_get_room(self->session),
+		                                    matrix_rtc_membership_get_user_id(membership)))
 		{
 			g_object_unref(membership);
 			continue;
@@ -714,6 +718,9 @@ membership_for(
 
 	membership = matrix_rtc_session_find_membership(self->session, sender, device_id);
 	if (membership == NULL)
+		return NULL;
+	/* a sender who left (or was removed) has no say in our media */
+	if (!matrix_rtc_room_user_is_joined(matrix_rtc_session_get_room(self->session), sender))
 		return NULL;
 	if (matrix_rtc_membership_get_kind(membership) == MATRIX_RTC_MEMBERSHIP_KIND_STICKY)
 	{

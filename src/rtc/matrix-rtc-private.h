@@ -156,6 +156,21 @@ matrix_rtc_aes_gcm_decrypt(
 
 /* ── Misc ─────────────────────────────────────────────────────────────── */
 
+/* Whether @user_id's current m.room.member in @room is "join" (an unknown
+ * member, not loaded or never seen, is not joined). */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_room_user_is_joined(
+	MatrixRoom  *room,
+	const gchar *user_id
+);
+
+/* Whether @user_id's current m.room.member is known at all. */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_room_user_is_known(
+	MatrixRoom  *room,
+	const gchar *user_id
+);
+
 G_GNUC_INTERNAL gint64
 matrix_rtc_now_ms(void);
 
