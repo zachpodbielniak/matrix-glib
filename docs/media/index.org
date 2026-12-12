@@ -183,7 +183,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 - A corrupt, truncated or tampered entry (tag failure, bad magic, oversized file) is deleted and treated as a miss, so the media is refetched.
 - The directory is created 0700 and every file 0600 (=g_file_set_contents_full()=, atomic replace).
 - *Bounded LRU.* After each store, entries are sorted by modification time (bumped on every hit with =utimensat()=) and the oldest are deleted until the total is at most =max_bytes=. An item larger than the whole cache is not cached.
-- Cache reads and writes are synchronous file I/O on the calling thread.
+- *Never on the main loop.* A lookup (read the whole file, AES-GCM decrypt, bump the mtime) and a store (write, fsync, then the eviction scan that stats every entry) run on a GIO worker thread (=g_task_run_in_thread()=) and complete on the context the download was started from. A download that missed is handed to the caller once it has been written to the cache, so the next request for it is a hit. The cache is reference counted (a job keeps the cache it started with even if =set_cache()= replaces it or the manager goes away) and a mutex serialises lookups, stores, evictions and =clear_cache()= on the directory. =matrix_media_manager_set_cache()= (creating the directory) and =matrix_media_manager_clear_cache()= remain synchronous: call them at setup or from a user action, not per frame.
 
 * Tests
 
@@ -205,6 +205,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 | =/media/cache/hit-no-plaintext= | cache hits avoid requests; no file contains the plaintext marker, the ciphertext or the server name; 0700/0600; another key cannot read entries; bad key length refused |
 | =/media/cache/tampered= | tampered and truncated entries discarded and refetched |
 | =/media/cache/eviction= | total size stays within the bound, LRU order, oversized items not cached |
+| =/media/cache/off-main-thread= | a miss (lookup and store) and a hit (lookup) do all their cache I/O on worker threads, never the main thread; the hit needs no request |
 | =/media/preview-url= | off by default, refused for encrypted rooms, http(s) only, request shape |
 
 =tests/test-media-async.c=: =/media/async/create-and-upload= (reservation, PUT shape, =M_CANNOT_OVERWRITE_MEDIA=, hostile =content_uri=, hostile mxc URI), =/media/async/config-limit= (server limit enforced before any request for both upload paths, own lower cap, nonsensical config ignored), =/media/async/not-yet-uploaded= (retries until the media exists; error once retries are exhausted).

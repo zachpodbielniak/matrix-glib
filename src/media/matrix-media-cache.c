@@ -43,12 +43,23 @@
 #define OVERHEAD       (MAGIC_LEN + NONCE_LEN + TAG_LEN)
 #define NAME_HEX_LEN   (64)
 
+/*
+ * Lookups and stores run on worker threads (matrix-media-manager.c never
+ * touches the disk on the main loop): the cache is reference counted so
+ * a job outlives a replaced or finalized manager cache, and @lock
+ * serialises the operations on the directory (a lookup discarding a
+ * corrupt file never races a store writing that name, an eviction never
+ * races another's directory scan).  Everything else is immutable after
+ * matrix_media_cache_new().
+ */
 struct _MatrixMediaCache
 {
-	gchar   *directory;
-	guint8   mac_key[CACHE_KEY_LEN];  /* secret: wiped */
-	guint8   enc_key[CACHE_KEY_LEN];  /* secret: wiped */
-	guint64  max_bytes;
+	grefcount  ref_count;
+	GMutex     lock;
+	gchar     *directory;
+	guint8     mac_key[CACHE_KEY_LEN];  /* secret: wiped */
+	guint8     enc_key[CACHE_KEY_LEN];  /* secret: wiped */
+	guint64    max_bytes;
 };
 
 /* HKDF-SHA-256(@ikm, info=@label) -> 32 bytes. */
@@ -154,6 +165,8 @@ matrix_media_cache_new(
 	}
 
 	cache = g_new0(MatrixMediaCache, 1);
+	g_ref_count_init(&cache->ref_count);
+	g_mutex_init(&cache->lock);
 	cache->directory = g_strdup(directory);
 	cache->max_bytes = max_bytes;
 	if (!derive_key(key, "matrix-glib media cache v1: names", cache->mac_key, error) ||
@@ -162,12 +175,21 @@ matrix_media_cache_new(
 	return g_steal_pointer(&cache);
 }
 
-void
-matrix_media_cache_free(
+MatrixMediaCache *
+matrix_media_cache_ref(
 	MatrixMediaCache *cache
 ){
-	if (cache == NULL)
+	g_ref_count_inc(&cache->ref_count);
+	return cache;
+}
+
+void
+matrix_media_cache_unref(
+	MatrixMediaCache *cache
+){
+	if (cache == NULL || !g_ref_count_dec(&cache->ref_count))
 		return;
+	g_mutex_clear(&cache->lock);
 	g_free(cache->directory);
 	matrix_secure_wipe(cache->mac_key, sizeof(cache->mac_key));
 	matrix_secure_wipe(cache->enc_key, sizeof(cache->enc_key));
@@ -222,13 +244,51 @@ touch(
 		g_debug("media cache: cannot update an entry's timestamp: %s", g_strerror(errno));
 }
 
+static GBytes *lookup_locked(MatrixMediaCache *cache, const gchar *name);
+
+/* Test hook: told about every lookup and store (and from which thread). */
+static gpointer io_hook;   /* MatrixMediaCacheIoHook, atomic */
+
+void
+matrix_media_cache_set_io_hook_for_testing(
+	MatrixMediaCacheIoHook hook
+){
+	g_atomic_pointer_set(&io_hook, (gpointer)hook);
+}
+
+static void
+call_io_hook(
+	const gchar *operation
+){
+	MatrixMediaCacheIoHook hook;
+
+	hook = (MatrixMediaCacheIoHook)g_atomic_pointer_get(&io_hook);
+	if (hook != NULL)
+		hook(operation);
+}
+
 /*
  * matrix_media_cache_lookup:
  * Reads, authenticates and decrypts an entry.  A file that fails the tag
  * check (or is malformed) is removed, so a tampered entry is refetched.
+ * Blocking disk I/O: call it from a worker thread.
  */
 GBytes *
 matrix_media_cache_lookup(
+	MatrixMediaCache *cache,
+	const gchar      *name
+){
+	GBytes *bytes;
+
+	call_io_hook("lookup");
+	g_mutex_lock(&cache->lock);
+	bytes = lookup_locked(cache, name);
+	g_mutex_unlock(&cache->lock);
+	return bytes;
+}
+
+static GBytes *
+lookup_locked(
 	MatrixMediaCache *cache,
 	const gchar      *name
 ){
@@ -357,13 +417,32 @@ evict(
 	}
 }
 
+static gboolean store_locked(MatrixMediaCache *cache, const gchar *name, GBytes *data, GError **error);
+
 /*
  * matrix_media_cache_store:
  * Encrypts @data into a new 0600 file.  An entry larger than the whole
- * cache is simply not cached.
+ * cache is simply not cached.  Blocking disk I/O (write, fsync and the
+ * eviction scan): call it from a worker thread.
  */
 gboolean
 matrix_media_cache_store(
+	MatrixMediaCache *cache,
+	const gchar      *name,
+	GBytes           *data,
+	GError          **error
+){
+	gboolean ok;
+
+	call_io_hook("store");
+	g_mutex_lock(&cache->lock);
+	ok = store_locked(cache, name, data, error);
+	g_mutex_unlock(&cache->lock);
+	return ok;
+}
+
+static gboolean
+store_locked(
 	MatrixMediaCache *cache,
 	const gchar      *name,
 	GBytes           *data,
@@ -423,8 +502,10 @@ matrix_media_cache_clear(
 	GError          **error
 ){
 	g_autoptr(GDir) dir = NULL;
+	g_autoptr(GMutexLocker) locker = NULL;
 	const gchar *name;
 
+	locker = g_mutex_locker_new(&cache->lock);
 	dir = g_dir_open(cache->directory, 0, error);
 	if (dir == NULL)
 		return FALSE;

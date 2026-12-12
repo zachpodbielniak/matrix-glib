@@ -107,7 +107,7 @@ matrix_media_manager_finalize(
 	self = MATRIX_MEDIA_MANAGER(object);
 	g_clear_object(&self->http);
 	g_clear_pointer(&self->server_info, matrix_server_info_unref);
-	g_clear_pointer(&self->cache, matrix_media_cache_free);
+	g_clear_pointer(&self->cache, matrix_media_cache_unref);
 	G_OBJECT_CLASS(matrix_media_manager_parent_class)->finalize(object);
 }
 
@@ -515,7 +515,7 @@ matrix_media_manager_set_cache(
 	cache = matrix_media_cache_new(directory, cache_key, max_bytes, error);
 	if (cache == NULL)
 		return FALSE;
-	g_clear_pointer(&self->cache, matrix_media_cache_free);
+	g_clear_pointer(&self->cache, matrix_media_cache_unref);
 	self->cache = cache;
 	return TRUE;
 }
@@ -1172,25 +1172,158 @@ return_media(
 
 static void on_downloaded(GObject *source, GAsyncResult *result, gpointer user_data);
 
+/* ── cache jobs (worker threads) ─────────────────────────────────────── */
+
+/*
+ * A cache lookup or store, run with g_task_run_in_thread(): the cache
+ * reads and decrypts whole files, writes and fsyncs new ones and stats
+ * every entry to evict, none of which may block the main loop.  The job
+ * holds its own reference on the cache (the manager may replace or drop
+ * it meanwhile) and the bytes; it completes on the context the media
+ * task was created in.
+ */
+typedef struct
+{
+	MatrixMediaCache *cache;
+	gchar            *name;
+	GBytes           *bytes;   /* store: what to write */
+} CacheJob;
+
+static void
+cache_job_free(
+	gpointer user_data
+){
+	CacheJob *job;
+
+	job = (CacheJob *)user_data;
+	matrix_media_cache_unref(job->cache);
+	g_free(job->name);
+	g_clear_pointer(&job->bytes, g_bytes_unref);
+	g_free(job);
+}
+
+static GTask *
+cache_job_new(
+	MatrixMediaManager  *self,
+	const gchar         *name,
+	GBytes              *bytes,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	CacheJob *job;
+
+	job = g_new0(CacheJob, 1);
+	job->cache = matrix_media_cache_ref(self->cache);
+	job->name = g_strdup(name);
+	job->bytes = bytes != NULL ? g_bytes_ref(bytes) : NULL;
+	task = g_task_new(self, NULL, callback, user_data);
+	g_task_set_task_data(task, job, cache_job_free);
+	return task;
+}
+
+static void
+cache_lookup_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	CacheJob *job;
+
+	job = (CacheJob *)task_data;
+	/* NULL is a miss (absent, or discarded as corrupt) */
+	g_task_return_pointer(task, matrix_media_cache_lookup(job->cache, job->name),
+	                      (GDestroyNotify)g_bytes_unref);
+}
+
+static void
+cache_store_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	g_autoptr(GError) error = NULL;
+	CacheJob *job;
+
+	job = (CacheJob *)task_data;
+	if (!matrix_media_cache_store(job->cache, job->name, job->bytes, &error))
+		g_debug("media cache: store failed: %s", error->message);
+	g_task_return_boolean(task, TRUE);
+}
+
+/* Sends the download request prepared in the task data (owns @task). */
+static void
+send_download(
+	GTask *task
+){
+	MatrixMediaManager *self;
+	MediaTaskData *data;
+
+	self = g_task_get_source_object(task);
+	data = g_task_get_task_data(task);
+	matrix_http_send_raw_internal(self->http, "GET", data->url, NULL, NULL, data->flags, self->max_download_size,
+	                              g_task_get_cancellable(task), on_downloaded, task);
+}
+
+/* The cache answered a lookup: serve the hit, else go to the network. */
+static void
+on_cache_looked_up(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GBytes) cached = NULL;
+	GTask *task;
+
+	task = G_TASK(user_data);
+	cached = g_task_propagate_pointer(G_TASK(result), NULL);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (cached != NULL)
+	{
+		return_media(task, cached);
+		g_object_unref(task);
+		return;
+	}
+	send_download(task);
+}
+
+/* The download was written to the cache: hand it to the caller now, so
+ * a finished download is always in the cache (for the next request). */
+static void
+on_cache_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	CacheJob *job;
+
+	task = G_TASK(user_data);
+	job = g_task_get_task_data(G_TASK(result));
+	return_media(task, job->bytes);
+	g_object_unref(task);
+}
+
 /* Re-sends a pending download (owns @user_data, the task). */
 static void
 retry_download(
 	gpointer user_data
 ){
 	GTask *task;
-	MatrixMediaManager *self;
-	MediaTaskData *data;
 
 	task = G_TASK(user_data);
-	self = g_task_get_source_object(task);
-	data = g_task_get_task_data(task);
 	if (g_task_return_error_if_cancelled(task))
 	{
 		g_object_unref(task);
 		return;
 	}
-	matrix_http_send_raw_internal(self->http, "GET", data->url, NULL, NULL, data->flags, self->max_download_size,
-	                              g_task_get_cancellable(task), on_downloaded, task);
+	send_download(task);
 }
 
 static void
@@ -1230,20 +1363,24 @@ on_downloaded(
 		return;
 	}
 
-	/* Cache what came over the wire (ciphertext for encrypted files). */
+	/* Cache what came over the wire (ciphertext for encrypted files), on
+	 * a worker thread; the caller gets it once it is written. */
 	if (self->cache != NULL)
 	{
-		g_autoptr(GError) cache_error = NULL;
+		GTask *job;
 
-		if (!matrix_media_cache_store(self->cache, data->cache_name, bytes, &cache_error))
-			g_debug("media cache: store failed: %s", cache_error->message);
+		job = cache_job_new(self, data->cache_name, bytes, on_cache_stored, g_steal_pointer(&task));
+		g_task_run_in_thread(job, cache_store_thread);
+		g_object_unref(job);
+		return;
 	}
 	return_media(task, bytes);
 }
 
 /*
- * Fetches @mxc_uri (a thumbnail when @width > 0) for @task: cache first,
- * then the authenticated (or, per policy, legacy) endpoint.
+ * Fetches @mxc_uri (a thumbnail when @width > 0) for @task: cache first
+ * (looked up on a worker thread), then the authenticated (or, per policy,
+ * legacy) endpoint.
  */
 static void
 fetch_start(
@@ -1282,18 +1419,6 @@ fetch_start(
 		data->cache_name = g_strdup_printf("thumbnail:%u:%u:%d:%s", width, height, (gint)method, mxc_uri);
 	else
 		data->cache_name = g_strdup_printf("download:%s", mxc_uri);
-	if (self->cache != NULL)
-	{
-		g_autoptr(GBytes) cached = NULL;
-
-		cached = matrix_media_cache_lookup(self->cache, data->cache_name);
-		if (cached != NULL)
-		{
-			return_media(task, cached);
-			g_object_unref(task);
-			return;
-		}
-	}
 
 	/* Build the request: authenticated v1 unless policy says legacy. */
 	legacy = matrix_media_manager_uses_legacy_media(self);
@@ -1326,8 +1451,19 @@ fetch_start(
 	flags = legacy ? MATRIX_HTTP_FLAG_NO_AUTH : MATRIX_HTTP_FLAG_NONE;
 	data->url = g_strdup(url);
 	data->flags = flags;
-	matrix_http_send_raw_internal(self->http, "GET", url, NULL, NULL, flags, self->max_download_size,
-	                              g_task_get_cancellable(task), on_downloaded, task);
+
+	/* The cache first, on a worker thread (it reads and decrypts a whole
+	 * file); a miss continues with the request in on_cache_looked_up(). */
+	if (self->cache != NULL)
+	{
+		GTask *job;
+
+		job = cache_job_new(self, data->cache_name, NULL, on_cache_looked_up, task);
+		g_task_run_in_thread(job, cache_lookup_thread);
+		g_object_unref(job);
+		return;
+	}
+	send_download(task);
 }
 
 /**

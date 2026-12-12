@@ -24,12 +24,20 @@ matrix_media_cache_new(
 	GError     **error
 );
 
-G_GNUC_INTERNAL void
-matrix_media_cache_free(
+/* Reference counted: a worker-thread job holds its own reference. */
+G_GNUC_INTERNAL MatrixMediaCache *
+matrix_media_cache_ref(
 	MatrixMediaCache *cache
 );
 
-/* The decrypted entry for @name, or NULL (missing or discarded as corrupt). */
+G_GNUC_INTERNAL void
+matrix_media_cache_unref(
+	MatrixMediaCache *cache
+);
+
+/* The decrypted entry for @name, or NULL (missing or discarded as corrupt).
+ * Lookup, store and clear block on disk I/O and are serialised by the
+ * cache's lock: run lookup and store on a worker thread. */
 G_GNUC_INTERNAL GBytes *
 matrix_media_cache_lookup(
 	MatrixMediaCache *cache,
@@ -51,7 +59,16 @@ matrix_media_cache_clear(
 	GError          **error
 );
 
-G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixMediaCache, matrix_media_cache_free)
+/* Tests only: @hook is called (on the calling thread) at every lookup
+ * and store, with "lookup" or "store"; NULL removes it. */
+typedef void (*MatrixMediaCacheIoHook)(const gchar *operation);
+
+G_GNUC_INTERNAL void
+matrix_media_cache_set_io_hook_for_testing(
+	MatrixMediaCacheIoHook hook
+);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixMediaCache, matrix_media_cache_unref)
 
 G_END_DECLS
 

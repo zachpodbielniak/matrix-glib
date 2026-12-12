@@ -5,6 +5,7 @@
  */
 
 #include "mock-homeserver.c"
+#include "media/matrix-media-cache-private.h"
 
 #include <string.h>
 #include <sys/stat.h>
@@ -992,6 +993,71 @@ test_cache_tampered(void)
 	remove_dir(dir);
 }
 
+/* Where the cache did its disk I/O: counted by the test hook. */
+static GThread *io_main_thread;
+static gint io_on_main;
+static gint io_total;
+
+static void
+count_cache_io(
+	const gchar *operation
+){
+	(void)operation;
+	g_atomic_int_inc(&io_total);
+	if (g_thread_self() == io_main_thread)
+		g_atomic_int_inc(&io_on_main);
+}
+
+/*
+ * The cache reads and decrypts whole files, writes and fsyncs new ones
+ * and scans the directory to evict: none of it may run on the main loop.
+ * A miss (lookup + store) and a hit (lookup) all happen on worker
+ * threads, and the results are the same as before.
+ */
+static void
+test_cache_off_main_thread(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL;
+	guint i;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("threaded " MARKER);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+	dir = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 1 << 20, &error));
+
+	io_main_thread = g_thread_self();
+	g_atomic_int_set(&io_on_main, 0);
+	g_atomic_int_set(&io_total, 0);
+	matrix_media_cache_set_io_hook_for_testing(count_cache_io);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_download(manager, "mxc://example.org/abc", &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, body));
+	}
+	matrix_media_cache_set_io_hook_for_testing(NULL);
+	/* one fetch: the second download was a cache hit */
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&io_total), ==, 3);
+	g_assert_cmpint(g_atomic_int_get(&io_on_main), ==, 0);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+}
+
 static void
 test_cache_eviction(void)
 {
@@ -1361,6 +1427,7 @@ main(
 	g_test_add_func("/media/cache/hit-no-plaintext", test_cache_hit_no_plaintext);
 	g_test_add_func("/media/cache/tampered", test_cache_tampered);
 	g_test_add_func("/media/cache/eviction", test_cache_eviction);
+	g_test_add_func("/media/cache/off-main-thread", test_cache_off_main_thread);
 	g_test_add_func("/media/preview-url", test_preview_url);
 
 	g_test_add_func("/media/url-preview/parse", test_url_preview_parse);
