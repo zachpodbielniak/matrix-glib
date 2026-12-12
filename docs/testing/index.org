@@ -193,7 +193,7 @@ The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to e
 
 ** test-e2ee-backup-restore.c
 
-=/e2ee/backup/restore-progress=, =restore-cancel=, =restore-malformed=, =restore-oversized=, =restore-progress-boxed=: progress reports, cancellation midway and hostile backup pages for =matrix_crypto_machine_restore_key_backup_with_progress_async()=. See [[file:../e2ee/key-backup.org][key-backup.org]].
+=/e2ee/backup/restore-progress=, =restore-cancel=, =restore-malformed=, =restore-oversized=, =restore-progress-boxed=: progress reports, cancellation midway and hostile backup pages for =matrix_crypto_machine_restore_key_backup_with_progress_async()=. See [[file:../e2ee/backup.org][backup.org]].
 
 ** test-e2ee-verification.c
 

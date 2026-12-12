@@ -19,7 +19,7 @@ The implementation is split by concern; the struct lives in the private header =
 | =matrix-crypto-megolm.c= | Megolm sending, sharing, withheld, decryption, replay, UTD, key requests | [[file:olm-megolm.org][olm-megolm.org]] |
 | =matrix-crypto-cross-signing.c= | cross-signing keys and signatures | [[file:cross-signing.org][cross-signing.org]] |
 | =matrix-crypto-ssss.c= | secret storage, secret sharing | [[file:secret-storage.org][secret-storage.org]] |
-| =matrix-crypto-backup.c= | server-side key backup | [[file:key-backup.org][key-backup.org]] |
+| =matrix-crypto-backup.c= | server-side key backup | [[file:backup.org][backup.org]] |
 | =matrix-verification-request.c= | SAS verification | [[file:verification.org][verification.org]] |
 
 * Lifecycle
@@ -104,7 +104,7 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =security-warning(GError)= | something hostile or suspicious was refused (mismatched Olm payload, bad device signature, replay, untrusted forwarded key or secret) |
 | =to-device-decrypted(sender, MatrixDevice, type, JsonObject)= | an Olm-encrypted to-device message of an application type (anything but room keys, secrets, verification and =m.dummy=), after the payload's sender, recipient and Ed25519 key were checked against the sending device; the content is wiped after emission |
 
-Properties: =ready=, =key-backup-state= ([[file:key-backup.org][key-backup.org]]).
+Properties: =ready=, =key-backup-state= ([[file:backup.org][backup.org]]).
 
 * Canonical JSON
 

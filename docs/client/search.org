@@ -35,7 +35,7 @@ The term leaves the device, so an application should say so before calling it, a
 
 * The local index
 
-Messages this device decrypted are in the encrypted store's event index (since 0.11.0), searched with =MatrixEventQuery= without any request. Messages that become readable later (a key from the backup or another session) are indexed again with =matrix_client_reindex_encrypted_history_async()= (0.15.0; see [[file:../e2ee/key-backup.org][key backup]]). See [[file:../storage/event-index.org][the event index]].
+Messages this device decrypted are in the encrypted store's event index (since 0.11.0), searched with =MatrixEventQuery= without any request. Messages that become readable later (a key from the backup or another session) are indexed again with =matrix_client_reindex_encrypted_history_async()= (0.15.0; see [[file:../e2ee/backup.org][key backup]]). See [[file:../storage/event-index.org][the event index]].
 
 * Tests
 
