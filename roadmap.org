@@ -82,8 +82,8 @@ Intentional mentions (=m.mentions=).
 Public, private and threaded receipts; =m.fully_read=; unread counts.
 ** DONE Typing notifications
 ** DONE Presence
-** TODO Search
-Server-side =/search=; local search for encrypted rooms over the store.
+** DONE Search
+Server-side =/search= (=matrix_client_search_messages_async()=, 0.15.0; unencrypted rooms only, the results never stored); local search for encrypted rooms over the store (the event index, =MatrixEventQuery=, 0.11.0).
 
 * Phase 4 — Media
 ** DONE Authenticated media (MSC3916)
@@ -164,7 +164,7 @@ Transport discovery, legacy state and MSC4354 sticky memberships, =MatrixRtcSess
 ** DONE Call membership and signalling (MSC4195)
 OpenID + =/sfu/get=, homeserver =get_token= with hashed identities.
 ** DONE Delayed events (MSC4140)
-Delayed leave scheduled before joining, restarted, cancelled, re-published when it fired.
+Delayed leave scheduled before joining, restarted, cancelled, re-published when it fired. Room events sent later (=matrix_client_send_delayed_event_async()=, encrypted first in an encrypted room), cancel/restart/send and the list of held events (0.16.0); the delayed leave's restart and cancel through the same call (0.18.0).
 ** DONE Call notifications (MSC4075)
 Ring/notification and MSC4310 decline, sent and received.
 ** DONE LiveKit SFU integration
