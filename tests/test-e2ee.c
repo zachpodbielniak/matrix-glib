@@ -164,6 +164,63 @@ test_keys_upload(void)
 	mock_e2ee_free(server);
 }
 
+/* holds the key upload it is given (the test answers it later) */
+static void
+hold_request(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	SoupServerMessage **held = user_data;
+
+	(void)mock;
+	(void)request;
+	soup_server_message_pause(msg);
+	*held = g_object_ref(msg);
+}
+
+/*
+ * test_keys_upload_stopped:
+ *
+ * A key upload in flight when the machine is stopped is cancelled and
+ * ends quietly: no warning (warnings abort tests), even once the server
+ * answers.  (A stopped account's upload used to go on holding the
+ * machine and, with the server gone, warn "key upload failed".)
+ */
+static void
+test_keys_upload_stopped(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	SoupServerMessage *held = NULL;
+	gint64 until;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	/* the fallback key used: the next sync uploads a new one, held */
+	json_object_remove_member(server->fallbacks, E2EE_USER_A "|ALICE1");
+	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/upload", hold_request, &held);
+	e2ee_sync(alice);
+	until = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (held == NULL && g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_nonnull(held);
+
+	matrix_crypto_machine_stop(alice->machine);
+	matrix_crypto_machine_stop(alice->machine);   /* twice: harmless */
+	e2ee_device_stop(alice);
+	/* the server answers after all: nobody is listening any more */
+	soup_server_message_set_status(held, 500, NULL);
+	soup_server_message_unpause(held);
+	g_clear_object(&held);
+	until = g_get_monotonic_time() + 300 * 1000;
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, FALSE);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 /* ── Megolm end to end ───────────────────────────────────────────────── */
 
 static void
@@ -1551,6 +1608,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/e2ee/keys/upload-and-replenish", test_keys_upload);
+	g_test_add_func("/e2ee/keys/upload-stopped", test_keys_upload_stopped);
 	g_test_add_func("/e2ee/keys/restart-no-pileup", test_keys_restart_no_pileup);
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);

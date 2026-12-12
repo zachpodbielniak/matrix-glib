@@ -897,7 +897,11 @@ on_keys_uploaded(
 	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
 	if (root == NULL)
 	{
-		g_warning("E2EE: key upload failed: %s", error->message);
+		/* stopped (matrix_crypto_machine_stop()): not a failure */
+		if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+			g_debug("E2EE: key upload cancelled");
+		else
+			g_warning("E2EE: key upload failed: %s", error->message);
 		if (task != NULL)
 			g_task_return_error(task, g_steal_pointer(&error));
 		return;
@@ -1821,6 +1825,41 @@ matrix_crypto_machine_start_finish(
 }
 
 /* ── Accessors ───────────────────────────────────────────────────────── */
+
+/**
+ * matrix_crypto_machine_stop:
+ * @self: a #MatrixCryptoMachine
+ *
+ * Stops the machine for good, when its account signs out or the
+ * application drops it: every request still in flight (a key upload, a
+ * key query, a backup) is cancelled, the machine stops following the
+ * client's sync, and the backup timer stops.  A cancelled request ends
+ * quietly, never as a warning.  The keys already stored stay stored;
+ * a new #MatrixCryptoMachine for the same store picks up where this one
+ * left off.
+ *
+ * Call it before dropping the last reference: a request in flight holds
+ * the machine, so without it the request would still be sent, and fail
+ * against a server that is gone.  Calling it twice is harmless.
+ *
+ * |[<!-- language="C" -->
+ * matrix_crypto_machine_stop (machine);
+ * g_clear_object (&machine);
+ * ]|
+ */
+void
+matrix_crypto_machine_stop(
+	MatrixCryptoMachine *self
+){
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	g_cancellable_cancel(self->cancellable);
+	disconnect_sync(self);
+	if (self->backup_timer != 0)
+	{
+		g_source_remove(self->backup_timer);
+		self->backup_timer = 0;
+	}
+}
 
 /**
  * matrix_crypto_machine_is_ready:
