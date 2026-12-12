@@ -31,7 +31,8 @@ The implementation is split by concern; the struct lives in the private header =
    - Devices, Olm sessions, Megolm sessions and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store.
    - The machine installs itself with =matrix_client_set_encryptor()=, connects to the sync provider's =to-device-event=, =device-lists-changed=, =one-time-keys-count= and =synced= signals, starts tracking our own user and notifies =MatrixCryptoMachine:ready=.
    - Device keys (once), one-time keys and a fallback key are uploaded; start completes when that upload finished (its error is start's error).
-3. Disposing the machine cancels in-flight requests, disconnects the sync handlers, detaches verification requests and wipes secrets (all key material is held in wipe-on-free =GBytes=).
+3. =matrix_crypto_machine_stop()= (0.19.0) stops it for good when its account signs out or the application drops it: requests still in flight (a key upload, a key query, a backup) are cancelled and end quietly, the sync handlers are disconnected and the backup timer stops; the stored keys stay. Call it before dropping the last reference: a request in flight holds the machine, so without it the request is still sent, and against a server that is gone it fails with a warning. Calling it twice is harmless. Test: =/e2ee/keys/upload-stopped= (an upload held at the server, the machine stopped, the server answering afterwards: no warning).
+4. Disposing the machine cancels in-flight requests, disconnects the sync handlers, detaches verification requests and wipes secrets (all key material is held in wipe-on-free =GBytes=).
 
 Accessors: =get_user_id()=, =get_device_id()=, =get_ed25519_key()=, =get_curve25519_key()=, =is_ready()=.
 

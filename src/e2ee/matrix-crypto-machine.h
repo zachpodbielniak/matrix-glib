@@ -274,6 +274,11 @@ matrix_crypto_machine_start_finish(
 	GError             **error
 );
 
+void
+matrix_crypto_machine_stop(
+	MatrixCryptoMachine *self
+);
+
 gboolean
 matrix_crypto_machine_is_ready(
 	MatrixCryptoMachine *self
