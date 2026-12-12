@@ -374,6 +374,85 @@ test_relations(void)
 	teardown(&f);
 }
 
+/* ── Edits of encrypted events ───────────────────────────────────────── */
+
+#define ENCRYPTED(id, sender, ts) \
+	"{\"type\":\"m.room.encrypted\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":" ts \
+	",\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\",\"sender_key\":\"sk\",\"session_id\":\"sid\"," \
+	"\"ciphertext\":\"AwgA\",\"device_id\":\"BOBDEV\"}}"
+#define EDIT_CONTENT(body, target) \
+	"{\"msgtype\":\"m.text\",\"body\":\"* " body "\",\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":\"" body \
+	"\"},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":\"" target "\"}}"
+
+/* Attaches a plaintext to an encrypted timeline event, as the E2EE layer
+ * does when its key arrives. */
+static void
+decrypt_as(
+	MatrixTimeline *timeline,
+	const gchar    *event_id,
+	const gchar    *plain_json
+){
+	g_autoptr(MatrixEvent) plain = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixEvent *event;
+
+	event = matrix_timeline_lookup_event(timeline, event_id);
+	g_assert_nonnull(event);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(event));
+	plain = matrix_event_new_from_string(plain_json, ROOM, &error);
+	g_assert_no_error(error);
+	matrix_encrypted_event_set_decrypted(MATRIX_ENCRYPTED_EVENT(event), plain);
+}
+
+/*
+ * An edit of an encrypted message must be encrypted itself (a cleartext
+ * m.replace is ignored, however new), and an encrypted edit that
+ * decrypts before its target is kept until the target decrypts, then
+ * applied; the replacement's envelope is the encrypted edit, which
+ * carries the edit's own verification.
+ */
+static void
+test_edits_encrypted(void)
+{
+	RoomFixture f;
+	MatrixTimeline *timeline;
+	MatrixEvent *target;
+	MatrixEvent *envelope;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL,
+		STATE("m.room.create", "", "$c", "@alice:example.org", "{\"room_version\":\"11\"}"),
+		ENCRYPTED("$enc", "@bob:example.org", "100") ","
+		/* a cleartext "edit" of the encrypted message, while it is unreadable */
+		MSG("$pe1", "@bob:example.org", "110", EDIT_CONTENT("forged early", "$enc")) ","
+		ENCRYPTED("$ee", "@bob:example.org", "120"));
+	timeline = matrix_room_get_timeline(room(&f));
+	target = matrix_timeline_lookup_event(timeline, "$enc");
+
+	/* The edit decrypts first: its target is still unreadable. */
+	decrypt_as(timeline, "$ee",
+		MSG("$ee", "@bob:example.org", "120", EDIT_CONTENT("real edit", "$enc")));
+	g_assert_null(matrix_event_get_replacement(target));
+
+	/* The target decrypts late: the kept edit applies now. */
+	decrypt_as(timeline, "$enc", MSG("$enc", "@bob:example.org", "100", TEXT("original")));
+	g_assert_nonnull(matrix_event_get_replacement(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(target))));
+	g_assert_cmpstr(matrix_message_event_get_body(
+		MATRIX_MESSAGE_EVENT(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(target)))), ==, "real edit");
+	envelope = matrix_event_get_replacement_envelope(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(target)));
+	g_assert_nonnull(envelope);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(envelope));
+	g_assert_cmpstr(matrix_event_get_event_id(envelope), ==, "$ee");
+
+	/* A newer cleartext edit from the same sender is still refused. */
+	feed_room(&f, NULL, NULL, MSG("$pe2", "@bob:example.org", "300", EDIT_CONTENT("forged late", "$enc")));
+	g_assert_cmpstr(matrix_message_event_get_body(
+		MATRIX_MESSAGE_EVENT(matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(target)))), ==, "real edit");
+	g_assert_true(matrix_event_get_replacement_envelope(
+		matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(target))) == envelope);
+	teardown(&f);
+}
+
 /* ── Ephemeral, tags, receipts and invites ───────────────────────────── */
 
 static void
@@ -761,6 +840,7 @@ main(
 	g_test_add_func("/room/power-levels", test_power_levels);
 	g_test_add_func("/room/encryption-sticky", test_encryption_sticky);
 	g_test_add_func("/room/relations", test_relations);
+	g_test_add_func("/room/edits-encrypted", test_edits_encrypted);
 	g_test_add_func("/room/misc-state", test_misc_state);
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);

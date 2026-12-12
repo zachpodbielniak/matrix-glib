@@ -75,7 +75,7 @@ Resolution rules: a registered *non-state* class never parses an event that has 
 
 * MatrixEvent
 
-Accessors: =get_event_id=, =get_event_type=, =get_sender=, =get_origin_server_ts=, =get_room_id=, =get_state_key= / =is_state=, =get_content= (transfer none), =get_effective_content= (the latest edit's =m.new_content=, else the content), =get_unsigned=, =to_json_string= (raw JSON as it currently is), =is_redacted=, =get_relation= (validated =m.relates_to=), =get_replacement= / =is_edited=, =get_reactions=, =get_transaction_id=, =is_local_echo=, =get_send_state=, =get_send_error=.
+Accessors: =get_event_id=, =get_event_type=, =get_sender=, =get_origin_server_ts=, =get_room_id=, =get_state_key= / =is_state=, =get_content= (transfer none), =get_effective_content= (the latest edit's =m.new_content=, else the content), =get_unsigned=, =to_json_string= (raw JSON as it currently is), =is_redacted=, =get_relation= (validated =m.relates_to=), =get_replacement= / =is_edited=, =get_replacement_envelope= (the edit as received: the =MatrixEncryptedEvent= of an encrypted edit, to read the edit's own verification), =get_reactions=, =get_transaction_id=, =is_local_echo=, =get_send_state=, =get_send_error=.
 
 Properties notify on change: =redacted=, =edited=, =reactions=, =send-state=, =event-id= (a local echo's id becomes the real one).
 

@@ -420,10 +420,15 @@ apply_pending_for(
 	g_ptr_array_unref(list);
 }
 
+static gboolean edit_is_valid(MatrixEvent *edit, MatrixEvent *target);
+
 /*
  * The latest valid edit of @target: highest origin_server_ts, ties
  * broken by the lexicographically greatest event id (spec "Event
- * replacements").
+ * replacements").  Every candidate is (re)validated here: edits of a
+ * target that was still undecrypted when they arrived are kept
+ * unjudged (apply_relation()) and only count once the target is
+ * readable and they pass edit_is_valid().
  */
 static void
 recompute_replacement(
@@ -441,7 +446,7 @@ recompute_replacement(
 		MatrixEvent *edit;
 
 		edit = g_ptr_array_index(list, i);
-		if (matrix_event_is_redacted(edit))
+		if (matrix_event_is_redacted(edit) || !edit_is_valid(edit, target))
 			continue;
 		if (best == NULL ||
 		    matrix_event_get_origin_server_ts(edit) > matrix_event_get_origin_server_ts(best) ||
@@ -454,21 +459,44 @@ recompute_replacement(
 	 * The replacement lives on the event readers display (the decrypted
 	 * target) and is the decrypted edit, whose m.new_content is readable.
 	 */
-	if (best != NULL)
-		best = effective(best);
-	if (best != matrix_event_get_replacement(effective(target)))
+	if (best == NULL)
 	{
-		matrix_event_set_replacement_internal(effective(target), best);
+		if (matrix_event_get_replacement(effective(target)) != NULL)
+		{
+			matrix_event_set_replacement_internal(effective(target), NULL, NULL);
+			item_changed(self, target);
+			search_index(self, target);
+		}
+		return;
+	}
+	/* the envelope (best itself) carries the edit's own verification */
+	if (effective(best) != matrix_event_get_replacement(effective(target)) ||
+	    best != matrix_event_get_replacement_envelope(effective(target)))
+	{
+		matrix_event_set_replacement_internal(effective(target), effective(best), best);
 		item_changed(self, target);
 		search_index(self, target);
 	}
+}
+
+/* An encrypted event the E2EE layer has not (yet) decrypted. */
+static gboolean
+is_undecrypted(
+	MatrixEvent *event
+){
+	return MATRIX_IS_ENCRYPTED_EVENT(event) &&
+	       matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)) == NULL;
 }
 
 /*
  * An edit is applied only if it is a valid replacement of @target (spec
  * "Validity of replacement events"): same sender, same type, neither is
  * a state event, the target is not itself an edit, and m.new_content is
- * an object with a body and a msgtype.
+ * an object with a body and a msgtype.  Stricter than the spec: an edit
+ * of an encrypted event must be encrypted itself, so a cleartext
+ * m.replace (which anyone with the homeserver's help could inject
+ * without the sender's keys) never rewrites end-to-end encrypted text.
+ * Our own local echo of an edit we are sending is exempt.
  */
 static gboolean
 edit_is_valid(
@@ -477,6 +505,10 @@ edit_is_valid(
 ){
 	JsonObject *new_content;
 
+	/* (our own local echo is exempt: it never left this process) */
+	if (MATRIX_IS_ENCRYPTED_EVENT(target) && !MATRIX_IS_ENCRYPTED_EVENT(edit) &&
+	    !matrix_event_is_local_echo(edit))
+		return FALSE;
 	/* Validity is judged on what was actually sent: the decrypted events. */
 	if (is_edit(target))
 		return FALSE;
@@ -632,13 +664,26 @@ apply_relation(
 	else if (is_edit(event))
 	{
 		GPtrArray *list;
+		gboolean pending;
 
-		if (!edit_is_valid(event, target))
+		/*
+		 * A target that is still undecrypted cannot be judged yet (its
+		 * type reads m.room.encrypted): keep the edit, bounded, and let
+		 * recompute_replacement() validate it once the target decrypts
+		 * (on_item_decrypted()).  Dropping it here lost the edit forever.
+		 */
+		pending = is_undecrypted(target);
+		if (!pending && !edit_is_valid(event, target))
 		{
 			g_debug("Ignoring an invalid edit of %s", target_id);
 			return;
 		}
 		list = g_hash_table_lookup(self->edits, target_id);
+		if (pending && list != NULL && list->len >= MATRIX_TIMELINE_MAX_PENDING_EDITS)
+		{
+			g_debug("Too many edits of undecrypted %s; dropping one", target_id);
+			return;
+		}
 		if (list == NULL)
 		{
 			list = g_ptr_array_new_with_free_func(g_object_unref);
@@ -721,6 +766,19 @@ on_item_verification(
 			g_list_model_items_changed(G_LIST_MODEL(self), i, 1, 1);
 			return;
 		}
+
+	/* An edit in use: its target's row shows the edit's verdict. */
+	if (is_edit(MATRIX_EVENT(object)))
+	{
+		const gchar *target_id;
+		MatrixEvent *target;
+
+		target_id = relation_target(MATRIX_EVENT(object));
+		target = target_id != NULL ? g_hash_table_lookup(self->by_id, target_id) : NULL;
+		if (target != NULL &&
+		    matrix_event_get_replacement_envelope(effective(target)) == MATRIX_EVENT(object))
+			item_changed(self, target);
+	}
 }
 
 /* Lets the E2EE layer see @event (decryption, in-room verification)

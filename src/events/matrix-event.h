@@ -133,6 +133,11 @@ matrix_event_get_replacement(
 	MatrixEvent *self
 );
 
+MatrixEvent *
+matrix_event_get_replacement_envelope(
+	MatrixEvent *self
+);
+
 gboolean
 matrix_event_is_edited(
 	MatrixEvent *self

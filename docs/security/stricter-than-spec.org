@@ -273,7 +273,7 @@ The frame encryptor drops frames while no key is selected and the decryptor drop
 
 ** 64. Edits are judged by the homeserver-attested sender and the decrypted original — enforced
 
-=matrix_room_send_edit()= checks the sender on the outer event (what the homeserver attests) and, in an encrypted room, the type and =msgtype= on the decrypted original, whose sender must equal the outer one; another user's message is never editable, decrypted or not. Tests: =/e2ee/megolm/edit-own-after-remote-echo=, =/send/message-shapes=.
+=matrix_room_send_edit()= checks the sender on the outer event (what the homeserver attests) and, in an encrypted room, the type and =msgtype= on the decrypted original, whose sender must equal the outer one; another user's message is never editable, decrypted or not. On receipt, an edit of an encrypted event applies only if the edit is encrypted itself (a cleartext =m.replace= is ignored), and its own verification stays readable through =matrix_event_get_replacement_envelope()=. Tests: =/e2ee/megolm/edit-own-after-remote-echo=, =/send/message-shapes=, =/room/edits-encrypted=.
 
 ** 65. Clearing the dehydration key clears every copy — enforced
 

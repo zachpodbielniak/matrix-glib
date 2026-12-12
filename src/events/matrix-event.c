@@ -31,6 +31,7 @@ typedef struct
 	gboolean               redacted;
 	MatrixRelation        *relation;
 	MatrixEvent           *replacement;
+	MatrixEvent           *replacement_envelope;   /* the edit as received */
 	MatrixReactionSummary *reactions;
 	gchar                 *txn_id;
 	gboolean               local_echo;
@@ -74,6 +75,7 @@ matrix_event_finalize(
 	g_free(priv->state_key);
 	g_clear_pointer(&priv->relation, matrix_relation_unref);
 	g_clear_object(&priv->replacement);
+	g_clear_object(&priv->replacement_envelope);
 	g_clear_pointer(&priv->reactions, matrix_reaction_summary_unref);
 	g_free(priv->txn_id);
 	g_clear_error(&priv->send_error);
@@ -712,6 +714,32 @@ matrix_event_get_replacement(
 }
 
 /**
+ * matrix_event_get_replacement_envelope:
+ * @self: a #MatrixEvent
+ *
+ * The edit returned by matrix_event_get_replacement() as it arrived in
+ * the room: for an encrypted edit the #MatrixEncryptedEvent wrapping it,
+ * whose matrix_encrypted_event_get_verification() (and
+ * #MatrixEncryptedEvent:verification notifications) tell how far the
+ * edited text can be trusted, separately from the original's verdict;
+ * for an unencrypted edit the same event as the replacement.  An edit of
+ * an encrypted event is only ever accepted when it is encrypted itself.
+ *
+ * Returns: (transfer none) (nullable): the edit as received, or %NULL
+ *   when the event is not edited
+ */
+MatrixEvent *
+matrix_event_get_replacement_envelope(
+	MatrixEvent *self
+){
+	MatrixEventPrivate *priv;
+
+	g_return_val_if_fail(MATRIX_IS_EVENT(self), NULL);
+	priv = matrix_event_get_instance_private(self);
+	return priv->replacement_envelope;
+}
+
+/**
  * matrix_event_is_edited:
  * @self: a #MatrixEvent
  *
@@ -851,12 +879,19 @@ matrix_event_set_event_id_internal(
 void
 matrix_event_set_replacement_internal(
 	MatrixEvent *self,
-	MatrixEvent *replacement
+	MatrixEvent *replacement,
+	MatrixEvent *envelope
 ){
 	MatrixEventPrivate *priv;
 	gboolean was_edited;
 
 	priv = matrix_event_get_instance_private(self);
+	/* the envelope is the replacement itself for a cleartext edit */
+	if (replacement != NULL && envelope == NULL)
+		envelope = replacement;
+	if (replacement == NULL)
+		envelope = NULL;
+	g_set_object(&priv->replacement_envelope, envelope);
 	if (priv->replacement == replacement)
 		return;
 	was_edited = priv->replacement != NULL;
@@ -1106,6 +1141,7 @@ matrix_event_redact(
 	g_clear_pointer(&priv->relation, matrix_relation_unref);
 
 	g_object_freeze_notify(G_OBJECT(self));
+	g_clear_object(&priv->replacement_envelope);
 	if (priv->replacement != NULL)
 	{
 		g_clear_object(&priv->replacement);

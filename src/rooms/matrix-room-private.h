@@ -27,6 +27,8 @@ G_BEGIN_DECLS
 #define MATRIX_ROOM_MAX_SPACE_LINKS     (10000)
 #define MATRIX_ROOM_MAX_TAGS            (100)
 #define MATRIX_TIMELINE_MAX_PENDING     (5000)
+/* Edits kept unjudged per target while the target is undecrypted. */
+#define MATRIX_TIMELINE_MAX_PENDING_EDITS (64)
 #define MATRIX_TIMELINE_RESTORE_LIMIT   (50)
 
 /* ── Room members ────────────────────────────────────────────────────── */

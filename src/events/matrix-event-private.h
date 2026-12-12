@@ -120,7 +120,8 @@ matrix_event_set_event_id_internal(
 G_GNUC_INTERNAL void
 matrix_event_set_replacement_internal(
 	MatrixEvent *self,
-	MatrixEvent *replacement
+	MatrixEvent *replacement,
+	MatrixEvent *envelope
 );
 
 G_GNUC_INTERNAL MatrixReactionSummary *
