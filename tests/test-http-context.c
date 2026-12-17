@@ -303,6 +303,33 @@ assert_profile_ok(
 	g_assert_cmpstr(avatar_url, ==, "mxc://localhost/a");
 }
 
+/*
+ * drain_context:
+ * Lets what is still queued on @context finish before it is dropped: the
+ * stream closes libsoup completes after a response, the idles GTask uses
+ * to deliver.  Iterates @context (pushed) until it has been idle for a
+ * while, bounded, so the test frees everything it made.
+ */
+static void
+drain_context(
+	GMainContext *context
+){
+	gint64 deadline;
+	gint64 quiet_since;
+
+	g_main_context_push_thread_default(context);
+	deadline = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
+	quiet_since = g_get_monotonic_time();
+	while (g_get_monotonic_time() < deadline && g_get_monotonic_time() - quiet_since < 100 * 1000)
+	{
+		if (g_main_context_iteration(context, FALSE))
+			quiet_since = g_get_monotonic_time();
+		else
+			g_usleep(1000);
+	}
+	g_main_context_pop_thread_default(context);
+}
+
 /* ── Tests ─────────────────────────────────────────────────────────── */
 
 /*
@@ -334,6 +361,7 @@ test_pushed(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 1);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }
@@ -365,6 +393,7 @@ test_retry_pushed(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 2);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }
@@ -428,6 +457,7 @@ test_unpushed_iteration_warns(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 2);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }
@@ -485,6 +515,7 @@ test_unpushed_callback_refused(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 0);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }
@@ -523,6 +554,7 @@ test_explicit_context(void)
 	g_clear_object(&result);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }
@@ -547,6 +579,7 @@ test_default_context(void)
 	g_main_context_pop_thread_default(context);
 	g_assert_no_error(error);
 	g_assert_true(matrix_http_get_main_context(pushed_http) == context);
+	drain_context(context);
 	g_main_context_unref(context);
 }
 
@@ -596,7 +629,9 @@ test_foreign_context_refused(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 1);
 
 	g_clear_object(&client);
+	drain_context(foreign);
 	g_main_context_unref(foreign);
+	drain_context(own);
 	g_main_context_unref(own);
 	server_stop(server);
 }
@@ -635,6 +670,7 @@ test_created_elsewhere_refused(void)
 	g_assert_cmpuint(server_count(server, NULL), ==, 0);
 
 	g_clear_object(&client);
+	drain_context(context);
 	g_main_context_unref(context);
 	server_stop(server);
 }

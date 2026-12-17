@@ -745,6 +745,7 @@ provider_thread(
 		g_autoptr(GBytes) plaintext = NULL;
 		g_autoptr(GError) bad = NULL;
 		g_autoptr(GBytes) message_bytes = NULL;
+		g_autofree gchar *ed25519 = NULL;
 		guint32 index;
 
 		message = g_strdup_printf("thread %u message %u", run->index, i);
@@ -757,8 +758,8 @@ provider_thread(
 		signature = matrix_olm_account_sign(account, message, &run->error);
 		if (signature == NULL)
 			break;
-		if (!matrix_crypto_provider_ed25519_verify(provider, matrix_olm_account_get_ed25519_key(account),
-		                                           message_bytes, signature, &run->error))
+		ed25519 = matrix_olm_account_get_ed25519_key(account);
+		if (!matrix_crypto_provider_ed25519_verify(provider, ed25519, message_bytes, signature, &run->error))
 			break;
 
 		outbound = matrix_crypto_provider_create_megolm_session(provider, &run->error);
