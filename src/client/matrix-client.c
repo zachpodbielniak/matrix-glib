@@ -25,6 +25,7 @@
 #include "events/matrix-event-private.h"
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 #include "client/matrix-client-private.h"
 #include "store/matrix-event-index-worker-private.h"
 #include "store/matrix-store-writer-private.h"
@@ -165,7 +166,7 @@ matrix_client_dispose(
 		matrix_index_worker_free_internal(self->index_worker);
 		self->index_worker = NULL;
 	}
-	g_clear_handle_id(&self->index_flush_id, g_source_remove);
+	g_clear_handle_id(&self->index_flush_id, matrix_source_remove);
 	if (self->sync != NULL)
 	{
 		matrix_sync_provider_stop(self->sync);
@@ -195,6 +196,7 @@ matrix_client_dispose(
 	}
 	g_clear_object(&self->media);
 	g_clear_object(&self->encryptor);
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_client_parent_class)->dispose(object);
 }
 
@@ -415,6 +417,7 @@ static void
 matrix_client_init(
 	MatrixClient *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->sync_presence = -1;
@@ -2783,7 +2786,7 @@ on_store_loaded(
 	/* below the redraw priority: the window paints between chunks */
 	g_source_set_priority(idle, G_PRIORITY_DEFAULT_IDLE);
 	g_source_set_callback(idle, apply_some_rooms, apply, load_apply_free);
-	g_source_attach(idle, g_main_context_get_thread_default());
+	g_source_attach(idle, matrix_context_of(G_OBJECT(self)));
 	g_source_unref(idle);
 }
 

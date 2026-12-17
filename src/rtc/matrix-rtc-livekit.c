@@ -18,6 +18,7 @@
 #include "rtc/matrix-rtc-livekit-private.h"
 #include "rtc/matrix-rtc-private.h"
 #include "http/matrix-soup-session-private.h"
+#include "util/matrix-source.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -52,7 +53,7 @@ static void
 drop_socket(
 	MatrixRtcLivekitSignal *self
 ){
-	g_clear_handle_id(&self->ping_source, g_source_remove);
+	g_clear_handle_id(&self->ping_source, matrix_source_remove);
 	if (self->ws != NULL)
 	{
 		g_clear_signal_handler(&self->message_handler, self->ws);
@@ -71,6 +72,7 @@ matrix_rtc_livekit_signal_dispose(
 
 	self = MATRIX_RTC_LIVEKIT_SIGNAL(object);
 	drop_socket(self);
+	matrix_context_release(object);
 	g_clear_object(&self->soup);
 	G_OBJECT_CLASS(matrix_rtc_livekit_signal_parent_class)->dispose(object);
 }
@@ -93,6 +95,7 @@ static void
 matrix_rtc_livekit_signal_init(
 	MatrixRtcLivekitSignal *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->soup = matrix_soup_session_new_internal(NULL, NULL);
 }
 
@@ -313,12 +316,12 @@ matrix_rtc_livekit_signal_start_pings(
 	gint                    interval_s,
 	gint                    timeout_s
 ){
-	g_clear_handle_id(&self->ping_source, g_source_remove);
+	g_clear_handle_id(&self->ping_source, matrix_source_remove);
 	if (interval_s <= 0)
 		return;
 	self->ping_timeout_s = CLAMP(timeout_s, 0, 3600);
 	self->last_pong = g_get_monotonic_time();
-	self->ping_source = g_timeout_add_seconds((guint)CLAMP(interval_s, 1, 3600), on_ping, self);
+	self->ping_source = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), (guint)CLAMP(interval_s, 1, 3600), on_ping, self);
 }
 
 /* Closes cleanly (no "disconnected" emission). */

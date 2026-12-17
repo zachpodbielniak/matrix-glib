@@ -25,6 +25,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -150,7 +151,7 @@ matrix_crypto_machine_dispose(
 	disconnect_sync(self);
 	if (self->backup_timer != 0)
 	{
-		g_source_remove(self->backup_timer);
+		matrix_source_remove(self->backup_timer);
 		self->backup_timer = 0;
 	}
 	matrix_crypto_machine_stop_dehydration_internal(self);
@@ -170,6 +171,7 @@ matrix_crypto_machine_dispose(
 		self->client = NULL;
 	}
 	g_clear_object(&self->account);
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_crypto_machine_parent_class)->dispose(object);
 }
 
@@ -260,6 +262,7 @@ static void
 matrix_crypto_machine_init(
 	MatrixCryptoMachine *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->cancellable = g_cancellable_new();
 	self->policy = matrix_crypto_policy_new();
 	self->server_otk_count = -1;
@@ -1856,7 +1859,7 @@ matrix_crypto_machine_stop(
 	disconnect_sync(self);
 	if (self->backup_timer != 0)
 	{
-		g_source_remove(self->backup_timer);
+		matrix_source_remove(self->backup_timer);
 		self->backup_timer = 0;
 	}
 }

@@ -10,7 +10,7 @@ matrix-glib is a stack of layers, each depending only on the layers below it.
 | Layer | Directory | Contents today | Depends on |
 |-------+-----------+----------------+------------|
 | core | =src/core/= | error domains, version, shared forward declarations | GLib/GObject |
-| util | =src/util/= | =matrix_secure_*= secret handling | core, OpenSSL =libcrypto= |
+| util | =src/util/= | =matrix_secure_*= secret handling; =matrix_context_capture()= / =matrix_timeout_add()= / =matrix_idle_add()= so timers attach to the context the object was constructed on | core, OpenSSL =libcrypto= |
 | crypto (abstract) | =src/crypto/= | =MatrixCryptoProvider= interface, abstract Olm/Megolm/SAS/PK classes | core, util |
 | crypto (provider) | =src/crypto/vodozemac/= | =MatrixCryptoVodozemac= and its private subclasses | crypto, util, json-glib, =mvz.h= |
 | shim | =crypto-shim/= | Rust staticlib =libmvz.a=, C ABI in =include/mvz.h= | vodozemac 0.12.0 |

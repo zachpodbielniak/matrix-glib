@@ -103,7 +103,8 @@ src/matrix-glib.h                   umbrella header (the only one consumers incl
 src/core/                           matrix-types.h, matrix-error.{h,c}, matrix-version.{h,c}, matrix-ids.{h,c},
                                     matrix-discovery.{h,c} (.well-known + /versions, MatrixServerInfo)
 src/util/                           matrix-secure.{h,c} (wipe, constant-time compare, CSPRNG, secure GBytes),
-                                    matrix-util-private.{h,c} (internal JSON/base64url/validation helpers)
+                                    matrix-util-private.{h,c} (internal JSON/base64url/validation helpers),
+                                    matrix-source.{h,c} (timers on the context captured at construction)
 src/http/                           MatrixHttp: libsoup 3 transport, URL policy, error mapping, rate limiting
 src/auth/                           MatrixSession, MatrixAuthFlow (password, login token/SSO, OAuth 2.0), MatrixUia
 src/secret/                         MatrixSecretStore: libsecret, passphrase file, memory
@@ -222,6 +223,14 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
 - Tag only a commit whose `config.mk` matches the tag, after its build and tests pass. **Never move or delete a pushed tag**; a broken release is fixed by the next micro.
 - **Dependencies are pinned to tags.** `deps/orm-glib` (currently `v0.2.2`) and `deps/vodozemac` (currently `0.12.0`) are bumped deliberately to an upstream tag, with `crypto-shim/Cargo.lock` regenerated and reviewed in the same commit, as `build(deps): <dep> vX.Y.Z -- why`. The full release gate runs against the new pin before it lands. A change needed in orm-glib lands there first, tagged, and is then pinned here.
 - A version bump is always pushed together with its tag. Anything else still waits for the user to ask.
+
+## Event Loop
+
+- The main-loop thread only dispatches callbacks and applies finished results. It never does I/O (file, network, IPC, subprocess, database), never waits (`_sync` calls, `g_usleep`, nested main-context iteration), and never does compute-intensive work (large parses, hashing, compression, big sorts).
+- That work runs on a worker thread: `GTask` + `g_task_run_in_thread()`, a libdex thread-pool scheduler (never blocking work in a fiber on the main scheduler), a bounded `GThreadPool`, or a dedicated I/O thread with its own `GMainContext`. Workers get copied inputs and never touch loop-owned state; the completion applies the result on the loop after re-checking the entity and generation.
+- This covers every loop callback: signal handlers, idles, timeouts, D-Bus methods, HTTP routes, MCP tool handlers (use deferred tools), and GTK actions. Moving a blocking call into `g_idle_add()` or a timeout does not fix it, and small or "fast" I/O is not an exception.
+- Every loop-facing operation that does I/O has a test that stalls the dependency and asserts that a heartbeat on the loop keeps firing.
+- Timers attach to the context captured at construction (`matrix_context_capture()` in `src/util/matrix-source.h`). Do not call `g_timeout_add*`, `g_idle_add*` or `g_source_attach(source, NULL)`, and do not pass those tokens to `g_source_remove()`. `tests/test-source-helpers.sh` fails `make tests` when `src/` does.
 
 ## Workflow
 

@@ -27,6 +27,7 @@
 #include "rtc/matrix-rtc-session.h"
 #include "rtc/matrix-rtc-private.h"
 #include "client/matrix-client-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -104,8 +105,8 @@ static void
 stop_timers(
 	MatrixRtcSession *self
 ){
-	g_clear_handle_id(&self->restart_source, g_source_remove);
-	g_clear_handle_id(&self->refresh_source, g_source_remove);
+	g_clear_handle_id(&self->restart_source, matrix_source_remove);
+	g_clear_handle_id(&self->refresh_source, matrix_source_remove);
 }
 
 static void
@@ -116,7 +117,7 @@ matrix_rtc_session_dispose(
 
 	self = MATRIX_RTC_SESSION(object);
 	stop_timers(self);
-	g_clear_handle_id(&self->expiry_source, g_source_remove);
+	g_clear_handle_id(&self->expiry_source, matrix_source_remove);
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
 	if (self->room != NULL)
@@ -130,6 +131,7 @@ matrix_rtc_session_dispose(
 	g_clear_object(&self->room);
 	g_clear_object(&self->machine);
 	g_clear_object(&self->client);
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_rtc_session_parent_class)->dispose(object);
 }
 
@@ -305,6 +307,7 @@ static void
 matrix_rtc_session_init(
 	MatrixRtcSession *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->memberships = g_list_store_new(MATRIX_RTC_TYPE_MEMBERSHIP);
 	self->kind = MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE;
 	self->lifetime_ms = DEFAULT_LIFETIME_MS;
@@ -543,9 +546,9 @@ matrix_rtc_session_refresh(
 	}
 
 	/* Wake up at the next expiry (at most hourly). */
-	g_clear_handle_id(&self->expiry_source, g_source_remove);
+	g_clear_handle_id(&self->expiry_source, matrix_source_remove);
 	if (next_expiry != G_MAXINT64)
-		self->expiry_source = g_timeout_add((guint)CLAMP(next_expiry - now + 50, 50, 3600000), on_expiry, self);
+		self->expiry_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), (guint)CLAMP(next_expiry - now + 50, 50, 3600000), on_expiry, self);
 }
 
 static gboolean
@@ -1481,11 +1484,11 @@ schedule_upkeep(
 	gint64 lifetime;
 
 	stop_timers(self);
-	self->restart_source = g_timeout_add(self->restart_ms, on_restart_timer, self);
+	self->restart_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), self->restart_ms, on_restart_timer, self);
 	/* Refresh at a third of a sticky duration, three quarters of a state
 	 * membership's lifetime. */
 	lifetime = self->kind == MATRIX_RTC_MEMBERSHIP_KIND_STICKY ? self->sticky_ms / 3 : self->lifetime_ms * 3 / 4;
-	self->refresh_source = g_timeout_add((guint)CLAMP(lifetime, 100, G_MAXINT), on_refresh_timer, self);
+	self->refresh_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), (guint)CLAMP(lifetime, 100, G_MAXINT), on_refresh_timer, self);
 }
 
 /* ── Join ────────────────────────────────────────────────────────────── */

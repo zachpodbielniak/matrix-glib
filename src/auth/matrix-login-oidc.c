@@ -37,6 +37,7 @@
 #include "auth/matrix-auth-private.h"
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -139,6 +140,7 @@ matrix_login_oidc_finalize(
 	MatrixLoginOidc *self;
 
 	self = MATRIX_LOGIN_OIDC(object);
+	matrix_context_release(object);
 	clear_attempt(self);
 	clear_metadata(self);
 	g_free(self->redirect_uri);
@@ -161,7 +163,7 @@ static void
 matrix_login_oidc_init(
 	MatrixLoginOidc *self
 ){
-	(void)self;
+	matrix_context_capture(G_OBJECT(self));
 }
 
 /**
@@ -1554,8 +1556,9 @@ schedule_poll(
 	MatrixLoginOidc *self;
 
 	self = g_task_get_source_object(task);
-	g_timeout_add(self->poll_interval_override_ms != 0 ? self->poll_interval_override_ms : self->poll_interval_ms,
-	              on_poll_due, task);
+	matrix_timeout_add(matrix_context_of(G_OBJECT(self)),
+	                   self->poll_interval_override_ms != 0 ? self->poll_interval_override_ms : self->poll_interval_ms,
+	                   on_poll_due, task);
 }
 
 static void

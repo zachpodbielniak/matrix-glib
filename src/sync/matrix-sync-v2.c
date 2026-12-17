@@ -28,6 +28,7 @@
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 #include "sync/matrix-sync-private.h"
 
 #include <string.h>
@@ -172,6 +173,7 @@ matrix_sync_v2_dispose(
 		g_object_remove_weak_pointer(G_OBJECT(self->client), (gpointer *)&self->client);
 		self->client = NULL;
 	}
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_sync_v2_parent_class)->dispose(object);
 }
 
@@ -275,6 +277,7 @@ static void
 matrix_sync_v2_init(
 	MatrixSyncV2 *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->timeout_ms = MATRIX_SYNC_V2_DEFAULT_TIMEOUT_MS;
 	self->backoff_ms = 1000;
 }
@@ -352,7 +355,7 @@ fail(
 	clear_backoff(self);
 	self->backoff_source = g_timeout_source_new((guint)delay);
 	g_source_set_callback(self->backoff_source, on_backoff_done, self, NULL);
-	g_source_attach(self->backoff_source, NULL);
+	g_source_attach(self->backoff_source, matrix_context_of(G_OBJECT(self)));
 }
 
 /* ── Filter ──────────────────────────────────────────────────────────── */

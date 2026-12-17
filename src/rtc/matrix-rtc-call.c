@@ -46,6 +46,7 @@
 #include "rtc/matrix-rtc-participant-private.h"
 #include "rtc/matrix-rtc-livekit-private.h"
 #include "rtc/matrix-rtc-media-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -147,7 +148,7 @@ matrix_rtc_call_dispose(
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
 	teardown_connection(self);
-	g_clear_handle_id(&self->reconnect_source, g_source_remove);
+	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
 	if (self->keyring != NULL)
 		g_clear_signal_handler(&self->key_set_handler, self->keyring);
 	if (self->session != NULL)
@@ -177,6 +178,7 @@ matrix_rtc_call_dispose(
 	g_clear_pointer(&self->screen_cid, g_free);
 	g_clear_object(&self->cancellable);
 	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->dispose(object);
 }
 
@@ -335,6 +337,7 @@ static void
 matrix_rtc_call_init(
 	MatrixRtcCall *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->participants = g_list_store_new(MATRIX_RTC_TYPE_PARTICIPANT);
 	self->media_enabled = TRUE;
 	self->camera_enabled = TRUE;
@@ -831,7 +834,7 @@ static void
 teardown_connection(
 	MatrixRtcCall *self
 ){
-	g_clear_handle_id(&self->join_timeout, g_source_remove);
+	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
 	if (self->signal != NULL)
 	{
 		g_signal_handlers_disconnect_by_data(self->signal, self);
@@ -874,9 +877,10 @@ connection_lost(
 	}
 	self->attempts++;
 	set_state(self, MATRIX_RTC_CALL_STATE_RECONNECTING);
-	g_clear_handle_id(&self->reconnect_source, g_source_remove);
-	self->reconnect_source = g_timeout_add(MIN(self->reconnect_ms << MIN(self->attempts - 1, 6), 60000),
-	                                       on_reconnect_due, self);
+	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
+	self->reconnect_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)),
+	                                            MIN(self->reconnect_ms << MIN(self->attempts - 1, 6), 60000),
+	                                            on_reconnect_due, self);
 }
 
 static void
@@ -887,7 +891,7 @@ on_join_response(
 	g_autoptr(GError) error = NULL;
 	guint i;
 
-	g_clear_handle_id(&self->join_timeout, g_source_remove);
+	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
 	if (self->local == NULL)
 	{
 		self->local = matrix_rtc_participant_new_internal(matrix_rtc_session_get_own_livekit_identity(self->session),
@@ -1086,7 +1090,7 @@ on_signal_connected(
 	if (MATRIX_RTC_LIVEKIT_SIGNAL(source) != self->signal)
 		return;   /* a connection we already gave up on */
 	/* Wait for the JoinResponse. */
-	self->join_timeout = g_timeout_add_seconds(JOIN_TIMEOUT_S, on_join_timeout, self);
+	self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S, on_join_timeout, self);
 }
 
 static void
@@ -1396,7 +1400,7 @@ matrix_rtc_call_leave_async(
 		leave = matrix_rtc_lk_request_new(MATRIX_RTC_LK_REQ_LEAVE);
 		matrix_rtc_livekit_signal_send(self->signal, leave);
 	}
-	g_clear_handle_id(&self->reconnect_source, g_source_remove);
+	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
 	teardown_connection(self);
 	forget_screen_share(self);
 	matrix_rtc_key_exchange_stop(self->keys);

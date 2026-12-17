@@ -10,6 +10,7 @@
  */
 
 #include "matrix-glib.h"
+#include "util/matrix-source.h"
 #include "store/matrix-store-writer-private.h"
 
 #include <string.h>
@@ -1080,7 +1081,7 @@ matrix_store_run_async_internal(
 		run->data_free = data_free;
 		run->result_free = result_free;
 		g_task_set_task_data(task, run, (GDestroyNotify)inline_run_free);
-		g_idle_add_full(G_PRIORITY_DEFAULT, run_inline, task, g_object_unref);
+		matrix_idle_add_full(matrix_context_of(G_OBJECT(self)), G_PRIORITY_DEFAULT, run_inline, task, g_object_unref);
 		return;
 	}
 	g_task_set_task_data(task, (gpointer)result_free, NULL);

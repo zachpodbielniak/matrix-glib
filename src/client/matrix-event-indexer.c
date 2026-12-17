@@ -38,6 +38,7 @@
 
 #include "matrix-glib.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 #include "events/matrix-event-private.h"
 #include "client/matrix-client-private.h"
 #include "store/matrix-event-index-worker-private.h"
@@ -86,7 +87,7 @@ matrix_client_flush_event_index(
 
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
 	(void)error;
-	g_clear_handle_id(matrix_client_get_index_flush_id_internal(self), g_source_remove);
+	g_clear_handle_id(matrix_client_get_index_flush_id_internal(self), matrix_source_remove);
 	queue = index_queue(self);
 	if (queue->len == 0)
 		return TRUE;
@@ -131,7 +132,7 @@ enqueue(
 	if (queue->len >= MATRIX_EVENT_INDEXER_QUEUE_MAX)
 		matrix_client_flush_event_index(self, NULL);
 	else if (*flush_id == 0)
-		*flush_id = g_idle_add_full(G_PRIORITY_LOW, on_flush_idle, self, NULL);
+		*flush_id = matrix_idle_add_full(matrix_context_of(G_OBJECT(self)), G_PRIORITY_LOW, on_flush_idle, self, NULL);
 }
 
 /*
@@ -817,7 +818,7 @@ backfill_free(
 	Backfill *fill
 ){
 	if (fill->delay != 0)
-		g_source_remove(fill->delay);
+		matrix_source_remove(fill->delay);
 	g_clear_object(&fill->timeline);
 	g_free(fill);
 }
@@ -904,7 +905,7 @@ backfill_page(
 		                                         task);
 		return;
 	}
-	fill->delay = g_timeout_add(MATRIX_EVENT_INDEXER_PAGE_DELAY_MS, on_backfill_delay, task);
+	fill->delay = matrix_timeout_add(matrix_context_of(g_task_get_source_object(task)), MATRIX_EVENT_INDEXER_PAGE_DELAY_MS, on_backfill_delay, task);
 }
 
 /**
