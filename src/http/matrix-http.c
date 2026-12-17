@@ -525,8 +525,10 @@ matrix_http_class_init(
 	 * logged and it completes with %MATRIX_ERROR_INVALID_ARGUMENT on the
 	 * caller's thread-default context, instead of being sent and never
 	 * answered.  The attempts the transport starts by itself (rate-limit
-	 * retries, the resend after a token refresh) push this context when
-	 * the loop that runs them did not.  See matrix_http_new_with_context().
+	 * retries, the resend after a token refresh) are checked the same way
+	 * and refused the same way, with a warning and
+	 * %MATRIX_ERROR_INVALID_ARGUMENT, so the loop that runs this context
+	 * must keep it pushed.  See matrix_http_new_with_context().
 	 */
 	properties[PROP_MAIN_CONTEXT] =
 		g_param_spec_boxed("main-context", NULL, NULL, G_TYPE_MAIN_CONTEXT,
