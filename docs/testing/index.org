@@ -107,6 +107,23 @@ Unscripted routes answer 404 =M_UNRECOGNIZED=, like a real homeserver.
 | =/http/context/foreign-refused= | a request with another context pushed: a warning and =MATRIX_ERROR_INVALID_ARGUMENT=, nothing sent; the same client is answered afterwards on its own context |
 | =/http/context/created-elsewhere-refused= | a client created under the default context and called with another one pushed: refused the same way |
 
+
+** test-sync-context.c
+
+| Test path | Checks |
+|-----------+--------|
+| =/sync/private-context/backoff= | a client built and run on a private context (pushed); only that context is iterated; the sync back-off retry fires there |
+| =/sync/private-context/created-elsewhere= | a client built with =matrix_http_new_with_context(ctx_b)= while =ctx_a= is thread-default: the client's main context is =ctx_b=; only =ctx_b= is iterated; after a failed sync the back-off retry fires (the sync provider, send queue and store took =ctx_b=, not =ctx_a=) |
+
+** test-multi-client.c
+
+Two embedded agents in one process (see [[file:../architecture/index.org::*Several clients in one process][Several clients in one process]]). Each agent thread pushes its own context for its life and iterates only that; two mock E2EE homeservers (=mock_e2ee_serve_sync()=: a real =/sync= with a 20 ms long-poll, so each client runs its own sync provider) run on a third thread; the main thread iterates nothing. Every wait is bounded.
+
+| Test path | Checks |
+|-----------+--------|
+| =/multi-client/two-agents= | each client's components (client, store, sync provider, send queue, crypto machine) record its own context; both sync and send a plain and a Megolm message at the same time; the Megolm one is stored on the server as =m.room.encrypted= without the text; each sees exactly its own two rooms, its own device and none of the other account's devices; the two identity keys differ; a custom kind registered by one agent parses as that class for the other too (the registry is process-global, documented); nothing is left pending on the global default context |
+| =/multi-client/provider-two-threads= | the default (vodozemac) provider used from two threads at once: accounts, one-time keys, signatures, Megolm outbound/inbound round trips, and a decrypt failure per loop |
+
 ** test-discovery.c
 
 | Test path | Checks |

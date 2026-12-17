@@ -45,6 +45,7 @@ typedef struct
 	guint           backup_session_gets; /* GET /room_keys/keys/{room}/{session} served */
 	guint           next_event;
 	guint           next_backup;
+	guint           next_batch;
 	gboolean        require_uia;
 	gboolean        hold_to_device; /* tests that tamper with messages */
 	JsonObject     *dehydrated;    /* user -> {device_id, device_data} (MSC3814) */
@@ -1199,14 +1200,19 @@ e2ee_settle(
 	} while (busy);
 }
 
-/* Delivers everything pending for @device as one sync batch. */
-G_GNUC_UNUSED static void
-e2ee_sync(
-	E2eeDevice *device
+/*
+ * e2ee_sync_response:
+ * Builds the /sync-shaped batch of everything pending for one device of
+ * @server (its to-device inbox, device-list changes, key counts and the
+ * new events of the rooms its user is in) and marks it delivered.
+ */
+G_GNUC_UNUSED static JsonObject *
+e2ee_sync_response(
+	MockE2ee    *server,
+	const gchar *user_id,
+	const gchar *device_id
 ){
-	MockE2ee *server;
-	g_autoptr(JsonObject) response = NULL;
-	g_autoptr(GError) error = NULL;
+	JsonObject *response;
 	g_autofree gchar *pair = NULL;
 	JsonObject *to_device;
 	JsonObject *lists;
@@ -1216,12 +1222,12 @@ e2ee_sync(
 	JsonArray *fallback;
 	GList *rooms;
 	GList *l;
+	g_autofree gchar *next_batch = NULL;
 
-	server = device->server;
-	pair = e2ee_pair(device->user_id, device->device_id);
+	pair = e2ee_pair(user_id, device_id);
 	response = json_object_new();
-	json_object_set_string_member(response, "next_batch", "s1");
-
+	next_batch = g_strdup_printf("s%u", ++server->next_batch);
+	json_object_set_string_member(response, "next_batch", next_batch);
 	/* to_device: the inbox, emptied. */
 	to_device = json_object_new();
 	json_object_set_array_member(to_device, "events",
@@ -1279,7 +1285,7 @@ e2ee_sync(
 		members = e2ee_array(room, "members");
 		member = FALSE;
 		for (i = 0; i < json_array_get_length(members); i++)
-			if (g_strcmp0(json_array_get_string_element(members, i), device->user_id) == 0)
+			if (g_strcmp0(json_array_get_string_element(members, i), user_id) == 0)
 				member = TRUE;
 		if (!member)
 			continue;
@@ -1301,11 +1307,124 @@ e2ee_sync(
 	g_list_free(rooms);
 	json_object_set_object_member(e2ee_child(response, "rooms"), "join", join);
 
+	return response;
+}
+
+/* Delivers everything pending for @device as one sync batch. */
+G_GNUC_UNUSED static void
+e2ee_sync(
+	E2eeDevice *device
+){
+	g_autoptr(JsonObject) response = NULL;
+	g_autoptr(GError) error = NULL;
+
+	response = e2ee_sync_response(device->server, device->user_id, device->device_id);
+	json_object_set_string_member(response, "next_batch", "s1");  /* as it always was */
 	/* Exactly the order the sync provider uses. */
 	matrix_crypto_machine_handle_sync_internal(device->machine, response);
 	g_assert_true(matrix_client_process_sync_internal(device->client, response, &error));
 	g_assert_no_error(error);
 	matrix_crypto_machine_after_sync_internal(device->machine);
+}
+
+/* ── A real /sync endpoint (for clients that run their own sync) ────── */
+
+#define E2EE_SYNC_DELAY_MS (20)
+
+typedef struct
+{
+	MockE2ee          *server;
+	SoupServerMessage *msg;
+	gchar             *pair;  /* "user|device" */
+} E2eeHeldSync;
+
+/* Answers a held /sync with whatever is pending by now. */
+static gboolean
+e2ee_held_sync_answer(
+	gpointer user_data
+){
+	E2eeHeldSync *held;
+	g_autoptr(JsonObject) response = NULL;
+	g_autofree gchar *user = NULL;
+	const gchar *bar;
+
+	held = user_data;
+	bar = strchr(held->pair, '|');
+	user = g_strndup(held->pair, bar - held->pair);
+	response = e2ee_sync_response(held->server, user, bar + 1);
+	e2ee_reply(held->msg, 200, response);
+	soup_server_message_unpause(held->msg);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+e2ee_held_sync_free(
+	gpointer user_data
+){
+	E2eeHeldSync *held;
+
+	held = user_data;
+	g_object_unref(held->msg);
+	g_free(held->pair);
+	g_free(held);
+}
+
+/*
+ * h_sync:
+ * GET /sync for a client whose own sync provider runs.  The answer is held
+ * for E2EE_SYNC_DELAY_MS (a short long-poll, so a client does not spin) on
+ * the context that is thread-default where the server runs, then built
+ * from the server state like e2ee_sync().
+ */
+G_GNUC_UNUSED static void
+h_sync(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	MockE2ee *server;
+	E2eeHeldSync *held;
+	const gchar *pair;
+	GSource *source;
+
+	server = user_data;
+	pair = e2ee_caller(server, request);
+	if (pair == NULL)
+	{
+		e2ee_reply_text(msg, 401, "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"unknown token\"}");
+		return;
+	}
+	held = g_new0(E2eeHeldSync, 1);
+	held->server = server;
+	held->msg = g_object_ref(msg);
+	held->pair = g_strdup(pair);
+	soup_server_message_pause(msg);
+	source = g_timeout_source_new(E2EE_SYNC_DELAY_MS);
+	g_source_set_callback(source, e2ee_held_sync_answer, held, e2ee_held_sync_free);
+	g_source_attach(source, g_main_context_get_thread_default());
+	g_source_unref(source);
+}
+
+/* POST /user/{id}/filter: any filter is accepted. */
+G_GNUC_UNUSED static void
+h_filter(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	e2ee_reply_text(msg, 200, "{\"filter_id\":\"f1\"}");
+}
+
+/* Routes /sync and filter upload to @server, for clients that sync on
+ * their own instead of through e2ee_sync(). */
+G_GNUC_UNUSED static void
+mock_e2ee_serve_sync(
+	MockE2ee *server
+){
+	mock_homeserver_add_handler(server->mock, "GET", "/_matrix/client/v3/sync", h_sync, server);
+	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/user/*", h_filter, server);
 }
 
 /* A UIA stage function answering m.login.dummy. */

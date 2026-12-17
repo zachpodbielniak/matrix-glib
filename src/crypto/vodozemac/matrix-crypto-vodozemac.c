@@ -1881,7 +1881,12 @@ matrix_crypto_vodozemac_new(void)
  * matrix_crypto_provider_get_default:
  *
  * Gets the process-wide default provider (vodozemac).  The provider is
- * stateless, so sharing one instance is safe.
+ * stateless: it has no fields, holds no per-account state, and every
+ * object it creates owns its own crypto state.  So one instance is shared
+ * by every #MatrixClient and crypto machine in the process, and its
+ * methods may be called from several threads at once; the shim's
+ * last-error text is thread-local.  The objects it returns are not
+ * locked: use each from one thread at a time.
  *
  * Returns: (transfer none): the default #MatrixCryptoProvider
  */

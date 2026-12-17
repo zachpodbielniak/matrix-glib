@@ -150,6 +150,18 @@ These hold for every API in the crypto layer and are the contract for future lay
 - *Uniform, auditable validation.* Argument checks, size checks and the =NOT_SUPPORTED= fallback live once in the abstract wrappers, so each provider is simpler and the security-relevant checks have one place to audit.
 - *ABI room.* =padding[8]= in each class struct and append-only vfunc lists let the API grow within an API generation.
 
+* Several clients in one process
+
+An embedder may run several =MatrixClient=s in one process, each for its own account with its own store, secret store and crypto machine, each on its own =GMainContext= (typically its own thread, with the context pushed for the thread's life). The rules that make that work:
+
+- *Per client, on its context.* A client and every component it builds run on the client's main context, its =MatrixHttp:main-context= (=matrix_client_get_main_context()=); see [[file:../http/index.org::*Main context][MatrixHttp: Main context]]. Build the client with =matrix_http_new_with_context()= or =matrix_client_new_for_homeserver_with_context()=; call it and iterate its context only with that context thread-default.
+- *Per account, never shared.* Rooms, timelines, the store, the secret store, the Olm account, Megolm sessions, device lists and trust live in the client's own objects. Nothing in the library keeps account state in a global.
+- *Process-global, by design.* The default event registry (=matrix_event_registry_get_default()=) is shared by every client: a custom kind registered for one is how all of them parse that type (it maps into the GType system, which is process-global too; events are parsed in places that have no client at hand). Register custom kinds once at start-up. It is mutex-protected, so any thread may use it.
+- *Process-global and stateless.* The default crypto provider (=matrix_crypto_provider_get_default()=, vodozemac) has no fields and holds no per-account state; every object it creates owns its own crypto state. It may be used from several threads at once; the shim's last-error text is thread-local. The crypto objects it returns are not locked: each belongs to one machine, on one context.
+- *Other globals* are test hooks (=matrix_verification_set_timeout_for_testing()=, an atomic AES-CTR call counter, the media-cache I/O hook) and the timer-token table of =src/util/matrix-source.c= (under a mutex).
+
+Test: =tests/test-multi-client.c=: two clients, two accounts on two mock homeservers, each on its own thread and context; both sync, both send plain and Megolm messages; neither sees the other's rooms, devices or keys; the main thread iterates nothing, so a source on the wrong context would stall a client; the registry is shown to be shared; the default provider is used from two threads at once.
+
 * Dependency sharing with consumers
 
 =ORM_GLIB_DIR= and =VODOZEMAC_DIR= in =config.mk= are overridable. lattice vendors orm-glib itself; it builds matrix-glib with =ORM_GLIB_DIR= pointing at its own checkout, so the process contains exactly one orm-glib and never two copies registering the same GTypes. See [[file:../build/index.org][build]].

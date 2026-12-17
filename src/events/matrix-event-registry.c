@@ -6,6 +6,11 @@
  * A registry is a mutex-protected table "event type" -> GType.  The
  * default registry is created on first use with every built-in kind;
  * plugins add their own types with matrix_event_registry_register().
+ * The default registry is process-global, like the GType system it maps
+ * into: every MatrixClient in the process parses with it, so a kind one
+ * client registers is how every client parses that type.  It is not made
+ * per-client because events are parsed in many places that have no
+ * client at hand (matrix_event_new_from_json() and its callers).
  * Resolution rules:
  *
  *   - a registered type wins, unless it is a MatrixStateEvent subclass
@@ -104,6 +109,12 @@ matrix_event_registry_new(void)
  *
  * The process-wide registry every #MatrixClient parses with.
  *
+ * It is shared by every client in the process, on every thread and
+ * context: a registration made for one client applies to all of them,
+ * and an unregistration removes the kind for all of them.  Register
+ * process-wide kinds once, at start-up, before clients sync.  Every
+ * method is safe to call from any thread (the table is under a mutex).
+ *
  * Returns: (transfer none): the default registry
  */
 MatrixEventRegistry *
@@ -124,6 +135,8 @@ matrix_event_registry_get_default(void)
  *
  * Makes events of @event_type parse as @gtype, replacing any earlier
  * registration.  Subclass a #MatrixStateEvent for state event kinds.
+ * On the default registry this applies to every #MatrixClient in the
+ * process (see matrix_event_registry_get_default()).
  */
 void
 matrix_event_registry_register(

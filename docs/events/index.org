@@ -51,7 +51,7 @@ Callers (sync, pagination, store restore) skip an event that fails, with a =g_de
 
 ** The registry
 
-=MatrixEventRegistry= maps event types to =GType=s. =matrix_event_registry_get_default()= is pre-filled with the built-in kinds; a plugin registers its own:
+=MatrixEventRegistry= maps event types to =GType=s. =matrix_event_registry_get_default()= is pre-filled with the built-in kinds; a plugin registers its own. The default registry is *process-global*: every =MatrixClient= in the process parses with it, so a kind registered for one client applies to every client (and unregistering removes it for all). Register custom kinds once, at start-up; any thread may call it (mutex). See [[file:../architecture/index.org::*Several clients in one process][Several clients in one process]].
 
 #+begin_src c
 matrix_event_registry_register(matrix_event_registry_get_default(),
