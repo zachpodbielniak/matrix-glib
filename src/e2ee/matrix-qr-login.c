@@ -437,6 +437,7 @@ matrix_qr_login_new_for_existing_device(
 	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(machine), NULL);
 
 	self = g_object_new(MATRIX_TYPE_QR_LOGIN, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->existing = TRUE;
 	self->client = g_object_ref(client);
 	self->machine = g_object_ref(machine);
@@ -464,6 +465,9 @@ matrix_qr_login_new_for_new_device(
 	g_return_val_if_fail(http == NULL || MATRIX_IS_HTTP(http), NULL);
 
 	self = g_object_new(MATRIX_TYPE_QR_LOGIN, NULL);
+	/* With a transport, run where it runs; without, where it was made. */
+	if (http != NULL)
+		matrix_context_adopt(G_OBJECT(self), matrix_http_get_main_context(http));
 	self->existing = FALSE;
 	self->oidc = g_object_ref(oidc);
 	self->http = http != NULL ? g_object_ref(http) : NULL;

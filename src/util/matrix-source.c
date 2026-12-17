@@ -203,6 +203,24 @@ matrix_context_release(
 		g_main_context_unref(context);
 }
 
+/*
+ * matrix_context_adopt:
+ * Points @object at @context instead of the context it captured.  Used by
+ * the constructors of objects that belong to a MatrixClient, so they
+ * schedule on the client's context whichever context was thread-default
+ * while they were made.  Call it before anything is scheduled for @object.
+ */
+void
+matrix_context_adopt(
+	GObject      *object,
+	GMainContext *context
+){
+	g_return_if_fail(G_IS_OBJECT(object));
+	if (context == NULL)
+		context = g_main_context_default();
+	g_object_set_qdata_full(object, context_quark(), g_main_context_ref(context), unref_context);
+}
+
 GMainContext *
 matrix_context_of(
 	GObject *object

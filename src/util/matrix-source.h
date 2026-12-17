@@ -31,6 +31,14 @@ G_BEGIN_DECLS
 void matrix_context_capture(GObject *object);
 void matrix_context_release(GObject *object);
 
+/* Replaces what matrix_context_capture() recorded for @object with
+ * @context (NULL: the global default). A MatrixClient and everything
+ * built from it run on the client's main context (its MatrixHttp's
+ * main-context), which need not be thread-default while they are
+ * constructed: their constructors call this right after g_object_new(),
+ * before anything is scheduled. */
+void matrix_context_adopt(GObject *object, GMainContext *context);
+
 /* The context captured for @object, or the thread-default when @object
  * never captured one (NULL means the global default, as g_source_attach
  * uses it). The pointer is not a new reference. */

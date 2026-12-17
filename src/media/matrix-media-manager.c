@@ -287,9 +287,14 @@ matrix_media_manager_new(
 	MatrixHttp       *http,
 	MatrixServerInfo *server_info
 ){
+	MatrixMediaManager *self;
+
 	g_return_val_if_fail(MATRIX_IS_HTTP(http), NULL);
 
-	return g_object_new(MATRIX_TYPE_MEDIA_MANAGER, "http", http, "server-info", server_info, NULL);
+	self = g_object_new(MATRIX_TYPE_MEDIA_MANAGER, "http", http, "server-info", server_info, NULL);
+	/* Retries run where the transport runs. */
+	matrix_context_adopt(G_OBJECT(self), matrix_http_get_main_context(http));
+	return self;
 }
 
 /* ── properties ──────────────────────────────────────────────────────── */

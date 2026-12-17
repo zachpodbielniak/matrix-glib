@@ -1258,6 +1258,7 @@ matrix_sliding_sync_new(
 
 	g_return_val_if_fail(MATRIX_IS_CLIENT(client), NULL);
 	self = g_object_new(MATRIX_TYPE_SLIDING_SYNC, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->client = client;
 	g_object_add_weak_pointer(G_OBJECT(client), (gpointer *)&self->client);
 	all = matrix_sliding_sync_list_new(MATRIX_SLIDING_SYNC_DEFAULT_LIST);

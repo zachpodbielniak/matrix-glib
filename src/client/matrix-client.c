@@ -455,6 +455,16 @@ on_sync_state(
  *
  * Creates a client for one account.
  *
+ * The client runs on the main context of @http (#MatrixHttp:main-context,
+ * matrix_client_get_main_context()), not on whatever context is
+ * thread-default while it is created.  So do its components: the sync
+ * provider, the send queue, the crypto machine and its verification
+ * flows, the media manager, and @store, which is moved to that context
+ * (its deferred work belongs to this client; do not share one store
+ * between clients on different contexts).  A daemon may therefore build
+ * a client on one thread and run it on another context, as long as that
+ * context is thread-default whenever the client is called and iterated.
+ *
  * Returns: (transfer full): a new #MatrixClient
  */
 MatrixClient *
@@ -471,8 +481,14 @@ matrix_client_new(
 
 	self = g_object_new(MATRIX_TYPE_CLIENT, NULL);
 	self->http = g_object_ref(http);
+	/* The client and every component it holds run on the transport's
+	 * main context, not on whatever is thread-default right now (see
+	 * matrix_client_get_main_context()).  The store is moved there too:
+	 * its idle work belongs to this client. */
+	matrix_context_adopt(G_OBJECT(self), matrix_http_get_main_context(http));
 	self->secrets = secrets != NULL ? g_object_ref(secrets) : NULL;
 	self->store = store != NULL ? g_object_ref(store) : MATRIX_STORE(matrix_store_memory_new());
+	matrix_context_adopt(G_OBJECT(self->store), matrix_http_get_main_context(http));
 	self->send_queue = matrix_send_queue_new_internal(self);
 	select_sync_provider(self);
 	self->token_invalid_id = g_signal_connect(http, "token-invalid", G_CALLBACK(on_token_invalid), self);
@@ -518,9 +534,10 @@ matrix_client_new_for_homeserver(
  *   or %NULL for the one that is thread-default now
  * @error: return location for a #GError
  *
- * Like matrix_client_new_for_homeserver(), but the transport runs on
- * @context (matrix_http_new_with_context()), whichever context is
- * thread-default while the client is created.  Every call that makes a
+ * Like matrix_client_new_for_homeserver(), but the transport, the client
+ * and its components (see matrix_client_new()) run on @context
+ * (matrix_http_new_with_context()), whichever context is thread-default
+ * while the client is created.  Every call that makes a
  * request must then be made with @context thread-default
  * (g_main_context_push_thread_default()); a call made with another
  * context thread-default is refused with a warning and
@@ -565,7 +582,10 @@ matrix_client_get_http(
  * @self: a #MatrixClient
  *
  * Gets the main context the client's transport runs on
- * (matrix_http_get_main_context() of matrix_client_get_http()).
+ * (matrix_http_get_main_context() of matrix_client_get_http()).  The
+ * client's own timers and idles, and those of every component it builds
+ * (sync provider, send queue, crypto machine, media manager, the store
+ * given to matrix_client_new()), are attached to this context too.
  *
  * Returns: (transfer none): the client's main context
  */

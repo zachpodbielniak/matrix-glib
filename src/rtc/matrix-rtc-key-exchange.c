@@ -1037,6 +1037,7 @@ matrix_rtc_key_exchange_new(
 	g_return_val_if_fail(MATRIX_RTC_IS_SESSION(session), NULL);
 	g_return_val_if_fail(MATRIX_RTC_IS_KEYRING(keyring), NULL);
 	self = g_object_new(MATRIX_RTC_TYPE_KEY_EXCHANGE, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(matrix_rtc_session_get_client(session)));
 	self->session = g_object_ref(session);
 	self->keyring = g_object_ref(keyring);
 	return self;

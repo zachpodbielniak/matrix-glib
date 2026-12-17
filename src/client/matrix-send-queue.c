@@ -247,6 +247,7 @@ matrix_send_queue_new_internal(
 	MatrixSendQueue *self;
 
 	self = g_object_new(MATRIX_TYPE_SEND_QUEUE, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->client = client;
 	g_object_add_weak_pointer(G_OBJECT(client), (gpointer *)&self->client);
 	return self;

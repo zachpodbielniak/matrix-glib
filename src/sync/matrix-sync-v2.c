@@ -300,6 +300,7 @@ matrix_sync_v2_new(
 
 	g_return_val_if_fail(MATRIX_IS_CLIENT(client), NULL);
 	self = g_object_new(MATRIX_TYPE_SYNC_V2, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->client = client;
 	g_object_add_weak_pointer(G_OBJECT(client), (gpointer *)&self->client);
 	return self;

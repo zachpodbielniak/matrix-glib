@@ -659,6 +659,7 @@ matrix_verification_request_new_internal(
 	gint64 remaining;
 
 	self = g_object_new(MATRIX_TYPE_VERIFICATION_REQUEST, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_context_of(G_OBJECT(machine)));
 	self->machine = machine;
 	self->flow_id = g_strdup(flow_id);
 	self->room_id = g_strdup(room_id);

@@ -469,6 +469,7 @@ matrix_crypto_machine_new(
 	g_return_val_if_fail(provider == NULL || MATRIX_IS_CRYPTO_PROVIDER(provider), NULL);
 
 	self = g_object_new(MATRIX_TYPE_CRYPTO_MACHINE, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->client = client;
 	g_object_add_weak_pointer(G_OBJECT(client), (gpointer *)&self->client);
 	self->http = g_object_ref(matrix_client_get_http(client));

@@ -773,6 +773,8 @@ start_media(
 		return TRUE;
 	identity = matrix_rtc_session_get_own_livekit_identity(self->session);
 	self->media = matrix_rtc_media_new(self->keyring, identity, self->encrypted, error);
+	if (self->media != NULL)
+		matrix_context_adopt(G_OBJECT(self->media), matrix_context_of(G_OBJECT(self)));
 	if (self->media == NULL)
 		return FALSE;
 	matrix_rtc_media_set_identity_func(self->media, media_identity, self);
@@ -1253,6 +1255,7 @@ matrix_rtc_call_new(
 	g_return_val_if_fail(MATRIX_IS_CLIENT(client), NULL);
 	g_return_val_if_fail(MATRIX_IS_ROOM(room), NULL);
 	self = g_object_new(MATRIX_RTC_TYPE_CALL, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
 	self->client = g_object_ref(client);
 	self->room = g_object_ref(room);
 	self->session = matrix_rtc_session_new(client, room, machine);
