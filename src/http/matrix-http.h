@@ -90,6 +90,19 @@ matrix_http_new(
 	GError     **error
 );
 
+MatrixHttp *
+matrix_http_new_with_context(
+	const gchar  *homeserver,
+	gboolean      allow_insecure_loopback,
+	GMainContext *context,
+	GError      **error
+);
+
+GMainContext *
+matrix_http_get_main_context(
+	MatrixHttp *self
+);
+
 gboolean
 matrix_http_check_url(
 	const gchar *url,

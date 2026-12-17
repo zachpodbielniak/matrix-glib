@@ -100,10 +100,24 @@ matrix_client_new_for_homeserver(
 	GError            **error
 );
 
+MatrixClient *
+matrix_client_new_for_homeserver_with_context(
+	const gchar        *homeserver,
+	MatrixSecretStore  *secrets,
+	MatrixStore        *store,
+	GMainContext       *context,
+	GError            **error
+);
+
 /* ── Components ──────────────────────────────────────────────────────── */
 
 MatrixHttp *
 matrix_client_get_http(
+	MatrixClient *self
+);
+
+GMainContext *
+matrix_client_get_main_context(
 	MatrixClient *self
 );
 

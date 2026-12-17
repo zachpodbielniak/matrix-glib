@@ -28,7 +28,7 @@ g_signal_connect(client, "room-added", G_CALLBACK(on_room_added), NULL);
 
 ** Construction
 
-=matrix_client_new(http, secrets, store)= (a =NULL= store means an in-memory store; a =NULL= secret store means sessions are not persisted) or =matrix_client_new_for_homeserver()=. The client raises the transport's response cap to 64 MiB for large sync responses (still bounded). =matrix_client_set_server_info()= records discovery results (used by the media manager's legacy-media policy).
+=matrix_client_new(http, secrets, store)= (a =NULL= store means an in-memory store; a =NULL= secret store means sessions are not persisted) or =matrix_client_new_for_homeserver()=. =matrix_client_new_for_homeserver_with_context(homeserver, secrets, store, context, error)= runs the client's transport on =context= instead of the context that is thread-default at construction; =matrix_client_get_main_context()= returns it. Every client call that makes a request must be made with that context thread-default, and the context iterated with it thread-default; see [[file:../http/index.org::*Main context][MatrixHttp: Main context]]. The client raises the transport's response cap to 64 MiB for large sync responses (still bounded). =matrix_client_set_server_info()= records discovery results (used by the media manager's legacy-media policy).
 
 ** Session
 

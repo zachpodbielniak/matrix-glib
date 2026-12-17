@@ -506,6 +506,41 @@ matrix_client_new_for_homeserver(
 	return matrix_client_new(http, secrets, store);
 }
 
+/**
+ * matrix_client_new_for_homeserver_with_context:
+ * @homeserver: the homeserver base URL (https, or loopback http)
+ * @secrets: (nullable): the secret store
+ * @store: (nullable): the local store
+ * @context: (nullable): the main context the client's requests run on,
+ *   or %NULL for the one that is thread-default now
+ * @error: return location for a #GError
+ *
+ * Like matrix_client_new_for_homeserver(), but the transport runs on
+ * @context (matrix_http_new_with_context()), whichever context is
+ * thread-default while the client is created.  Every call that makes a
+ * request must then be made with @context thread-default
+ * (g_main_context_push_thread_default()); a call made with another
+ * context thread-default is refused with a warning and
+ * %MATRIX_ERROR_INVALID_ARGUMENT.  See #MatrixHttp:main-context.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixClient
+ */
+MatrixClient *
+matrix_client_new_for_homeserver_with_context(
+	const gchar       *homeserver,
+	MatrixSecretStore *secrets,
+	MatrixStore       *store,
+	GMainContext      *context,
+	GError           **error
+){
+	g_autoptr(MatrixHttp) http = NULL;
+
+	http = matrix_http_new_with_context(homeserver, TRUE, context, error);
+	if (http == NULL)
+		return NULL;
+	return matrix_client_new(http, secrets, store);
+}
+
 /* ── Components ──────────────────────────────────────────────────────── */
 
 /**
@@ -520,6 +555,23 @@ matrix_client_get_http(
 ){
 	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
 	return self->http;
+}
+
+/**
+ * matrix_client_get_main_context:
+ * @self: a #MatrixClient
+ *
+ * Gets the main context the client's transport runs on
+ * (matrix_http_get_main_context() of matrix_client_get_http()).
+ *
+ * Returns: (transfer none): the client's main context
+ */
+GMainContext *
+matrix_client_get_main_context(
+	MatrixClient *self
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), NULL);
+	return matrix_http_get_main_context(self->http);
 }
 
 /* The index writes waiting for one transaction (lazily made). */

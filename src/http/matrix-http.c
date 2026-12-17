@@ -21,6 +21,17 @@
  *     retry_after_ms / Retry-After, and the wait is cancellable.
  *   - Tokens never reach a log line or a GError message; buffers that
  *     carried request or response bodies are wiped.
+ *   - Every request runs on one main context: the transport's own
+ *     (#MatrixHttp:main-context).  libsoup and GIO attach their sources to
+ *     the thread-default context of the moment, and libsoup's queue only
+ *     moves a message while the context it was sent under is
+ *     thread-default.  So our context must be thread-default both when an
+ *     attempt starts and while it is iterated.  An attempt started with
+ *     another context thread-default is refused (a warning and an error).
+ *     Iterating ours without it being thread-default while a request is in
+ *     flight is reported by a guard source (ContextGuard) with a warning.
+ *     Neither is ever a silent hang.  The SoupSession is made lazily, by
+ *     the first attempt, so it too is born under our context.
  */
 
 #include "matrix-glib.h"
@@ -39,7 +50,8 @@ struct _MatrixHttp
 {
 	GObject      parent_instance;
 
-	SoupSession *session;
+	SoupSession *session;          /* NULL until the first request */
+	GMainContext *context;         /* every request runs here (main-context) */
 	gchar       *homeserver;
 	GUri        *homeserver_uri;
 	gchar       *access_token;
@@ -53,6 +65,8 @@ struct _MatrixHttp
 	GPtrArray   *retired;          /* sessions replaced by a proxy change */
 	gboolean     refreshing;       /* the client is refreshing the access token */
 	GPtrArray   *parked;           /* GTask: requests waiting for the new token */
+	guint        in_flight;        /* requests started and not yet freed */
+	GSource     *guard;            /* ContextGuard while in_flight > 0 */
 };
 
 enum
@@ -66,6 +80,7 @@ enum
 	PROP_MAX_RETRIES,
 	PROP_PROXY,
 	PROP_TIMEOUT,
+	PROP_MAIN_CONTEXT,
 	N_PROPS
 };
 
@@ -275,6 +290,12 @@ matrix_http_finalize(
 	self = MATRIX_HTTP(object);
 	g_clear_object(&self->session);
 	g_clear_pointer(&self->retired, g_ptr_array_unref);
+	if (self->guard != NULL)
+	{
+		g_source_destroy(self->guard);
+		g_clear_pointer(&self->guard, g_source_unref);
+	}
+	g_clear_pointer(&self->context, g_main_context_unref);
 	g_clear_pointer(&self->parked, g_ptr_array_unref);
 	g_clear_object(&self->resolver);
 	g_clear_pointer(&self->proxy, g_free);
@@ -318,6 +339,9 @@ matrix_http_get_property(
 		break;
 	case PROP_TIMEOUT:
 		g_value_set_uint(value, self->timeout);
+		break;
+	case PROP_MAIN_CONTEXT:
+		g_value_set_boxed(value, self->context);
 		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
@@ -363,10 +387,31 @@ matrix_http_set_property(
 	case PROP_TIMEOUT:
 		matrix_http_set_timeout(self, g_value_get_uint(value));
 		break;
+	case PROP_MAIN_CONTEXT:
+		/* construct-only; NULL is resolved in constructed() */
+		self->context = g_value_dup_boxed(value);
+		break;
 	default:
 		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
 		break;
 	}
+}
+
+/*
+ * matrix_http_constructed:
+ * Without an explicit #MatrixHttp:main-context the transport takes the
+ * context that is thread-default while it is constructed.
+ */
+static void
+matrix_http_constructed(
+	GObject *object
+){
+	MatrixHttp *self;
+
+	self = MATRIX_HTTP(object);
+	if (self->context == NULL)
+		self->context = g_main_context_ref_thread_default();
+	G_OBJECT_CLASS(matrix_http_parent_class)->constructed(object);
 }
 
 static void
@@ -376,6 +421,7 @@ matrix_http_class_init(
 	GObjectClass *object_class;
 
 	object_class = G_OBJECT_CLASS(klass);
+	object_class->constructed = matrix_http_constructed;
 	object_class->finalize = matrix_http_finalize;
 	object_class->get_property = matrix_http_get_property;
 	object_class->set_property = matrix_http_set_property;
@@ -462,6 +508,30 @@ matrix_http_class_init(
 		g_param_spec_uint("timeout", NULL, NULL, 0, MATRIX_HTTP_MAX_TIMEOUT, 0,
 		                  G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
 
+	/**
+	 * MatrixHttp:main-context:
+	 *
+	 * The main context every request of this transport runs on: libsoup's
+	 * work, the response, retries, deadlines and the completion callback.
+	 * Construct-only.  %NULL at construction (the default) means the
+	 * context that is thread-default while the object is constructed;
+	 * reading it never gives %NULL.
+	 *
+	 * A request (and so every #MatrixClient call that makes one) must be
+	 * started while this context is thread-default
+	 * (g_main_context_push_thread_default()); iterating the context is not
+	 * enough, since g_main_loop_run() does not push it.  A request started
+	 * while another context is thread-default is refused: a warning is
+	 * logged and it completes with %MATRIX_ERROR_INVALID_ARGUMENT on the
+	 * caller's thread-default context, instead of being sent and never
+	 * answered.  The attempts the transport starts by itself (rate-limit
+	 * retries, the resend after a token refresh) push this context when
+	 * the loop that runs them did not.  See matrix_http_new_with_context().
+	 */
+	properties[PROP_MAIN_CONTEXT] =
+		g_param_spec_boxed("main-context", NULL, NULL, G_TYPE_MAIN_CONTEXT,
+		                   G_PARAM_READWRITE | G_PARAM_CONSTRUCT_ONLY | G_PARAM_STATIC_STRINGS);
+
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 
 	/**
@@ -490,8 +560,7 @@ matrix_http_init(
 	self->user_agent = g_strdup("matrix-glib/" MATRIX_GLIB_VERSION_STRING);
 	self->resolver = g_object_ref(g_proxy_resolver_get_default());
 	self->retired = g_ptr_array_new_with_free_func(g_object_unref);
-	self->session = soup_session_new_with_options("user-agent", self->user_agent,
-	                                              "proxy-resolver", self->resolver, NULL);
+	/* The session is made by the first request, on our context. */
 }
 
 /**
@@ -501,7 +570,9 @@ matrix_http_init(
  * @error: return location for a #GError
  *
  * Creates a transport bound to @homeserver.  The URL must pass
- * matrix_http_check_url(); a trailing slash is removed.
+ * matrix_http_check_url(); a trailing slash is removed.  Requests run on
+ * the context that is thread-default now (#MatrixHttp:main-context); use
+ * matrix_http_new_with_context() to name another one.
  *
  * Returns: (transfer full) (nullable): a new #MatrixHttp, or %NULL if
  *   @homeserver is refused
@@ -511,6 +582,33 @@ matrix_http_new(
 	const gchar *homeserver,
 	gboolean     allow_insecure_loopback,
 	GError     **error
+){
+	return matrix_http_new_with_context(homeserver, allow_insecure_loopback, NULL, error);
+}
+
+/**
+ * matrix_http_new_with_context:
+ * @homeserver: the homeserver base URL, e.g. `https://matrix.example.org`
+ * @allow_insecure_loopback: accept `http://` for a loopback homeserver
+ * @context: (nullable): the main context requests run on, or %NULL for
+ *   the one that is thread-default now
+ * @error: return location for a #GError
+ *
+ * Like matrix_http_new(), but every request runs on @context
+ * (#MatrixHttp:main-context), whichever context is thread-default while
+ * the transport is created.  A daemon that builds its clients on one
+ * context and runs them on another passes the one it runs them on, and
+ * starts requests with it thread-default.
+ *
+ * Returns: (transfer full) (nullable): a new #MatrixHttp, or %NULL if
+ *   @homeserver is refused
+ */
+MatrixHttp *
+matrix_http_new_with_context(
+	const gchar  *homeserver,
+	gboolean      allow_insecure_loopback,
+	GMainContext *context,
+	GError      **error
 ){
 	g_autoptr(MatrixHttp) self = NULL;
 	g_autoptr(GUri) uri = NULL;
@@ -536,6 +634,7 @@ matrix_http_new(
 
 	self = g_object_new(MATRIX_TYPE_HTTP,
 	                    "allow-insecure-loopback", allow_insecure_loopback,
+	                    "main-context", context,
 	                    NULL);
 	self->homeserver = normalised;
 	self->homeserver_uri = g_steal_pointer(&uri);
@@ -556,6 +655,24 @@ matrix_http_get_homeserver(
 ){
 	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
 	return self->homeserver;
+}
+
+/**
+ * matrix_http_get_main_context:
+ * @self: a #MatrixHttp
+ *
+ * Gets #MatrixHttp:main-context: the context every request of @self runs
+ * on, and the one that must be thread-default (or being iterated by this
+ * thread) when a request is started.
+ *
+ * Returns: (transfer none): the transport's main context
+ */
+GMainContext *
+matrix_http_get_main_context(
+	MatrixHttp *self
+){
+	g_return_val_if_fail(MATRIX_IS_HTTP(self), NULL);
+	return self->context;
 }
 
 /**
@@ -643,7 +760,8 @@ matrix_http_set_user_agent(
 	g_free(self->user_agent);
 	self->user_agent = g_strdup(user_agent != NULL ? user_agent
 	                            : "matrix-glib/" MATRIX_GLIB_VERSION_STRING);
-	g_object_set(self->session, "user-agent", self->user_agent, NULL);
+	if (self->session != NULL)
+		g_object_set(self->session, "user-agent", self->user_agent, NULL);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_USER_AGENT]);
 }
 
@@ -800,11 +918,11 @@ matrix_http_set_proxy(
 	g_free(self->proxy);
 	self->proxy = g_strdup(proxy);
 
-	/* A fresh session: pooled connections of the old one bypass the new
-	 * settings.  Requests in flight finish on the old one. */
-	g_ptr_array_add(self->retired, self->session);
-	self->session = soup_session_new_with_options("user-agent", self->user_agent,
-	                                              "proxy-resolver", self->resolver, NULL);
+	/* A fresh session (made by the next request, on our context):
+	 * pooled connections of the old one bypass the new settings.
+	 * Requests in flight finish on the old one. */
+	if (self->session != NULL)
+		g_ptr_array_add(self->retired, g_steal_pointer(&self->session));
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PROXY]);
 	return TRUE;
 }
@@ -1088,6 +1206,8 @@ typedef struct
 	GError          *parked_error;  /* its M_UNKNOWN_TOKEN, while it waits for the refresh */
 } RequestData;
 
+static void request_finished(MatrixHttp *self);
+
 static void
 request_data_clear_sources(
 	RequestData *data
@@ -1135,6 +1255,8 @@ request_data_free(
 		g_cancellable_disconnect(data->outer, data->outer_handler);
 	g_clear_object(&data->outer);
 	g_clear_object(&data->op);
+	if (data->self != NULL)
+		request_finished(data->self);
 	g_clear_object(&data->self);
 	g_clear_pointer(&data->method, g_free);
 	g_clear_pointer(&data->uri, g_uri_unref);
@@ -1167,6 +1289,7 @@ return_http_error(
 		g_error_free(error);
 		error = g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP, "Request timed out after %u ms", data->timeout_ms);
 	}
+
 	g_task_return_error(task, error);
 	g_object_unref(task);
 }
@@ -1845,17 +1968,191 @@ on_outer_cancelled(
 	g_cancellable_cancel(G_CANCELLABLE(user_data));
 }
 
+/* The context that is thread-default on this thread (never NULL). */
+static GMainContext *
+current_context(void)
+{
+	GMainContext *current;
+
+	current = g_main_context_get_thread_default();
+	return current != NULL ? current : g_main_context_default();
+}
+
+/*
+ * check_context:
+ * Refuses an attempt started while our context is not thread-default.
+ * libsoup and GIO attach every source they create (the session's queue,
+ * socket watches, the GTask that answers) to the thread-default context
+ * of the moment, so such an attempt would be sent, or queued, where its
+ * answer is never seen.  This covers the public entry points and the
+ * attempts we start ourselves (a rate-limit retry from a timer, the
+ * resend after a token refresh): a timer of ours dispatched by a loop
+ * that did not push the context lands here too.  Pushing the context for
+ * the caller would not help: libsoup's queue moves a message only while
+ * that context is thread-default *during iteration*, and a MatrixClient
+ * call above us made its own GTask under the wrong context.  So: warn,
+ * set @error and return %FALSE; nothing is sent.
+ */
+static gboolean
+check_context(
+	MatrixHttp *self,
+	GError    **error
+){
+	GMainContext *current;
+
+	current = current_context();
+	if (current == self->context)
+		return TRUE;
+	g_warning("MatrixHttp %p: a request was started with main context %p thread-default, but the "
+	          "transport runs on %p (MatrixHttp:main-context); refused.  Push the transport's context "
+	          "(g_main_context_push_thread_default()) or create it with matrix_http_new_with_context()",
+	          (gpointer)self, (gpointer)current, (gpointer)self->context);
+	g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+	                    "Request started from a main context other than the transport's own");
+	return FALSE;
+}
+
+/*
+ * ContextGuard:
+ * A source attached to our context while requests are in flight.  It has
+ * no fd and no timeout, so it never wakes the loop by itself; its
+ * prepare() runs on every iteration of the context and looks at what is
+ * thread-default on the iterating thread.  If that is not our context,
+ * libsoup will not move our messages: its queue skips a message whose
+ * context is not thread-default, and does not look at it again until
+ * something kicks the queue (the next message sent on the session, under
+ * the right context).  The guard then dispatches, once per guard, to say
+ * so with a warning.  It cannot rescue the request: libsoup has no public
+ * way to run its queue, and its cancel path does not run it either.
+ */
+typedef struct
+{
+	GSource       source;
+	GMainContext *context;  /* not a ref: the MatrixHttp owns it and the guard */
+	gboolean      warned;
+} ContextGuard;
+
+static gboolean
+context_guard_ready(
+	ContextGuard *guard
+){
+	return !guard->warned && current_context() != guard->context;
+}
+
+static gboolean
+context_guard_prepare(
+	GSource *source,
+	gint    *timeout
+){
+	*timeout = -1;
+	return context_guard_ready((ContextGuard *)source);
+}
+
+static gboolean
+context_guard_check(
+	GSource *source
+){
+	return context_guard_ready((ContextGuard *)source);
+}
+
+static gboolean
+context_guard_dispatch(
+	GSource    *source,
+	GSourceFunc callback,
+	gpointer    user_data
+){
+	ContextGuard *guard;
+
+	guard = (ContextGuard *)source;
+	guard->warned = TRUE;
+	g_warning("MatrixHttp: main context %p, with requests in flight, was iterated while %p was "
+	          "thread-default; libsoup does not move them so, and they wait until the session's queue "
+	          "next runs with the context thread-default.  Keep the context pushed "
+	          "(g_main_context_push_thread_default()) while iterating it: g_main_loop_run() does not",
+	          (gpointer)guard->context, (gpointer)current_context());
+	return G_SOURCE_CONTINUE;
+}
+
+static GSourceFuncs context_guard_funcs = {
+	context_guard_prepare,
+	context_guard_check,
+	context_guard_dispatch,
+	NULL,
+	NULL,
+	NULL
+};
+
+/* A request was started: the guard watches while any is in flight. */
+static void
+request_started(
+	MatrixHttp *self
+){
+	ContextGuard *guard;
+
+	if (self->in_flight++ > 0)
+		return;
+	self->guard = g_source_new(&context_guard_funcs, sizeof(ContextGuard));
+	guard = (ContextGuard *)self->guard;
+	guard->context = self->context;
+	g_source_set_static_name(self->guard, "MatrixHttp context guard");
+	g_source_attach(self->guard, self->context);
+}
+
+/* A request's data was freed: the last one takes the guard away. */
+static void
+request_finished(
+	MatrixHttp *self
+){
+	g_return_if_fail(self->in_flight > 0);
+	if (--self->in_flight > 0)
+		return;
+	if (self->guard != NULL)
+	{
+		g_source_destroy(self->guard);
+		g_clear_pointer(&self->guard, g_source_unref);
+	}
+}
+
+/*
+ * ensure_session:
+ * The session, made on first use.  Called only after check_context(), so
+ * libsoup records our context as the session's.
+ */
+static SoupSession *
+ensure_session(
+	MatrixHttp *self
+){
+	if (self->session == NULL)
+		self->session = soup_session_new_with_options("user-agent", self->user_agent,
+		                                              "proxy-resolver", self->resolver, NULL);
+	return self->session;
+}
+
+/*
+ * start_attempt:
+ * Sends one attempt of the request.  Reached from send_common(), from a
+ * rate-limit retry timer and from the end of a token refresh; every one
+ * checks that our context is thread-default (check_context()).  A refused
+ * attempt completes the task with the error, delivered on our context.
+ */
 static void
 start_attempt(
 	GTask *task
 ){
 	RequestData *data;
 	SoupMessageHeaders *headers;
+	GError *error;
 
 	data = g_task_get_task_data(task);
 	if (g_task_return_error_if_cancelled(task))
 	{
 		g_object_unref(task);
+		return;
+	}
+	error = NULL;
+	if (!check_context(data->self, &error))
+	{
+		return_http_error(task, error);
 		return;
 	}
 
@@ -1899,7 +2196,7 @@ start_attempt(
 		g_source_set_callback(data->deadline_source, on_deadline, task, NULL);
 		g_source_attach(data->deadline_source, g_task_get_context(task));
 	}
-	soup_session_send_async(data->self->session, data->msg, G_PRIORITY_DEFAULT,
+	soup_session_send_async(ensure_session(data->self), data->msg, G_PRIORITY_DEFAULT,
 	                        data->op, on_sent, task);
 }
 
@@ -1929,11 +2226,21 @@ send_common(
 	GError *error;
 	const gchar *token;
 
+	/* The task answers on the context that is thread-default when it is
+	 * made, which must be ours; a caller elsewhere is refused (the
+	 * refusal itself is delivered on the caller's context). */
+	error = NULL;
+	if (!check_context(self, &error))
+	{
+		g_task_report_error(self, callback, user_data, matrix_http_send_internal, error);
+		return;
+	}
 	task = g_task_new(self, cancellable, callback, user_data);
 	g_task_set_source_tag(task, matrix_http_send_internal);
 
 	data = g_new0(RequestData, 1);
 	data->self = g_object_ref(self);
+	request_started(self);
 	data->method = g_ascii_strup(method, -1);
 	data->flags = flags;
 	data->raw = raw;
