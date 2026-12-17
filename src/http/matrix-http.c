@@ -25,6 +25,7 @@
 
 #include "matrix-glib.h"
 #include "http/matrix-http-private.h"
+#include "http/matrix-soup-session-private.h"
 #include "util/matrix-util-private.h"
 
 #include <string.h>
@@ -490,8 +491,7 @@ matrix_http_init(
 	self->user_agent = g_strdup("matrix-glib/" MATRIX_GLIB_VERSION_STRING);
 	self->resolver = g_object_ref(g_proxy_resolver_get_default());
 	self->retired = g_ptr_array_new_with_free_func(g_object_unref);
-	self->session = soup_session_new_with_options("user-agent", self->user_agent,
-	                                              "proxy-resolver", self->resolver, NULL);
+	self->session = matrix_soup_session_new_internal(self->user_agent, self->resolver);
 }
 
 /**
@@ -803,8 +803,7 @@ matrix_http_set_proxy(
 	/* A fresh session: pooled connections of the old one bypass the new
 	 * settings.  Requests in flight finish on the old one. */
 	g_ptr_array_add(self->retired, self->session);
-	self->session = soup_session_new_with_options("user-agent", self->user_agent,
-	                                              "proxy-resolver", self->resolver, NULL);
+	self->session = matrix_soup_session_new_internal(self->user_agent, self->resolver);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PROXY]);
 	return TRUE;
 }

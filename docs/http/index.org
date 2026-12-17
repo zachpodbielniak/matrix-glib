@@ -50,6 +50,10 @@ if (http == NULL)
 
 =matrix_http_set_access_token()= replaces (and wipes) the token; =matrix_http_has_access_token()= tells whether one is set without revealing it.
 
+** Session construction
+
+Every =SoupSession= in matrix-glib (=MatrixHttp= and the MatrixRTC LiveKit signalling client) is built by the internal header-only helper =matrix_soup_session_new_internal()= (=src/http/matrix-soup-session-private.h=), which constructs it with libsoup's connection idle timer off (="idle-timeout"= 0). In libsoup 3.8.1 the idle timer disconnects a pooled connection without checking whether a request has just taken it, and taking a connection disarms the timer with =g_source_set_ready_time(-1)=, which does nothing to a source the loop already collected as ready in that iteration. A request that picks up a connection in the iteration its timer falls due hangs forever or aborts in =soup_message_io_get_response_istream()=; a long-poll =/sync= makes that routine. Test: =tests/test-http-constructors.sh= (run by =make tests=) fails on any bare =soup_session_new*()= or =soup_session_set_idle_timeout()= outside the helper.
+
 ** Proxy
 
 =matrix_http_set_proxy(http, uri, &error)= (or the =proxy= property, or =matrix_client_set_proxy()= on a client) routes every request of the transport through one proxy: the homeserver, media, OAuth endpoints, the E2EE machine and anything else that shares the =MatrixHttp=. Accepted URIs are =http://host[:port]=, =https://host[:port]= and =socks5://host[:port]=; credentials (userinfo), paths, queries and fragments are refused with =MATRIX_ERROR_INVALID_ARGUMENT= and leave the setting unchanged (=matrix_http_get_proxy()=). =NULL= or an empty string restores the system default resolver (=g_proxy_resolver_get_default()=).

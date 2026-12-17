@@ -382,6 +382,7 @@ $(RTC_TYPELIB_FILE): $(RTC_GIR_FILE)
 # actually ran: a binary that failed to link must not look like a pass.
 .PHONY: tests test  ## Build and run the hermetic test suite (test is an alias)
 tests test: $(TEST_BINS)
+	@bash tests/test-http-constructors.sh
 	@ran=0; failed=0; \
 	for t in $(TEST_BINS); do \
 		sandbox=$$(mktemp -d "$${TMPDIR:-/tmp}/matrix-glib-test.XXXXXX"); \

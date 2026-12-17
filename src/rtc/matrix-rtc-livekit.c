@@ -17,6 +17,7 @@
 
 #include "rtc/matrix-rtc-livekit-private.h"
 #include "rtc/matrix-rtc-private.h"
+#include "http/matrix-soup-session-private.h"
 
 #include <libsoup/soup.h>
 #include <string.h>
@@ -92,7 +93,7 @@ static void
 matrix_rtc_livekit_signal_init(
 	MatrixRtcLivekitSignal *self
 ){
-	self->soup = soup_session_new();
+	self->soup = matrix_soup_session_new_internal(NULL, NULL);
 }
 
 MatrixRtcLivekitSignal *
