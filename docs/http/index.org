@@ -47,18 +47,53 @@ if (http == NULL)
 | =max-retries= | guint | read/write | rate-limit retries, default =MATRIX_HTTP_DEFAULT_MAX_RETRIES= (3), at most 16 |
 | =proxy= | string | read/write | proxy URI (=http://=, =https://=, =socks5://=), or =NULL= for the system default proxy settings; see below |
 | =timeout= | guint | read/write | seconds an ordinary request may take, 0 (default) for no limit, at most =MATRIX_HTTP_MAX_TIMEOUT= (3600) |
+| =main-context= | =GMainContext= | read, construct-only | the context every request runs on; =NULL= at construction means the thread-default one; see [[*Main context][Main context]] |
 
 =matrix_http_set_access_token()= replaces (and wipes) the token; =matrix_http_has_access_token()= tells whether one is set without revealing it.
 
 ** Session construction
 
 Every =SoupSession= in matrix-glib (=MatrixHttp= and the MatrixRTC LiveKit signalling client) is built by the internal header-only helper =matrix_soup_session_new_internal()= (=src/http/matrix-soup-session-private.h=), which constructs it with libsoup's connection idle timer off (="idle-timeout"= 0). In libsoup 3.8.1 the idle timer disconnects a pooled connection without checking whether a request has just taken it, and taking a connection disarms the timer with =g_source_set_ready_time(-1)=, which does nothing to a source the loop already collected as ready in that iteration. A request that picks up a connection in the iteration its timer falls due hangs forever or aborts in =soup_message_io_get_response_istream()=; a long-poll =/sync= makes that routine. Test: =tests/test-http-constructors.sh= (run by =make tests=) fails on any bare =soup_session_new*()= or =soup_session_set_idle_timeout()= outside the helper.
+** Main context
+
+Every request of a transport runs on one =GMainContext=, the transport's own (property =main-context=, =matrix_http_get_main_context()=, =matrix_client_get_main_context()=). =matrix_http_new()= takes the context that is thread-default while it runs; =matrix_http_new_with_context(homeserver, allow_insecure_loopback, context, &error)= (or =matrix_client_new_for_homeserver_with_context()=) names one explicitly, so a daemon can build its clients on one context and run them on another. The context is fixed for the life of the transport.
+
+*** Why it is strict
+
+libsoup and GIO attach every source they create (the session's message queue, socket watches, the =GTask= that delivers the answer) to the context that is thread-default /at the moment they are called/, and libsoup's queue moves a message only while that context is thread-default /during iteration/: its dispatch skips any message sent under another context and does not look at it again until the queue is kicked by another message. A request started, or a context iterated, while the wrong context is thread-default is therefore sent (or queued) and never answered, with no error and no warning. =MatrixClient= is built the same way (its own =GTask= for each call is made under the thread-default context), so the same rule holds for every client call that makes a request. Measured on libsoup 3.6.6; the source of 3.8.1 behaves the same.
+
+*** The rule
+
+- Start every request (every =MatrixHttp= or =MatrixClient= call that makes one) with the transport's context thread-default: =g_main_context_push_thread_default(context)=.
+- Iterate the context with it thread-default. =g_main_loop_run()= does *not* push the loop's context: push it yourself around the run, or for the life of the thread that owns it.
+
+#+begin_src c
+/* A daemon thread that runs its clients on its own context. */
+GMainContext *context = g_main_context_new();
+g_autoptr(MatrixClient) client =
+	matrix_client_new_for_homeserver_with_context(url, secrets, store, context, &error);
+
+g_main_context_push_thread_default(context);   /* for the whole run */
+g_main_loop_run(loop);                         /* loop = g_main_loop_new(context, FALSE) */
+g_main_context_pop_thread_default(context);
+#+end_src
+
+*** What happens when it is broken
+
+Never a silent hang:
+
+- *A request started with another context thread-default* (a client created under the process default and called from a daemon thread with its own context pushed, a call from a callback of a loop that runs the context without pushing it) is refused before anything is sent: a =g_warning()= naming both contexts, and the call completes with =MATRIX_ERROR_INVALID_ARGUMENT= on the caller's thread-default context. The attempts the transport starts itself (a rate-limit retry from its timer, the resend after a token refresh) are checked and refused the same way, with the warning and =MATRIX_ERROR_INVALID_ARGUMENT=; they are never pushed for the caller, so the loop that runs the context must keep it pushed.
+- *The context iterated while another is thread-default, with requests in flight*: a guard source (a =GSource= with no fd and no timeout, attached only while requests are in flight, so it costs no wakeup) looks at the thread-default context on every iteration and logs a =g_warning()= the first time it is wrong. It cannot rescue the requests: libsoup has no public way to run its queue, and cancelling does not run it either. They resume when the queue next runs under the right context (the next request sent on the transport kicks it).
+
+The =SoupSession= is created by the first request, with the context thread-default, rather than when the transport is constructed; a proxy change drops it and the next request creates the new one.
+
+Tests: =tests/test-http-context.c= (=/http/context/*=).
 
 ** Proxy
 
 =matrix_http_set_proxy(http, uri, &error)= (or the =proxy= property, or =matrix_client_set_proxy()= on a client) routes every request of the transport through one proxy: the homeserver, media, OAuth endpoints, the E2EE machine and anything else that shares the =MatrixHttp=. Accepted URIs are =http://host[:port]=, =https://host[:port]= and =socks5://host[:port]=; credentials (userinfo), paths, queries and fragments are refused with =MATRIX_ERROR_INVALID_ARGUMENT= and leave the setting unchanged (=matrix_http_get_proxy()=). =NULL= or an empty string restores the system default resolver (=g_proxy_resolver_get_default()=).
 
-A configured proxy uses a =GSimpleProxyResolver= with no ignore list and no =direct://= entry: every host, loopback included, goes through it, and *a proxy that fails never turns into a direct connection* — the request fails with =MATRIX_ERROR_HTTP=. Changing the proxy creates a fresh =SoupSession= so pooled connections of the old setting are not reused; requests already in flight finish on the old one. Server discovery creates its own transports: use =matrix_discovery_resolve_with_http_async(server, allow_insecure_loopback, settings, ...)= to give them the proxy, timeout and user agent of =settings= (e.g. the client's =MatrixHttp=).
+A configured proxy uses a =GSimpleProxyResolver= with no ignore list and no =direct://= entry: every host, loopback included, goes through it, and *a proxy that fails never turns into a direct connection* — the request fails with =MATRIX_ERROR_HTTP=. Changing the proxy replaces the =SoupSession= (the next request creates it) so pooled connections of the old setting are not reused; requests already in flight finish on the old one. Server discovery creates its own transports: use =matrix_discovery_resolve_with_http_async(server, allow_insecure_loopback, settings, ...)= to give them the proxy, timeout and user agent of =settings= (e.g. the client's =MatrixHttp=).
 
 ** Timeout
 
@@ -179,4 +214,4 @@ A reference-counted, immutable boxed type (=matrix_server_info_ref/unref=, =g_au
 
 * Tests
 
-=tests/test-http.c= and =tests/test-discovery.c=, against the in-process mock homeserver (=tests/mock-homeserver.c=); see [[file:../testing/index.org][testing]]. Proxy and timeout: =/http/proxy/validation=, =/http/proxy/no-direct-fallback= (dead socks5 and http proxies fail the request and discovery; the server is never reached directly), =/http/proxy/used= (an unreachable homeserver reached only through an http proxy), =/http/timeout= (a hung request fails as a timeout; a caller's cancellation stays a cancellation).
+=tests/test-http.c= and =tests/test-discovery.c=, against the in-process mock homeserver (=tests/mock-homeserver.c=); see [[file:../testing/index.org][testing]]. Main context (=tests/test-http-context.c=, the mock on a thread and context of its own, so the client's context is the only one the test thread iterates): =/http/context/pushed= and =/http/context/retry-pushed= (answered with only the client's context iterated), =/http/context/unpushed-iteration-warns= (the guard's warning; the request resumes once the queue runs pushed), =/http/context/unpushed-callback-refused=, =/http/context/foreign-refused= and =/http/context/created-elsewhere-refused= (refused with a warning and =MATRIX_ERROR_INVALID_ARGUMENT=, nothing reaches the server), =/http/context/explicit= and =/http/context/default= (the property and constructors). Proxy and timeout: =/http/proxy/validation=, =/http/proxy/no-direct-fallback= (dead socks5 and http proxies fail the request and discovery; the server is never reached directly), =/http/proxy/used= (an unreachable homeserver reached only through an http proxy), =/http/timeout= (a hung request fails as a timeout; a caller's cancellation stays a cancellation).

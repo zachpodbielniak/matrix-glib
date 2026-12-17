@@ -92,6 +92,21 @@ Unscripted routes answer 404 =M_UNRECOGNIZED=, like a real homeserver.
 | =/http/http-refused-non-loopback= | request-time policy on absolute URLs |
 | =/http/transaction-ids= | 2000 ids unique and URL-safe |
 
+** test-http-context.c
+
+=MatrixHttp= and =MatrixClient= on a non-default main context (see [[file:../http/index.org::*Main context][MatrixHttp: Main context]]). The mock homeserver runs on a thread of its own with its own context, so the client's context is the only one the test thread iterates; every wait is bounded (5 s), so a hang fails the test instead of the job.
+
+| Test path | Checks |
+|-----------+--------|
+| =/http/context/pushed= | a client created with a non-default context pushed, a request started and iterated with it pushed: answered |
+| =/http/context/retry-pushed= | the same with a 429 first, the request started from an idle: the retry from the transport's timer passes its context check and is answered |
+| =/http/context/unpushed-iteration-warns= | the context iterated while the global default is thread-default, a request in flight: the guard's warning; a second request iterated pushed kicks libsoup's queue and both are answered |
+| =/http/context/unpushed-callback-refused= | a call from an idle of a loop that runs the client's context without pushing it: a warning, =MATRIX_ERROR_INVALID_ARGUMENT= on the caller's context, nothing sent |
+| =/http/context/explicit= | =matrix_client_new_for_homeserver_with_context()= under the default context: the getters and the =main-context= property name the given context, and a request with it pushed is answered |
+| =/http/context/default= | without a context the transport takes the thread-default one of its construction |
+| =/http/context/foreign-refused= | a request with another context pushed: a warning and =MATRIX_ERROR_INVALID_ARGUMENT=, nothing sent; the same client is answered afterwards on its own context |
+| =/http/context/created-elsewhere-refused= | a client created under the default context and called with another one pushed: refused the same way |
+
 ** test-discovery.c
 
 | Test path | Checks |
