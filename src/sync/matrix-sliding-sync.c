@@ -47,6 +47,7 @@
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -1088,6 +1089,7 @@ matrix_sliding_sync_dispose(
 		g_object_remove_weak_pointer(G_OBJECT(self->client), (gpointer *)&self->client);
 		self->client = NULL;
 	}
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_sliding_sync_parent_class)->dispose(object);
 }
 
@@ -1225,6 +1227,7 @@ static void
 matrix_sliding_sync_init(
 	MatrixSlidingSync *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->lists = g_ptr_array_new_with_free_func(g_object_unref);
 	self->subscriptions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->timeout_ms = MATRIX_SLIDING_SYNC_DEFAULT_TIMEOUT_MS;
@@ -1601,7 +1604,7 @@ fail(
 	clear_backoff(self);
 	self->backoff_source = g_timeout_source_new((guint)delay);
 	g_source_set_callback(self->backoff_source, on_backoff_done, self, NULL);
-	g_source_attach(self->backoff_source, NULL);
+	g_source_attach(self->backoff_source, matrix_context_of(G_OBJECT(self)));
 }
 
 /*

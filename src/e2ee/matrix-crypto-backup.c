@@ -22,6 +22,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -871,7 +872,7 @@ matrix_crypto_machine_schedule_backup_internal(
 	     self->backup_state != MATRIX_KEY_BACKUP_STATE_TRUSTED_NO_KEY))
 		return;
 	matrix_crypto_machine_op_begin_internal(self);
-	self->backup_timer = g_idle_add(on_backup_timer, self);
+	self->backup_timer = matrix_idle_add(matrix_context_of(G_OBJECT(self)), on_backup_timer, self);
 }
 
 /* ── Restoring ───────────────────────────────────────────────────────── */

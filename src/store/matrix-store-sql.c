@@ -22,6 +22,7 @@
 #include <orm.h>
 
 #include "store/matrix-store-writer-private.h"
+#include "util/matrix-source.h"
 
 /**
  * MatrixStoreSql:
@@ -324,6 +325,7 @@ matrix_store_sql_dispose(
 			orm_engine_clear_encryption_key(self->engine);
 		g_clear_object(&self->engine);
 	}
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_store_sql_parent_class)->dispose(object);
 }
 
@@ -338,7 +340,7 @@ static void
 matrix_store_sql_init(
 	MatrixStoreSql *self
 ){
-	(void)self;
+	matrix_context_capture(G_OBJECT(self));
 }
 
 /*

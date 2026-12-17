@@ -29,6 +29,7 @@
 #include "http/matrix-http-private.h"
 #include "media/matrix-media-cache-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -105,6 +106,7 @@ matrix_media_manager_finalize(
 	MatrixMediaManager *self;
 
 	self = MATRIX_MEDIA_MANAGER(object);
+	matrix_context_release(object);
 	g_clear_object(&self->http);
 	g_clear_pointer(&self->server_info, matrix_server_info_unref);
 	g_clear_pointer(&self->cache, matrix_media_cache_unref);
@@ -261,6 +263,7 @@ static void
 matrix_media_manager_init(
 	MatrixMediaManager *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->max_upload_size = MATRIX_MEDIA_DEFAULT_MAX_SIZE;
 	self->max_download_size = MATRIX_MEDIA_DEFAULT_MAX_SIZE;
 	self->allow_legacy_media = TRUE;
@@ -1356,7 +1359,7 @@ on_downloaded(
 			data->attempts++;
 			g_debug("Media not uploaded yet; retrying in %u ms", delay);
 			g_clear_error(&error);
-			g_timeout_add_once(delay, retry_download, g_steal_pointer(&task));
+			matrix_timeout_add_once(matrix_context_of(G_OBJECT(self)), delay, retry_download, g_steal_pointer(&task));
 			return;
 		}
 		g_task_return_error(task, error);

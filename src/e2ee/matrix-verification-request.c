@@ -27,6 +27,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -175,7 +176,7 @@ clear_timeout(
 ){
 	if (self->timeout_source != 0)
 	{
-		g_source_remove(self->timeout_source);
+		matrix_source_remove(self->timeout_source);
 		self->timeout_source = 0;
 	}
 }
@@ -188,6 +189,7 @@ matrix_verification_request_dispose(
 
 	self = MATRIX_VERIFICATION_REQUEST(object);
 	clear_timeout(self);
+	matrix_context_release(object);
 	g_clear_object(&self->sas);
 	g_queue_clear_full(&self->outbox, out_message_free);
 	G_OBJECT_CLASS(matrix_verification_request_parent_class)->dispose(object);
@@ -259,6 +261,7 @@ static void
 matrix_verification_request_init(
 	MatrixVerificationRequest *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->state = MATRIX_VERIFICATION_STATE_REQUESTED;
 }
 
@@ -669,7 +672,7 @@ matrix_verification_request_new_internal(
 	remaining = started_ms > 0 && started_ms <= now ? timeout - (now - started_ms) : timeout;
 	if (remaining < 1)
 		remaining = 1;
-	self->timeout_source = g_timeout_add((guint)MIN(remaining, (gint64)G_MAXUINT), on_timeout, self);
+	self->timeout_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), (guint)MIN(remaining, (gint64)G_MAXUINT), on_timeout, self);
 	return self;
 }
 

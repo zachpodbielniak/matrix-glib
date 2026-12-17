@@ -34,6 +34,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 #include "auth/matrix-auth-private.h"
 
 #include <string.h>
@@ -356,6 +357,7 @@ matrix_qr_login_finalize(
 	MatrixQrLogin *self;
 
 	self = MATRIX_QR_LOGIN(object);
+	matrix_context_release(object);
 	g_clear_object(&self->cancellable);
 	g_free(self->base_url);
 	g_free(self->rendezvous_url);
@@ -410,6 +412,7 @@ static void
 matrix_qr_login_init(
 	MatrixQrLogin *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->cancellable = g_cancellable_new();
 	self->poll_ms = POLL_DEFAULT_MS;
 }
@@ -776,7 +779,7 @@ on_get(
 			op_fail_literal(task, G_IO_ERROR, G_IO_ERROR_TIMED_OUT, "The sign-in session expired");
 			return;
 		}
-		g_timeout_add(self->poll_ms, on_poll_timer, task);
+		matrix_timeout_add(matrix_context_of(G_OBJECT(self)), self->poll_ms, on_poll_timer, task);
 		return;
 	}
 	{
@@ -1610,7 +1613,7 @@ on_device_appeared(
 	if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND) &&
 	    g_get_monotonic_time() < op_of(task)->wait_until)
 	{
-		g_timeout_add(self->poll_ms, on_device_retry, task);
+		matrix_timeout_add(matrix_context_of(G_OBJECT(self)), self->poll_ms, on_device_retry, task);
 		return;
 	}
 	send_and_fail(task, "m.login.failure", "m.device_not_found",

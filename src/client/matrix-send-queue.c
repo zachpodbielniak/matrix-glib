@@ -25,6 +25,7 @@
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -115,6 +116,7 @@ matrix_send_queue_dispose(
 
 	self = MATRIX_SEND_QUEUE(object);
 	matrix_send_queue_detach_internal(self);
+	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_send_queue_parent_class)->dispose(object);
 }
 
@@ -231,6 +233,7 @@ static void
 matrix_send_queue_init(
 	MatrixSendQueue *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->rooms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, room_queue_free);
 	self->cancellable = g_cancellable_new();
 	self->max_retries = MATRIX_SEND_QUEUE_DEFAULT_MAX_RETRIES;
@@ -538,7 +541,7 @@ on_sent(
 		entry->waiting = TRUE;
 		entry->retry_source = g_timeout_source_new((guint)delay);
 		g_source_set_callback(entry->retry_source, on_retry_timeout, entry, NULL);
-		g_source_attach(entry->retry_source, NULL);
+		g_source_attach(entry->retry_source, matrix_context_of(G_OBJECT(self)));
 		return;
 	}
 	fail_entry(self, entry, error);

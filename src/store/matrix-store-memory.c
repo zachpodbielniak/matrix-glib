@@ -5,6 +5,7 @@
  */
 
 #include "matrix-glib.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -655,6 +656,7 @@ matrix_store_memory_finalize(
 	MatrixStoreMemory *self;
 
 	self = MATRIX_STORE_MEMORY(object);
+	matrix_context_release(object);
 	g_hash_table_unref(self->values);
 	g_hash_table_unref(self->account_data);
 	g_hash_table_unref(self->state);
@@ -676,6 +678,7 @@ static void
 matrix_store_memory_init(
 	MatrixStoreMemory *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->values = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->state = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_tree_unref);

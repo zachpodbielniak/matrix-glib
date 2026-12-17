@@ -41,6 +41,7 @@
 
 #include "rtc/matrix-rtc-key-exchange.h"
 #include "rtc/matrix-rtc-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -145,6 +146,7 @@ matrix_rtc_key_exchange_dispose(
 
 	self = MATRIX_RTC_KEY_EXCHANGE(object);
 	matrix_rtc_key_exchange_stop(self);
+	matrix_context_release(object);
 	g_clear_object(&self->session);
 	g_clear_object(&self->keyring);
 	G_OBJECT_CLASS(matrix_rtc_key_exchange_parent_class)->dispose(object);
@@ -305,6 +307,7 @@ static void
 matrix_rtc_key_exchange_init(
 	MatrixRtcKeyExchange *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->trust = MATRIX_RTC_DEVICE_TRUST_CROSS_SIGNED;
 	self->delay_before_use_ms = DEFAULT_DELAY_BEFORE_USE_MS;
 	self->grace_ms = DEFAULT_GRACE_MS;
@@ -638,11 +641,11 @@ mint_key(
 		return FALSE;
 	self->created = now_ms();
 	self->expiry = self->created + self->max_lifetime_ms;
-	g_clear_handle_id(&self->use_source, g_source_remove);
+	g_clear_handle_id(&self->use_source, matrix_source_remove);
 	if (immediate || self->delay_before_use_ms == 0)
 		matrix_rtc_keyring_set_send_index(self->keyring, identity, (guint)self->index);
 	else
-		self->use_source = g_timeout_add(self->delay_before_use_ms, on_use_new_key, self);
+		self->use_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), self->delay_before_use_ms, on_use_new_key, self);
 	return TRUE;
 }
 
@@ -698,9 +701,9 @@ schedule_rotation(
 ){
 	gint64 wait;
 
-	g_clear_handle_id(&self->rotation_source, g_source_remove);
+	g_clear_handle_id(&self->rotation_source, matrix_source_remove);
 	wait = MAX(self->expiry - now_ms(), 0);
-	self->rotation_source = g_timeout_add((guint)MIN(wait, (gint64)G_MAXINT), on_rotation_due, self);
+	self->rotation_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), (guint)MIN(wait, (gint64)G_MAXINT), on_rotation_due, self);
 }
 
 /* ── Receiving ───────────────────────────────────────────────────────── */
@@ -1151,8 +1154,8 @@ matrix_rtc_key_exchange_stop(
 	MatrixSyncProvider *sync;
 
 	g_return_if_fail(MATRIX_RTC_IS_KEY_EXCHANGE(self));
-	g_clear_handle_id(&self->rotation_source, g_source_remove);
-	g_clear_handle_id(&self->use_source, g_source_remove);
+	g_clear_handle_id(&self->rotation_source, matrix_source_remove);
+	g_clear_handle_id(&self->use_source, matrix_source_remove);
 	if (self->session != NULL)
 	{
 		machine = matrix_rtc_session_get_machine(self->session);

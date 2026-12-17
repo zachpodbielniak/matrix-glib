@@ -33,6 +33,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -342,11 +343,11 @@ schedule_rotation(
 	MatrixCryptoMachine *self
 ){
 	if (self->dehydration_timer != 0)
-		g_source_remove(self->dehydration_timer);
+		matrix_source_remove(self->dehydration_timer);
 	if (self->dehydration_rotation_ms != 0)
-		self->dehydration_timer = g_timeout_add(self->dehydration_rotation_ms, on_rotation_due, self);
+		self->dehydration_timer = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), self->dehydration_rotation_ms, on_rotation_due, self);
 	else
-		self->dehydration_timer = g_timeout_add_seconds(self->dehydration_rotation_s, on_rotation_due, self);
+		self->dehydration_timer = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), self->dehydration_rotation_s, on_rotation_due, self);
 }
 
 /* Stops rotation (dispose). */
@@ -356,7 +357,7 @@ matrix_crypto_machine_stop_dehydration_internal(
 ){
 	if (self->dehydration_timer != 0)
 	{
-		g_source_remove(self->dehydration_timer);
+		matrix_source_remove(self->dehydration_timer);
 		self->dehydration_timer = 0;
 	}
 }

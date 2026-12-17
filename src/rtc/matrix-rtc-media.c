@@ -41,6 +41,7 @@
 #include "rtc/matrix-rtc-media-private.h"
 #include "rtc/matrix-rtc-bwe-private.h"
 #include "rtc/matrix-rtc-private.h"
+#include "util/matrix-source.h"
 
 #define GST_USE_UNSTABLE_API
 #include <gst/webrtc/webrtc.h>
@@ -117,6 +118,7 @@ matrix_rtc_media_dispose(
 
 	self = MATRIX_RTC_MEDIA(object);
 	matrix_rtc_media_stop(self);
+	matrix_context_release(object);
 	g_clear_pointer(&self->bwe, matrix_rtc_bwe_free);
 	g_clear_object(&self->pipeline);
 	g_clear_object(&self->keyring);
@@ -168,6 +170,7 @@ static void
 matrix_rtc_media_init(
 	MatrixRtcMedia *self
 ){
+	matrix_context_capture(G_OBJECT(self));
 	self->local = g_ptr_array_new_with_free_func(local_track_free);
 	self->remote_msid = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 }
@@ -1382,7 +1385,7 @@ matrix_rtc_media_create_offer(
 	wait = g_new0(OfferWait, 1);
 	wait->self = g_object_ref(self);
 	wait->deadline = g_get_monotonic_time() + OFFER_SSRC_WAIT_US;
-	g_timeout_add(OFFER_SSRC_POLL_MS, create_offer_when_ready, wait);
+	matrix_timeout_add(matrix_context_of(G_OBJECT(self)), OFFER_SSRC_POLL_MS, create_offer_when_ready, wait);
 }
 
 static GstWebRTCSessionDescription *
