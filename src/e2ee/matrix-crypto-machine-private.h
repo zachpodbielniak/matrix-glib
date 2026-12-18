@@ -1044,15 +1044,26 @@ matrix_verification_request_detach_internal(
 	MatrixVerificationRequest *self
 );
 
+/*
+ * @sender_device: the device the message is cryptographically bound to
+ * (the Olm sender of a to-device message, the Megolm session's device of
+ * an in-room one), or %NULL for a plaintext message.
+ */
 G_GNUC_INTERNAL void
 matrix_crypto_machine_handle_verification_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *sender,
+	const gchar         *sender_device,
 	const gchar         *event_type,
 	JsonObject          *content,
 	const gchar         *room_id,
 	const gchar         *event_id,
 	gint64               origin_server_ts
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_verification_device_id_is_valid(
+	const gchar *device_id
 );
 
 G_END_DECLS

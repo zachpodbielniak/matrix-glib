@@ -335,7 +335,11 @@ matrix_crypto_machine_class_init(
 	 *
 	 * Emitted when another device asks us to verify (to-device or in a
 	 * room).  Accept it with matrix_verification_request_accept() or
-	 * cancel it.
+	 * cancel it.  Emitted only for a request that passed its checks: a
+	 * device id of printable ASCII without spaces, at most
+	 * %MATRIX_VERIFICATION_MAX_OPEN_PER_SENDER flows open from the
+	 * sender, and a device the sender lists (which may take an
+	 * asynchronous device list query first).
 	 */
 	signals[SIGNAL_VERIFICATION_REQUEST] =
 		g_signal_new("verification-request", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
@@ -1274,7 +1278,7 @@ matrix_crypto_machine_handle_to_device_internal(
 	else if (strcmp(type, "m.secret.request") == 0)
 		matrix_crypto_machine_handle_secret_request_internal(self, sender, content);
 	else if (g_str_has_prefix(type, "m.key.verification."))
-		matrix_crypto_machine_handle_verification_internal(self, sender, type, content, NULL, NULL, 0);
+		matrix_crypto_machine_handle_verification_internal(self, sender, NULL, type, content, NULL, NULL, 0);
 	else if (strcmp(type, "m.room_key") == 0 || strcmp(type, "m.forwarded_room_key") == 0 ||
 	         strcmp(type, "m.secret.send") == 0)
 		/* These are only ever valid inside Olm: a plaintext one is an

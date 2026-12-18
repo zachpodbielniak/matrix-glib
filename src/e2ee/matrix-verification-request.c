@@ -21,9 +21,25 @@
  * anything marked verified: the other device locally, and a MACed master
  * key (another user's: signed with our user-signing key; our own: this
  * device now trusts it).  Every unexpected message cancels the flow
- * (m.unexpected_message), messages from another device of the user
- * cancel it (m.user_mismatch), and 10 minutes after the request it times
- * out (m.timeout).
+ * (m.unexpected_message), and 10 minutes after the request it times out
+ * (m.timeout).
+ *
+ * Device binding.  Once the flow knows the other device, every later
+ * message (accept, key, mac, done, cancel; to-device and in-room) must
+ * come from that device: a `from_device` naming another one, an Olm
+ * sender (to-device) or Megolm session (in-room) of another device, or a
+ * plaintext message after the flow already saw an encrypted one, is
+ * dropped, and anything but a cancel also cancels the flow
+ * (m.user_mismatch).  A message from another user is dropped without
+ * cancelling: in a room anybody can name the flow's event id.
+ *
+ * Requests.  The other device's id must be printable ASCII without
+ * spaces, at most 255 bytes; a sender may have at most
+ * MATRIX_VERIFICATION_MAX_OPEN_PER_SENDER incoming flows open (more are
+ * cancelled); and the device must be one the sender lists (from the
+ * cached device list, or a keys/query made asynchronously) before the
+ * request reaches the application.  An unknown device is cancelled with
+ * m.user_mismatch.
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
@@ -74,6 +90,9 @@ struct _MatrixVerificationRequest
 	gchar                   *other_user_id;
 	gchar                   *other_device_id;
 	gboolean                 we_started;     /* we sent the request */
+	gboolean                 bound;          /* a message came Olm/Megolm-bound to other_device_id:
+	                                          * plaintext ones are refused from then on */
+	gboolean                 announced;      /* incoming: handed to the application */
 	MatrixVerificationState  state;
 	gchar                   *cancel_code;
 	gchar                   *cancel_reason;
@@ -638,6 +657,43 @@ note_their_methods(
 	reciprocate = json_array_has_string(content, "methods", RECIPROCATE);
 	self->their_can_scan = reciprocate && json_array_has_string(content, "methods", QR_SCAN_METHOD);
 	self->their_can_show = reciprocate && json_array_has_string(content, "methods", QR_SHOW_METHOD);
+}
+
+/* ── Device ids ──────────────────────────────────────────────────────── */
+
+/*
+ * matrix_verification_device_id_is_valid:
+ * @device_id: (nullable): a device id from the other side
+ *
+ * The device ids a verification flow accepts: 1 to
+ * MATRIX_VERIFICATION_MAX_DEVICE_ID_LEN bytes, each printable ASCII other
+ * than space (0x21 to 0x7E).  The spec calls device ids opaque, but every
+ * server issues ids like this, and the id is shown to the user ("verify
+ * device PHONE?"): a control character, an escape sequence, a newline or
+ * a look-alike Unicode string could rewrite what a terminal or a decision
+ * card prints.
+ *
+ * Returns: %TRUE if @device_id is acceptable
+ */
+gboolean
+matrix_verification_device_id_is_valid(
+	const gchar *device_id
+){
+	gsize i;
+
+	if (device_id == NULL || *device_id == '\0')
+		return FALSE;
+	for (i = 0; device_id[i] != '\0'; i++)
+	{
+		guchar c;
+
+		if (i >= MATRIX_VERIFICATION_MAX_DEVICE_ID_LEN)
+			return FALSE;
+		c = (guchar)device_id[i];
+		if (c < 0x21 || c > 0x7e)
+			return FALSE;
+	}
+	return TRUE;
 }
 
 /* ── Construction ────────────────────────────────────────────────────── */
@@ -1685,21 +1741,67 @@ matrix_verification_request_confirm_reciprocation(
 	return TRUE;
 }
 
+/*
+ * Whether a message of the flow comes from the flow's device: the
+ * device binding.  @from_device is what the content claims (ready and
+ * start carry it; the others usually do not), @sender_device the device
+ * Olm or Megolm bound the message to (%NULL: plaintext).  Before the flow
+ * knows the other device (our in-room request, until the ready) only the
+ * two must agree.  Plaintext stays accepted (the spec allows it and
+ * Element sends it), unless this flow already had a bound message: then
+ * a plaintext one is an injection.
+ */
+static gboolean
+from_flow_device(
+	MatrixVerificationRequest *self,
+	const gchar               *from_device,
+	const gchar               *sender_device
+){
+	if (from_device != NULL && sender_device != NULL && strcmp(from_device, sender_device) != 0)
+		return FALSE;
+	if (self->other_device_id == NULL)
+		return TRUE;
+	if (from_device != NULL && strcmp(from_device, self->other_device_id) != 0)
+		return FALSE;
+	if (sender_device != NULL && strcmp(sender_device, self->other_device_id) != 0)
+		return FALSE;
+	if (sender_device == NULL && self->bound)
+		return FALSE;
+	return TRUE;
+}
+
 /* Routes one message of an existing flow. */
 static void
 dispatch(
 	MatrixVerificationRequest *self,
 	const gchar               *sender,
+	const gchar               *sender_device,
 	const gchar               *event_type,
 	JsonObject                *content
 ){
 	const gchar *from_device;
+	gboolean is_cancel;
 
+	/* Another user: dropped, never a reason to cancel (anybody in the
+	 * room can relate an event to an in-room flow). */
 	if (is_final(self) || g_strcmp0(sender, self->other_user_id) != 0)
 		return;
 	from_device = matrix_json_object_get_string(content, "from_device");
+	is_cancel = strcmp(event_type, "m.key.verification.cancel") == 0;
 
-	if (strcmp(event_type, "m.key.verification.cancel") == 0)
+	/* The device binding: a message from another device of the user (or
+	 * one the homeserver made up) never reaches the state machine. */
+	if (!from_flow_device(self, from_device, sender_device))
+	{
+		g_debug("E2EE: dropped %s for flow %s: not from the flow's device", event_type, self->flow_id);
+		if (!is_cancel)
+			cancel_with(self, "m.user_mismatch", "A verification message came from another device");
+		return;
+	}
+	if (sender_device != NULL)
+		self->bound = TRUE;
+
+	if (is_cancel)
 	{
 		const gchar *code;
 		const gchar *reason;
@@ -1721,13 +1823,14 @@ dispatch(
 			cancel_with(self, "m.unexpected_message", "Unexpected ready");
 			return;
 		}
-		if (self->other_device_id == NULL)
-			self->other_device_id = g_strdup(from_device);
-		else if (strcmp(self->other_device_id, from_device) != 0)
+		if (!matrix_verification_device_id_is_valid(from_device))
 		{
-			cancel_with(self, "m.user_mismatch", "Ready from another device");
+			cancel_with(self, "m.invalid_message", "Malformed device id");
 			return;
 		}
+		/* from_flow_device() already refused another device */
+		if (self->other_device_id == NULL)
+			self->other_device_id = g_strdup(from_device);
 		note_their_methods(self, content);
 		set_state(self, MATRIX_VERIFICATION_STATE_READY);
 		return;
@@ -1757,11 +1860,118 @@ dispatch(
 		cancel_with(self, "m.unexpected_message", "Unknown verification message");
 }
 
+/* How many incoming flows @sender has open with us. */
+static guint
+open_incoming_flows(
+	MatrixCryptoMachine *self,
+	const gchar         *sender
+){
+	GHashTableIter iter;
+	gpointer value;
+	guint count;
+
+	count = 0;
+	g_hash_table_iter_init(&iter, self->verifications);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		MatrixVerificationRequest *request;
+
+		/* incoming flows are in the table once, under their flow id */
+		request = value;
+		if (!request->we_started && !is_final(request) && g_strcmp0(request->other_user_id, sender) == 0)
+			count++;
+	}
+	return count;
+}
+
+/* Whether @device_id is a (live) device @user_id lists, as cached. */
+static gboolean
+device_listed(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id,
+	const gchar         *device_id
+){
+	MatrixUserDevices *user;
+	MatrixDevice *device;
+
+	user = matrix_crypto_machine_lookup_user_internal(self, user_id);
+	device = user != NULL ? g_hash_table_lookup(user->devices, device_id) : NULL;
+	return device != NULL && !matrix_device_is_deleted(device);
+}
+
+/* An incoming request whose device is confirmed: hand it over. */
+static void
+announce_request(
+	MatrixVerificationRequest *self
+){
+	if (self->announced || is_final(self) || self->machine == NULL)
+		return;
+	self->announced = TRUE;
+	matrix_crypto_machine_emit_verification_request_internal(self->machine, self);
+}
+
+/* The device list of the requester came back: announce or cancel. */
+static void
+on_request_devices(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixVerificationRequest) self = user_data;
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_ensure_devices_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_debug("E2EE: could not fetch the device list for a verification request: %s", error->message);
+	if (is_final(self) || self->machine == NULL)
+		return;
+	if (error == NULL && device_listed(self->machine, self->other_user_id, self->other_device_id))
+		announce_request(self);
+	else
+		cancel_with(self, "m.user_mismatch",
+		            error == NULL ? "The device is not one of the sender's devices"
+		                          : "The sender's devices could not be checked");
+}
+
+/*
+ * Hands a new incoming request to the application once its device is
+ * known to be one of the sender's: at once when the cached list has it,
+ * after an asynchronous keys/query when the list is missing or outdated,
+ * never when an up-to-date list lacks it (cancelled).
+ */
+static void
+check_request_device(
+	MatrixCryptoMachine       *self,
+	MatrixVerificationRequest *request
+){
+	MatrixUserDevices *user;
+	const gchar *users[2];
+
+	users[0] = request->other_user_id;
+	users[1] = NULL;
+	if (device_listed(self, request->other_user_id, request->other_device_id))
+	{
+		announce_request(request);
+		/* keep the list fresh for the MAC check (asynchronous) */
+		matrix_crypto_machine_track_users_internal(self, users);
+		matrix_crypto_machine_query_outdated_internal(self);
+		return;
+	}
+	user = matrix_crypto_machine_lookup_user_internal(self, request->other_user_id);
+	if (user != NULL && user->tracked && !user->outdated)
+	{
+		cancel_with(request, "m.user_mismatch", "The device is not one of the sender's devices");
+		return;
+	}
+	matrix_crypto_machine_ensure_devices_async_internal(self, users, NULL, on_request_devices,
+	                                                    g_object_ref(request));
+}
+
 /* Entry point for every verification message (to-device or in-room). */
 void
 matrix_crypto_machine_handle_verification_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *sender,
+	const gchar         *sender_device,
 	const gchar         *event_type,
 	JsonObject          *content,
 	const gchar         *room_id,
@@ -1803,27 +2013,36 @@ matrix_crypto_machine_handle_verification_internal(
 			if (!matrix_json_object_get_int(content, "timestamp", &timestamp))
 				return;
 		}
-		/* Stale (over 10 min) or from the future (over 5 min): ignored. */
-		if (flow_id == NULL || strlen(flow_id) > 255 || from_device == NULL || strlen(from_device) > 255 ||
-		    timestamp < now - MATRIX_VERIFICATION_TIMEOUT_MS || timestamp > now + 5 * 60 * 1000 ||
+		/* Stale (over 10 min) or from the future (over 5 min): ignored.
+		 * A device id that is not printable ASCII is never shown to
+		 * anybody, and a request bound to another device than the one it
+		 * names is an injection. */
+		if (flow_id == NULL || strlen(flow_id) > 255 || !matrix_verification_device_id_is_valid(from_device) ||
+		    (sender_device != NULL && strcmp(sender_device, from_device) != 0) ||
+		    timestamp < now - MATRIX_VERIFICATION_TIMEOUT_MS || timestamp > now + MATRIX_VERIFICATION_FUTURE_SKEW_MS ||
 		    !methods_usable(content) ||
 		    g_hash_table_contains(self->verifications, flow_id) ||
 		    (g_strcmp0(sender, self->user_id) == 0 && g_strcmp0(from_device, self->device_id) == 0))
+		{
+			g_debug("E2EE: ignored a verification request from %s", sender);
 			return;
+		}
 		created = matrix_verification_request_new_internal(self, flow_id, room_id, sender, from_device, FALSE,
 		                                                   timestamp);
+		created->bound = sender_device != NULL;
+
+		/* Too many open at once from this user: cancelled, never queued,
+		 * and never in the table (a flood costs no memory). */
+		if (open_incoming_flows(self, sender) >= MATRIX_VERIFICATION_MAX_OPEN_PER_SENDER)
+		{
+			cancel_with(created, "m.unexpected_message", "Too many open verification requests");
+			return;
+		}
 		note_their_methods(created, content);
 		g_hash_table_replace(self->verifications, g_strdup(flow_id), g_object_ref(created));
-		{
-			const gchar *users[2];
-
-			/* The other device's keys are needed for the MAC check. */
-			users[0] = sender;
-			users[1] = NULL;
-			matrix_crypto_machine_track_users_internal(self, users);
-			matrix_crypto_machine_query_outdated_internal(self);
-		}
-		matrix_crypto_machine_emit_verification_request_internal(self, created);
+		/* The application sees it once the device is one the sender
+		 * lists; the same device list serves the MAC check later. */
+		check_request_device(self, created);
 		return;
 	}
 
@@ -1843,7 +2062,7 @@ matrix_crypto_machine_handle_verification_internal(
 	if (request == NULL || g_strcmp0(request->room_id, room_id) != 0)
 		return;
 	g_object_ref(request);
-	dispatch(request, sender, event_type, content);
+	dispatch(request, sender, sender_device, event_type, content);
 	g_object_unref(request);
 }
 

@@ -25,6 +25,34 @@ G_BEGIN_DECLS
 #define MATRIX_VERIFICATION_TIMEOUT_MS (10 * 60 * 1000)
 
 /**
+ * MATRIX_VERIFICATION_FUTURE_SKEW_MS:
+ *
+ * A request whose `timestamp` (to-device) or `origin_server_ts` (in-room)
+ * is more than this far in the future is ignored (5 minutes, as the spec
+ * requires).  A request within it times out
+ * %MATRIX_VERIFICATION_TIMEOUT_MS after it arrived, never later.
+ */
+#define MATRIX_VERIFICATION_FUTURE_SKEW_MS (5 * 60 * 1000)
+
+/**
+ * MATRIX_VERIFICATION_MAX_OPEN_PER_SENDER:
+ *
+ * How many incoming verification flows one user may have open with us at
+ * once.  A request beyond it is cancelled at once (never queued) and never
+ * reaches the application.
+ */
+#define MATRIX_VERIFICATION_MAX_OPEN_PER_SENDER (2)
+
+/**
+ * MATRIX_VERIFICATION_MAX_DEVICE_ID_LEN:
+ *
+ * The longest device id a verification flow accepts, in bytes.  Device ids
+ * must also be printable ASCII without spaces (0x21 to 0x7E); see
+ * docs/e2ee/verification.org.
+ */
+#define MATRIX_VERIFICATION_MAX_DEVICE_ID_LEN (255)
+
+/**
  * MATRIX_SAS_EMOJI_COUNT:
  *
  * The number of emoji a SAS shows.

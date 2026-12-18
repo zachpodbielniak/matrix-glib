@@ -796,7 +796,10 @@ dispatch_payload(
 	else if (strcmp(type, "m.secret.send") == 0)
 		matrix_crypto_machine_handle_secret_send_internal(self, sender, device, content);
 	else if (g_str_has_prefix(type, "m.key.verification."))
-		matrix_crypto_machine_handle_verification_internal(self, sender, type, content, NULL, NULL, 0);
+		/* bound to the Olm sender: a flow pinned to another device
+		 * refuses it */
+		matrix_crypto_machine_handle_verification_internal(self, sender, device->device_id, type, content,
+		                                                   NULL, NULL, 0);
 	else if (content != NULL && strcmp(type, "m.dummy") != 0 && strcmp(type, "m.room_key_request") != 0 &&
 	         strcmp(type, "m.room_key.withheld") != 0 && strcmp(type, "m.secret.request") != 0 &&
 	         strcmp(type, "m.room.encrypted") != 0 && strlen(type) <= 255)

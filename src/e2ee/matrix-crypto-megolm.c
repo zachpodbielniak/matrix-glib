@@ -2261,6 +2261,7 @@ matrix_crypto_machine_process_room_event_internal(
 ){
 	MatrixEvent *effective;
 	const gchar *type;
+	const gchar *sender_device;
 	JsonObject *content;
 
 	if (!self->ready)
@@ -2284,6 +2285,7 @@ matrix_crypto_machine_process_room_event_internal(
 		matrix_crypto_machine_track_room_members_internal(self, room);
 
 	effective = event;
+	sender_device = NULL;
 	if (MATRIX_IS_ENCRYPTED_EVENT(event))
 	{
 		MatrixEventVerification verification;
@@ -2296,6 +2298,9 @@ matrix_crypto_machine_process_room_event_internal(
 		if (effective == NULL || (verification != MATRIX_EVENT_VERIFICATION_VERIFIED &&
 		                          verification != MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE))
 			return;
+		/* the device the Megolm session belongs to: a flow pinned to
+		 * another device refuses the message */
+		sender_device = matrix_encrypted_event_get_sender_device_id(MATRIX_ENCRYPTED_EVENT(event));
 	}
 	if (!live)
 		return;
@@ -2308,7 +2313,8 @@ matrix_crypto_machine_process_room_event_internal(
 	if (g_str_has_prefix(type, "m.key.verification.") ||
 	    (strcmp(type, "m.room.message") == 0 &&
 	     g_strcmp0(matrix_json_object_get_string(content, "msgtype"), "m.key.verification.request") == 0))
-		matrix_crypto_machine_handle_verification_internal(self, matrix_event_get_sender(effective), type, content,
+		matrix_crypto_machine_handle_verification_internal(self, matrix_event_get_sender(effective), sender_device,
+		                                                   type, content,
 		                                                   matrix_room_get_room_id(room),
 		                                                   matrix_event_get_event_id(effective),
 		                                                   matrix_event_get_origin_server_ts(effective));
