@@ -215,6 +215,10 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 
 =/e2ee/canonical-json/*= (spec vectors, non-integers, range, invalid UTF-8, nesting, signable form), =/e2ee/symmetric/*= (RFC 5869 HKDF, PBKDF2-SHA-512, NIST AES-256-CTR vectors, strict base64), =/e2ee/recovery-key/*= (round trip, whitespace, typo/parity, bad characters), =/e2ee/ssss/*= (round trip, wrong key or name, tampered ciphertext never decrypted — the AES call counter does not move —, malformed members, key check, passphrase keys and bounds), =/e2ee/qr/payload=, =/e2ee/provider/ed25519-seed=, =/e2ee/sas/emoji-table=, =/e2ee/policy/defaults=.
 
+** test-loop-io.c
+
+The client's main context never waits for the store: a test hook stalls every SQL statement and notes those run on the loop's thread while a heartbeat measures the loop. =/off-loop/crypto-start=, =/off-loop/first-sight=, =/off-loop/replay-across-restart=, =/off-loop/sync-start=, =/off-loop/new-room=. See [[file:../storage/index.org::*The main loop never touches the disk][storage]].
+
 ** test-e2ee.c
 
 The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to end (verified sender), withheld to unverified devices and the policy opt-ins, rotation, replay, room mismatch, unknown-device attribution, relations in the clear and encrypted attachments, device signature checks, every Olm payload binding broken in turn, unwedging (rate-limited), key request and forwarding between own devices (and refusal of unrequested or foreign forwarded keys), persistence across restarts (no session key in the store in clear; a wrong pickle key refused). See [[file:../e2ee/olm-megolm.org][olm-megolm.org]].

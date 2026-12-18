@@ -31,6 +31,10 @@ Conventions common to every function on this page:
 
 Ownership and threading rules are in [[file:../architecture/index.org][architecture]]; the shim beneath the vodozemac provider is in [[file:vodozemac-shim.org][vodozemac-shim.org]].
 
+** Threads
+
+A provider's factory methods must be callable from any thread, and from several at once: =MatrixCryptoMachine= unpickles its persisted account and sessions on the store's thread at start (=matrix_crypto_provider_unpickle_account()=, =_unpickle_olm_session()=, =_unpickle_megolm_session()=, =_unpickle_megolm_inbound_session()=; see [[file:machine.org::*Restoring off the main loop][machine: Restoring off the main loop]]), while other machines of the process use the same provider on their own contexts. Both shipped providers (vodozemac, native) have no fields and hold no state, so this costs them nothing; a third-party provider with state must lock it. The objects a factory method returns are not locked: each is handed to one machine and used on one thread at a time.
+
 * MatrixCryptoProvider
 
 =G_DECLARE_INTERFACE(MatrixCryptoProvider, matrix_crypto_provider, MATRIX, CRYPTO_PROVIDER, GObject)=, type macro =MATRIX_TYPE_CRYPTO_PROVIDER=. The interface struct =MatrixCryptoProviderInterface= has one vfunc per method below, in this order: =get_name=, =create_account=, =unpickle_account=, =unpickle_olm_session=, =create_megolm_session=, =unpickle_megolm_session=, =create_megolm_inbound_session=, =import_megolm_inbound_session=, =unpickle_megolm_inbound_session=, =create_sas=, =create_pk_decryption=, =pk_encrypt=, =ed25519_verify=, =ed25519_public_key=, =ed25519_sign=.

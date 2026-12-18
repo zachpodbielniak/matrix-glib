@@ -28,7 +28,7 @@ The implementation is split by concern; the struct lives in the private header =
 2. =matrix_crypto_machine_start_async()= / =_finish()= once the client is logged in. It requires a user id, a device id, a =MatrixStore= and a =MatrixSecretStore= on the client (else =MATRIX_ERROR_INVALID_ARGUMENT=). Steps:
    - The 32-byte *pickle key* is looked up in the secret store (account = user id, name =MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET= = =e2ee-pickle-key=). If it is missing and no account was stored for this device, a fresh one is generated with =matrix_secure_random()= and stored. If it is missing while an account record for this device exists, start fails with =MATRIX_ERROR_KEY= instead of silently creating a new identity; a stored key of the wrong length is =MATRIX_ERROR_KEY= too.
    - The Olm account is unpickled only from a record written for the same user *and* device id. A pickle that does not decrypt (wrong pickle key, corruption) fails start with =MATRIX_ERROR_PICKLE=; the stored account is never replaced. A new device gets a new account, persisted at once.
-   - Devices, Olm sessions, Megolm sessions and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store.
+   - Devices, Olm sessions, Megolm sessions, Megolm replay records and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store. None of it is read on the client's main context: see [[*Restoring off the main loop][Restoring off the main loop]].
    - The machine installs itself with =matrix_client_set_encryptor()=, connects to the sync provider's =to-device-event=, =device-lists-changed=, =one-time-keys-count= and =synced= signals, starts tracking our own user and notifies =MatrixCryptoMachine:ready=.
    - Device keys (once), one-time keys and a fallback key are uploaded; start completes when that upload finished (its error is start's error).
 3. =matrix_crypto_machine_stop()= (0.19.0) stops it for good when its account signs out or the application drops it: requests still in flight (a key upload, a key query, a backup, a secret written to secret storage, a dehydrated device's rotation) are cancelled and end quietly (a debug line, never a warning; since 0.19.1 for the last two and the cross-signing keys' secret store write too), the sync handlers are disconnected and the backup timer stops; the stored keys stay. Call it before dropping the last reference: a request in flight holds the machine, so without it the request is still sent, and against a server that is gone it fails with a warning. Calling it twice is harmless. Test: =/e2ee/keys/upload-stopped= (an upload held at the server, the machine stopped, the server answering afterwards: no warning).
@@ -77,6 +77,18 @@ Frontends should mark everything but =VERIFIED=. =matrix_crypto_machine_decrypt_
 | blacklist unverified | when TRUE, unverified devices never receive keys whatever the share mode says | FALSE |
 
 There is deliberately no setting that accepts forwarded keys from other users. Lattice's settings map onto these three values.
+
+* Restoring off the main loop
+
+Start reads everything the machine persisted, and that is disk I/O (SQLCipher pages decrypted as they are read) plus a pickle decryption per session, thousands on a long-lived account. Since VENTURE #498 none of it runs on the client's main context (=src/e2ee/matrix-crypto-restore.c=):
+
+- The read is one job on the store's thread (=matrix_store_run_async_internal()=), after every write queued before it, through the thread's own connection. Each kind is one query (=SELECT id, pickle FROM pickles WHERE kind = ?=).
+- The same job parses the records and unpickles the account and every Olm, inbound and outbound Megolm session with the machine's provider, wiping each record's text once parsed. The provider's =unpickle_*= methods therefore run on the store's thread; see [[file:crypto-provider.org::*Threads][crypto-provider: Threads]].
+- The result (=MatrixCryptoStored=) comes back on the client's context, where the machine only installs it: hash table inserts, and the device signature checks stored devices always got (they are re-verified on load, never trusted as stored).
+- Without a pickle key in the secret store, the job reads the account record only, to tell a first start (a key is generated) from lost state (=MATRIX_ERROR_KEY=). With a key that does not open this device's account, the job stops there: start fails with =MATRIX_ERROR_PICKLE= and no session is unpickled.
+- The replay records (=e2ee.megolm_index=) are read at start too, all of them. Before, a Megolm index seen for the first time since start read its record from the store during decryption, on the main loop, once per new message. Now the in-memory table is complete from start on, and every new sighting is added as it is saved, so decryption never reads the store. The cost is memory: one entry (=session_id|index= to =event_id|ts=, roughly 150 bytes with hashing overhead) per Megolm message this device ever decrypted.
+
+Test: =tests/test-loop-io.c= (=/off-loop/crypto-start=, =/off-loop/first-sight=, =/off-loop/replay-across-restart=); see [[file:../storage/index.org::*The main loop never touches the disk][storage]].
 
 * Persistence
 

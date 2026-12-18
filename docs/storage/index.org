@@ -12,7 +12,7 @@
 | =MatrixStoreSql= | =matrix-store-sql.h= | the real store: SQLCipher through orm-glib |
 | =MatrixStoreMemory= | =matrix-store-memory.h= | tests and throwaway sessions, same semantics |
 
-Calls are *synchronous* (a local, encrypted database). Run them on a worker thread if latency matters, and group many writes into one batch (below): on a real disk each commit costs a few milliseconds of fsync.
+The public calls are *synchronous*. Writes on =MatrixStoreSql= only queue (below), but a read that the queue cannot answer is disk I/O plus SQLCipher page decryption: never call a getter, =matrix_store_sql_new()= or =matrix_store_flush()= on a thread that runs a main loop. matrix-glib itself never does (see [[*The main loop never touches the disk][The main loop never touches the disk]]); open the store with =matrix_store_sql_new_async()=. Group many writes into one batch (below): on a real disk each commit costs a few milliseconds of fsync.
 
 * Batches
 
@@ -63,7 +63,40 @@ The in-memory store has no thread: its calls apply at once, =flush= completes at
 
 ** Tests
 
-=tests/test-store-thread.c= holds the thread on a gate (a job that waits until the test opens it) and checks what the main loop does meanwhile: =/store-thread/writes= (a batch committed at once, every kind of read answered from the queue, nothing on disk; a rolled-back batch leaves no trace; a queued deletion hides the disk; closing writes what is queued), =/store-thread/restore= (no room appears until the thread runs; then the room with its name and newest messages; back-pagination from the store reads there too; the synchronous load still works), =/store-thread/sync-waits-for-disk= (a sync batch is applied but not done until it is on disk).
+=tests/test-store-thread.c= holds the thread on a gate (a job that waits until the test opens it) and checks what the main loop does meanwhile: =/store-thread/writes= (a batch committed at once, every kind of read answered from the queue, nothing on disk; a rolled-back batch leaves no trace; a queued deletion hides the disk; closing writes what is queued), =/store-thread/restore= (no room appears until the thread runs; then the room with its name and newest messages; back-pagination from the store reads there too; the synchronous load still works), =/store-thread/sync-waits-for-disk= (a sync batch is applied but not done until it is on disk; its room is known before the gate closes, since a room a batch brings first is read on the thread before the batch applies).
+
+* The main loop never touches the disk
+
+Everything matrix-glib reads from the store on its own initiative runs on a worker, never on the client's main context (=matrix_client_get_main_context()=), and hands its result back there (VENTURE #498):
+
+| Moment | Read on | Where |
+|--------+---------+-------|
+| Opening the store | a =GTask= worker thread | =matrix_store_sql_new_async()= (the application's call; =matrix_store_sql_new()= blocks) |
+| Building the client: the event index's connection | the index's own thread, which opens and closes it | =src/store/matrix-event-index-worker.c= |
+| Start-up restore of the rooms | the store's thread | =matrix_client_load_from_store_async()= |
+| E2EE start: account, users and devices, Olm and Megolm sessions, replay records, backup state (read, parsed and unpickled) | the store's thread | =src/e2ee/matrix-crypto-restore.c=, [[file:../e2ee/machine.org::*Restoring off the main loop][machine]] |
+| A Megolm index seen for the first time | nothing is read: the replay records were all read at start | =check_replay()= |
+| Sync start: v2 token, filter version and id; sliding sync =pos= and to-device =since= | the store's thread | =matrix_store_read_values_async_internal()=, [[file:../sync/index.org][sync]] |
+| A room a sync batch brings first (new or rejoined) | the store's thread, for the whole batch before its chunks | =matrix_client_process_sync_async_internal()= |
+| Back-pagination from the store, the event index's history walk and queries | the store's thread, the index's thread | as before |
+
+What is left on the calling thread is the public synchronous API, for programs without a main loop and for tests: the =matrix_store_*= getters, =matrix_store_flush()=, =matrix_store_sql_new()=, =matrix_store_sql_get_schema_version()=, =matrix_client_load_from_store()=, =matrix_client_query_events()=, and dropping the last reference to a =MatrixStoreSql= (it writes what is queued and joins its thread) or to a client (the event index joins its thread).
+
+=matrix_store_run_async_internal()= is the tool: a function run on the store's thread with the thread's own connection, after every write queued before it, its result delivered on the calling context. =matrix_store_list_pickles_internal()= reads every pickle of a kind with its id in one query there.
+
+** Proving it
+
+=tests/test-loop-io.c= sets a test hook (=matrix_store_sql_set_io_hook_for_testing()=, private) that every SQL store and thread handle calls before each statement, on the thread that runs it. The hook stalls each statement (150 ms) and notes those run on the test's own thread, the one that iterates the main context; a 2 ms heartbeat on that context records its longest gap. Each case asserts that the store worked, that no statement ran on the loop's thread, and that the loop never stood still for a stall (longest gap under 120 ms):
+
+| Test | Moment |
+|------+--------|
+| =/off-loop/crypto-start= | a client with persisted Olm and Megolm sessions, replay records and tracked users is rebuilt and its machine started |
+| =/off-loop/first-sight= | then a message at a Megolm index not seen before arrives through the chunked sync path and decrypts |
+| =/off-loop/replay-across-restart= | the same ciphertext under another event id after a restart is still =MATRIX_ERROR_REPLAY=, with no statement on the loop |
+| =/off-loop/sync-start= | sync v2 and sliding sync resume from stored positions (and the stored filter): the first request carries them |
+| =/off-loop/new-room= | a batch brings a rejoined room (its stored name comes back) and a brand-new one |
+
+On the release before (=acde110=, v0.21.0) every case fails on the statement count (crypto start, the first sighting, sync start and the first-seen room all read on the loop).
 
 * Thread handles
 
@@ -114,11 +147,14 @@ g_autoptr(MatrixStoreSql) store = matrix_store_sql_new(path, key, &error);
 
 1. The key must be exactly =MATRIX_STORE_KEY_LEN= (32) bytes; =NULL= or any other length is =MATRIX_ERROR_INVALID_ARGUMENT=. There is no unencrypted mode. A build of orm-glib without SQLCipher (=orm_engine_supports_encryption()= false) is =MATRIX_ERROR_NOT_SUPPORTED=.
 2. The parent directory is created (or tightened) to 0700; the database file is created 0600 before SQLite opens it (=fchmod= also tightens an existing file). SQLite's journal files inherit the database file's mode.
-3. =orm_engine_new_sqlite()= + =orm_engine_set_encryption_key()= (raw key, no KDF) + =orm_engine_connect()=. SQLCipher checks the key when the connection opens: an existing file that does not open — wrong key, or not a store at all — is =MATRIX_ERROR_KEY=.
-4. =PRAGMA secure_delete = ON=: deleted tokens and pickles are overwritten, not left in free pages. =busy_timeout= 5000, =journal_mode= WAL, =synchronous= FULL (see Batches).
-5. Migrations (below) are applied up to =MATRIX_STORE_SQL_SCHEMA_VERSION=.
+3. No symbolic links: the database file is opened =O_NOFOLLOW=, and an existing =-wal=, =-shm= or =-journal= beside it that is a symbolic link fails the open (=MATRIX_ERROR_STORE=) before SQLite runs. A link planted there would send the write-ahead log (encrypted, but holding recent pages) or a fresh database elsewhere. orm-glib opens the connection with fixed flags and without =SQLITE_OPEN_NOFOLLOW=, so this check, made just before, is what matrix-glib can do without changing orm-glib; it leaves a window between the check and SQLite's own open, which only =SQLITE_OPEN_NOFOLLOW= passed by orm-glib would close (and that flag covers the database path only).
+4. =orm_engine_new_sqlite()= + =orm_engine_set_encryption_key()= (raw key, no KDF) + =orm_engine_connect()=. SQLCipher checks the key when the connection opens: an existing file that does not open — wrong key, or not a store at all — is =MATRIX_ERROR_KEY=.
+5. =PRAGMA secure_delete = ON=: deleted tokens and pickles are overwritten, not left in free pages. =busy_timeout= 5000, =journal_mode= WAL, =synchronous= FULL (see Batches).
+6. Migrations (below) are applied up to =MATRIX_STORE_SQL_SCHEMA_VERSION=.
 
 Disposing the store closes the connection and clears the key from the engine.
+
+=matrix_store_sql_new_async(path, key, cancellable, callback, user_data)= / =matrix_store_sql_new_finish()= do all of the above on a =GTask= worker thread and answer on the caller's thread-default context, which the store then belongs to. They fail exactly as =matrix_store_sql_new()= does. An application with a main loop opens its store this way: the open keys SQLCipher, reads and decrypts the header and may migrate.
 
 ** Schema and migrations
 
@@ -145,7 +181,7 @@ Every statement that carries data uses =?= placeholders through =orm_connection_
 
 * Tests
 
-=tests/test-store.c= runs one contract against both backends (key/value, sync token and filter id, global vs per-room account data, state replace/list/delete with an empty state key, timeline append/prepend/page-back/in-place update/room isolation, pagination token, pickles with sorted listing, invalid arguments, oversized values), using SQL-injection-shaped room ids, types, state keys and pickle ids throughout. =/store/sql/batch= pins batches: a rollback leaves neither a value nor a timeline event behind, a commit persists both across a reopen, nesting and an empty commit are refused, a batch left open at close is rolled back, and the memory store answers =NOT_SUPPORTED=. SQL only: directory 0700, file 0600, no SQLite plaintext header and no stored strings on disk; three reopen cycles with the same key keep the data and the schema version (idempotent migrations); missing and short keys refused; the wrong key and a non-database file give =MATRIX_ERROR_KEY=.
+=tests/test-store.c= runs one contract against both backends (key/value, sync token and filter id, global vs per-room account data, state replace/list/delete with an empty state key, timeline append/prepend/page-back/in-place update/room isolation, pagination token, pickles with sorted listing, invalid arguments, oversized values), using SQL-injection-shaped room ids, types, state keys and pickle ids throughout. =/store/sql/batch= pins batches: a rollback leaves neither a value nor a timeline event behind, a commit persists both across a reopen, nesting and an empty commit are refused, a batch left open at close is rolled back, and the memory store answers =NOT_SUPPORTED=. =/store/sql/symlinks= plants a symbolic link as the database and as each of =-wal=, =-shm=, =-journal=: every open fails with =MATRIX_ERROR_STORE= and the link's target is untouched. =/store/sql/new-async= opens, writes, reopens with the wrong key (=MATRIX_ERROR_KEY=), without a key (=MATRIX_ERROR_INVALID_ARGUMENT=), and again with the right one. SQL only: directory 0700, file 0600, no SQLite plaintext header and no stored strings on disk; three reopen cycles with the same key keep the data and the schema version (idempotent migrations); missing and short keys refused; the wrong key and a non-database file give =MATRIX_ERROR_KEY=.
 
 * SQLCipher and plain SQLite in one process
 
