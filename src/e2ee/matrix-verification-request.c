@@ -1783,7 +1783,10 @@ matrix_verification_request_confirm_reciprocation(
 /*
  * The default dropped a plaintext step of the peer: mark the flow (once:
  * the property, one log line) so a UI can say why it will not finish.
- * Not a cancel: the homeserver can send plaintext too.
+ * Not a cancel: the homeserver can send plaintext too.  A flow that is
+ * already bound is not marked: its device talks Olm or Megolm, so a
+ * plaintext step there is an injection, and telling the operator to turn
+ * verification-allow-plaintext on would only reopen it to that injection.
  */
 static void
 note_plaintext_refused(
@@ -1794,7 +1797,7 @@ note_plaintext_refused(
 	g_autofree gchar *device = NULL;
 	const gchar *named;
 
-	if (self->plaintext_refused)
+	if (self->plaintext_refused || self->bound)
 		return;
 	self->plaintext_refused = TRUE;
 	named = self->other_device_id != NULL ? self->other_device_id : from_device;
@@ -1873,8 +1876,19 @@ dispatch(
 		g_debug("E2EE: dropped %s for flow %s: not from the flow's device", event_type, self->flow_id);
 		return;
 	}
-	if (sender_device != NULL)
+	if (sender_device != NULL && !self->bound)
+	{
 		self->bound = TRUE;
+		/* An authenticated message from the flow's device: an earlier
+		 * plaintext step was not this device (or the homeserver held its
+		 * real one back), so the flow no longer says "refused plaintext"
+		 * and a later end keeps its real code. */
+		if (self->plaintext_refused)
+		{
+			self->plaintext_refused = FALSE;
+			g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PLAINTEXT_REFUSED]);
+		}
+	}
 
 	if (is_cancel)
 	{

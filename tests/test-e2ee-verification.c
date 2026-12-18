@@ -1259,6 +1259,91 @@ test_bound_no_plaintext_after_olm(void)
 	flow_teardown(&f);
 }
 
+static void on_notify_count(GObject *object, GParamSpec *pspec, gpointer user_data);
+
+/* A flow bound by Olm is never marked plaintext-refused by a plaintext
+ * step injected into it (sandcat, v0.22.3 re-review): the mark would tell
+ * the operator to turn verification-allow-plaintext on, which reopens the
+ * flow to exactly that injection. */
+static void
+test_bound_plaintext_not_marked_refused(void)
+{
+	Flow f;
+	g_autoptr(JsonObject) request = NULL;
+	g_autoptr(JsonObject) key = NULL;
+	JsonArray *methods;
+
+	flow_setup(&f, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f.bob->machine, FALSE);
+	request = json_object_new();
+	json_object_set_string_member(request, "transaction_id", "olm-marked");
+	json_object_set_string_member(request, "from_device", "ALICE1");
+	json_object_set_int_member(request, "timestamp", g_get_real_time() / 1000);
+	methods = json_array_new();
+	json_array_add_string_element(methods, "m.sas.v1");
+	json_object_set_array_member(request, "methods", methods);
+	inject_olm(f.alice, f.bob, "m.key.verification.request", request);
+	g_assert_nonnull(f.incoming);
+
+	key = json_object_new();
+	json_object_set_string_member(key, "transaction_id", "olm-marked");
+	json_object_set_string_member(key, "key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.key", key);
+	g_assert_false(matrix_verification_request_get_plaintext_refused(f.incoming));
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_REQUESTED);
+	flow_teardown(&f);
+}
+
+/* A plaintext step marks an unbound flow; the first Olm-bound message
+ * from the flow's device clears the mark, so when that device then
+ * cancels, the flow ends with the device's own code, not
+ * matrix_glib.plaintext_refused. */
+static void
+test_bind_clears_plaintext_refused(void)
+{
+	Flow f;
+	g_autoptr(JsonObject) request = NULL;
+	g_autoptr(JsonObject) accept = NULL;
+	g_autoptr(JsonObject) cancel = NULL;
+	JsonArray *methods;
+	guint notified;
+
+	flow_setup(&f, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f.bob->machine, FALSE);
+	request = json_object_new();
+	json_object_set_string_member(request, "transaction_id", "plain-then-olm");
+	json_object_set_string_member(request, "from_device", "ALICE1");
+	json_object_set_int_member(request, "timestamp", g_get_real_time() / 1000);
+	methods = json_array_new();
+	json_array_add_string_element(methods, "m.sas.v1");
+	json_object_set_array_member(request, "methods", methods);
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.request", request);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_nonnull(f.incoming);
+	notified = 0;
+	g_signal_connect(f.incoming, "notify::plaintext-refused", G_CALLBACK(on_notify_count), &notified);
+
+	/* Unbound: a plaintext step is dropped and marks the flow. */
+	accept = json_object_new();
+	json_object_set_string_member(accept, "transaction_id", "plain-then-olm");
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.accept", accept);
+	g_assert_true(matrix_verification_request_get_plaintext_refused(f.incoming));
+	g_assert_cmpuint(notified, ==, 1);
+
+	/* ALICE1 then cancels over Olm: bound, the mark is cleared, and the
+	 * flow ends with her code, not the local plaintext one. */
+	cancel = json_object_new();
+	json_object_set_string_member(cancel, "transaction_id", "plain-then-olm");
+	json_object_set_string_member(cancel, "code", "m.user");
+	json_object_set_string_member(cancel, "reason", "the user said no");
+	inject_olm(f.alice, f.bob, "m.key.verification.cancel", cancel);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_false(matrix_verification_request_get_plaintext_refused(f.incoming));
+	g_assert_cmpuint(notified, ==, 2);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.incoming), ==, "m.user");
+	flow_teardown(&f);
+}
+
 /* In an encrypted room, a foreign cleartext key (the homeserver can make
  * one up) into a flow whose messages came Megolm-bound to BOB1: dropped,
  * the flow stays open and completes.  Plaintext is allowed here, so it is
@@ -1687,6 +1772,8 @@ main(
 	g_test_add_func("/e2ee/verification/bound-mac-wrong-from-device", test_bound_mac_wrong_from_device);
 	g_test_add_func("/e2ee/verification/bound-no-plaintext-after-olm", test_bound_no_plaintext_after_olm);
 	g_test_add_func("/e2ee/verification/bound-in-room-plaintext-injection", test_bound_in_room_plaintext_injection);
+	g_test_add_func("/e2ee/verification/bound-plaintext-not-marked-refused", test_bound_plaintext_not_marked_refused);
+	g_test_add_func("/e2ee/verification/bind-clears-plaintext-refused", test_bind_clears_plaintext_refused);
 	g_test_add_func("/e2ee/verification/request-device-id-control-chars", test_request_device_id_control_chars);
 	g_test_add_func("/e2ee/verification/request-unlisted-device", test_request_unlisted_device);
 	g_test_add_func("/e2ee/verification/request-cap-per-sender", test_request_cap_per_sender);
