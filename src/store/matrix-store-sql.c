@@ -416,7 +416,19 @@ configure_connection(
 	return orm_connection_execute(connection, "PRAGMA synchronous = FULL", error);
 }
 
-/* 0700 parent directory and a 0600 database file before SQLite opens it. */
+/* The files SQLite opens beside the database: never through a link. */
+static const gchar * const companion_suffixes[] = { "-wal", "-shm", "-journal", NULL };
+
+/*
+ * 0700 parent directory and a 0600 database file before SQLite opens it.
+ * Neither the database nor its write-ahead log, shared-memory index or
+ * rollback journal may be a symbolic link: a link planted beside the
+ * store would send the log (encrypted, but holding recent pages) or a
+ * fresh database somewhere else.  The database file is opened
+ * O_NOFOLLOW; the companions, which SQLite creates itself, are checked
+ * with lstat() (orm-glib opens the connection without
+ * SQLITE_OPEN_NOFOLLOW, which would only cover the database itself).
+ */
 static gboolean
 prepare_paths(
 	const gchar *path,
@@ -426,6 +438,7 @@ prepare_paths(
 	g_autofree gchar *dir = NULL;
 	GStatBuf st;
 	gint fd;
+	guint i;
 
 	dir = g_path_get_dirname(path);
 	if (g_mkdir_with_parents(dir, 0700) != 0 || g_chmod(dir, 0700) != 0)
@@ -438,8 +451,20 @@ prepare_paths(
 		return FALSE;
 	}
 
+	for (i = 0; companion_suffixes[i] != NULL; i++)
+	{
+		g_autofree gchar *companion = g_strconcat(path, companion_suffixes[i], NULL);
+
+		if (g_lstat(companion, &st) == 0 && S_ISLNK(st.st_mode))
+		{
+			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE,
+			            "Refusing to open the store: its %s file is a symbolic link", companion_suffixes[i] + 1);
+			return FALSE;
+		}
+	}
+
 	*existed = g_stat(path, &st) == 0 && st.st_size > 0;
-	fd = g_open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+	fd = g_open(path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
 	if (fd < 0 || fchmod(fd, 0600) != 0)
 	{
 		gint saved;
@@ -467,7 +492,13 @@ prepare_paths(
  * missing or wrong-sized key fails with %MATRIX_ERROR_INVALID_ARGUMENT,
  * a build without SQLCipher with %MATRIX_ERROR_NOT_SUPPORTED.  An
  * existing database that does not open with @key (wrong key, or not a
- * store) fails with %MATRIX_ERROR_KEY.
+ * store) fails with %MATRIX_ERROR_KEY.  The database file and the files
+ * SQLite keeps beside it ("-wal", "-shm", "-journal") must not be
+ * symbolic links (%MATRIX_ERROR_STORE).
+ *
+ * This blocks on disk I/O (opening, key check, migrations): never call
+ * it on a thread that runs a main loop.  Use matrix_store_sql_new_async()
+ * there.
  *
  * Returns: (transfer full) (nullable): the open store
  */
@@ -552,6 +583,105 @@ matrix_store_sql_new(
 		self->writer = matrix_store_writer_new_internal(handle);
 	}
 	return g_steal_pointer(&self);
+}
+
+/* What matrix_store_sql_new_async() opens. */
+typedef struct
+{
+	gchar  *path;
+	GBytes *key;
+} OpenData;
+
+static void
+open_data_free(
+	gpointer data
+){
+	OpenData *open_data = data;
+
+	g_free(open_data->path);
+	g_bytes_unref(open_data->key);
+	g_free(open_data);
+}
+
+/* On a worker thread: the synchronous open, then the caller's context. */
+static void
+open_in_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	OpenData *open_data = task_data;
+	MatrixStoreSql *store;
+	GError *error = NULL;
+
+	if (g_task_return_error_if_cancelled(task))
+		return;
+	store = matrix_store_sql_new(open_data->path, open_data->key, &error);
+	if (store == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	/* the store belongs to the caller's context, not this thread's */
+	matrix_context_adopt(G_OBJECT(store), g_task_get_context(task));
+	g_task_return_pointer(task, store, g_object_unref);
+}
+
+/**
+ * matrix_store_sql_new_async:
+ * @path: the database file (its directory is created 0700 if needed)
+ * @key: the %MATRIX_STORE_KEY_LEN-byte SQLCipher key
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called with the open store
+ * @user_data: data for @callback
+ *
+ * Opens the store like matrix_store_sql_new(), on a worker thread:
+ * opening keys the SQLCipher connection, reads and decrypts the database
+ * header and may run migrations, which is disk I/O and must never run on
+ * a main loop.  @callback runs on the thread-default main context of the
+ * caller, which the store then belongs to.
+ */
+void
+matrix_store_sql_new_async(
+	const gchar         *path,
+	GBytes              *key,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autoptr(GTask) task = NULL;
+	OpenData *open_data;
+
+	g_return_if_fail(path != NULL);
+
+	task = g_task_new(NULL, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_store_sql_new_async);
+	open_data = g_new0(OpenData, 1);
+	open_data->path = g_strdup(path);
+	open_data->key = key != NULL ? g_bytes_ref(key) : g_bytes_new(NULL, 0);
+	g_task_set_task_data(task, open_data, open_data_free);
+	g_task_run_in_thread(task, open_in_thread);
+}
+
+/**
+ * matrix_store_sql_new_finish:
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_store_sql_new_async(); fails as matrix_store_sql_new()
+ * does.
+ *
+ * Returns: (transfer full) (nullable): the open store
+ */
+MatrixStoreSql *
+matrix_store_sql_new_finish(
+	GAsyncResult *result,
+	GError      **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, NULL), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /**
@@ -1134,6 +1264,45 @@ sql_list_pickle_ids(
 	g_tree_foreach(ids, tree_key_to_array, out);
 	g_ptr_array_add(out, NULL);
 	return (gchar **)g_ptr_array_free(out, FALSE);
+}
+
+/*
+ * matrix_store_sql_list_pickles_internal:
+ * Every pickle of @kind with its id, ordered by id, in one query.  Only
+ * for a store without queued writes (a thread handle, on its thread):
+ * matrix_store_list_pickles_internal() merges the queue otherwise.
+ *
+ * Returns: (transfer full) (element-type MatrixStorePickleRow) (nullable):
+ *   the rows, or %NULL with @error set
+ */
+GPtrArray *
+matrix_store_sql_list_pickles_internal(
+	MatrixStoreSql *self,
+	const gchar    *kind,
+	GError        **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GPtrArray *out;
+
+	result = sql_query(self, "SELECT id, pickle FROM pickles WHERE kind = ? ORDER BY id",
+	                   param_str(NULL, kind), "read", error);
+	if (result == NULL)
+		return NULL;
+	out = g_ptr_array_new_with_free_func(matrix_store_pickle_row_free_internal);
+	while (orm_result_next(result))
+	{
+		MatrixStorePickleRow *row;
+		OrmRow *orm_row;
+
+		orm_row = orm_result_get_row(result);
+		if (orm_row == NULL || orm_row_is_null(orm_row, 0) || orm_row_is_null(orm_row, 1))
+			continue;
+		row = g_new0(MatrixStorePickleRow, 1);
+		row->id = g_strdup(orm_row_get_string(orm_row, 0));
+		row->pickle = g_strdup(orm_row_get_string(orm_row, 1));
+		g_ptr_array_add(out, row);
+	}
+	return out;
 }
 
 /* ── Batches ─────────────────────────────────────────────────────────── */

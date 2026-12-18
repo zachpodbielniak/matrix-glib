@@ -313,42 +313,33 @@ string_map(
 	return map;
 }
 
-/* Restores inbound and outbound sessions. */
+/* Installs the inbound and outbound sessions and the replay records,
+ * read and unpickled on the store's thread (matrix-crypto-restore.c). */
 void
-matrix_crypto_machine_load_megolm_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_megolm_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *inbound,
+	GPtrArray           *outbound,
+	GHashTable          *replay
 ){
-	g_auto(GStrv) ids = NULL;
-	MatrixStore *store;
+	GHashTableIter hiter;
+	gpointer hkey;
+	gpointer hvalue;
 	guint i;
 
-	store = matrix_crypto_machine_get_store_internal(self);
-	if (store == NULL)
-		return;
-
 	/* Inbound. */
-	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_INBOUND, NULL);
-	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+	for (i = 0; inbound != NULL && i < inbound->len; i++)
 	{
-		g_autoptr(JsonObject) record = NULL;
-		g_autoptr(GError) error = NULL;
-		MatrixMegolmInboundSession *session;
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(inbound, i);
+		JsonObject *record = loaded->record;
 		MatrixInboundEntry *entry;
 		g_auto(GStrv) parts = NULL;
 
-		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_INBOUND, ids[i]);
-		parts = g_strsplit(ids[i], "|", 2);
-		if (record == NULL || parts[0] == NULL || parts[1] == NULL)
+		parts = g_strsplit(loaded->id, "|", 2);
+		if (parts[0] == NULL || parts[1] == NULL || loaded->session == NULL)
 			continue;
-		session = matrix_crypto_provider_unpickle_megolm_inbound_session(
-			self->provider, matrix_json_object_get_string(record, "pickle"), self->pickle_key, &error);
-		if (session == NULL)
-		{
-			g_warning("E2EE: dropping an unreadable inbound session: %s", error->message);
-			continue;
-		}
 		entry = g_new0(MatrixInboundEntry, 1);
-		entry->session = session;
+		entry->session = MATRIX_MEGOLM_INBOUND_SESSION(g_steal_pointer(&loaded->session));
 		entry->session_id = g_strdup(parts[0]);
 		entry->room_id = g_strdup(parts[1]);
 		entry->sender_key = g_strdup(matrix_json_object_get_string(record, "sender_key"));
@@ -360,31 +351,24 @@ matrix_crypto_machine_load_megolm_internal(
 		entry->trusted = (entry->source == MATRIX_KEY_SOURCE_DIRECT || entry->source == MATRIX_KEY_SOURCE_OWN) &&
 		                 matrix_json_get_bool(record, "trusted", FALSE);
 		entry->backed_up = matrix_json_get_bool(record, "backed_up", FALSE);
-		g_hash_table_replace(self->inbound, g_strdup(ids[i]), entry);
+		g_hash_table_replace(self->inbound, g_strdup(loaded->id), entry);
 	}
-	g_strfreev(ids);
 
 	/* Outbound. */
-	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_OUTBOUND, NULL);
-	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+	for (i = 0; outbound != NULL && i < outbound->len; i++)
 	{
-		g_autoptr(JsonObject) record = NULL;
-		g_autoptr(GError) error = NULL;
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(outbound, i);
+		JsonObject *record = loaded->record;
 		MatrixMegolmSession *session;
 		MatrixOutboundEntry *entry;
 		gint64 n;
 
-		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_OUTBOUND, ids[i]);
-		if (record == NULL)
+		if (loaded->session == NULL)
 			continue;
-		session = matrix_crypto_provider_unpickle_megolm_session(self->provider,
-		                                                         matrix_json_object_get_string(record, "pickle"),
-		                                                         self->pickle_key, &error);
-		if (session == NULL)
-			continue;
+		session = MATRIX_MEGOLM_SESSION(g_steal_pointer(&loaded->session));
 		entry = g_new0(MatrixOutboundEntry, 1);
 		entry->session = session;
-		entry->room_id = g_strdup(ids[i]);
+		entry->room_id = g_strdup(loaded->id);
 		entry->session_id = matrix_megolm_session_get_session_id(session);
 		entry->created_ms = matrix_json_object_get_int(record, "created", &n) ? n : 0;
 		entry->message_count = matrix_json_object_get_int(record, "message_count", &n) && n >= 0 ? (guint32)n : 0;
@@ -394,7 +378,18 @@ matrix_crypto_machine_load_megolm_internal(
 		entry->invalidated = matrix_json_get_bool(record, "invalidated", FALSE);
 		entry->shared = string_map(matrix_json_get_object(record, "shared"));
 		entry->withheld = string_map(matrix_json_get_object(record, "withheld"));
-		g_hash_table_replace(self->outbound, g_strdup(ids[i]), entry);
+		g_hash_table_replace(self->outbound, g_strdup(loaded->id), entry);
+	}
+
+	/* Replay records: every (session, index) this device ever decrypted.
+	 * The table is complete from here on (each new sighting is added as
+	 * it is saved), so a decryption never reads the store. */
+	if (replay != NULL)
+	{
+		g_hash_table_iter_init(&hiter, replay);
+		while (g_hash_table_iter_next(&hiter, &hkey, &hvalue))
+			if (!g_hash_table_contains(self->replay, hkey))
+				g_hash_table_insert(self->replay, g_strdup(hkey), g_strdup(hvalue));
 	}
 }
 
@@ -587,29 +582,12 @@ check_replay(
 	g_autofree gchar *key = NULL;
 	g_autofree gchar *expected = NULL;
 	const gchar *seen;
-	g_autofree gchar *stored = NULL;
 
 	key = g_strdup_printf("%s|%u", session_id, index);
 	expected = g_strdup_printf("%s|%" G_GINT64_FORMAT, event_id, ts);
+	/* The table holds every stored record (restored at start, before
+	 * the machine decrypts anything) and every sighting since. */
 	seen = g_hash_table_lookup(self->replay, key);
-	if (seen == NULL)
-	{
-		g_autoptr(JsonObject) record = NULL;
-
-		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_INDEX, key);
-		if (record != NULL)
-		{
-			gint64 stored_ts;
-
-			stored_ts = 0;
-			matrix_json_object_get_int(record, "ts", &stored_ts);
-			stored = g_strdup_printf("%s|%" G_GINT64_FORMAT,
-			                         matrix_json_object_get_string(record, "event_id") != NULL ?
-			                         matrix_json_object_get_string(record, "event_id") : "", stored_ts);
-			g_hash_table_replace(self->replay, g_strdup(key), g_strdup(stored));
-			seen = stored;
-		}
-	}
 	if (seen != NULL)
 	{
 		if (strcmp(seen, expected) != 0)

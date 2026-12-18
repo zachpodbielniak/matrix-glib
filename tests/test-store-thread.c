@@ -437,7 +437,10 @@ test_restore(void)
 /*
  * A sync batch is applied on the main loop and written on the thread;
  * it completes (and the provider may acknowledge it) only once it is on
- * disk, and waiting for that does not hold the main loop.
+ * disk, and waiting for that does not hold the main loop.  (The room is
+ * known before the gate closes: a room a batch brings first is read
+ * from the store on the thread before the batch applies; test-loop-io.c
+ * covers that.)
  */
 static void
 test_sync_waits_for_disk(void)
@@ -445,6 +448,7 @@ test_sync_waits_for_disk(void)
 	Fixture f;
 	Gate gate;
 	Client c;
+	g_autoptr(JsonObject) known = sync_response(1);
 	g_autoptr(JsonObject) response = sync_response(3);
 	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GError) error = NULL;
@@ -454,6 +458,9 @@ test_sync_waits_for_disk(void)
 	setup(&f);
 	client_new(&c, f.store);
 	g_assert_true(matrix_client_load_from_store(c.client, &error));
+	g_assert_true(matrix_client_process_sync_internal(c.client, known, &error));
+	g_assert_true(matrix_store_flush(f.store, &error));
+	g_assert_no_error(error);
 	gate_close(&f, &gate);
 	matrix_client_process_sync_async_internal(c.client, response, commit, NULL, on_result, &result);
 	spin(150);

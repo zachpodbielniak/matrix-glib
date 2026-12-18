@@ -8,6 +8,7 @@
 
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <glib/gstdio.h>
 
 /* SQL-injection-shaped identifiers: stored and returned verbatim. */
@@ -473,6 +474,105 @@ test_sql_keys(void)
 	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
 }
 
+/*
+ * The database and the files SQLite keeps beside it are never opened
+ * through a symbolic link: a link planted as the database, its
+ * write-ahead log, shared-memory index or journal is refused before
+ * SQLite opens anything, and the link's target is left untouched.
+ */
+static void
+test_sql_symlinks(void)
+{
+	static const gchar * const suffixes[] = { "", "-wal", "-shm", "-journal", NULL };
+	g_autoptr(GBytes) key = test_key(0x21);
+	guint i;
+
+	for (i = 0; suffixes[i] != NULL; i++)
+	{
+		g_autoptr(MatrixStoreSql) store = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *path = db_path();
+		g_autofree gchar *dir = g_path_get_dirname(path);
+		g_autofree gchar *target = g_build_filename(dir, "elsewhere", NULL);
+		g_autofree gchar *link = g_strconcat(path, suffixes[i], NULL);
+		g_autofree gchar *contents = NULL;
+
+		g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+		g_assert_true(g_file_set_contents(target, "untouched", -1, NULL));
+		g_assert_cmpint(symlink(target, link), ==, 0);
+		store = matrix_store_sql_new(path, key, &error);
+		g_assert_null(store);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+		g_assert_true(g_file_get_contents(target, &contents, NULL, NULL));
+		g_assert_cmpstr(contents, ==, "untouched");
+		g_remove(link);
+		g_remove(target);
+	}
+}
+
+static void
+on_opened(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	*(GAsyncResult **)user_data = g_object_ref(result);
+}
+
+/*
+ * matrix_store_sql_new_async() opens on a worker thread and answers on
+ * the caller's context; it fails the way the synchronous open does.
+ */
+static void
+test_sql_new_async(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GBytes) key = test_key(0x31);
+	g_autoptr(GBytes) wrong = test_key(0x32);
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = db_path();
+	g_autofree gchar *value = NULL;
+
+	matrix_store_sql_new_async(path, key, NULL, on_opened, &result);
+	while (result == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	store = matrix_store_sql_new_finish(result, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(store);
+	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "v", &error));
+	g_assert_true(matrix_store_flush(MATRIX_STORE(store), &error));
+	g_clear_object(&store);
+	g_clear_object(&result);
+
+	/* the wrong key: MATRIX_ERROR_KEY, as matrix_store_sql_new() */
+	matrix_store_sql_new_async(path, wrong, NULL, on_opened, &result);
+	while (result == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_null(matrix_store_sql_new_finish(result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	/* no key at all */
+	matrix_store_sql_new_async(path, NULL, NULL, on_opened, &result);
+	while (result == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_null(matrix_store_sql_new_finish(result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	/* the right key again: what was written is there */
+	matrix_store_sql_new_async(path, key, NULL, on_opened, &result);
+	while (result == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	store = matrix_store_sql_new_finish(result, &error);
+	g_assert_no_error(error);
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", &error);
+	g_assert_cmpstr(value, ==, "v");
+}
+
 int
 main(
 	int   argc,
@@ -484,5 +584,7 @@ main(
 	g_test_add_func("/store/sql/reopen-and-migrations", test_sql_reopen_and_migrations);
 	g_test_add_func("/store/sql/keys", test_sql_keys);
 	g_test_add_func("/store/sql/batch", test_sql_batch);
+	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
+	g_test_add_func("/store/sql/new-async", test_sql_new_async);
 	return g_test_run();
 }

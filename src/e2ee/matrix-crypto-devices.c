@@ -829,14 +829,15 @@ matrix_crypto_machine_save_user_internal(
 	return matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_USER, user->user_id, record);
 }
 
-/* Restores one persisted user.  Stored device keys are re-verified: the
- * store is encrypted, but a corrupt row must not become a trusted key. */
+/* Restores one persisted user from its record (read on the store's
+ * thread).  Stored device keys are re-verified: the store is encrypted,
+ * but a corrupt row must not become a trusted key. */
 static void
 load_user(
 	MatrixCryptoMachine *self,
-	const gchar         *user_id
+	const gchar         *user_id,
+	JsonObject          *record
 ){
-	g_autoptr(JsonObject) record = NULL;
 	MatrixUserDevices *user;
 	JsonObject *devices;
 	JsonObject *identity;
@@ -844,7 +845,6 @@ load_user(
 	const gchar *device_id;
 	JsonNode *value;
 
-	record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_USER, user_id);
 	if (record == NULL || !matrix_id_is_valid_user_id(user_id))
 		return;
 	user = matrix_crypto_machine_ensure_user_internal(self, user_id);
@@ -896,21 +896,20 @@ load_user(
 	}
 }
 
-/* Restores every persisted user. */
+/* Restores every persisted user (records read by matrix-crypto-restore.c). */
 void
-matrix_crypto_machine_load_users_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_users_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *users
 ){
-	g_auto(GStrv) ids = NULL;
-	MatrixStore *store;
 	guint i;
 
-	store = matrix_crypto_machine_get_store_internal(self);
-	if (store == NULL)
-		return;
-	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_USER, NULL);
-	for (i = 0; ids != NULL && ids[i] != NULL; i++)
-		load_user(self, ids[i]);
+	for (i = 0; users != NULL && i < users->len; i++)
+	{
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(users, i);
+
+		load_user(self, loaded->id, loaded->record);
+	}
 }
 
 /* ── Querying ────────────────────────────────────────────────────────── */

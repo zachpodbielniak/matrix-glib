@@ -641,7 +641,9 @@ test_sync_stop_cancels(void)
 	fixture_setup(&f, NULL);
 	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"x\"}", NULL, NULL);
 	matrix_client_start_sync(f.client);
-	g_assert_cmpint(matrix_client_get_sync_state(f.client), ==, MATRIX_SYNC_STATE_INITIAL);
+	/* running at once; INITIAL vs SYNCING is known only once the store's
+	 * thread has read the stored token, so stop before it has */
+	g_assert_cmpint(matrix_client_get_sync_state(f.client), !=, MATRIX_SYNC_STATE_STOPPED);
 	matrix_client_stop_sync(f.client);
 	g_assert_cmpint(matrix_client_get_sync_state(f.client), ==, MATRIX_SYNC_STATE_STOPPED);
 	/* Let anything in flight finish: nothing may be committed. */

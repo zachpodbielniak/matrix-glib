@@ -2032,6 +2032,11 @@ process_presence(
  * emits room-added / room-removed.  *@index_changed is set when the room
  * index (rooms or memberships) must be saved.  FALSE only when the store
  * failed.
+ *
+ * @prefetched: what the store holds for the rooms this batch sees first,
+ * read on the store's thread before the batch (the chunked path; a room
+ * it does not name is restored from nothing).  %NULL: read it here, on
+ * the calling thread (the synchronous API).
  */
 static gboolean
 process_room_entry(
@@ -2039,6 +2044,7 @@ process_room_entry(
 	MatrixMembership section,
 	const gchar     *room_id,
 	JsonObject      *entry,
+	GHashTable      *prefetched,
 	gboolean        *index_changed,
 	GError         **error
 ){
@@ -2056,8 +2062,20 @@ process_room_entry(
 
 		/* Anything the store still holds (a rejoined room) comes
 		 * first; for a new room this settles the empty timeline. */
-		if (!matrix_room_restore_internal(room, error))
-			return FALSE;
+		if (prefetched == NULL)
+		{
+			if (!matrix_room_restore_internal(room, error))
+				return FALSE;
+		}
+		else
+		{
+			MatrixStoredRoom *stored = g_hash_table_lookup(prefetched, room_id);
+
+			if (stored == NULL)
+				g_debug("Room %s appeared after its batch was read ahead: nothing restored", room_id);
+			else if (!matrix_room_apply_stored_internal(room, stored, error))
+				return FALSE;
+		}
 	}
 	before = matrix_room_get_membership(room);
 	if (!matrix_room_process_sync_internal(room, section, entry, error))
@@ -2256,7 +2274,7 @@ matrix_client_process_sync_internal(
 		RoomEntry *entry;
 
 		entry = &g_array_index(entries, RoomEntry, i);
-		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, &index_changed, error))
+		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, NULL, &index_changed, error))
 			goto failed;
 		matrix_sync_progress_room_loaded_internal(self->sync_progress, entry->room_id);
 	}
@@ -2287,6 +2305,7 @@ typedef struct
 	gboolean    globals_done;
 	gboolean    index_changed;
 	gchar     **commit_kv;
+	GHashTable *prefetched;   /* room_id -> MatrixStoredRoom*: rooms seen first */
 	GSource    *source;
 	gint64      busy_us;      /* time spent in chunks, for the debug line */
 	guint       chunks;
@@ -2305,6 +2324,7 @@ process_data_free(
 		g_source_unref(data->source);
 	}
 	g_array_unref(data->entries);
+	g_clear_pointer(&data->prefetched, g_hash_table_unref);
 	json_object_unref(data->response);
 	g_strfreev(data->commit_kv);
 	g_free(data);
@@ -2368,7 +2388,8 @@ process_chunk(
 		RoomEntry *entry;
 
 		entry = &g_array_index(data->entries, RoomEntry, data->next++);
-		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, &data->index_changed, &error))
+		if (!process_room_entry(self, entry->section, entry->room_id, entry->entry, data->prefetched,
+		                        &data->index_changed, &error))
 			goto failed;
 		matrix_sync_progress_room_loaded_internal(self->sync_progress, entry->room_id);
 		if (g_get_monotonic_time() - started >= (gint64)self->sync_chunk_us)
@@ -2403,7 +2424,8 @@ failed_unbatched:
 	return G_SOURCE_REMOVE;
 }
 
-/* Applies the response in chunks from idles (the store is loaded). */
+/* Applies the response in chunks from idles (the store is loaded and
+ * the rooms it sees first are read). */
 static void
 start_chunks(
 	GTask *task
@@ -2415,6 +2437,105 @@ start_chunks(
 	g_source_set_priority(data->source, G_PRIORITY_DEFAULT_IDLE);
 	g_source_set_callback(data->source, process_chunk, g_object_ref(task), g_object_unref);
 	g_source_attach(data->source, g_task_get_context(task));
+}
+
+/* The job: what the store holds for each room id in @data (a GStrv). */
+static gpointer
+read_new_rooms(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	gchar **room_ids = data;
+	GHashTable *rooms;
+	guint i;
+
+	rooms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                              (GDestroyNotify)matrix_stored_room_free_internal);
+	for (i = 0; room_ids[i] != NULL; i++)
+	{
+		MatrixStoredRoom *stored;
+
+		if (g_cancellable_set_error_if_cancelled(cancellable, error))
+		{
+			g_hash_table_unref(rooms);
+			return NULL;
+		}
+		/* a summary that cannot be read fails the batch, as the
+		 * synchronous restore did: the provider retries it */
+		stored = matrix_room_read_stored_internal(handle, room_ids[i], error);
+		if (stored == NULL)
+		{
+			g_hash_table_unref(rooms);
+			return NULL;
+		}
+		g_hash_table_replace(rooms, g_strdup(room_ids[i]), stored);
+	}
+	return rooms;
+}
+
+static void
+on_new_rooms_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = G_TASK(user_data);
+	ProcessData *data = g_task_get_task_data(task);
+	GError *error = NULL;
+
+	data->prefetched = matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error);
+	if (data->prefetched == NULL)
+	{
+		g_task_return_error(task, error);
+		return;
+	}
+	if (g_task_return_error_if_cancelled(task))
+		return;
+	start_chunks(task);
+}
+
+/*
+ * read_new_rooms_then_chunks:
+ * A room a batch creates is restored from whatever the store still holds
+ * for it (a rejoined room).  That read happens here, for every room the
+ * batch sees first, on the store's thread: never on the client's
+ * context.  Then the chunks run.
+ */
+static void
+read_new_rooms_then_chunks(
+	GTask *task
+){
+	MatrixClient *self = MATRIX_CLIENT(g_task_get_source_object(task));
+	ProcessData *data = g_task_get_task_data(task);
+	g_autoptr(GPtrArray) room_ids = NULL;
+	g_autoptr(GHashTable) seen = NULL;
+	guint i;
+
+	room_ids = g_ptr_array_new_with_free_func(g_free);
+	seen = g_hash_table_new(g_str_hash, g_str_equal);
+	for (i = 0; i < data->entries->len; i++)
+	{
+		RoomEntry *entry = &g_array_index(data->entries, RoomEntry, i);
+
+		if (entry->section == MATRIX_MEMBERSHIP_LEAVE ||
+		    matrix_room_list_lookup(self->rooms, entry->room_id) != NULL ||
+		    !g_hash_table_add(seen, (gpointer)entry->room_id))
+			continue;
+		g_ptr_array_add(room_ids, g_strdup(entry->room_id));
+	}
+	if (room_ids->len == 0)
+	{
+		data->prefetched = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+		                                         (GDestroyNotify)matrix_stored_room_free_internal);
+		start_chunks(task);
+		return;
+	}
+	g_ptr_array_add(room_ids, NULL);
+	matrix_store_run_async_internal(self->store, read_new_rooms, g_ptr_array_steal(room_ids, NULL),
+	                                (GDestroyNotify)g_strfreev, (GDestroyNotify)g_hash_table_unref,
+	                                g_task_get_cancellable(task), on_new_rooms_read, g_object_ref(task));
 }
 
 static void
@@ -2433,7 +2554,7 @@ on_loaded_for_sync(
 	}
 	if (g_task_return_error_if_cancelled(task))
 		return;
-	start_chunks(task);
+	read_new_rooms_then_chunks(task);
 }
 
 /*
@@ -2478,7 +2599,7 @@ matrix_client_process_sync_async_internal(
 		matrix_client_load_from_store_async(self, cancellable, on_loaded_for_sync, g_steal_pointer(&task));
 		return;
 	}
-	start_chunks(task);
+	read_new_rooms_then_chunks(task);
 }
 
 /*

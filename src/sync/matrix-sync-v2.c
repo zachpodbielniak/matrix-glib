@@ -30,6 +30,7 @@
 #include "util/matrix-util-private.h"
 #include "util/matrix-source.h"
 #include "sync/matrix-sync-private.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -98,12 +99,51 @@ clear_backoff(
 
 /* ── Provider interface ──────────────────────────────────────────────── */
 
+/* What start reads from the store, in this order. */
+static const gchar * const start_keys[] = {
+	MATRIX_STORE_KEY_SYNC_TOKEN,
+	FILTER_VERSION_KEY,
+	MATRIX_STORE_KEY_FILTER_ID,
+	NULL
+};
+
+/* The stored position and filter, read on the store's thread: resume. */
+static void
+on_start_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(MatrixSyncV2) self = MATRIX_SYNC_V2(user_data);
+	g_autoptr(GPtrArray) values = NULL;
+	g_autoptr(GError) error = NULL;
+
+	values = matrix_store_read_values_finish_internal(MATRIX_STORE(source), result, &error);
+	/* stopped (or stopped and started again) meanwhile: not ours */
+	if (values == NULL || !self->running || self->client == NULL || self->cancellable == NULL ||
+	    g_cancellable_is_cancelled(self->cancellable))
+		return;
+
+	/* Resume from the stored token, if any. */
+	g_free(self->since);
+	self->since = g_strdup(g_ptr_array_index(values, 0));
+
+	/* A filter stored by an older release lacks fields this one needs
+	 * (unread_thread_notifications): upload a new one. */
+	if (self->filter_id == NULL && g_strcmp0(g_ptr_array_index(values, 1), FILTER_VERSION) == 0)
+		self->filter_id = g_strdup(g_ptr_array_index(values, 2));
+
+	if (self->since == NULL)
+		matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
+	set_state(self, self->since != NULL ? MATRIX_SYNC_STATE_SYNCING : MATRIX_SYNC_STATE_INITIAL);
+	ensure_filter(self);
+}
+
 static void
 matrix_sync_v2_start(
 	MatrixSyncProvider *provider
 ){
 	MatrixSyncV2 *self;
-	g_autoptr(GError) error = NULL;
 
 	self = MATRIX_SYNC_V2(provider);
 	if (self->running || self->client == NULL)
@@ -114,13 +154,16 @@ matrix_sync_v2_start(
 	g_clear_object(&self->cancellable);
 	self->cancellable = g_cancellable_new();
 
-	/* Resume from the stored token, if any. */
-	g_free(self->since);
-	self->since = matrix_store_get_sync_token(matrix_client_get_store(self->client), &error);
-	if (self->since == NULL)
-		matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
-	set_state(self, self->since != NULL ? MATRIX_SYNC_STATE_SYNCING : MATRIX_SYNC_STATE_INITIAL);
-	ensure_filter(self);
+	/* Running from here on, and the state says so at once: SYNCING
+	 * until the stored position is read (a few milliseconds), then
+	 * INITIAL if there was none.  Resuming, by far the usual start, so
+	 * never flashes a first sync (state or load) it is not doing. */
+	set_state(self, MATRIX_SYNC_STATE_SYNCING);
+
+	/* The stored position and filter id are read on the store's thread,
+	 * never on the client's context; the loop starts when they are in. */
+	matrix_store_read_values_async_internal(matrix_client_get_store(self->client), start_keys, self->cancellable,
+	                                        on_start_read, g_object_ref(self));
 }
 
 static void
@@ -414,19 +457,10 @@ ensure_filter(
 	g_autoptr(JsonNode) body = NULL;
 	g_autofree gchar *user = NULL;
 	g_autofree gchar *path = NULL;
-	g_autoptr(GError) error = NULL;
 	const gchar *user_id;
 
-	if (self->filter_id == NULL)
-	{
-		g_autofree gchar *version = NULL;
-
-		/* A filter stored by an older release lacks fields this one
-		 * needs (unread_thread_notifications): upload a new one. */
-		version = matrix_store_get_value(matrix_client_get_store(self->client), FILTER_VERSION_KEY, NULL);
-		if (g_strcmp0(version, FILTER_VERSION) == 0)
-			self->filter_id = matrix_store_get_filter_id(matrix_client_get_store(self->client), &error);
-	}
+	/* start read the stored filter id (on_start_read()); without one,
+	 * or after a failed upload, upload it now */
 	if (self->filter_id != NULL)
 	{
 		request_sync(self);

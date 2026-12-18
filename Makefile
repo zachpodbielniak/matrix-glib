@@ -112,6 +112,7 @@ LIB_SOURCES = \
 	src/e2ee/matrix-crypto-cross-signing.c \
 	src/e2ee/matrix-crypto-ssss.c \
 	src/e2ee/matrix-crypto-backup.c \
+	src/e2ee/matrix-crypto-restore.c \
 	src/e2ee/matrix-crypto-dehydrated.c \
 	src/e2ee/matrix-qr-login.c \
 	src/games/matrix-game-crypto.c

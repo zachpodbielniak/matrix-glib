@@ -182,6 +182,53 @@ matrix_store_wait_written_internal(
 	guint64      seq
 );
 
+G_GNUC_INTERNAL void
+matrix_store_read_values_async_internal(
+	MatrixStore         *self,
+	const gchar * const *keys,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL GPtrArray *
+matrix_store_read_values_finish_internal(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+);
+
+/*
+ * MatrixStorePickleRow:
+ * One stored pickle (kind implied), as matrix_store_list_pickles_internal()
+ * reads them.  The pickle is wiped when the row is freed.
+ */
+typedef struct
+{
+	gchar *id;
+	gchar *pickle;
+} MatrixStorePickleRow;
+
+G_GNUC_INTERNAL void
+matrix_store_pickle_row_free_internal(
+	gpointer data
+);
+
+/* Every pickle of @kind, ordered by id (on the store's thread). */
+G_GNUC_INTERNAL GPtrArray *
+matrix_store_list_pickles_internal(
+	MatrixStore *self,
+	const gchar *kind,
+	GError     **error
+);
+
+G_GNUC_INTERNAL GPtrArray *
+matrix_store_sql_list_pickles_internal(
+	MatrixStoreSql *self,
+	const gchar    *kind,
+	GError        **error
+);
+
 /*
  * MatrixStoreIoHook:
  * @what: the statement (or "configure", "BEGIN IMMEDIATE", ...)

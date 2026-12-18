@@ -621,8 +621,9 @@ test_progress_v2(void)
 	body = v2_response("s1", 0, 7, 2);
 	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, body, NULL, NULL);
 	matrix_client_set_sync_chunk_us_internal(f.client, 0);
+	/* the load opens once the store's thread says there is no stored
+	 * token (read off the main loop): f.loading_seen below */
 	matrix_client_start_sync(f.client);
-	g_assert_true(matrix_sync_progress_get_loading(progress));
 	run_until_stopped(&f);
 
 	/* loading while it ran, rooms counted one by one, then done: 7 of 7 */
@@ -674,8 +675,9 @@ test_progress_sliding_growing(void)
 	mock_homeserver_add_response(f.mock, "POST", SS_PATH, 200, r4, NULL, NULL);
 	f.stop_after = 4;
 	matrix_client_start_sync(f.client);
-	g_assert_true(matrix_sync_progress_get_loading(progress));
 	g_assert_false(matrix_sliding_sync_list_get_fully_loaded(all));
+	/* the load opens once the store's thread says there is no stored
+	 * position (read off the main loop): f.loading_seen below */
 	run_until_stopped(&f);
 
 	requested_range(nth_request(f.mock, SS_PATH, 0), &start, &end);
@@ -723,8 +725,9 @@ test_growing_resume(void)
 	mock_homeserver_add_response(f.mock, "POST", SS_PATH, 200, r1, NULL, NULL);
 	matrix_client_start_sync(f.client);
 	g_assert_false(matrix_sync_progress_get_loading(matrix_client_get_sync_progress(f.client)));
-	g_assert_true(matrix_sliding_sync_list_get_fully_loaded(all));
 	run_until_stopped(&f);
+	/* the stored position was read (off the main loop): no windows */
+	g_assert_true(matrix_sliding_sync_list_get_fully_loaded(all));
 	requested_range(nth_request(f.mock, SS_PATH, 0), &start, &end);
 	g_assert_cmpint(end, ==, 499);
 	g_assert_nonnull(strstr(nth_request(f.mock, SS_PATH, 0)->query, "pos=p9"));

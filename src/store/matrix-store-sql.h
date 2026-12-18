@@ -40,6 +40,21 @@ matrix_store_sql_new(
 	GError     **error
 );
 
+void
+matrix_store_sql_new_async(
+	const gchar         *path,
+	GBytes              *key,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+MatrixStoreSql *
+matrix_store_sql_new_finish(
+	GAsyncResult *result,
+	GError      **error
+);
+
 gint64
 matrix_store_sql_get_schema_version(
 	MatrixStoreSql *self,

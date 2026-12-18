@@ -43,6 +43,7 @@
 
 #include "matrix-glib.h"
 #include "sync/matrix-sync-private.h"
+#include "store/matrix-store-writer-private.h"
 #include "http/matrix-http-private.h"
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
@@ -992,33 +993,38 @@ clear_backoff(
 
 /* ── Provider interface ──────────────────────────────────────────────── */
 
+/* What start reads from the store, in this order. */
+static const gchar * const start_keys[] = {
+	MATRIX_STORE_KEY_SLIDING_SYNC_POS,
+	MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE,
+	NULL
+};
+
+/* The committed positions, read on the store's thread: resume. */
 static void
-matrix_sliding_sync_start(
-	MatrixSyncProvider *provider
+on_start_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
 ){
-	MatrixSlidingSync *self;
+	g_autoptr(MatrixSlidingSync) self = MATRIX_SLIDING_SYNC(user_data);
+	g_autoptr(GPtrArray) values = NULL;
 	g_autoptr(GError) error = NULL;
-	MatrixStore *store;
 	guint i;
 
-	self = MATRIX_SLIDING_SYNC(provider);
-	if (self->running || self->client == NULL)
+	values = matrix_store_read_values_finish_internal(MATRIX_STORE(source), result, &error);
+	/* stopped (or stopped and started again) meanwhile: not ours */
+	if (values == NULL || !self->running || self->client == NULL || self->cancellable == NULL ||
+	    g_cancellable_is_cancelled(self->cancellable))
 		return;
-	self->running = TRUE;
-	self->failures = 0;
-	g_clear_error(&self->last_error);
-	g_clear_object(&self->cancellable);
-	self->cancellable = g_cancellable_new();
 
 	/* Resume from the committed positions, if any. */
-	store = matrix_client_get_store(self->client);
 	g_free(self->pos);
-	self->pos = matrix_store_get_value(store, MATRIX_STORE_KEY_SLIDING_SYNC_POS, &error);
-	g_clear_error(&error);
+	self->pos = g_strdup(g_ptr_array_index(values, 0));
 	if (self->pos != NULL && !matrix_sync_token_is_valid_internal(self->pos))
 		g_clear_pointer(&self->pos, g_free);
 	g_free(self->to_device_since);
-	self->to_device_since = matrix_store_get_value(store, MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE, &error);
+	self->to_device_since = g_strdup(g_ptr_array_index(values, 1));
 	if (self->to_device_since != NULL && !matrix_sync_token_is_valid_internal(self->to_device_since))
 		g_clear_pointer(&self->to_device_since, g_free);
 	/* Without a position this is a session's first sync: a load, with
@@ -1037,6 +1043,33 @@ matrix_sliding_sync_start(
 		matrix_sync_progress_begin_load_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, self->pos != NULL ? MATRIX_SYNC_STATE_SYNCING : MATRIX_SYNC_STATE_INITIAL);
 	request_sync(self);
+}
+
+static void
+matrix_sliding_sync_start(
+	MatrixSyncProvider *provider
+){
+	MatrixSlidingSync *self;
+
+	self = MATRIX_SLIDING_SYNC(provider);
+	if (self->running || self->client == NULL)
+		return;
+	self->running = TRUE;
+	self->failures = 0;
+	g_clear_error(&self->last_error);
+	g_clear_object(&self->cancellable);
+	self->cancellable = g_cancellable_new();
+
+	/* Running from here on, and the state says so at once: SYNCING
+	 * until the stored position is read (a few milliseconds), then
+	 * INITIAL if there was none.  Resuming, by far the usual start, so
+	 * never flashes a first sync (state or load) it is not doing. */
+	set_state(self, MATRIX_SYNC_STATE_SYNCING);
+
+	/* The committed positions are read on the store's thread, never on
+	 * the client's context; the loop starts when they are in. */
+	matrix_store_read_values_async_internal(matrix_client_get_store(self->client), start_keys, self->cancellable,
+	                                        on_start_read, g_object_ref(self));
 }
 
 static void

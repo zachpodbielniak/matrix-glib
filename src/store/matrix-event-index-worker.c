@@ -7,7 +7,9 @@
  * own, never on the main loop: writing rows (each batch in one
  * transaction), removing them, answering queries, reading stored history
  * for the history walk.  The thread has its own database connection
- * (matrix_store_open_thread_handle()); with the store in write-ahead
+ * (matrix_store_open_thread_handle()), which it opens itself: opening
+ * one keys an SQLCipher connection and reads the database header, so it
+ * is not done on the main loop either.  With the store in write-ahead
  * logging, its reads and writes do not block the main loop's sync
  * writes, nor the other way round.
  *
@@ -56,7 +58,7 @@ typedef struct
 struct _MatrixIndexWorker
 {
 	MatrixStore *store;     /* the store (ref): inline jobs */
-	MatrixStore *handle;    /* the thread's own handle, or NULL: inline */
+	MatrixStore *handle;    /* the thread's own handle (opened and used on the thread) */
 	GThread     *thread;
 	GAsyncQueue *jobs;
 };
@@ -234,11 +236,27 @@ run_job(
 	}
 }
 
+/* Without a connection: a job that answers fails, writes are dropped. */
+static void
+fail_job(
+	Job          *job,
+	const GError *error
+){
+	if (job->task != NULL && !g_task_return_error_if_cancelled(job->task))
+		g_task_return_error(job->task, g_error_copy(error));
+}
+
 static gpointer
 worker_main(
 	gpointer data
 ){
 	MatrixIndexWorker *self = data;
+	g_autoptr(GError) error = NULL;
+
+	/* the thread's own connection, opened here and not by the caller */
+	self->handle = matrix_store_open_thread_handle(self->store, &error);
+	if (self->handle == NULL)
+		g_warning("The event index cannot open its connection: %s", error->message);
 
 	for (;;)
 	{
@@ -249,11 +267,16 @@ worker_main(
 		 * writes through a thread of its own, on another connection */
 		if (job->kind == JOB_READ || job->kind == JOB_QUERY)
 			matrix_store_wait_written_internal(self->store, job->written);
-		run_job(self->handle, job);
+		if (self->handle != NULL)
+			run_job(self->handle, job);
+		else
+			fail_job(job, error);
 		job_free(job);
 		if (stop)
 			break;
 	}
+	/* closed here too: closing checkpoints the log */
+	g_clear_object(&self->handle);
 	return NULL;
 }
 
@@ -278,25 +301,19 @@ submit(
 /*
  * matrix_index_worker_new_internal:
  *
- * The worker for @store: a thread with its own handle when the store
- * has handles, else inline.
+ * The worker for @store: a thread (which opens its own handle) when the
+ * store has handles, else inline.  Nothing here touches the disk.
  */
 MatrixIndexWorker *
 matrix_index_worker_new_internal(
 	MatrixStore *store
 ){
 	MatrixIndexWorker *self;
-	g_autoptr(GError) error = NULL;
 
 	self = g_new0(MatrixIndexWorker, 1);
 	self->store = g_object_ref(store);
-	self->handle = matrix_store_open_thread_handle(store, &error);
-	if (self->handle == NULL)
-	{
-		if (!g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
-			g_warning("The event index runs without its thread: %s", error->message);
+	if (MATRIX_STORE_GET_IFACE(store)->open_thread_handle == NULL)
 		return self;
-	}
 	self->jobs = g_async_queue_new();
 	self->thread = g_thread_new("matrix-index", worker_main, self);
 	return self;

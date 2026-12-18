@@ -26,6 +26,12 @@
  * crypto pickles by (kind, id), and a small key/value table.
  * Implementations: #MatrixStoreSql (SQLCipher, the real one) and
  * #MatrixStoreMemory (tests).
+ *
+ * The calls are synchronous.  On #MatrixStoreSql a write only queues
+ * (the store writes on a thread of its own), but a read the queue
+ * cannot answer is disk I/O: never call the getters, or
+ * matrix_store_flush(), on a thread that runs a main loop.  matrix-glib
+ * reads on the store's thread itself.
  */
 
 G_DEFINE_INTERFACE(MatrixStore, matrix_store, G_TYPE_OBJECT)
@@ -1118,4 +1124,135 @@ matrix_store_wait_written_internal(
 
 	if (writer != NULL && seq > 0)
 		matrix_store_writer_wait_internal(writer, seq);
+}
+
+/* ── Bulk reads (the store's thread) ─────────────────────────────────── */
+
+void
+matrix_store_pickle_row_free_internal(
+	gpointer data
+){
+	MatrixStorePickleRow *row = data;
+
+	g_free(row->id);
+	matrix_secure_free_string(row->pickle);
+	g_free(row);
+}
+
+/*
+ * matrix_store_list_pickles_internal:
+ * Every pickle of @kind with its id, ordered by id.  On a thread handle
+ * of the SQL store (what the store's thread works with) this is one
+ * query; any other store lists the ids and reads each, which also
+ * answers from the queued writes.
+ *
+ * Returns: (transfer full) (element-type MatrixStorePickleRow) (nullable):
+ *   the rows, or %NULL with @error set
+ */
+GPtrArray *
+matrix_store_list_pickles_internal(
+	MatrixStore *self,
+	const gchar *kind,
+	GError     **error
+){
+	g_auto(GStrv) ids = NULL;
+	GPtrArray *out;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_STORE(self), NULL);
+	g_return_val_if_fail(kind != NULL, NULL);
+
+	if (MATRIX_IS_STORE_SQL(self) && writer_of(self) == NULL)
+		return matrix_store_sql_list_pickles_internal(MATRIX_STORE_SQL(self), kind, error);
+	ids = matrix_store_list_pickle_ids(self, kind, error);
+	if (ids == NULL)
+		return NULL;
+	out = g_ptr_array_new_with_free_func(matrix_store_pickle_row_free_internal);
+	for (i = 0; ids[i] != NULL; i++)
+	{
+		MatrixStorePickleRow *row;
+		gchar *pickle;
+
+		pickle = matrix_store_get_pickle(self, kind, ids[i], error);
+		if (pickle == NULL)
+		{
+			if (error != NULL && *error != NULL)
+			{
+				g_ptr_array_unref(out);
+				return NULL;
+			}
+			continue;
+		}
+		row = g_new0(MatrixStorePickleRow, 1);
+		row->id = g_strdup(ids[i]);
+		row->pickle = pickle;
+		g_ptr_array_add(out, row);
+	}
+	return out;
+}
+
+/* The job: each key's value (NULL when absent or unreadable). */
+static gpointer
+read_values(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	const gchar * const *keys = data;
+	GPtrArray *values;
+	guint i;
+
+	values = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; keys[i] != NULL; i++)
+	{
+		g_autoptr(GError) local_error = NULL;
+		gchar *value;
+
+		value = matrix_store_get_value(handle, keys[i], &local_error);
+		if (local_error != NULL)
+			g_debug("Could not read %s from the store: %s", keys[i], local_error->message);
+		g_ptr_array_add(values, value);
+	}
+	return values;
+}
+
+/*
+ * matrix_store_read_values_async_internal:
+ * @keys: the kv keys to read
+ *
+ * Reads the values of @keys (matrix_store_get_value()) on the store's
+ * thread, after every write queued before; the callback runs on the
+ * calling context.  For the few values a component needs before it can
+ * start (a sync position, a filter id), so it never reads them on the
+ * main loop.
+ */
+void
+matrix_store_read_values_async_internal(
+	MatrixStore         *self,
+	const gchar * const *keys,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_return_if_fail(MATRIX_IS_STORE(self));
+	g_return_if_fail(keys != NULL);
+
+	matrix_store_run_async_internal(self, read_values, g_strdupv((gchar **)keys), (GDestroyNotify)g_strfreev,
+	                                (GDestroyNotify)g_ptr_array_unref, cancellable, callback, user_data);
+}
+
+/*
+ * matrix_store_read_values_finish_internal:
+ *
+ * Returns: (transfer full) (element-type utf8) (nullable): one value per
+ *   key, in order (NULL entries for absent keys), or %NULL with @error set
+ */
+GPtrArray *
+matrix_store_read_values_finish_internal(
+	MatrixStore  *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return matrix_store_run_finish_internal(self, result, error);
 }

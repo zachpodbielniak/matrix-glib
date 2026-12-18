@@ -68,28 +68,18 @@ public_key_of(
 	return matrix_pk_decryption_get_public_key(decryption);
 }
 
-/* Restores the persisted backup state (trust is re-derived: a stored
- * "trusted" state stays only while the key, if any, still matches). */
+/* Restores the persisted backup state from its record, read on the
+ * store's thread (trust is re-derived: a stored "trusted" state stays
+ * only while the key, if any, still matches). */
 void
-matrix_crypto_machine_load_backup_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_backup_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *record
 ){
-	g_autofree gchar *json = NULL;
-	g_autoptr(JsonNode) node = NULL;
-	MatrixStore *store;
-	JsonObject *record;
 	gint64 state;
 
-	store = matrix_crypto_machine_get_store_internal(self);
-	if (store == NULL)
+	if (record == NULL)
 		return;
-	json = matrix_store_get_value(store, MATRIX_E2EE_KEY_BACKUP, NULL);
-	if (json == NULL)
-		return;
-	node = matrix_json_parse_object(json, strlen(json), NULL);
-	if (node == NULL)
-		return;
-	record = json_node_get_object(node);
 	self->backup_version = g_strdup(matrix_json_object_get_string(record, "version"));
 	self->backup_public_key = g_strdup(matrix_json_object_get_string(record, "public_key"));
 	if (matrix_json_object_get_int(record, "state", &state) &&

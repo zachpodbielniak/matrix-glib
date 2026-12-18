@@ -19,6 +19,8 @@
  *   matrix-crypto-cross-signing.c  cross-signing keys, signatures upload
  *   matrix-crypto-ssss.c           secret storage and secret sharing
  *   matrix-crypto-backup.c         server-side key backup
+ *   matrix-crypto-restore.c        reading the persisted state at start,
+ *                                  on the store's thread
  *   matrix-verification-request.c  SAS verification flows
  * This header holds the struct and the internal entry points between
  * them.  Nothing here is installed or introspected.
@@ -340,11 +342,63 @@ matrix_crypto_machine_save_internal(
 	JsonObject          *record
 );
 
-G_GNUC_INTERNAL JsonObject *
-matrix_crypto_machine_load_internal(
+/* ── Restoring at start (matrix-crypto-restore.c) ────────────────────── */
+
+/*
+ * MatrixCryptoLoaded:
+ * One persisted record, read and parsed on the store's thread, with the
+ * session it carries already unpickled (Olm and Megolm kinds).
+ */
+typedef struct
+{
+	gchar      *id;
+	JsonObject *record;
+	GObject    *session;    /* MatrixOlmSession, MatrixMegolm(Inbound)Session or NULL */
+} MatrixCryptoLoaded;
+
+/*
+ * MatrixCryptoStored:
+ * Everything the machine restores at start, read off the main loop.
+ * Without a pickle key only @account is read (@full FALSE).
+ */
+typedef struct
+{
+	JsonObject       *account;        /* the stored account record, any device, or NULL */
+	MatrixOlmAccount *olm_account;    /* unpickled: the record is this device's and the key known */
+	GError           *account_error;  /* the record is ours but did not unpickle */
+	gboolean          full;
+	GPtrArray        *users;          /* MatrixCryptoLoaded*, no session */
+	GPtrArray        *olm;            /* MatrixCryptoLoaded*, id "sender_key|session_id" */
+	GPtrArray        *inbound;        /* MatrixCryptoLoaded*, id "session_id|room_id" */
+	GPtrArray        *outbound;       /* MatrixCryptoLoaded*, id room_id */
+	JsonObject       *backup;         /* the key backup state, or NULL */
+	GHashTable       *replay;         /* "session_id|index" -> "event_id|ts" */
+} MatrixCryptoStored;
+
+G_GNUC_INTERNAL void
+matrix_crypto_loaded_free_internal(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_stored_free_internal(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_read_stored_async_internal(
 	MatrixCryptoMachine *self,
-	const gchar         *kind,
-	const gchar         *id
+	GBytes              *pickle_key,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL MatrixCryptoStored *
+matrix_crypto_machine_read_stored_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
 );
 
 G_GNUC_INTERNAL gboolean
@@ -593,8 +647,9 @@ matrix_crypto_machine_save_user_internal(
 );
 
 G_GNUC_INTERNAL void
-matrix_crypto_machine_load_users_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_users_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *users
 );
 
 G_GNUC_INTERNAL gboolean
@@ -616,8 +671,9 @@ matrix_olm_entry_free(
 );
 
 G_GNUC_INTERNAL void
-matrix_crypto_machine_load_olm_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_olm_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *olm
 );
 
 G_GNUC_INTERNAL gboolean
@@ -697,8 +753,11 @@ matrix_key_request_free(
 );
 
 G_GNUC_INTERNAL void
-matrix_crypto_machine_load_megolm_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_megolm_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *inbound,
+	GPtrArray           *outbound,
+	GHashTable          *replay
 );
 
 G_GNUC_INTERNAL MatrixInboundEntry *
@@ -918,8 +977,9 @@ matrix_qr_login_set_poll_interval_for_testing(
 /* ── Key backup (matrix-crypto-backup.c) ─────────────────────────────── */
 
 G_GNUC_INTERNAL void
-matrix_crypto_machine_load_backup_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_backup_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *record
 );
 
 G_GNUC_INTERNAL void

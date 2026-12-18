@@ -134,41 +134,27 @@ add_session(
 	return entry;
 }
 
-/* Restores every persisted Olm session. */
+/* Installs every persisted Olm session, read and unpickled on the
+ * store's thread (matrix-crypto-restore.c). */
 void
-matrix_crypto_machine_load_olm_internal(
-	MatrixCryptoMachine *self
+matrix_crypto_machine_restore_olm_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *olm
 ){
-	g_auto(GStrv) ids = NULL;
-	MatrixStore *store;
 	guint i;
 
-	store = matrix_crypto_machine_get_store_internal(self);
-	if (store == NULL)
-		return;
-	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_OLM, NULL);
-	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+	for (i = 0; olm != NULL && i < olm->len; i++)
 	{
-		g_autoptr(JsonObject) record = NULL;
-		g_autoptr(GError) error = NULL;
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(olm, i);
+		JsonObject *record = loaded->record;
 		g_auto(GStrv) parts = NULL;
-		MatrixOlmSession *session;
 		MatrixOlmEntry *entry;
 		gint64 ts;
 
-		record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_OLM, ids[i]);
-		parts = g_strsplit(ids[i], "|", 2);
-		if (record == NULL || parts[0] == NULL || parts[1] == NULL)
+		parts = g_strsplit(loaded->id, "|", 2);
+		if (parts[0] == NULL || parts[1] == NULL || loaded->session == NULL)
 			continue;
-		session = matrix_crypto_provider_unpickle_olm_session(self->provider,
-		                                                      matrix_json_object_get_string(record, "pickle"),
-		                                                      self->pickle_key, &error);
-		if (session == NULL)
-		{
-			g_warning("E2EE: dropping an unreadable Olm session: %s", error->message);
-			continue;
-		}
-		entry = add_session(self, parts[0], session, FALSE);
+		entry = add_session(self, parts[0], MATRIX_OLM_SESSION(g_steal_pointer(&loaded->session)), FALSE);
 		if (matrix_json_object_get_int(record, "created", &ts))
 			entry->created_ms = ts;
 		if (matrix_json_object_get_int(record, "last_used", &ts))

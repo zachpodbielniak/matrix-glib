@@ -733,35 +733,6 @@ matrix_crypto_machine_save_internal(
 	return ok;
 }
 
-/* Loads the record under (@kind, @id), or NULL (missing, deleted or
- * corrupt). */
-JsonObject *
-matrix_crypto_machine_load_internal(
-	MatrixCryptoMachine *self,
-	const gchar         *kind,
-	const gchar         *id
-){
-	g_autoptr(GError) error = NULL;
-	g_autoptr(JsonNode) node = NULL;
-	g_autofree gchar *json = NULL;
-	MatrixStore *store;
-
-	store = matrix_crypto_machine_get_store_internal(self);
-	if (store == NULL)
-		return NULL;
-	json = matrix_store_get_pickle(store, kind, id, &error);
-	if (json == NULL || *json == '\0')
-		return NULL;
-	node = matrix_json_parse_object(json, strlen(json), &error);
-	matrix_secure_wipe(json, strlen(json));
-	if (node == NULL)
-	{
-		g_warning("E2EE: ignoring a corrupt %s record", kind);
-		return NULL;
-	}
-	return json_object_ref(json_node_get_object(node));
-}
-
 /* Persists the Olm account (encrypted pickle). */
 gboolean
 matrix_crypto_machine_save_account_internal(
@@ -1586,46 +1557,61 @@ on_cross_signing_loaded(
 	upload_keys(self, task);
 }
 
-/* Restores or creates the account and loads all persisted state. */
+/* The persisted state was read (on the store's thread): restore or
+ * create the account and install everything else. */
 static void
-start_with_pickle_key(
-	GTask  *task,
-	GBytes *key
+on_stored_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
 ){
 	MatrixCryptoMachine *self;
-	g_autoptr(JsonObject) record = NULL;
+	GTask *task;
+	MatrixCryptoStored *stored;
 	GError *error;
 
+	task = user_data;
 	self = g_task_get_source_object(task);
 	error = NULL;
-	self->pickle_key = g_bytes_ref(key);
+	stored = matrix_crypto_machine_read_stored_finish_internal(self, result, &error);
+	if (stored == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	if (self->client == NULL || g_task_return_error_if_cancelled(task))
+	{
+		if (!g_task_had_error(task))
+			g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The client is gone");
+		matrix_crypto_stored_free_internal(stored);
+		g_object_unref(task);
+		return;
+	}
 
 	/* 1. The account: only a pickle written for this very device. */
-	record = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_ACCOUNT, "account");
-	if (record != NULL &&
-	    g_strcmp0(matrix_json_object_get_string(record, "user_id"), self->user_id) == 0 &&
-	    g_strcmp0(matrix_json_object_get_string(record, "device_id"), self->device_id) == 0 &&
-	    matrix_json_object_get_string(record, "pickle") != NULL)
+	if (stored->account_error != NULL)
 	{
-		self->account = matrix_crypto_provider_unpickle_account(self->provider,
-		                                                        matrix_json_object_get_string(record, "pickle"),
-		                                                        self->pickle_key, &error);
-		if (self->account == NULL)
-		{
-			/* A wrong pickle key or corrupt pickle: refuse rather than
-			 * silently creating a new identity for an existing device. */
-			g_prefix_error(&error, "Could not restore the Olm account: ");
-			g_task_return_error(task, error);
-			g_object_unref(task);
-			return;
-		}
-		self->device_keys_uploaded = matrix_json_get_bool(record, "device_keys_uploaded", FALSE);
+		/* A wrong pickle key or corrupt pickle: refuse rather than
+		 * silently creating a new identity for an existing device. */
+		error = g_steal_pointer(&stored->account_error);
+		g_prefix_error(&error, "Could not restore the Olm account: ");
+		matrix_crypto_stored_free_internal(stored);
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	if (stored->olm_account != NULL)
+	{
+		self->account = g_steal_pointer(&stored->olm_account);
+		self->device_keys_uploaded = matrix_json_get_bool(stored->account, "device_keys_uploaded", FALSE);
 	}
 	else
 	{
 		self->account = matrix_crypto_provider_create_account(self->provider, &error);
 		if (self->account == NULL)
 		{
+			matrix_crypto_stored_free_internal(stored);
 			g_task_return_error(task, error);
 			g_object_unref(task);
 			return;
@@ -1633,6 +1619,7 @@ start_with_pickle_key(
 		self->device_keys_uploaded = FALSE;
 		if (!matrix_crypto_machine_save_account_internal(self, &error))
 		{
+			matrix_crypto_stored_free_internal(stored);
 			g_task_return_error(task, error);
 			g_object_unref(task);
 			return;
@@ -1642,20 +1629,37 @@ start_with_pickle_key(
 	self->curve25519 = matrix_olm_account_get_curve25519_key(self->account);
 	if (self->ed25519 == NULL || self->curve25519 == NULL)
 	{
+		matrix_crypto_stored_free_internal(stored);
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_CRYPTO, "The Olm account has no identity keys");
 		g_object_unref(task);
 		return;
 	}
 
-	/* 2. Everything else persisted. */
-	matrix_crypto_machine_load_users_internal(self);
-	matrix_crypto_machine_load_olm_internal(self);
-	matrix_crypto_machine_load_megolm_internal(self);
-	matrix_crypto_machine_load_backup_internal(self);
+	/* 2. Everything else persisted, already parsed and unpickled. */
+	matrix_crypto_machine_restore_users_internal(self, stored->users);
+	matrix_crypto_machine_restore_olm_internal(self, stored->olm);
+	matrix_crypto_machine_restore_megolm_internal(self, stored->inbound, stored->outbound, stored->replay);
+	matrix_crypto_machine_restore_backup_internal(self, stored->backup);
+	matrix_crypto_stored_free_internal(stored);
 
 	/* 3. Cross-signing and backup keys from the secret store. */
 	matrix_crypto_machine_load_cross_signing_async_internal(self, g_task_get_cancellable(task),
 	                                                        on_cross_signing_loaded, task);
+}
+
+/* Restores or creates the account and loads all persisted state: the
+ * store is read on its own thread, never on the client's context. */
+static void
+start_with_pickle_key(
+	GTask  *task,
+	GBytes *key
+){
+	MatrixCryptoMachine *self;
+
+	self = g_task_get_source_object(task);
+	self->pickle_key = g_bytes_ref(key);
+	matrix_crypto_machine_read_stored_async_internal(self, self->pickle_key, g_task_get_cancellable(task),
+	                                                 on_stored_read, task);
 }
 
 static void
@@ -1681,6 +1685,8 @@ on_pickle_key_stored(
 	start_with_pickle_key(task, key);
 }
 
+static void on_account_checked(GObject *source, GAsyncResult *result, gpointer user_data);
+
 static void
 on_pickle_key_looked_up(
 	GObject      *source,
@@ -1690,9 +1696,7 @@ on_pickle_key_looked_up(
 	MatrixCryptoMachine *self;
 	GTask *task;
 	g_autoptr(GBytes) key = NULL;
-	g_autoptr(JsonObject) existing = NULL;
 	GError *error;
-	guint8 *raw;
 
 	task = user_data;
 	self = g_task_get_source_object(task);
@@ -1716,9 +1720,49 @@ on_pickle_key_looked_up(
 		return;
 	}
 
-	/* No key: only acceptable when there is no encrypted state yet. */
-	existing = matrix_crypto_machine_load_internal(self, MATRIX_E2EE_KIND_ACCOUNT, "account");
-	if (existing != NULL && g_strcmp0(matrix_json_object_get_string(existing, "device_id"), self->device_id) == 0)
+	/* No key: only acceptable when there is no encrypted state yet,
+	 * which the store's thread tells (on_account_checked()). */
+	matrix_crypto_machine_read_stored_async_internal(self, NULL, g_task_get_cancellable(task), on_account_checked,
+	                                                 task);
+}
+
+/* No pickle key was stored: the account record (read on the store's
+ * thread) says whether that is a first start or lost state. */
+static void
+on_account_checked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	MatrixCryptoStored *stored;
+	g_autoptr(GBytes) key = NULL;
+	GError *error;
+	gboolean ours;
+	guint8 *raw;
+
+	task = user_data;
+	self = g_task_get_source_object(task);
+	error = NULL;
+	stored = matrix_crypto_machine_read_stored_finish_internal(self, result, &error);
+	if (stored == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	ours = stored->account != NULL &&
+	       g_strcmp0(matrix_json_object_get_string(stored->account, "device_id"), self->device_id) == 0;
+	matrix_crypto_stored_free_internal(stored);
+	if (self->client == NULL || g_task_return_error_if_cancelled(task))
+	{
+		if (!g_task_had_error(task))
+			g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The client is gone");
+		g_object_unref(task);
+		return;
+	}
+	if (ours)
 	{
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY,
 		                        "The E2EE pickle key is missing from the secret store");
@@ -1735,7 +1779,7 @@ on_pickle_key_looked_up(
 	}
 	key = matrix_secure_bytes_new_take(raw, MATRIX_PICKLE_KEY_LEN);
 	g_object_set_data_full(G_OBJECT(task), "pickle-key", g_bytes_ref(key), (GDestroyNotify)g_bytes_unref);
-	matrix_secret_store_store_async(MATRIX_SECRET_STORE(source), self->user_id,
+	matrix_secret_store_store_async(matrix_client_get_secret_store(self->client), self->user_id,
 	                                MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET, key, g_task_get_cancellable(task),
 	                                on_pickle_key_stored, task);
 }
