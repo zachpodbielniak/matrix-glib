@@ -1007,12 +1007,13 @@ mock_e2ee_free(
 	g_free(server);
 }
 
-/* Creates an encrypted room with @members (all joined). */
+/* Creates a room with @members (all joined), encrypted if @encrypted. */
 G_GNUC_UNUSED static void
-mock_e2ee_create_room(
+mock_e2ee_create_room_full(
 	MockE2ee            *server,
 	const gchar         *room_id,
-	const gchar * const *members
+	const gchar * const *members,
+	gboolean             encrypted
 ){
 	g_autofree gchar *rooms_prefix = NULL;
 	JsonObject *room;
@@ -1052,16 +1053,19 @@ mock_e2ee_create_room(
 		json_object_set_object_member(event, "content", content);
 		json_array_add_object_element(events, event);
 	}
-	event = json_object_new();
-	json_object_set_string_member(event, "type", "m.room.encryption");
-	json_object_set_string_member(event, "state_key", "");
-	json_object_set_string_member(event, "event_id", "$enc");
-	json_object_set_string_member(event, "sender", members[0]);
-	json_object_set_int_member(event, "origin_server_ts", 3);
-	content = json_object_new();
-	json_object_set_string_member(content, "algorithm", "m.megolm.v1.aes-sha2");
-	json_object_set_object_member(event, "content", content);
-	json_array_add_object_element(events, event);
+	if (encrypted)
+	{
+		event = json_object_new();
+		json_object_set_string_member(event, "type", "m.room.encryption");
+		json_object_set_string_member(event, "state_key", "");
+		json_object_set_string_member(event, "event_id", "$enc");
+		json_object_set_string_member(event, "sender", members[0]);
+		json_object_set_int_member(event, "origin_server_ts", 3);
+		content = json_object_new();
+		json_object_set_string_member(content, "algorithm", "m.megolm.v1.aes-sha2");
+		json_object_set_object_member(event, "content", content);
+		json_array_add_object_element(events, event);
+	}
 
 	/* Route the room's endpoints (once per room). */
 	rooms_prefix = g_strconcat("/_matrix/client/v3/rooms/", room_id, "/send/*", NULL);
@@ -1069,6 +1073,16 @@ mock_e2ee_create_room(
 	g_free(rooms_prefix);
 	rooms_prefix = g_strconcat("/_matrix/client/v3/rooms/", room_id, "/members", NULL);
 	mock_homeserver_add_handler(server->mock, "GET", rooms_prefix, h_members, server);
+}
+
+/* Creates an encrypted room with @members (all joined). */
+G_GNUC_UNUSED static void
+mock_e2ee_create_room(
+	MockE2ee            *server,
+	const gchar         *room_id,
+	const gchar * const *members
+){
+	mock_e2ee_create_room_full(server, room_id, members, TRUE);
 }
 
 /* ── Devices ─────────────────────────────────────────────────────────── */

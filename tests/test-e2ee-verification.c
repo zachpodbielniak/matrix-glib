@@ -76,6 +76,11 @@ flow_setup(
 	mock_await(&r2);
 	e2ee_settle(f->alice, f->bob, NULL);
 	g_signal_connect(f->bob->machine, "verification-request", G_CALLBACK(on_request), f);
+	/* the to-device flows here run in the clear, as Element sends them:
+	 * that needs verification-allow-plaintext (off by default); the
+	 * in-room tests turn it off again */
+	matrix_crypto_machine_set_verification_allow_plaintext(f->alice->machine, TRUE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f->bob->machine, TRUE);
 }
 
 static void
@@ -87,6 +92,16 @@ flow_teardown(
 	e2ee_device_free(f->alice);
 	e2ee_device_free(f->bob);
 	mock_e2ee_free(f->server);
+}
+
+/* Sets verification-allow-plaintext on both sides. */
+static void
+flow_allow_plaintext(
+	Flow     *f,
+	gboolean  allow
+){
+	matrix_crypto_machine_set_verification_allow_plaintext(f->alice->machine, allow);
+	matrix_crypto_machine_set_verification_allow_plaintext(f->bob->machine, allow);
 }
 
 /* Request, accept, start: both sides reach KEYS_EXCHANGED. */
@@ -521,6 +536,7 @@ test_sas_in_room(void)
 	 * in-room-default-policy runs the strict default, where only the
 	 * verification messages' own sessions reach the unverified peer. */
 	flow_setup(&f, TRUE);
+	flow_allow_plaintext(&f, FALSE);   /* Megolm: works with the default */
 	policy = matrix_crypto_policy_new();
 	matrix_crypto_policy_set_share_keys_with(policy, MATRIX_KEY_SHARE_ALL);
 	matrix_crypto_machine_set_policy(f.alice->machine, policy);
@@ -569,6 +585,7 @@ test_sas_in_room_default_policy(void)
 	MatrixRoom *room;
 
 	flow_setup(&f, TRUE);
+	flow_allow_plaintext(&f, FALSE);   /* Megolm: works with the default */
 	policy = matrix_crypto_policy_new();
 	g_assert_cmpint(matrix_crypto_policy_get_share_keys_with(policy), ==, MATRIX_KEY_SHARE_VERIFIED);
 	matrix_crypto_machine_set_policy(f.alice->machine, policy);
@@ -730,6 +747,7 @@ test_qr_self_trusted(void)
 	mock_await(&r1);
 	mock_await(&r2);
 	e2ee_settle(f.alice, f.bob, NULL);
+	flow_allow_plaintext(&f, TRUE);   /* to-device in the clear */
 	g_assert_false(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
 	                                                                                        E2EE_USER_A)));
 	g_signal_connect(f.bob->machine, "verification-request", G_CALLBACK(on_request), &f);
@@ -907,6 +925,61 @@ inject_olm(
 	e2ee_settle(from, to, NULL);
 }
 
+/* Feeds @device a cleartext room event, as an unencrypted room (or a
+ * homeserver making one up) delivers it. */
+static void
+inject_room_event(
+	E2eeDevice  *device,
+	const gchar *room_id,
+	const gchar *sender,
+	const gchar *type,
+	JsonObject  *content
+){
+	static guint serial = 0;
+	g_autoptr(JsonObject) event = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(MatrixEvent) parsed = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *event_id = NULL;
+	MatrixRoom *room;
+
+	event_id = g_strdup_printf("$injected%u:example.org", ++serial);
+	event = json_object_new();
+	json_object_set_string_member(event, "type", type);
+	json_object_set_string_member(event, "sender", sender);
+	json_object_set_string_member(event, "event_id", event_id);
+	json_object_set_string_member(event, "room_id", room_id);
+	json_object_set_int_member(event, "origin_server_ts", g_get_real_time() / 1000);
+	json_object_set_object_member(event, "content", json_object_ref(content));
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, event);
+	parsed = matrix_event_new_from_json(node, room_id, &error);
+	g_assert_no_error(error);
+	room = matrix_client_get_room(device->client, room_id);
+	g_assert_nonnull(room);
+	matrix_crypto_machine_process_room_event_internal(device->machine, room, parsed, TRUE);
+}
+
+/* Adds an m.reference to @flow_id (in-room) or its transaction id. */
+static void
+relate(
+	JsonObject  *content,
+	const gchar *room_id,
+	const gchar *flow_id
+){
+	JsonObject *relates;
+
+	if (room_id == NULL)
+	{
+		json_object_set_string_member(content, "transaction_id", flow_id);
+		return;
+	}
+	relates = json_object_new();
+	json_object_set_string_member(relates, "rel_type", "m.reference");
+	json_object_set_string_member(relates, "event_id", flow_id);
+	json_object_set_object_member(content, "m.relates_to", relates);
+}
+
 /* A second device of alice's (the attacker), known to bob and knowing bob. */
 static E2eeDevice *
 second_alice(
@@ -926,10 +999,10 @@ second_alice(
 	return alice2;
 }
 
-/* Alice requests, bob accepts, alice starts, bob accepts the start: bob
- * waits for alice's key, the flow pinned to ALICE1. */
+/* Alice requests, bob accepts, alice starts: bob has the start (and, if
+ * he took it, answered with accept), the flow pinned to ALICE1. */
 static void
-run_to_bob_accept(
+run_plain_to_start(
 	Flow *f
 ){
 	g_autoptr(GError) error = NULL;
@@ -948,22 +1021,34 @@ run_to_bob_accept(
 	e2ee_settle(f->alice, f->bob, NULL);
 	e2ee_sync(f->bob);
 	e2ee_settle(f->alice, f->bob, NULL);
-	g_assert_cmpint(matrix_verification_request_get_state(f->incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
 	g_assert_cmpstr(matrix_verification_request_get_other_device_id(f->incoming), ==, "ALICE1");
 }
 
+/* The same with plaintext allowed: bob accepted the start. */
+static void
+run_to_bob_accept(
+	Flow *f
+){
+	run_plain_to_start(f);
+	g_assert_cmpint(matrix_verification_request_get_state(f->incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+}
+
 /*
- * The attack: another device (or the homeserver) answers bob's accept
- * with a key of its own, then MACs ALICE1's published ed25519 key with
- * the SAS secret it shares with bob.  Bob compares a SAS, confirms, and
- * would mark ALICE1 verified although ALICE1 took no part.  @olm_from
- * sends both messages Olm-encrypted (no from_device); NULL sends them in
- * plaintext naming from_device ALICE2.
+ * The attack on bob's flow (pinned to ALICE1): another device (or the
+ * homeserver) answers bob's accept with a key of its own, then MACs
+ * ALICE1's published ed25519 key with the SAS secret it shares with bob,
+ * and the user, shown a SAS, confirms it.  @olm_from sends both messages
+ * Olm-encrypted; NULL sends them in the clear, to-device or, with
+ * @room_id, as cleartext room events.  @claimed is the from_device they
+ * carry (NULL: none, as the spec has it).  Bob's answer is read wherever
+ * it went: ALICE1's to-device inbox or the room.
  */
 static void
-attack_pinned_flow(
-	Flow       *f,
-	E2eeDevice *olm_from
+attack_flow(
+	Flow        *f,
+	E2eeDevice  *olm_from,
+	const gchar *room_id,
+	const gchar *claimed
 ){
 	g_autoptr(MatrixSas) sas = NULL;
 	g_autoptr(JsonObject) key = NULL;
@@ -984,24 +1069,42 @@ attack_pinned_flow(
 	g_assert_no_error(error);
 	ours = matrix_sas_get_public_key(sas);
 	key = json_object_new();
-	json_object_set_string_member(key, "transaction_id", flow_id);
+	relate(key, room_id, flow_id);
 	json_object_set_string_member(key, "key", ours);
+	if (claimed != NULL)
+		json_object_set_string_member(key, "from_device", claimed);
 	if (olm_from != NULL)
 		inject_olm(olm_from, f->bob, "m.key.verification.key", key);
+	else if (room_id != NULL)
+		inject_room_event(f->bob, room_id, E2EE_USER_A, "m.key.verification.key", key);
+	else
+		inject_plain(f->bob, E2EE_USER_A, "m.key.verification.key", key);
+	e2ee_settle(f->alice, f->bob, NULL);
+
+	/* Bob's answer: the homeserver (or a device that reads it) completes
+	 * the key agreement. */
+	bob_key = NULL;
+	if (room_id == NULL)
+		bob_key = inbox_find(f, E2EE_USER_A "|ALICE1", "m.key.verification.key");
 	else
 	{
-		json_object_set_string_member(key, "from_device", "ALICE2");
-		inject_plain(f->bob, E2EE_USER_A, "m.key.verification.key", key);
-		e2ee_settle(f->alice, f->bob, NULL);
-	}
+		JsonArray *events;
+		guint i;
 
-	/* Bob's answer went to ALICE1; the homeserver (or a device that reads
-	 * it) completes the key agreement. */
-	bob_key = inbox_find(f, E2EE_USER_A "|ALICE1", "m.key.verification.key");
+		events = json_object_get_array_member(json_object_get_object_member(f->server->rooms, room_id), "events");
+		for (i = json_array_get_length(events); i > 0 && bob_key == NULL; i--)
+		{
+			JsonObject *event = json_array_get_object_element(events, i - 1);
+
+			if (g_strcmp0(json_object_get_string_member(event, "type"), "m.key.verification.key") == 0 &&
+			    g_strcmp0(json_object_get_string_member(event, "sender"), E2EE_USER_B) == 0)
+				bob_key = json_object_get_object_member(event, "content");
+		}
+	}
 	alice1 = matrix_crypto_machine_get_device(f->bob->machine, E2EE_USER_A, "ALICE1");
 	g_assert_nonnull(alice1);
 	mac = json_object_new();
-	json_object_set_string_member(mac, "transaction_id", flow_id);
+	relate(mac, room_id, flow_id);
 	macs = json_object_new();
 	if (bob_key != NULL &&
 	    matrix_sas_set_their_public_key(sas, json_object_get_string_member(bob_key, "key"), NULL))
@@ -1016,27 +1119,53 @@ attack_pinned_flow(
 	json_object_set_string_member(macs, "ed25519:ALICE1", key_mac != NULL ? key_mac : "AAAA");
 	json_object_set_object_member(mac, "mac", macs);
 	json_object_set_string_member(mac, "keys", keys_mac != NULL ? keys_mac : "AAAA");
+	if (claimed != NULL)
+		json_object_set_string_member(mac, "from_device", claimed);
 	if (olm_from != NULL)
 		inject_olm(olm_from, f->bob, "m.key.verification.mac", mac);
+	else if (room_id != NULL)
+		inject_room_event(f->bob, room_id, E2EE_USER_A, "m.key.verification.mac", mac);
 	else
-	{
-		json_object_set_string_member(mac, "from_device", "ALICE2");
 		inject_plain(f->bob, E2EE_USER_A, "m.key.verification.mac", mac);
-	}
 
 	/* The user, shown a SAS, confirms it. */
 	matrix_verification_request_confirm_sas(f->incoming, NULL);
 	e2ee_settle(f->alice, f->bob, NULL);
-
-	g_assert_false(matrix_device_is_verified(matrix_crypto_machine_get_device(f->bob->machine, E2EE_USER_A,
-	                                                                          "ALICE1")));
-	g_assert_cmpint(matrix_device_get_local_trust(alice1), !=, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
-	g_assert_cmpint(matrix_verification_request_get_state(f->incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
-	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f->incoming), ==, "m.user_mismatch");
 }
 
-/* Another device of the same user injects key and mac (plaintext, naming
- * itself): the flow cancels, ALICE1 is not verified. */
+/* ALICE1 is not verified on bob's side. */
+static void
+assert_alice1_unverified(
+	Flow *f
+){
+	MatrixDevice *alice1;
+
+	alice1 = matrix_crypto_machine_get_device(f->bob->machine, E2EE_USER_A, "ALICE1");
+	g_assert_false(matrix_device_is_verified(alice1));
+	g_assert_cmpint(matrix_device_get_local_trust(alice1), !=, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
+}
+
+/* After an injection was dropped, the real flow goes on to DONE. */
+static void
+finish_normally(
+	Flow *f
+){
+	exchange(f);
+	g_assert_cmpint(matrix_verification_request_get_state(f->outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_cmpint(matrix_verification_request_get_state(f->incoming), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_true(matrix_verification_request_confirm_sas(f->outgoing, NULL));
+	g_assert_true(matrix_verification_request_confirm_sas(f->incoming, NULL));
+	exchange(f);
+	g_assert_cmpint(matrix_verification_request_get_state(f->outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f->incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_device_get_local_trust(matrix_crypto_machine_get_device(f->bob->machine, E2EE_USER_A,
+	                                                                               "ALICE1")),
+	                ==, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
+}
+
+/* Another device of the same user injects key and mac naming itself:
+ * dropped without cancelling, ALICE1 not verified by it, and the real
+ * flow still completes. */
 static void
 test_bound_other_device_key_and_mac(void)
 {
@@ -1044,7 +1173,10 @@ test_bound_other_device_key_and_mac(void)
 
 	flow_setup(&f, FALSE);
 	run_to_bob_accept(&f);
-	attack_pinned_flow(&f, NULL);
+	attack_flow(&f, NULL, NULL, "ALICE2");
+	assert_alice1_unverified(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+	finish_normally(&f);
 	flow_teardown(&f);
 }
 
@@ -1059,12 +1191,16 @@ test_bound_olm_sender_of_another_device(void)
 	flow_setup(&f, FALSE);
 	alice2 = second_alice(&f);
 	run_to_bob_accept(&f);
-	attack_pinned_flow(&f, alice2);
+	attack_flow(&f, alice2, NULL, NULL);
+	assert_alice1_unverified(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+	finish_normally(&f);
 	e2ee_device_free(alice2);
 	flow_teardown(&f);
 }
 
-/* A mac naming another device after the keys were exchanged. */
+/* A mac naming another device after the keys were exchanged: dropped,
+ * and the real MACs still finish the flow. */
 static void
 test_bound_mac_wrong_from_device(void)
 {
@@ -1082,18 +1218,13 @@ test_bound_mac_wrong_from_device(void)
 	json_object_set_object_member(mac, "mac", macs);
 	json_object_set_string_member(mac, "keys", "AAAA");
 	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.mac", mac);
-	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
-	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.incoming), ==, "m.user_mismatch");
-	g_assert_false(matrix_verification_request_confirm_sas(f.incoming, NULL));
-	exchange(&f);
-	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
-	g_assert_false(matrix_device_is_verified(matrix_crypto_machine_get_device(f.bob->machine, E2EE_USER_A,
-	                                                                          "ALICE1")));
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	finish_normally(&f);
 	flow_teardown(&f);
 }
 
-/* A flow that came in over Olm takes no plaintext message any more: a
- * plaintext cancel is dropped, anything else cancels. */
+/* A flow that came in over Olm takes no plaintext message any more, even
+ * with plaintext allowed: a plaintext cancel or accept is dropped. */
 static void
 test_bound_no_plaintext_after_olm(void)
 {
@@ -1124,25 +1255,21 @@ test_bound_no_plaintext_after_olm(void)
 	accept = json_object_new();
 	json_object_set_string_member(accept, "transaction_id", "olm-flow");
 	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.accept", accept);
-	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
-	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.incoming), ==, "m.user_mismatch");
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_REQUESTED);
 	flow_teardown(&f);
 }
 
-/* In an encrypted room, a plaintext mac (the homeserver can make one up)
- * into a flow whose messages came Megolm-bound to BOB1. */
+/* In an encrypted room, a foreign cleartext key (the homeserver can make
+ * one up) into a flow whose messages came Megolm-bound to BOB1: dropped,
+ * the flow stays open and completes.  Plaintext is allowed here, so it is
+ * the binding, not the default, that drops it. */
 static void
 test_bound_in_room_plaintext_injection(void)
 {
 	Flow f;
 	g_autoptr(GError) error = NULL;
 	g_autoptr(MatrixCryptoPolicy) policy = NULL;
-	g_autoptr(JsonObject) event = NULL;
-	g_autoptr(JsonNode) node = NULL;
-	g_autoptr(MatrixEvent) injected = NULL;
-	JsonObject *content;
-	JsonObject *relates;
-	JsonObject *macs;
+	g_autoptr(JsonObject) key = NULL;
 	MatrixRoom *room;
 
 	flow_setup(&f, TRUE);
@@ -1162,29 +1289,119 @@ test_bound_in_room_plaintext_injection(void)
 	exchange(&f);
 	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
 
-	content = json_object_new();
-	relates = json_object_new();
-	json_object_set_string_member(relates, "rel_type", "m.reference");
-	json_object_set_string_member(relates, "event_id", matrix_verification_request_get_flow_id(f.outgoing));
-	json_object_set_object_member(content, "m.relates_to", relates);
-	macs = json_object_new();
-	json_object_set_string_member(macs, "ed25519:BOB1", "AAAA");
-	json_object_set_object_member(content, "mac", macs);
-	json_object_set_string_member(content, "keys", "AAAA");
-	event = json_object_new();
-	json_object_set_string_member(event, "type", "m.key.verification.mac");
-	json_object_set_string_member(event, "sender", E2EE_USER_B);
-	json_object_set_string_member(event, "event_id", "$injected:example.org");
-	json_object_set_string_member(event, "room_id", E2EE_ROOM);
-	json_object_set_int_member(event, "origin_server_ts", g_get_real_time() / 1000);
-	json_object_set_object_member(event, "content", content);
-	node = json_node_new(JSON_NODE_OBJECT);
-	json_node_set_object(node, event);
-	injected = matrix_event_new_from_json(node, E2EE_ROOM, &error);
+	key = json_object_new();
+	relate(key, E2EE_ROOM, matrix_verification_request_get_flow_id(f.outgoing));
+	json_object_set_string_member(key, "key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	inject_room_event(f.alice, E2EE_ROOM, E2EE_USER_B, "m.key.verification.key", key);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+
+	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, NULL));
+	g_assert_true(matrix_verification_request_confirm_sas(f.incoming, NULL));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	flow_teardown(&f);
+}
+
+/* The property: off by default, settable, notifies. */
+static void
+on_notify_count(
+	GObject    *object,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	(*(guint *)user_data)++;
+}
+
+static void
+test_allow_plaintext_property(void)
+{
+	Flow f;
+	gboolean value;
+	guint notified;
+
+	flow_setup(&f, FALSE);
+	g_assert_nonnull(g_object_class_find_property(G_OBJECT_GET_CLASS(f.alice->machine),
+	                                              "verification-allow-plaintext"));
+	/* flow_setup() turned it on for alice and bob */
+	g_assert_true(matrix_crypto_machine_get_verification_allow_plaintext(f.alice->machine));
+	{
+		E2eeDevice *fresh;
+
+		fresh = e2ee_device_new(f.server, "@carol:example.org", "CAROL1");
+		g_object_get(fresh->machine, "verification-allow-plaintext", &value, NULL);
+		g_assert_false(value);
+		g_assert_false(matrix_crypto_machine_get_verification_allow_plaintext(fresh->machine));
+		notified = 0;
+		g_signal_connect(fresh->machine, "notify::verification-allow-plaintext", G_CALLBACK(on_notify_count),
+		                 &notified);
+		g_object_set(fresh->machine, "verification-allow-plaintext", TRUE, NULL);
+		g_assert_true(matrix_crypto_machine_get_verification_allow_plaintext(fresh->machine));
+		g_assert_cmpuint(notified, ==, 1);
+		matrix_crypto_machine_set_verification_allow_plaintext(fresh->machine, TRUE);
+		g_assert_cmpuint(notified, ==, 1);
+		matrix_crypto_machine_set_verification_allow_plaintext(fresh->machine, FALSE);
+		g_assert_cmpuint(notified, ==, 2);
+		e2ee_device_free(fresh);
+	}
+	flow_teardown(&f);
+}
+
+/* Default (plaintext off) on bob: a sibling device's plaintext key and
+ * mac without from_device cannot verify ALICE1; nothing is cancelled. */
+static void
+test_default_plaintext_sibling_injection(void)
+{
+	Flow f;
+
+	flow_setup(&f, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f.bob->machine, FALSE);
+	run_plain_to_start(&f);
+	attack_flow(&f, NULL, NULL, NULL);
+	assert_alice1_unverified(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), !=, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), !=, MATRIX_VERIFICATION_STATE_CANCELLED);
+	flow_teardown(&f);
+}
+
+/* The same in an unencrypted room: cleartext events prove no device. */
+static void
+test_default_unencrypted_room_injection(void)
+{
+	static const gchar *const members[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+	Flow f;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *room;
+
+	flow_setup(&f, FALSE);
+	mock_e2ee_create_room_full(f.server, "!plain:example.org", members, FALSE);
+	e2ee_sync(f.alice);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+	matrix_crypto_machine_set_verification_allow_plaintext(f.bob->machine, FALSE);
+	room = matrix_client_get_room(f.alice->client, "!plain:example.org");
+	g_assert_nonnull(room);
+	g_assert_false(matrix_room_is_encrypted(room));
+	f.outgoing = matrix_crypto_machine_request_user_verification(f.alice->machine, room, E2EE_USER_B, &error);
 	g_assert_no_error(error);
-	matrix_crypto_machine_process_room_event_internal(f.alice->machine, room, injected, TRUE);
-	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
-	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.outgoing), ==, "m.user_mismatch");
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_nonnull(f.incoming);
+	g_assert_true(matrix_verification_request_accept(f.incoming, &error));
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.alice);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_READY);
+	g_assert_true(matrix_verification_request_start_sas(f.outgoing, &error));
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+
+	attack_flow(&f, NULL, "!plain:example.org", NULL);
+	assert_alice1_unverified(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), !=, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), !=, MATRIX_VERIFICATION_STATE_CANCELLED);
 	flow_teardown(&f);
 }
 
@@ -1361,5 +1578,10 @@ main(
 	g_test_add_func("/e2ee/verification/request-unlisted-device", test_request_unlisted_device);
 	g_test_add_func("/e2ee/verification/request-cap-per-sender", test_request_cap_per_sender);
 	g_test_add_func("/e2ee/verification/request-future-timestamp", test_request_future_timestamp);
+	g_test_add_func("/e2ee/verification/allow-plaintext-property", test_allow_plaintext_property);
+	g_test_add_func("/e2ee/verification/default-plaintext-sibling-injection",
+	                test_default_plaintext_sibling_injection);
+	g_test_add_func("/e2ee/verification/default-unencrypted-room-injection",
+	                test_default_unencrypted_room_injection);
 	return g_test_run();
 }
