@@ -36,7 +36,7 @@ The database runs in write-ahead logging (=PRAGMA journal_mode = WAL=) with =syn
 - Every write call (=set_value=, =set_account_data=, =set_state_event=, =add_timeline_event=, =set_pagination_token=, =set_pickle=) is recorded on the main loop. A batch becomes one job at its commit; a write outside a batch is a job of its own.
 - The thread runs the jobs in order, each in one =BEGIN IMMEDIATE= transaction on its own connection (=matrix_store_open_thread_handle()=). A batch is still all or nothing; a rolled-back batch never reaches the thread.
 - If a job fails (disk full, I/O error), nothing after it is written: a later sync position must never be on disk without the data before it. The first error is kept and logged; every later write, batch and flush reports it (=MATRIX_ERROR_STORE=, "An earlier store write failed").
-- Disposing the store writes everything queued, then stops the thread. An open batch is rolled back, as before.
+- Dropping the last reference to the store never waits: the thread is detached, writes everything queued, closes its own connection and then the store's (which holds the key, cleared there too), and ends. An open batch is rolled back, as before. A store opened again on the same file in this process waits for that first (=matrix_store_sql_new()= blocks anyway; =matrix_store_sql_wait_closed_internal()=). A program about to exit should =matrix_store_flush_async()= (or, off any main loop, =matrix_store_flush()=) before it drops the store: exiting kills a thread still writing, and the queue it had not written is lost (what was committed is durable).
 - =matrix_store_add_timeline_event()= with a =position= to fill: the position is known only outside a batch, and asking waits for the write (=MATRIX_ERROR_NOT_SUPPORTED= inside a batch). matrix-glib never asks.
 
 ** Reads see what is queued
@@ -75,12 +75,13 @@ Everything matrix-glib reads from the store on its own initiative runs on a work
 | Building the client: the event index's connection | the index's own thread, which opens and closes it | =src/store/matrix-event-index-worker.c= |
 | Start-up restore of the rooms | the store's thread | =matrix_client_load_from_store_async()= |
 | E2EE start: account, users and devices, Olm and Megolm sessions, replay records, backup state (read, parsed and unpickled) | the store's thread | =src/e2ee/matrix-crypto-restore.c=, [[file:../e2ee/machine.org::*Restoring off the main loop][machine]] |
-| A Megolm index seen for the first time | nothing is read: the replay records were all read at start | =check_replay()= |
+| A Megolm index seen for the first time | nothing is read: it is above its session's bound | =check_replay()= |
+| An old Megolm index seen again (restore, back-pagination, redelivery) whose record is not cached | the store's thread; the event waits (=G_IO_ERROR_PENDING=) and is decrypted again when the record is in | =check_replay()=, [[file:../e2ee/machine.org::*Restoring off the main loop][machine]] |
 | Sync start: v2 token, filter version and id; sliding sync =pos= and to-device =since= | the store's thread | =matrix_store_read_values_async_internal()=, [[file:../sync/index.org][sync]] |
 | A room a sync batch brings first (new or rejoined) | the store's thread, for the whole batch before its chunks | =matrix_client_process_sync_async_internal()= |
 | Back-pagination from the store, the event index's history walk and queries | the store's thread, the index's thread | as before |
 
-What is left on the calling thread is the public synchronous API, for programs without a main loop and for tests: the =matrix_store_*= getters, =matrix_store_flush()=, =matrix_store_sql_new()=, =matrix_store_sql_get_schema_version()=, =matrix_client_load_from_store()=, =matrix_client_query_events()=, and dropping the last reference to a =MatrixStoreSql= (it writes what is queued and joins its thread) or to a client (the event index joins its thread).
+What is left on the calling thread is the public synchronous API, for programs without a main loop and for tests: the =matrix_store_*= getters, =matrix_store_flush()=, =matrix_store_sql_new()=, =matrix_store_sql_get_schema_version()=, =matrix_client_load_from_store()= and =matrix_client_query_events()=. Dropping a store or a client does not wait for anything: both threads (the store's, the event index's) finish their queues, close their connections and end by themselves.
 
 =matrix_store_run_async_internal()= is the tool: a function run on the store's thread with the thread's own connection, after every write queued before it, its result delivered on the calling context. =matrix_store_list_pickles_internal()= reads every pickle of a kind with its id in one query there.
 
@@ -90,11 +91,11 @@ What is left on the calling thread is the public synchronous API, for programs w
 
 | Test | Moment |
 |------+--------|
-| =/off-loop/crypto-start= | a client with persisted Olm and Megolm sessions, replay records and tracked users is rebuilt and its machine started |
-| =/off-loop/first-sight= | then a message at a Megolm index not seen before arrives through the chunked sync path and decrypts |
-| =/off-loop/replay-across-restart= | the same ciphertext under another event id after a restart is still =MATRIX_ERROR_REPLAY=, with no statement on the loop |
+| =/off-loop/crypto-start= | a client with persisted Olm and Megolm sessions, replay records and tracked users is rebuilt and its machine started (no replay record is read, only the bounds); then a message at a Megolm index not seen before arrives through the chunked sync path and decrypts (a second measurement) |
+| =/off-loop/replay-across-restart= | on a store from before the replay bounds (they are derived at start): the same ciphertext under another event id after a restart waits for its record (=G_IO_ERROR_PENDING=), then is =MATRIX_ERROR_REPLAY=; the original event decrypts again; nothing on the loop |
 | =/off-loop/sync-start= | sync v2 and sliding sync resume from stored positions (and the stored filter): the first request carries them |
 | =/off-loop/new-room= | a batch brings a rejoined room (its stored name comes back) and a brand-new one |
+| =/off-loop/drop= | a client and its store dropped while the store's thread is busy (writes queued, every statement stalled): the loop never waits; reopening finds every queued write |
 
 On the release before (=acde110=, v0.21.0) every case fails on the statement count (crypto start, the first sighting, sync start and the first-seen room all read on the loop).
 
@@ -152,7 +153,7 @@ g_autoptr(MatrixStoreSql) store = matrix_store_sql_new(path, key, &error);
 5. =PRAGMA secure_delete = ON=: deleted tokens and pickles are overwritten, not left in free pages. =busy_timeout= 5000, =journal_mode= WAL, =synchronous= FULL (see Batches).
 6. Migrations (below) are applied up to =MATRIX_STORE_SQL_SCHEMA_VERSION=.
 
-Disposing the store closes the connection and clears the key from the engine.
+Dropping the store closes its connection and clears the key from the engine, on the store's thread after its last write (see [[*Writes][Writes]]).
 
 =matrix_store_sql_new_async(path, key, cancellable, callback, user_data)= / =matrix_store_sql_new_finish()= do all of the above on a =GTask= worker thread and answer on the caller's thread-default context, which the store then belongs to. They fail exactly as =matrix_store_sql_new()= does. An application with a main loop opens its store this way: the open keys SQLCipher, reads and decrypts the header and may migrate.
 

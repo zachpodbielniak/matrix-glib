@@ -217,7 +217,7 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 
 ** test-loop-io.c
 
-The client's main context never waits for the store: a test hook stalls every SQL statement and notes those run on the loop's thread while a heartbeat measures the loop. =/off-loop/crypto-start=, =/off-loop/first-sight=, =/off-loop/replay-across-restart=, =/off-loop/sync-start=, =/off-loop/new-room=. See [[file:../storage/index.org::*The main loop never touches the disk][storage]].
+The client's main context never waits for the store: a test hook stalls every SQL statement and notes those run on the loop's thread while a heartbeat measures the loop. =/off-loop/crypto-start= (with a first-seen Megolm index), =/off-loop/replay-across-restart=, =/off-loop/sync-start=, =/off-loop/new-room=, =/off-loop/drop=. See [[file:../storage/index.org::*The main loop never touches the disk][storage]].
 
 ** test-e2ee.c
 

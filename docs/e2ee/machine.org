@@ -28,7 +28,7 @@ The implementation is split by concern; the struct lives in the private header =
 2. =matrix_crypto_machine_start_async()= / =_finish()= once the client is logged in. It requires a user id, a device id, a =MatrixStore= and a =MatrixSecretStore= on the client (else =MATRIX_ERROR_INVALID_ARGUMENT=). Steps:
    - The 32-byte *pickle key* is looked up in the secret store (account = user id, name =MATRIX_CRYPTO_MACHINE_PICKLE_KEY_SECRET= = =e2ee-pickle-key=). If it is missing and no account was stored for this device, a fresh one is generated with =matrix_secure_random()= and stored. If it is missing while an account record for this device exists, start fails with =MATRIX_ERROR_KEY= instead of silently creating a new identity; a stored key of the wrong length is =MATRIX_ERROR_KEY= too.
    - The Olm account is unpickled only from a record written for the same user *and* device id. A pickle that does not decrypt (wrong pickle key, corruption) fails start with =MATRIX_ERROR_PICKLE=; the stored account is never replaced. A new device gets a new account, persisted at once.
-   - Devices, Olm sessions, Megolm sessions, Megolm replay records and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store. None of it is read on the client's main context: see [[*Restoring off the main loop][Restoring off the main loop]].
+   - Devices, Olm sessions, Megolm sessions, the Megolm replay bounds and backup state are loaded from the store; cross-signing seeds and the backup key from the secret store. None of it is read on the client's main context: see [[*Restoring off the main loop][Restoring off the main loop]].
    - The machine installs itself with =matrix_client_set_encryptor()=, connects to the sync provider's =to-device-event=, =device-lists-changed=, =one-time-keys-count= and =synced= signals, starts tracking our own user and notifies =MatrixCryptoMachine:ready=.
    - Device keys (once), one-time keys and a fallback key are uploaded; start completes when that upload finished (its error is start's error).
 3. =matrix_crypto_machine_stop()= (0.19.0) stops it for good when its account signs out or the application drops it: requests still in flight (a key upload, a key query, a backup, a secret written to secret storage, a dehydrated device's rotation) are cancelled and end quietly (a debug line, never a warning; since 0.19.1 for the last two and the cross-signing keys' secret store write too), the sync handlers are disconnected and the backup timer stops; the stored keys stay. Call it before dropping the last reference: a request in flight holds the machine, so without it the request is still sent, and against a server that is gone it fails with a warning. Calling it twice is harmless. Test: =/e2ee/keys/upload-stopped= (an upload held at the server, the machine stopped, the server answering afterwards: no warning).
@@ -86,9 +86,23 @@ Start reads everything the machine persisted, and that is disk I/O (SQLCipher pa
 - The same job parses the records and unpickles the account and every Olm, inbound and outbound Megolm session with the machine's provider, wiping each record's text once parsed. The provider's =unpickle_*= methods therefore run on the store's thread; see [[file:crypto-provider.org::*Threads][crypto-provider: Threads]].
 - The result (=MatrixCryptoStored=) comes back on the client's context, where the machine only installs it: hash table inserts, and the device signature checks stored devices always got (they are re-verified on load, never trusted as stored).
 - Without a pickle key in the secret store, the job reads the account record only, to tell a first start (a key is generated) from lost state (=MATRIX_ERROR_KEY=). With a key that does not open this device's account, the job stops there: start fails with =MATRIX_ERROR_PICKLE= and no session is unpickled.
-- The replay records (=e2ee.megolm_index=) are read at start too, all of them. Before, a Megolm index seen for the first time since start read its record from the store during decryption, on the main loop, once per new message. Now the in-memory table is complete from start on, and every new sighting is added as it is saved, so decryption never reads the store. The cost is memory: one entry (=session_id|index= to =event_id|ts=, roughly 150 bytes with hashing overhead) per Megolm message this device ever decrypted.
+- The replay records (=e2ee.megolm_index=, one per Megolm message ever decrypted) are *not* read at start: that would be unbounded. Start reads only each inbound session's *bound*, the largest index ever recorded for it (=e2ee.megolm_index_max=, one small record per session). A store from before the bounds existed has records and no bounds: start derives them once with one aggregate query on the store's thread and writes them.
 
-Test: =tests/test-loop-io.c= (=/off-loop/crypto-start=, =/off-loop/first-sight=, =/off-loop/replay-across-restart=); see [[file:../storage/index.org::*The main loop never touches the disk][storage]].
+** Replay checks without the main loop
+
+Decryption (=check_replay()=, after the room check) decides each (session, index) like this, never reading the store on the client's context:
+
+| In memory | Decision |
+|-----------+----------|
+| a cached record | the same event: fine; another event id or timestamp: =MATRIX_ERROR_REPLAY= |
+| the index is at or above the session's bound (every new message) | no record can exist: a first sighting, recorded at once |
+| below the bound, not cached (an old message seen again: restore, back-pagination, a redelivery after a restart) | the record is read on the store's thread; the event stays =MATRIX_EVENT_VERIFICATION_PENDING=, =matrix_crypto_machine_decrypt_room_event()= fails with =G_IO_ERROR_PENDING= (not recorded on the event), and the event is decrypted again by itself when the record is in (one read per index, however many events wait) |
+
+A first sighting saves the session's new bound *before* the index record (the store's thread writes in order), so a crash between the two leaves the bound too high (a needless lookup later), never too low (a missed replay). Known limit: a store that an older matrix-glib wrote records into *after* this version had written bounds (a downgrade, then an upgrade) has bounds that miss those records.
+
+Memory, worst case, whatever the account's history: the cache holds =MATRIX_E2EE_REPLAY_CACHE= (4096) records, the oldest evicted first, about 150 bytes each with hashing overhead (≈ 0.6 MiB); the bounds hold one entry per inbound Megolm session (≈ 100 bytes each); events waiting for a record are weak references, at most =MATRIX_E2EE_MAX_UTD= (2000; past that an event is not remembered and is decrypted the next time it is processed). Before VENTURE #498 every sighting stayed in memory for the life of the machine, and a first sighting read the store on the main loop; the first version of this change read every record at start (about 150 MB and a full scan for a million messages), which is what the bounds replace.
+
+Test: =tests/test-loop-io.c= (=/off-loop/crypto-start=, which also measures a first-seen index, and =/off-loop/replay-across-restart=); see [[file:../storage/index.org::*The main loop never touches the disk][storage]].
 
 * Persistence
 
@@ -101,6 +115,7 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =e2ee.inbound= | =<session id>¦<room id>= | inbound session pickle, sender key, claimed Ed25519, forwarding chain, source (direct/forwarded/backup/own), trusted, backed up |
 | =e2ee.outbound= | =<room id>= | outbound session pickle, creation time, message count, rotation limits, devices shared with (and their Curve25519 key), withheld notices sent, invalidated |
 | =e2ee.megolm_index= | =<session id>¦<index>= | replay record: event id and =origin_server_ts= |
+| =e2ee.megolm_index_max= | =<session id>= | the session's replay bound: the largest index recorded (=max=) |
 | =e2ee.user= | =<user id>= | tracked flag, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
 
 (The separator is the ASCII =|=.) The backup state is the store value =e2ee.backup=. Trust is never read back as such: the "trusted" flag of an inbound session is re-derived from its source, stored device keys are re-verified on load. The secret store holds =e2ee-pickle-key=, =e2ee-cross-signing-master=, =e2ee-cross-signing-self-signing=, =e2ee-cross-signing-user-signing= and =e2ee-megolm-backup= (all 32 raw bytes).

@@ -17,7 +17,7 @@ Once a room has =m.room.encryption= with an algorithm, a later state event that 
 
 ** 2. Megolm replay detection — enforced
 
-Megolm does not prevent replay: decrypting the same ciphertext twice yields the same plaintext and index (=test-crypto-vodozemac.c=, =/crypto/megolm=, pins this). The machine records =(session_id, message_index) -> (event_id, origin_server_ts)= persistently (store kind =e2ee.megolm_index=) and rejects a different event id or timestamp at an already-seen pair with =MATRIX_ERROR_REPLAY= and a security warning. Re-decrypting the same event (restart, back-pagination) is allowed. Keys restored from backup are subject to it as well. Test: =/e2ee/megolm/replay=.
+Megolm does not prevent replay: decrypting the same ciphertext twice yields the same plaintext and index (=test-crypto-vodozemac.c=, =/crypto/megolm=, pins this). The machine records =(session_id, message_index) -> (event_id, origin_server_ts)= persistently (store kind =e2ee.megolm_index=) and rejects a different event id or timestamp at an already-seen pair with =MATRIX_ERROR_REPLAY= and a security warning. Re-decrypting the same event (restart, back-pagination) is allowed. Keys restored from backup are subject to it as well. The records stay on disk; an old index is checked against its record read on the store's thread, never skipped ([[file:../e2ee/machine.org::*Replay checks without the main loop][machine]]). Tests: =/e2ee/megolm/replay=, =/off-loop/replay-across-restart=.
 
 ** 3. Forwarded and imported keys are untrusted — enforced
 
