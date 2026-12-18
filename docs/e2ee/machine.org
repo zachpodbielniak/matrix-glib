@@ -124,7 +124,7 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 
 | Signal | Emitted when |
 |--------+--------------|
-| =verification-request(MatrixVerificationRequest)= | another device asks us to verify |
+| =verification-request(MatrixVerificationRequest)= | another device asks us to verify (only once the request passed its checks: device id, open-flow limit, a device the sender lists; see [[file:verification.org][verification.org]]) |
 | =devices-changed(user_id)= | a device list, trust decision or identity of the user changed |
 | =identity-changed(user_id, was_verified)= | a user's master key changed (identity reset) |
 | =room-key-received(room_id, session_id)= | an inbound Megolm session was stored |
