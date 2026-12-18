@@ -99,6 +99,7 @@ struct _MatrixVerificationRequest
 	gboolean                 bound;          /* a message came Olm/Megolm-bound to other_device_id:
 	                                          * plaintext ones are refused from then on */
 	gboolean                 announced;      /* incoming: handed to the application */
+	gboolean                 plaintext_refused; /* the default dropped a plaintext step of the peer */
 	MatrixVerificationState  state;
 	gchar                   *cancel_code;
 	gchar                   *cancel_reason;
@@ -156,6 +157,7 @@ enum
 {
 	PROP_0,
 	PROP_STATE,
+	PROP_PLAINTEXT_REFUSED,
 	N_PROPS
 };
 
@@ -254,6 +256,9 @@ matrix_verification_request_get_property(
 	switch (prop_id)
 	{
 	case PROP_STATE: g_value_set_enum(value, MATRIX_VERIFICATION_REQUEST(object)->state); break;
+	case PROP_PLAINTEXT_REFUSED:
+		g_value_set_boolean(value, MATRIX_VERIFICATION_REQUEST(object)->plaintext_refused);
+		break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
 	}
 }
@@ -279,6 +284,24 @@ matrix_verification_request_class_init(
 	properties[PROP_STATE] =
 		g_param_spec_enum("state", NULL, NULL, MATRIX_TYPE_VERIFICATION_STATE, MATRIX_VERIFICATION_STATE_REQUESTED,
 		                  G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+
+	/**
+	 * MatrixVerificationRequest:plaintext-refused:
+	 *
+	 * %TRUE once the flow dropped a ready, start, accept, key or mac
+	 * that no Olm or Megolm session ties to a device, because
+	 * #MatrixCryptoMachine:verification-allow-plaintext is off: the other
+	 * side verifies in the clear and this flow cannot finish.  It does
+	 * not cancel (a homeserver could then kill any flow); when the flow
+	 * ends anyway (timeout, either side cancels) its local cancel code is
+	 * %MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED.  A UI should tell the
+	 * user to verify in an encrypted DM, or turn the machine property on.
+	 *
+	 * Since: 0.22.3
+	 */
+	properties[PROP_PLAINTEXT_REFUSED] =
+		g_param_spec_boolean("plaintext-refused", NULL, NULL, FALSE,
+		                     G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 }
 
@@ -298,6 +321,16 @@ set_state(
 	if (self->state == state)
 		return;
 	self->state = state;
+	if (state == MATRIX_VERIFICATION_STATE_CANCELLED && self->plaintext_refused)
+	{
+		/* Locally, not on the wire: the caller can tell "the peer talks
+		 * in the clear and we refused it" from "the peer went away". */
+		g_free(self->cancel_code);
+		self->cancel_code = g_strdup(MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED);
+		g_free(self->cancel_reason);
+		self->cancel_reason = g_strdup("The other device verifies in plaintext and verification-allow-plaintext "
+		                               "is off: verify in an encrypted room, or turn it on");
+	}
 	if (state == MATRIX_VERIFICATION_STATE_DONE || state == MATRIX_VERIFICATION_STATE_CANCELLED)
 	{
 		clear_timeout(self);
@@ -1748,6 +1781,31 @@ matrix_verification_request_confirm_reciprocation(
 }
 
 /*
+ * The default dropped a plaintext step of the peer: mark the flow (once:
+ * the property, one log line) so a UI can say why it will not finish.
+ * Not a cancel: the homeserver can send plaintext too.
+ */
+static void
+note_plaintext_refused(
+	MatrixVerificationRequest *self,
+	const gchar               *from_device
+){
+	g_autofree gchar *user = NULL;
+	g_autofree gchar *device = NULL;
+	const gchar *named;
+
+	if (self->plaintext_refused)
+		return;
+	self->plaintext_refused = TRUE;
+	named = self->other_device_id != NULL ? self->other_device_id : from_device;
+	user = g_strescape(self->other_user_id != NULL ? self->other_user_id : "", NULL);
+	device = g_strescape(named != NULL ? named : "?", NULL);
+	g_message("E2EE: %s (device %s) is verifying in plaintext and verification-allow-plaintext is off: "
+	          "its messages are dropped; verify in an encrypted room, or turn the property on", user, device);
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PLAINTEXT_REFUSED]);
+}
+
+/*
  * Whether a message of the flow comes from the flow's device: the
  * device binding.  @from_device is what the content claims (ready and
  * start carry it; the others usually do not), @sender_device the device
@@ -1802,6 +1860,8 @@ dispatch(
 	{
 		g_debug("E2EE: dropped an unauthenticated %s for flow %s (verification-allow-plaintext is off)",
 		        event_type, self->flow_id);
+		if (strcmp(event_type, "m.key.verification.done") != 0)
+			note_plaintext_refused(self, from_device);
 		return;
 	}
 
@@ -2284,6 +2344,22 @@ matrix_verification_request_get_cancel_code(
 ){
 	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), NULL);
 	return self->cancel_code;
+}
+
+/**
+ * matrix_verification_request_get_plaintext_refused:
+ * @self: a #MatrixVerificationRequest
+ *
+ * Returns: the #MatrixVerificationRequest:plaintext-refused property
+ *
+ * Since: 0.22.3
+ */
+gboolean
+matrix_verification_request_get_plaintext_refused(
+	MatrixVerificationRequest *self
+){
+	g_return_val_if_fail(MATRIX_IS_VERIFICATION_REQUEST(self), FALSE);
+	return self->plaintext_refused;
 }
 
 /**

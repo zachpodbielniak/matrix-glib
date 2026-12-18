@@ -53,6 +53,19 @@ G_BEGIN_DECLS
 #define MATRIX_VERIFICATION_MAX_DEVICE_ID_LEN (255)
 
 /**
+ * MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED:
+ *
+ * The local cancel code (matrix_verification_request_get_cancel_code())
+ * of a flow that ended, by timeout or either side cancelling, after it
+ * refused the other side's plaintext messages
+ * (#MatrixVerificationRequest:plaintext-refused).  It is never sent: the
+ * other side gets the real code (`m.timeout`, `m.user`, ...).
+ *
+ * Since: 0.22.3
+ */
+#define MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED "matrix_glib.plaintext_refused"
+
+/**
  * MATRIX_SAS_EMOJI_COUNT:
  *
  * The number of emoji a SAS shows.
@@ -136,6 +149,11 @@ matrix_verification_request_is_we_started(
 
 const gchar *
 matrix_verification_request_get_cancel_code(
+	MatrixVerificationRequest *self
+);
+
+gboolean
+matrix_verification_request_get_plaintext_refused(
 	MatrixVerificationRequest *self
 );
 
