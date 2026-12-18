@@ -1405,6 +1405,119 @@ test_default_unencrypted_room_injection(void)
 	flow_teardown(&f);
 }
 
+/* Counts the "verification-allow-plaintext is off" log lines. */
+static guint plaintext_log_lines = 0;
+
+static void
+count_plaintext_log(
+	const gchar    *log_domain,
+	GLogLevelFlags  log_level,
+	const gchar    *message,
+	gpointer        user_data
+){
+	if (strstr(message, "verifying in plaintext") != NULL &&
+	    strstr(message, "verification-allow-plaintext is off") != NULL)
+		plaintext_log_lines++;
+}
+
+/* Alice's side of a flow bob started. */
+static void
+on_alice_request(
+	MatrixCryptoMachine       *machine,
+	MatrixVerificationRequest *request,
+	gpointer                   user_data
+){
+	MatrixVerificationRequest **slot = user_data;
+
+	g_clear_object(slot);
+	*slot = g_object_ref(request);
+}
+
+/*
+ * Bob (the default) asks ALICE1; alice answers ready in the clear.  The
+ * flow is marked plaintext-refused once (property, notify, one log line),
+ * never cancels for it, and its timeout ends it with the local code
+ * MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED while alice is told
+ * m.timeout.
+ */
+static void
+test_default_plaintext_refused_is_reported(void)
+{
+	Flow f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixVerificationRequest) bobs = NULL;
+	g_autoptr(MatrixVerificationRequest) alices = NULL;
+	g_autoptr(JsonObject) again = NULL;
+	JsonObject *cancel;
+	JsonArray *methods;
+	gboolean refused;
+	guint notified;
+	guint handler;
+	gint64 deadline;
+
+	flow_setup(&f, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f.bob->machine, FALSE);
+	g_signal_connect(f.alice->machine, "verification-request", G_CALLBACK(on_alice_request), &alices);
+	handler = g_log_set_handler("Matrix", G_LOG_LEVEL_MESSAGE, count_plaintext_log, NULL);
+	plaintext_log_lines = 0;
+	matrix_verification_set_timeout_for_testing(1500);
+
+	bobs = matrix_crypto_machine_request_device_verification(f.bob->machine, E2EE_USER_A, "ALICE1", &error);
+	g_assert_no_error(error);
+	g_assert_false(matrix_verification_request_get_plaintext_refused(bobs));
+	notified = 0;
+	g_signal_connect(bobs, "notify::plaintext-refused", G_CALLBACK(on_notify_count), &notified);
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.alice);
+	e2ee_settle(f.alice, f.bob, NULL);
+	g_assert_nonnull(alices);
+	g_assert_true(matrix_verification_request_accept(alices, &error));
+	e2ee_settle(f.alice, f.bob, NULL);
+	e2ee_sync(f.bob);
+	e2ee_settle(f.alice, f.bob, NULL);
+
+	/* The ready was dropped: marked, not cancelled. */
+	g_assert_cmpint(matrix_verification_request_get_state(bobs), ==, MATRIX_VERIFICATION_STATE_REQUESTED);
+	g_assert_true(matrix_verification_request_get_plaintext_refused(bobs));
+	g_object_get(bobs, "plaintext-refused", &refused, NULL);
+	g_assert_true(refused);
+	g_assert_cmpuint(notified, ==, 1);
+	g_assert_cmpuint(plaintext_log_lines, ==, 1);
+
+	/* Another plaintext ready: still one notify, one line. */
+	again = json_object_new();
+	json_object_set_string_member(again, "transaction_id", matrix_verification_request_get_flow_id(bobs));
+	json_object_set_string_member(again, "from_device", "ALICE1");
+	methods = json_array_new();
+	json_array_add_string_element(methods, "m.sas.v1");
+	json_object_set_array_member(again, "methods", methods);
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.ready", again);
+	g_assert_cmpuint(notified, ==, 1);
+	g_assert_cmpuint(plaintext_log_lines, ==, 1);
+	g_assert_false(matrix_verification_request_get_state(bobs) == MATRIX_VERIFICATION_STATE_CANCELLED);
+
+	/* It times out with the local code; alice is told m.timeout. */
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (matrix_verification_request_get_state(bobs) != MATRIX_VERIFICATION_STATE_CANCELLED)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	matrix_verification_set_timeout_for_testing(0);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(bobs), ==,
+	                MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED);
+	g_assert_nonnull(strstr(matrix_verification_request_get_cancel_reason(bobs), "verification-allow-plaintext"));
+	e2ee_settle(f.alice, f.bob, NULL);
+	cancel = inbox_find(&f, E2EE_USER_A "|ALICE1", "m.key.verification.cancel");
+	g_assert_nonnull(cancel);
+	g_assert_cmpstr(json_object_get_string_member(cancel, "code"), ==, "m.timeout");
+	g_assert_cmpuint(plaintext_log_lines, ==, 1);
+	g_log_remove_handler("Matrix", handler);
+	g_clear_object(&alices);
+	flow_teardown(&f);
+}
+
+
 /* Feeds bob a plaintext to-device request from @sender's @from_device. */
 static void
 inject_request(
@@ -1583,5 +1696,7 @@ main(
 	                test_default_plaintext_sibling_injection);
 	g_test_add_func("/e2ee/verification/default-unencrypted-room-injection",
 	                test_default_unencrypted_room_injection);
+	g_test_add_func("/e2ee/verification/default-plaintext-refused-is-reported",
+	                test_default_plaintext_refused_is_reported);
 	return g_test_run();
 }
