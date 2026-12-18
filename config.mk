@@ -10,7 +10,7 @@
 # ── Project ────────────────────────────────────────────────────────────
 PROJECT_NAME  = matrix-glib
 VERSION_MAJOR = 0
-VERSION_MINOR = 21
+VERSION_MINOR = 22
 VERSION_MICRO = 0
 VERSION       = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
