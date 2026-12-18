@@ -29,9 +29,15 @@
  * come from that device: a `from_device` naming another one, an Olm
  * sender (to-device) or Megolm session (in-room) of another device, or a
  * plaintext message after the flow already saw an encrypted one, is
- * dropped, and anything but a cancel also cancels the flow
- * (m.user_mismatch).  A message from another user is dropped without
- * cancelling: in a room anybody can name the flow's event id.
+ * dropped without a word.  It never cancels the flow: whoever could send
+ * it (another device of the user, the homeserver) could otherwise kill a
+ * good verification.  A message from another user is dropped the same
+ * way.  Unless MatrixCryptoMachine:verification-allow-plaintext is set,
+ * a message no Olm or Megolm session ties to a device (plaintext
+ * to-device, an unencrypted room event) is dropped too, a request or a
+ * cancel excepted: without that, another device of the user could answer
+ * a plaintext flow with its own key and MAC, the user would compare a SAS
+ * with the injector, and the pinned device would be marked verified.
  *
  * Requests.  The other device's id must be printable ASCII without
  * spaces, at most 255 bytes; a sender may have at most
@@ -1784,18 +1790,27 @@ dispatch(
 
 	/* Another user: dropped, never a reason to cancel (anybody in the
 	 * room can relate an event to an in-room flow). */
-	if (is_final(self) || g_strcmp0(sender, self->other_user_id) != 0)
+	if (is_final(self) || self->machine == NULL || g_strcmp0(sender, self->other_user_id) != 0)
 		return;
 	from_device = matrix_json_object_get_string(content, "from_device");
 	is_cancel = strcmp(event_type, "m.key.verification.cancel") == 0;
 
+	/* Unauthenticated (plaintext to-device, unencrypted room): nothing
+	 * proves which device sent it, so by default only a cancel gets
+	 * through.  Dropped, not cancelled: the homeserver could send it. */
+	if (sender_device == NULL && !is_cancel && !self->machine->verification_allow_plaintext)
+	{
+		g_debug("E2EE: dropped an unauthenticated %s for flow %s (verification-allow-plaintext is off)",
+		        event_type, self->flow_id);
+		return;
+	}
+
 	/* The device binding: a message from another device of the user (or
-	 * one the homeserver made up) never reaches the state machine. */
+	 * one the homeserver made up) never reaches the state machine, and
+	 * never cancels the flow either: only the flow's own device can. */
 	if (!from_flow_device(self, from_device, sender_device))
 	{
 		g_debug("E2EE: dropped %s for flow %s: not from the flow's device", event_type, self->flow_id);
-		if (!is_cancel)
-			cancel_with(self, "m.user_mismatch", "A verification message came from another device");
 		return;
 	}
 	if (sender_device != NULL)

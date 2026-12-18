@@ -296,6 +296,7 @@ struct _MatrixCryptoMachine
 
 	/* Verification. */
 	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
+	gboolean              verification_allow_plaintext; /* :verification-allow-plaintext */
 
 	/* Dehydrated device (MSC3814). */
 	GBytes               *dehydration_key;     /* 32 bytes, wipe-on-free, or NULL */

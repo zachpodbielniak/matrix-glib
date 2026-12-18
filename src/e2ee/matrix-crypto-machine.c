@@ -41,6 +41,7 @@ enum
 	PROP_0,
 	PROP_READY,
 	PROP_KEY_BACKUP_STATE,
+	PROP_VERIFICATION_ALLOW_PLAINTEXT,
 	N_PROPS
 };
 
@@ -240,6 +241,28 @@ matrix_crypto_machine_get_property(
 	{
 	case PROP_READY:            g_value_set_boolean(value, self->ready); break;
 	case PROP_KEY_BACKUP_STATE: g_value_set_enum(value, self->backup_state); break;
+	case PROP_VERIFICATION_ALLOW_PLAINTEXT:
+		g_value_set_boolean(value, self->verification_allow_plaintext);
+		break;
+	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
+	}
+}
+
+static void
+matrix_crypto_machine_set_property(
+	GObject      *object,
+	guint         prop_id,
+	const GValue *value,
+	GParamSpec   *pspec
+){
+	MatrixCryptoMachine *self;
+
+	self = MATRIX_CRYPTO_MACHINE(object);
+	switch (prop_id)
+	{
+	case PROP_VERIFICATION_ALLOW_PLAINTEXT:
+		matrix_crypto_machine_set_verification_allow_plaintext(self, g_value_get_boolean(value));
+		break;
 	default: G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec); break;
 	}
 }
@@ -307,6 +330,7 @@ matrix_crypto_machine_class_init(
 	object_class->dispose = matrix_crypto_machine_dispose;
 	object_class->finalize = matrix_crypto_machine_finalize;
 	object_class->get_property = matrix_crypto_machine_get_property;
+	object_class->set_property = matrix_crypto_machine_set_property;
 
 	/**
 	 * MatrixCryptoMachine:ready:
@@ -326,6 +350,26 @@ matrix_crypto_machine_class_init(
 		g_param_spec_enum("key-backup-state", NULL, NULL, MATRIX_TYPE_KEY_BACKUP_STATE,
 		                  MATRIX_KEY_BACKUP_STATE_UNKNOWN,
 		                  G_PARAM_READABLE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
+
+	/**
+	 * MatrixCryptoMachine:verification-allow-plaintext:
+	 *
+	 * Whether interactive verification (SAS, QR) takes messages that no
+	 * Olm or Megolm session ties to a device: plaintext to-device
+	 * messages and events in unencrypted rooms.  %FALSE (the default)
+	 * drops an unauthenticated ready, start, accept, key, mac or done, so
+	 * another device of the user, or the homeserver, cannot answer a flow
+	 * in place of the device it is pinned to.  Requests and cancels are
+	 * taken either way.  Set it to %TRUE to verify with a client that
+	 * sends verification messages in the clear (to-device SAS from
+	 * Element, or from another matrix-glib); in-room verification in an
+	 * encrypted room is Megolm and works with the default.
+	 *
+	 * Since: 0.22.3
+	 */
+	properties[PROP_VERIFICATION_ALLOW_PLAINTEXT] =
+		g_param_spec_boolean("verification-allow-plaintext", NULL, NULL, FALSE,
+		                     G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS | G_PARAM_EXPLICIT_NOTIFY);
 	g_object_class_install_properties(object_class, N_PROPS, properties);
 
 	/**
@@ -1247,6 +1291,46 @@ matrix_crypto_machine_send_encrypted_to_device_finish(
 ){
 	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
+ * matrix_crypto_machine_get_verification_allow_plaintext:
+ * @self: a #MatrixCryptoMachine
+ *
+ * Returns: the #MatrixCryptoMachine:verification-allow-plaintext property
+ *
+ * Since: 0.22.3
+ */
+gboolean
+matrix_crypto_machine_get_verification_allow_plaintext(
+	MatrixCryptoMachine *self
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	return self->verification_allow_plaintext;
+}
+
+/**
+ * matrix_crypto_machine_set_verification_allow_plaintext:
+ * @self: a #MatrixCryptoMachine
+ * @allow: %TRUE to take verification messages no Olm or Megolm session
+ *   ties to a device
+ *
+ * Sets #MatrixCryptoMachine:verification-allow-plaintext.  It applies to
+ * every message handled from then on, flows already open included.
+ *
+ * Since: 0.22.3
+ */
+void
+matrix_crypto_machine_set_verification_allow_plaintext(
+	MatrixCryptoMachine *self,
+	gboolean             allow
+){
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	allow = allow != FALSE;
+	if (self->verification_allow_plaintext == allow)
+		return;
+	self->verification_allow_plaintext = allow;
+	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_VERIFICATION_ALLOW_PLAINTEXT]);
 }
 
 /* ── Sync hooks ──────────────────────────────────────────────────────── */

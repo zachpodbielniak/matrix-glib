@@ -315,6 +315,17 @@ matrix_crypto_machine_set_policy(
 	const MatrixCryptoPolicy *policy
 );
 
+gboolean
+matrix_crypto_machine_get_verification_allow_plaintext(
+	MatrixCryptoMachine *self
+);
+
+void
+matrix_crypto_machine_set_verification_allow_plaintext(
+	MatrixCryptoMachine *self,
+	gboolean             allow
+);
+
 /* ── Devices and identities ──────────────────────────────────────────── */
 
 GListModel *
