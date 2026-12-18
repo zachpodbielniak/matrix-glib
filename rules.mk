@@ -8,7 +8,7 @@
 # intermittently.  The stamp depends on the Makefile because the object
 # list (and so the directory list) is defined there.
 OBJ_DIRS       := $(sort $(dir $(LIB_OBJECTS) $(RTC_OBJECTS)))
-OBJ_DIRS_STAMP := $(OBJDIR)/.dirs-stamp
+# OBJ_DIRS_STAMP itself is set in the Makefile, ahead of its first use.
 
 $(OBJ_DIRS_STAMP): Makefile config.mk
 	@mkdir -p $(OBJ_DIRS) $(OUTDIR)/tests

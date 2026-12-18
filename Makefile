@@ -228,6 +228,13 @@ RTC_PUBLIC_HEADERS = \
 
 GENERATED_HEADERS = $(OUTDIR)/matrix-version-generated.h
 
+# The object-directory stamp is named here, before the rules below that
+# list it as an order-only prerequisite (the generated header and the .pc
+# files).  make expands a rule's prerequisites when it reads the rule, so a
+# variable first set later (rules.mk is included at the end) is empty there,
+# and those rules could run before build/release existed.
+OBJ_DIRS_STAMP := $(OBJDIR)/.dirs-stamp
+
 LIB_OBJECTS  = $(patsubst src/%.c,$(OBJDIR)/%.o,$(LIB_SOURCES))
 RTC_OBJECTS  = $(patsubst src/%.c,$(OBJDIR)/%.o,$(RTC_SOURCES))
 # test-rtc-*.c link the RTC library and exist only when RTC=1.
@@ -386,6 +393,7 @@ $(RTC_TYPELIB_FILE): $(RTC_GIR_FILE)
 tests test: $(TEST_BINS)
 	@bash tests/test-http-constructors.sh
 	@bash tests/test-source-helpers.sh
+	@bash tests/test-build-order.sh
 	@ran=0; failed=0; \
 	for t in $(TEST_BINS); do \
 		sandbox=$$(mktemp -d "$${TMPDIR:-/tmp}/matrix-glib-test.XXXXXX"); \
