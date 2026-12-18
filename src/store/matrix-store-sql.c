@@ -132,6 +132,35 @@ new_migrator(
 
 /* ── Helpers ─────────────────────────────────────────────────────────── */
 
+static gpointer io_hook;   /* MatrixStoreIoHook, atomic */
+
+/*
+ * matrix_store_sql_set_io_hook_for_testing:
+ * @hook: (nullable): called before every statement any SQL store or
+ *   thread handle runs, on the thread that runs it; NULL removes it
+ *
+ * For tests: a hook that stalls shows whether the main loop keeps
+ * ticking while the disk is slow, and one that looks at the calling
+ * thread shows where the store's I/O happens.
+ */
+void
+matrix_store_sql_set_io_hook_for_testing(
+	MatrixStoreIoHook hook
+){
+	g_atomic_pointer_set(&io_hook, (gpointer)hook);
+}
+
+/* Tells the test hook, if any, that @what is about to touch the disk. */
+static void
+call_io_hook(
+	const gchar *what
+){
+	MatrixStoreIoHook hook;
+
+	hook = (MatrixStoreIoHook)g_atomic_pointer_get(&io_hook);
+	if (hook != NULL)
+		hook(what);
+}
 
 /* orm-glib errors become MATRIX_ERROR_STORE (no values in them: every
  * statement is parameterised). */
@@ -159,6 +188,7 @@ tx_begin(
 	OrmConnection *connection,
 	GError       **error
 ){
+	call_io_hook("BEGIN IMMEDIATE");
 	return orm_connection_execute(connection, "BEGIN IMMEDIATE", error);
 }
 
@@ -167,6 +197,7 @@ tx_commit(
 	OrmConnection *connection,
 	GError       **error
 ){
+	call_io_hook("COMMIT");
 	if (orm_connection_execute(connection, "COMMIT", error))
 		return TRUE;
 	/* SQLite may leave the transaction open after a failed COMMIT
@@ -179,6 +210,7 @@ static void
 tx_rollback(
 	OrmConnection *connection
 ){
+	call_io_hook("ROLLBACK");
 	orm_connection_execute(connection, "ROLLBACK", NULL);
 }
 
@@ -219,6 +251,7 @@ sql_exec(
 	GError *local_error;
 	gboolean ok;
 
+	call_io_hook(sql);
 	local_error = NULL;
 	ok = orm_connection_execute_with_params(self->connection, sql, params, &local_error);
 	g_list_free_full(params, (GDestroyNotify)orm_value_free);
@@ -239,6 +272,7 @@ sql_query(
 	GError *local_error;
 	OrmResult *result;
 
+	call_io_hook(sql);
 	local_error = NULL;
 	result = orm_connection_query_prepared(self->connection, sql, params, &local_error);
 	g_list_free_full(params, (GDestroyNotify)orm_value_free);
@@ -360,6 +394,7 @@ configure_connection(
 	gboolean       owner,
 	GError       **error
 ){
+	call_io_hook("configure");
 	if (!orm_connection_execute(connection, "PRAGMA secure_delete = ON", error) ||
 	    !orm_connection_execute(connection, "PRAGMA busy_timeout = 5000", error))
 		return FALSE;

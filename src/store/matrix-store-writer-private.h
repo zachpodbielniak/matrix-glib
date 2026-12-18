@@ -182,6 +182,20 @@ matrix_store_wait_written_internal(
 	guint64      seq
 );
 
+/*
+ * MatrixStoreIoHook:
+ * @what: the statement (or "configure", "BEGIN IMMEDIATE", ...)
+ *
+ * Called by every SQL store and thread handle before it touches the
+ * database, on the thread that does.  Tests only.
+ */
+typedef void (*MatrixStoreIoHook)(const gchar *what);
+
+G_GNUC_INTERNAL void
+matrix_store_sql_set_io_hook_for_testing(
+	MatrixStoreIoHook hook
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_STORE_WRITER_PRIVATE_H */
