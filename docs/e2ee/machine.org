@@ -131,7 +131,7 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =security-warning(GError)= | something hostile or suspicious was refused (mismatched Olm payload, bad device signature, replay, untrusted forwarded key or secret) |
 | =to-device-decrypted(sender, MatrixDevice, type, JsonObject)= | an Olm-encrypted to-device message of an application type (anything but room keys, secrets, verification and =m.dummy=), after the payload's sender, recipient and Ed25519 key were checked against the sending device; the content is wiped after emission |
 
-Properties: =ready=, =key-backup-state= ([[file:backup.org][backup.org]]).
+Properties: =ready=, =key-backup-state= ([[file:backup.org][backup.org]]), =verification-allow-plaintext= (read-write, default =FALSE=: interactive verification drops messages no Olm or Megolm session ties to a device; see [[file:verification.org][verification.org]]; =matrix_crypto_machine_get_verification_allow_plaintext()= / =_set_=).
 
 * Canonical JSON
 
