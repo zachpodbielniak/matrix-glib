@@ -5,11 +5,15 @@
  *
  * matrix_crypto_machine_start_async() restores everything the machine
  * persisted: the Olm account, tracked users and their devices, Olm and
- * Megolm sessions, the Megolm replay records and the key backup state.
+ * Megolm sessions, the Megolm replay bounds and the key backup state.
  * Reading that is disk I/O (and SQLCipher page decryption), and turning
  * it into objects is JSON parsing plus one pickle decryption per
  * session: thousands of them on a long-lived account.  None of it runs
  * on the client's main context.
+ *
+ * The Megolm replay records are not read here: there is one per message
+ * ever decrypted.  Only each session's largest recorded index is (see
+ * read_replay_max()); check_replay() reads single records on demand.
  *
  * The read runs on the store's thread (matrix_store_run_async_internal()),
  * after every write queued before it, through the thread's own handle.
@@ -79,7 +83,7 @@ matrix_crypto_stored_free_internal(
 	g_clear_pointer(&stored->inbound, g_ptr_array_unref);
 	g_clear_pointer(&stored->outbound, g_ptr_array_unref);
 	g_clear_pointer(&stored->backup, json_object_unref);
-	g_clear_pointer(&stored->replay, g_hash_table_unref);
+	g_clear_pointer(&stored->replay_max, g_hash_table_unref);
 	g_free(stored);
 }
 
@@ -198,41 +202,79 @@ read_kind(
 	return out;
 }
 
-/* The replay records: "session_id|index" -> "event_id|ts". */
+/*
+ * read_replay_max:
+ * The largest Megolm message index recorded for each session, one small
+ * record per session ("e2ee.megolm_index_max").  The replay records
+ * themselves stay on disk (one per message ever decrypted: unbounded);
+ * an index above its session's largest cannot have one, so it needs no
+ * lookup.  A store written before these records existed has replay
+ * records and none of these: they are derived once, here, with one
+ * aggregate query, and written.
+ */
 static GHashTable *
-read_replay(
+read_replay_max(
 	MatrixStore  *handle,
 	GCancellable *cancellable
 ){
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GError) error = NULL;
-	GHashTable *replay;
+	GHashTable *max;
 	guint i;
 
-	replay = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
-	rows = matrix_store_list_pickles_internal(handle, MATRIX_E2EE_KIND_INDEX, &error);
+	max = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	rows = matrix_store_list_pickles_internal(handle, MATRIX_E2EE_KIND_INDEX_MAX, &error);
 	if (rows == NULL)
 	{
-		g_warning("E2EE: could not read the Megolm replay records: %s", error->message);
-		return replay;
+		g_warning("E2EE: could not read the Megolm replay bounds: %s", error->message);
+		return max;
 	}
 	for (i = 0; i < rows->len && !g_cancellable_is_cancelled(cancellable); i++)
 	{
 		MatrixStorePickleRow *row = g_ptr_array_index(rows, i);
 		g_autoptr(JsonObject) record = NULL;
-		const gchar *event_id;
-		gint64 ts;
+		gint64 n;
 
-		record = parse_record(MATRIX_E2EE_KIND_INDEX, row->pickle);
-		if (record == NULL)
-			continue;
-		event_id = matrix_json_object_get_string(record, "event_id");
-		ts = 0;
-		matrix_json_object_get_int(record, "ts", &ts);
-		g_hash_table_replace(replay, g_strdup(row->id),
-		                     g_strdup_printf("%s|%" G_GINT64_FORMAT, event_id != NULL ? event_id : "", ts));
+		record = parse_record(MATRIX_E2EE_KIND_INDEX_MAX, row->pickle);
+		if (record != NULL && matrix_json_object_get_int(record, "max", &n) && n >= 0 && n < G_MAXUINT32)
+			g_hash_table_replace(max, g_strdup(row->id), GUINT_TO_POINTER((guint)n + 1));
 	}
-	return replay;
+	if (rows->len > 0)
+		return max;
+
+	/* none yet: derive them from the replay records, once */
+	{
+		g_autoptr(GHashTable) derived = NULL;
+		GHashTableIter iter;
+		gpointer key;
+		gpointer value;
+		gboolean batched;
+
+		derived = matrix_store_max_index_by_group_internal(handle, MATRIX_E2EE_KIND_INDEX, &error);
+		if (derived == NULL)
+		{
+			g_warning("E2EE: could not derive the Megolm replay bounds: %s", error->message);
+			return max;
+		}
+		if (g_hash_table_size(derived) == 0)
+			return max;
+		batched = matrix_store_begin_batch(handle, NULL);
+		g_hash_table_iter_init(&iter, derived);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+		{
+			g_autofree gchar *json = g_strdup_printf("{\"max\":%u}", GPOINTER_TO_UINT(value) - 1);
+
+			if (!matrix_store_set_pickle(handle, MATRIX_E2EE_KIND_INDEX_MAX, key, json, &error))
+			{
+				g_warning("E2EE: could not store a Megolm replay bound: %s", error->message);
+				g_clear_error(&error);
+			}
+			g_hash_table_replace(max, g_strdup(key), value);
+		}
+		if (batched && !matrix_store_commit_batch(handle, &error))
+			g_warning("E2EE: could not store the Megolm replay bounds: %s", error->message);
+	}
+	return max;
 }
 
 /* The account record, and the account itself when the record is this
@@ -285,7 +327,7 @@ read_stored(
 	stored->olm = read_kind(handle, request, MATRIX_E2EE_KIND_OLM, TRUE, TRUE, cancellable);
 	stored->inbound = read_kind(handle, request, MATRIX_E2EE_KIND_INBOUND, TRUE, TRUE, cancellable);
 	stored->outbound = read_kind(handle, request, MATRIX_E2EE_KIND_OUTBOUND, FALSE, TRUE, cancellable);
-	stored->replay = read_replay(handle, cancellable);
+	stored->replay_max = read_replay_max(handle, cancellable);
 	{
 		g_autoptr(GError) local_error = NULL;
 		g_autofree gchar *json = NULL;

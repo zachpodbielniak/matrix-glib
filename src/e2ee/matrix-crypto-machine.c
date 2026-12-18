@@ -200,6 +200,9 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->inbound, g_hash_table_unref);
 	g_clear_pointer(&self->outbound, g_hash_table_unref);
 	g_clear_pointer(&self->replay, g_hash_table_unref);
+	g_queue_clear_full(&self->replay_order, g_free);
+	g_clear_pointer(&self->replay_max, g_hash_table_unref);
+	g_clear_pointer(&self->replay_lookups, g_hash_table_unref);
 	g_clear_pointer(&self->utd, g_hash_table_unref);
 	g_clear_pointer(&self->withheld_in, g_hash_table_unref);
 	g_clear_pointer(&self->room_jobs, g_hash_table_unref);
@@ -277,6 +280,10 @@ matrix_crypto_machine_init(
 	self->inbound = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, matrix_inbound_entry_free);
 	self->outbound = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, matrix_outbound_entry_free);
 	self->replay = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	g_queue_init(&self->replay_order);
+	self->replay_max = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	self->replay_lookups = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	                                             (GDestroyNotify)g_ptr_array_unref);
 	self->utd = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, utd_list_free);
 	self->withheld_in = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->room_jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, job_queue_free);
@@ -1638,7 +1645,7 @@ on_stored_read(
 	/* 2. Everything else persisted, already parsed and unpickled. */
 	matrix_crypto_machine_restore_users_internal(self, stored->users);
 	matrix_crypto_machine_restore_olm_internal(self, stored->olm);
-	matrix_crypto_machine_restore_megolm_internal(self, stored->inbound, stored->outbound, stored->replay);
+	matrix_crypto_machine_restore_megolm_internal(self, stored->inbound, stored->outbound, stored->replay_max);
 	matrix_crypto_machine_restore_backup_internal(self, stored->backup);
 	matrix_crypto_stored_free_internal(stored);
 

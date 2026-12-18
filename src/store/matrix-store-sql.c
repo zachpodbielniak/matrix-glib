@@ -39,6 +39,7 @@ struct _MatrixStoreSql
 	gboolean        batch;      /* a matrix_store_begin_batch() is open */
 	gboolean        handle;     /* a thread handle: shares the engine, owns no key */
 	MatrixStoreWriter *writer;  /* the store's thread (never a handle's): every write goes there */
+	gchar          *path;       /* the database file, canonical (not for handles) */
 };
 
 static void matrix_store_sql_iface_init(MatrixStoreInterface *iface);
@@ -330,7 +331,97 @@ sql_query_strv(
 	return (gchar **)g_ptr_array_free(out, FALSE);
 }
 
-/* ── Opening ─────────────────────────────────────────────────────────── */
+/* ── Closing ─────────────────────────────────────────────────────────── */
+
+/*
+ * Stores still closing, by database file: dropping a store hands the
+ * closing to its thread and returns at once, so a store opened again on
+ * the same file in this process first waits for that (opening is never
+ * done on a main loop: matrix_store_sql_new() blocks anyway).  Without
+ * it, a reopen could read before the old store's queue is written.
+ */
+static GMutex      closing_lock;
+static GCond       closing_cond;
+static GHashTable *closing;   /* canonical path -> count, under closing_lock */
+
+static void
+closing_add(
+	const gchar *path
+){
+	g_mutex_lock(&closing_lock);
+	if (closing == NULL)
+		closing = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	g_hash_table_replace(closing, g_strdup(path),
+	                     GUINT_TO_POINTER(GPOINTER_TO_UINT(g_hash_table_lookup(closing, path)) + 1));
+	g_mutex_unlock(&closing_lock);
+}
+
+static void
+closing_remove(
+	const gchar *path
+){
+	guint n;
+
+	g_mutex_lock(&closing_lock);
+	n = GPOINTER_TO_UINT(g_hash_table_lookup(closing, path));
+	if (n <= 1)
+		g_hash_table_remove(closing, path);
+	else
+		g_hash_table_replace(closing, g_strdup(path), GUINT_TO_POINTER(n - 1));
+	g_cond_broadcast(&closing_cond);
+	g_mutex_unlock(&closing_lock);
+}
+
+/*
+ * matrix_store_sql_wait_closed_internal:
+ * @path: a database file
+ *
+ * Blocks until no store on @path is still closing.  Never on a main
+ * loop: matrix_store_sql_new() calls it, and tests.
+ */
+void
+matrix_store_sql_wait_closed_internal(
+	const gchar *path
+){
+	g_autofree gchar *canonical = g_canonicalize_filename(path, NULL);
+
+	g_mutex_lock(&closing_lock);
+	while (closing != NULL && g_hash_table_contains(closing, canonical))
+		g_cond_wait(&closing_cond, &closing_lock);
+	g_mutex_unlock(&closing_lock);
+}
+
+/* What the store's thread closes for the store, after its last write. */
+typedef struct
+{
+	OrmConnection *connection;
+	OrmEngine     *engine;
+	gchar         *path;
+} Closing;
+
+/* On the store's thread: the store's own connection, then its key. */
+static void
+close_on_thread(
+	gpointer data
+){
+	Closing *c = data;
+
+	if (c->connection != NULL)
+	{
+		call_io_hook("close");
+		orm_connection_close(c->connection);
+		g_object_unref(c->connection);
+	}
+	if (c->engine != NULL)
+	{
+		orm_engine_clear_encryption_key(c->engine);
+		g_object_unref(c->engine);
+	}
+	if (c->path != NULL)
+		closing_remove(c->path);
+	g_free(c->path);
+	g_free(c);
+}
 
 static void
 matrix_store_sql_dispose(
@@ -339,16 +430,31 @@ matrix_store_sql_dispose(
 	MatrixStoreSql *self;
 
 	self = MATRIX_STORE_SQL(object);
-	/* everything queued is written first (an open batch is not) */
-	g_clear_pointer(&self->writer, matrix_store_writer_free_internal);
+	if (self->writer != NULL)
+	{
+		Closing *c = g_new0(Closing, 1);
+
+		/* Everything queued is written first (an open batch is not),
+		 * then the connections close, the store's own last (it holds
+		 * the key): all on the store's thread, which ends by itself.
+		 * Dropping a store never waits for the disk. */
+		c->connection = g_steal_pointer(&self->connection);
+		c->engine = g_steal_pointer(&self->engine);
+		c->path = g_strdup(self->path);
+		if (c->path != NULL)
+			closing_add(c->path);
+		matrix_store_writer_free_internal(g_steal_pointer(&self->writer), close_on_thread, c);
+	}
 	/* An unfinished batch is not committed: closing rolls it back. */
-	if (self->batch)
+	if (self->batch && self->connection != NULL)
 	{
 		tx_rollback(self->connection);
 		self->batch = FALSE;
 	}
+	/* A thread handle closes on the thread that drops it (its own). */
 	if (self->connection != NULL)
 	{
+		call_io_hook("close");
 		orm_connection_close(self->connection);
 		g_clear_object(&self->connection);
 	}
@@ -364,10 +470,21 @@ matrix_store_sql_dispose(
 }
 
 static void
+matrix_store_sql_finalize(
+	GObject *object
+){
+	g_free(MATRIX_STORE_SQL(object)->path);
+	G_OBJECT_CLASS(matrix_store_sql_parent_class)->finalize(object);
+}
+
+/* ── Opening ─────────────────────────────────────────────────────────── */
+
+static void
 matrix_store_sql_class_init(
 	MatrixStoreSqlClass *klass
 ){
 	G_OBJECT_CLASS(klass)->dispose = matrix_store_sql_dispose;
+	G_OBJECT_CLASS(klass)->finalize = matrix_store_sql_finalize;
 }
 
 static void
@@ -532,10 +649,13 @@ matrix_store_sql_new(
 		                    "orm-glib was built without SQLCipher; refusing an unencrypted store");
 		return NULL;
 	}
+	/* a store on this file dropped a moment ago finishes writing first */
+	matrix_store_sql_wait_closed_internal(path);
 	if (!prepare_paths(path, &existed, error))
 		return NULL;
 
 	self = g_object_new(MATRIX_TYPE_STORE_SQL, NULL);
+	self->path = g_canonicalize_filename(path, NULL);
 	local_error = NULL;
 	self->engine = orm_engine_new_sqlite(path, &local_error);
 	if (self->engine == NULL ||
@@ -1301,6 +1421,47 @@ matrix_store_sql_list_pickles_internal(
 		row->id = g_strdup(orm_row_get_string(orm_row, 0));
 		row->pickle = g_strdup(orm_row_get_string(orm_row, 1));
 		g_ptr_array_add(out, row);
+	}
+	return out;
+}
+
+/*
+ * matrix_store_sql_max_index_by_group_internal:
+ * For pickle ids of the form "group|number": the largest number of each
+ * group, in one aggregate query (no row is held in memory; the result is
+ * one entry per group).  Thread handles only, as
+ * matrix_store_sql_list_pickles_internal().
+ *
+ * Returns: (transfer full) (nullable): group -> GUINT_TO_POINTER(max + 1)
+ */
+GHashTable *
+matrix_store_sql_max_index_by_group_internal(
+	MatrixStoreSql *self,
+	const gchar    *kind,
+	GError        **error
+){
+	g_autoptr(OrmResult) result = NULL;
+	GHashTable *out;
+
+	result = sql_query(self,
+	                   "SELECT substr(id, 1, instr(id, '|') - 1), "
+	                   "max(CAST(substr(id, instr(id, '|') + 1) AS INTEGER)) "
+	                   "FROM pickles WHERE kind = ? AND instr(id, '|') > 1 GROUP BY 1",
+	                   param_str(NULL, kind), "read", error);
+	if (result == NULL)
+		return NULL;
+	out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	while (orm_result_next(result))
+	{
+		OrmRow *row = orm_result_get_row(result);
+		gint64 max;
+
+		if (row == NULL || orm_row_is_null(row, 0) || orm_row_is_null(row, 1))
+			continue;
+		max = orm_row_get_integer(row, 1);
+		if (max < 0 || max >= G_MAXUINT32)
+			continue;
+		g_hash_table_replace(out, g_strdup(orm_row_get_string(row, 0)), GUINT_TO_POINTER((guint)max + 1));
 	}
 	return out;
 }

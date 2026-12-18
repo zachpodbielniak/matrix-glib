@@ -49,6 +49,7 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_KIND_INBOUND    "e2ee.inbound"
 #define MATRIX_E2EE_KIND_OUTBOUND   "e2ee.outbound"
 #define MATRIX_E2EE_KIND_INDEX      "e2ee.megolm_index"
+#define MATRIX_E2EE_KIND_INDEX_MAX  "e2ee.megolm_index_max"
 #define MATRIX_E2EE_KIND_USER       "e2ee.user"
 #define MATRIX_E2EE_KEY_BACKUP      "e2ee.backup"
 
@@ -64,6 +65,9 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
 #define MATRIX_E2EE_MAX_UTD                (2000)
+/* Megolm replay records kept in memory (most recent sightings and
+ * lookups); older ones are read from the store when needed. */
+#define MATRIX_E2EE_REPLAY_CACHE           (4096)
 #define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
 #define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
 #define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
@@ -252,7 +256,11 @@ struct _MatrixCryptoMachine
 	/* Megolm. */
 	GHashTable           *inbound;       /* "session_id|room_id" -> MatrixInboundEntry* */
 	GHashTable           *outbound;      /* room_id -> MatrixOutboundEntry* */
-	GHashTable           *replay;        /* "session_id|index" -> "event_id|ts" */
+	GHashTable           *replay;        /* bounded cache: "session_id|index" -> "event_id|ts", "" known absent */
+	GQueue                replay_order;  /* its keys, oldest first (eviction) */
+	GHashTable           *replay_max;    /* session_id -> GUINT_TO_POINTER(largest recorded index + 1) */
+	GHashTable           *replay_lookups;/* key -> GPtrArray of GWeakRef: events waiting for a store read */
+	guint                 replay_waiting;/* events in replay_lookups */
 	GHashTable           *utd;           /* session_id -> GPtrArray<GWeakRef*> */
 	guint                 utd_count;
 	GHashTable           *withheld_in;   /* "session_id|room_id" -> code received */
@@ -372,7 +380,7 @@ typedef struct
 	GPtrArray        *inbound;        /* MatrixCryptoLoaded*, id "session_id|room_id" */
 	GPtrArray        *outbound;       /* MatrixCryptoLoaded*, id room_id */
 	JsonObject       *backup;         /* the key backup state, or NULL */
-	GHashTable       *replay;         /* "session_id|index" -> "event_id|ts" */
+	GHashTable       *replay_max;     /* session_id -> GUINT_TO_POINTER(largest recorded index + 1) */
 } MatrixCryptoStored;
 
 G_GNUC_INTERNAL void
@@ -757,7 +765,7 @@ matrix_crypto_machine_restore_megolm_internal(
 	MatrixCryptoMachine *self,
 	GPtrArray           *inbound,
 	GPtrArray           *outbound,
-	GHashTable          *replay
+	GHashTable          *replay_max
 );
 
 G_GNUC_INTERNAL MatrixInboundEntry *

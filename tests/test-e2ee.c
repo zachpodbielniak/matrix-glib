@@ -1554,9 +1554,19 @@ test_persistence(void)
 	/* Devices and their trust survived. */
 	g_assert_true(matrix_device_is_verified(matrix_crypto_machine_get_device(p.bob->machine, E2EE_USER_A, "ALICE1")));
 
-	/* The old event decrypts again; a new one too. */
+	/* The old event decrypts again (once its replay record is read, on
+	 * the store's thread: an old index is not decided on the main
+	 * loop); a new one too. */
 	again = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event));
-	g_assert_true(matrix_crypto_machine_decrypt_room_event(p.bob->machine, again, NULL));
+	{
+		g_autoptr(GError) pending = NULL;
+
+		if (!matrix_crypto_machine_decrypt_room_event(p.bob->machine, again, &pending))
+		{
+			g_assert_error(pending, G_IO_ERROR, G_IO_ERROR_PENDING);
+			e2ee_settle_one(p.bob);
+		}
+	}
 	g_assert_cmpint(matrix_encrypted_event_get_verification(again), ==, MATRIX_EVENT_VERIFICATION_VERIFIED);
 	e2ee_sync(p.alice);
 	e2ee_sync(p.bob);

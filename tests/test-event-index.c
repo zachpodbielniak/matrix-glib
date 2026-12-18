@@ -6,6 +6,7 @@
 
 #include "mock-homeserver.c"
 #include "rooms/matrix-room-private.h"
+#include "store/matrix-event-index-worker-private.h"
 
 #include <string.h>
 #include <glib/gstdio.h>
@@ -898,9 +899,11 @@ test_threaded(void)
 	matrix_client_set_index_encrypted(f.client, FALSE);
 	g_assert_cmpint(run_history(&f, NULL), ==, MATRIX_EVENT_INDEXER_CHUNK + 5 + 1);
 
-	/* queued writes survive the client's end */
+	/* queued writes survive the client's end (dropping it does not
+	 * wait: the index thread finishes its queue by itself) */
 	feed_timeline(&f, ROOM, MSG("$last", "@bob:example.org", "9100", TEXT("last words")));
 	g_clear_object(&f.client);
+	matrix_index_worker_wait_stopped_for_testing();
 	{
 		g_autoptr(MatrixEventQuery) q = matrix_event_query_new();
 		g_autoptr(GPtrArray) rows = NULL;

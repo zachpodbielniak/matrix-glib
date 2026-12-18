@@ -63,6 +63,11 @@ struct _MatrixIndexWorker
 	GAsyncQueue *jobs;
 };
 
+/* Index threads told to stop that have not ended (they finish alone). */
+static GMutex stopping_lock;
+static GCond  stopping_cond;
+static guint  stopping;   /* threads told to stop that have not ended */
+
 /* What a read answers. */
 typedef struct
 {
@@ -275,8 +280,16 @@ worker_main(
 		if (stop)
 			break;
 	}
-	/* closed here too: closing checkpoints the log */
+	/* closed here too (closing checkpoints the log), and the worker
+	 * freed: whoever stopped it did not wait (worker_free_internal()) */
 	g_clear_object(&self->handle);
+	g_async_queue_unref(self->jobs);
+	g_clear_object(&self->store);
+	g_free(self);
+	g_mutex_lock(&stopping_lock);
+	stopping--;
+	g_cond_broadcast(&stopping_cond);
+	g_mutex_unlock(&stopping_lock);
 	return NULL;
 }
 
@@ -294,6 +307,18 @@ submit(
 	}
 	run_job(self->store, job);
 	job_free(job);
+}
+
+/* ── stopped threads still finishing ─────────────────────────────────── */
+
+/* Blocks until every stopped index thread has ended.  Tests only. */
+void
+matrix_index_worker_wait_stopped_for_testing(void)
+{
+	g_mutex_lock(&stopping_lock);
+	while (stopping > 0)
+		g_cond_wait(&stopping_cond, &stopping_lock);
+	g_mutex_unlock(&stopping_lock);
 }
 
 /* ── the API ─────────────────────────────────────────────────────────── */
@@ -323,7 +348,9 @@ matrix_index_worker_new_internal(
  * matrix_index_worker_free_internal:
  *
  * Lets the thread finish what it was given (writes are not lost), then
- * ends it.
+ * ends it.  Nothing here waits: the thread is detached, finishes its
+ * queue, closes its connection and frees the worker by itself (the
+ * caller must not touch it again).
  */
 void
 matrix_index_worker_free_internal(
@@ -336,9 +363,12 @@ matrix_index_worker_free_internal(
 		Job *stop = g_new0(Job, 1);
 
 		stop->kind = JOB_STOP;
+		g_mutex_lock(&stopping_lock);
+		stopping++;
+		g_mutex_unlock(&stopping_lock);
+		g_thread_unref(g_steal_pointer(&self->thread));
 		g_async_queue_push(self->jobs, stop);
-		g_thread_join(self->thread);
-		g_async_queue_unref(self->jobs);
+		return;
 	}
 	g_clear_object(&self->handle);
 	g_clear_object(&self->store);

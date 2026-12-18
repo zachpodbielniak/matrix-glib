@@ -1256,3 +1256,51 @@ matrix_store_read_values_finish_internal(
 ){
 	return matrix_store_run_finish_internal(self, result, error);
 }
+
+/*
+ * matrix_store_max_index_by_group_internal:
+ * For pickle ids of the form "group|number" (the Megolm replay records:
+ * session id and message index): the largest number of each group.  On
+ * a thread handle of the SQL store this is one aggregate query; any
+ * other store walks the ids.
+ *
+ * Returns: (transfer full) (nullable): group -> GUINT_TO_POINTER(max + 1),
+ *   or %NULL with @error set
+ */
+GHashTable *
+matrix_store_max_index_by_group_internal(
+	MatrixStore *self,
+	const gchar *kind,
+	GError     **error
+){
+	g_auto(GStrv) ids = NULL;
+	GHashTable *out;
+	guint i;
+
+	g_return_val_if_fail(MATRIX_IS_STORE(self), NULL);
+	g_return_val_if_fail(kind != NULL, NULL);
+
+	if (MATRIX_IS_STORE_SQL(self) && writer_of(self) == NULL)
+		return matrix_store_sql_max_index_by_group_internal(MATRIX_STORE_SQL(self), kind, error);
+	ids = matrix_store_list_pickle_ids(self, kind, error);
+	if (ids == NULL)
+		return NULL;
+	out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	for (i = 0; ids[i] != NULL; i++)
+	{
+		const gchar *bar = strchr(ids[i], '|');
+		g_autofree gchar *group = NULL;
+		guint64 n;
+		gchar *end;
+
+		if (bar == NULL || bar == ids[i] || bar[1] == '\0')
+			continue;
+		n = g_ascii_strtoull(bar + 1, &end, 10);
+		if (*end != '\0' || n >= G_MAXUINT32)
+			continue;
+		group = g_strndup(ids[i], bar - ids[i]);
+		if (GPOINTER_TO_UINT(g_hash_table_lookup(out, group)) < (guint)n + 1)
+			g_hash_table_replace(out, g_steal_pointer(&group), GUINT_TO_POINTER((guint)n + 1));
+	}
+	return out;
+}

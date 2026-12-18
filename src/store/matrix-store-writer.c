@@ -71,6 +71,8 @@ typedef struct
 	GDestroyNotify         data_free;
 	GDestroyNotify         result_free;
 	GTask                 *task;        /* no source object: it may be freed on the thread */
+	GDestroyNotify         last;        /* JOB_STOP: run on the thread once it is done */
+	gpointer               last_data;
 } Job;
 
 /* (seq, key): the overlay entries in the order they were queued. */
@@ -338,11 +340,23 @@ run_func(
 		g_task_return_pointer(job->task, result, job->result_free);
 }
 
+static void writer_destroy(MatrixStoreWriter *self);
+
+/*
+ * writer_thread:
+ * Runs the jobs in order until JOB_STOP.  The stop job owns the writer:
+ * once everything queued before it is written, the thread closes its
+ * connection, runs the stop job's @last (the store closing its own
+ * connection) and frees the writer, all here, so whoever dropped the
+ * store never waits for any of it.
+ */
 static gpointer
 writer_thread(
 	gpointer data
 ){
 	MatrixStoreWriter *self = data;
+	GDestroyNotify last = NULL;
+	gpointer last_data = NULL;
 
 	for (;;)
 	{
@@ -358,10 +372,18 @@ writer_thread(
 			self->done_seq = job->seq;
 		g_cond_broadcast(&self->cond);
 		g_mutex_unlock(&self->lock);
+		if (kind == JOB_STOP)
+		{
+			last = job->last;
+			last_data = job->last_data;
+		}
 		job_free(job);
 		if (kind == JOB_STOP)
 			break;
 	}
+	writer_destroy(self);
+	if (last != NULL)
+		last(last_data);
 	return NULL;
 }
 
@@ -389,28 +411,13 @@ matrix_store_writer_new_internal(
 	return self;
 }
 
-/*
- * matrix_store_writer_free_internal:
- *
- * Writes everything queued (an open batch is not committed: rolled
- * back, as closing a database does), then stops the thread.
- */
-void
-matrix_store_writer_free_internal(
+/* On the thread, after its last job: its connection and the writer. */
+static void
+writer_destroy(
 	MatrixStoreWriter *self
 ){
-	Job *stop;
-
-	if (self == NULL)
-		return;
-	matrix_store_writer_rollback_internal(self);
-	stop = g_new0(Job, 1);
-	stop->kind = JOB_STOP;
-	stop->seq = ++self->enqueued_seq;
-	g_async_queue_push(self->jobs, stop);
-	g_thread_join(self->thread);
 	g_async_queue_unref(self->jobs);
-	g_object_unref(self->handle);
+	g_object_unref(self->handle);   /* closes the thread's connection here */
 	g_clear_error(&self->failed);
 	g_hash_table_unref(self->overlay);
 	g_hash_table_unref(self->rooms);
@@ -418,6 +425,43 @@ matrix_store_writer_free_internal(
 	g_mutex_clear(&self->lock);
 	g_cond_clear(&self->cond);
 	g_free(self);
+}
+
+/*
+ * matrix_store_writer_free_internal:
+ * @last: (nullable): run on the thread once everything is written and
+ *   the thread's connection is closed
+ * @last_data: data for @last
+ *
+ * Writes everything queued (an open batch is not committed: rolled
+ * back, as closing a database does), then stops the thread.  Nothing
+ * here waits: the thread does the rest on its own and frees the writer
+ * (the caller must not touch it again).  The thread is detached.
+ */
+void
+matrix_store_writer_free_internal(
+	MatrixStoreWriter *self,
+	GDestroyNotify     last,
+	gpointer           last_data
+){
+	Job *stop;
+
+	if (self == NULL)
+	{
+		if (last != NULL)
+			last(last_data);
+		return;
+	}
+	matrix_store_writer_rollback_internal(self);
+	stop = g_new0(Job, 1);
+	stop->kind = JOB_STOP;
+	stop->seq = ++self->enqueued_seq;
+	stop->last = last;
+	stop->last_data = last_data;
+	/* detach: the thread ends (and frees everything) by itself */
+	g_thread_unref(self->thread);
+	self->thread = NULL;
+	g_async_queue_push(self->jobs, stop);
 }
 
 /* ── Queueing (main loop) ────────────────────────────────────────────── */

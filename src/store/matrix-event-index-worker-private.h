@@ -105,6 +105,11 @@ matrix_index_worker_read_finish_internal(
 	GError      **error
 );
 
+/* Blocks until every index thread that was stopped has finished its
+ * queue (dropping a client does not wait for it).  Tests only. */
+G_GNUC_INTERNAL void
+matrix_index_worker_wait_stopped_for_testing(void);
+
 G_END_DECLS
 
 #endif /* MATRIX_EVENT_INDEX_WORKER_PRIVATE_H */

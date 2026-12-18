@@ -38,6 +38,7 @@
 
 #include "e2ee/matrix-crypto-machine-private.h"
 #include "rooms/matrix-room-private.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -320,7 +321,7 @@ matrix_crypto_machine_restore_megolm_internal(
 	MatrixCryptoMachine *self,
 	GPtrArray           *inbound,
 	GPtrArray           *outbound,
-	GHashTable          *replay
+	GHashTable          *replay_max
 ){
 	GHashTableIter hiter;
 	gpointer hkey;
@@ -381,15 +382,14 @@ matrix_crypto_machine_restore_megolm_internal(
 		g_hash_table_replace(self->outbound, g_strdup(loaded->id), entry);
 	}
 
-	/* Replay records: every (session, index) this device ever decrypted.
-	 * The table is complete from here on (each new sighting is added as
-	 * it is saved), so a decryption never reads the store. */
-	if (replay != NULL)
+	/* Replay bounds: the largest index recorded per session (the
+	 * records themselves stay on disk; see check_replay()). */
+	if (replay_max != NULL)
 	{
-		g_hash_table_iter_init(&hiter, replay);
+		g_hash_table_iter_init(&hiter, replay_max);
 		while (g_hash_table_iter_next(&hiter, &hkey, &hvalue))
-			if (!g_hash_table_contains(self->replay, hkey))
-				g_hash_table_insert(self->replay, g_strdup(hkey), g_strdup(hvalue));
+			if (GPOINTER_TO_UINT(g_hash_table_lookup(self->replay_max, hkey)) < GPOINTER_TO_UINT(hvalue))
+				g_hash_table_replace(self->replay_max, g_strdup(hkey), hvalue);
 	}
 }
 
@@ -569,47 +569,256 @@ matrix_crypto_machine_handle_withheld_internal(
 
 /* ── Decryption ──────────────────────────────────────────────────────── */
 
-/* Replay check and record: (session, index) -> (event id, ts). */
-static gboolean
-check_replay(
+/*
+ * Replay protection: one event per (session, message index), forever.
+ *
+ * Every first sighting is recorded on disk ("e2ee.megolm_index", one
+ * record per message: unbounded, so never all in memory).  In memory:
+ *
+ *   - a bounded cache of records (MATRIX_E2EE_REPLAY_CACHE entries, the
+ *     oldest evicted first): the recent sightings, and records read back;
+ *     "" marks an index known to have no record;
+ *   - per session, the largest index ever recorded (+1), persisted as a
+ *     small record of its own ("e2ee.megolm_index_max") *before* the
+ *     index record, so a crash between the two leaves the bound high
+ *     (a needless lookup), never low (a missed replay).
+ *
+ * An index above its session's bound has no record: a first sighting,
+ * answered at once (the usual case: every new message).  One at or
+ * below the bound that the cache does not hold (an old message seen
+ * again: a restore, back-pagination, a redelivery after a restart) is
+ * looked up on the store's thread; the event waits, still PENDING, and
+ * is decrypted again when the record is in (decrypt_room_event() fails
+ * it with G_IO_ERROR_PENDING meanwhile).  Nothing reads the store on the
+ * client's context.
+ */
+
+typedef enum
+{
+	REPLAY_OK,
+	REPLAY_REUSED,
+	REPLAY_PENDING
+} ReplayVerdict;
+
+/* Caches @value for @key, evicting the oldest beyond the bound. */
+static void
+replay_cache(
 	MatrixCryptoMachine *self,
-	const gchar         *session_id,
+	const gchar         *key,
+	const gchar         *value
+){
+	if (!g_hash_table_contains(self->replay, key))
+		g_queue_push_tail(&self->replay_order, g_strdup(key));
+	g_hash_table_replace(self->replay, g_strdup(key), g_strdup(value));
+	while (g_queue_get_length(&self->replay_order) > MATRIX_E2EE_REPLAY_CACHE)
+	{
+		g_autofree gchar *oldest = g_queue_pop_head(&self->replay_order);
+
+		g_hash_table_remove(self->replay, oldest);
+	}
+}
+
+/* What a replay lookup carries back. */
+typedef struct
+{
+	GWeakRef  machine;
+	gchar    *key;
+	gchar    *session_id;
+} ReplayLookup;
+
+static void
+replay_lookup_free(
+	gpointer data
+){
+	ReplayLookup *lookup = data;
+
+	g_weak_ref_clear(&lookup->machine);
+	g_free(lookup->key);
+	g_free(lookup->session_id);
+	g_free(lookup);
+}
+
+/* On the store's thread: one record, as "event_id|ts" ("" if none). */
+static gpointer
+read_replay_record(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	const gchar *key = data;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *json = NULL;
+	JsonObject *record;
+	gint64 ts;
+
+	json = matrix_store_get_pickle(handle, MATRIX_E2EE_KIND_INDEX, key, error);
+	if (json == NULL)
+		return (error != NULL && *error != NULL) ? NULL : g_strdup("");
+	node = *json != '\0' ? matrix_json_parse_object(json, strlen(json), NULL) : NULL;
+	if (node == NULL)
+		return g_strdup("");
+	record = json_node_get_object(node);
+	ts = 0;
+	matrix_json_object_get_int(record, "ts", &ts);
+	return g_strdup_printf("%s|%" G_GINT64_FORMAT,
+	                       matrix_json_object_get_string(record, "event_id") != NULL ?
+	                       matrix_json_object_get_string(record, "event_id") : "", ts);
+}
+
+/* The record is in (on the client's context): cache it, then decrypt
+ * the events that waited for it. */
+static void
+on_replay_record(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	ReplayLookup *lookup = user_data;
+	g_autoptr(MatrixCryptoMachine) self = g_weak_ref_get(&lookup->machine);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *value = NULL;
+	g_autoptr(GPtrArray) waiting = NULL;
+	gpointer stolen_key;
+	gpointer stolen_value;
+	guint i;
+
+	value = matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error);
+	if (self == NULL)
+	{
+		replay_lookup_free(lookup);
+		return;
+	}
+	matrix_crypto_machine_op_end_internal(self);
+	if (g_hash_table_steal_extended(self->replay_lookups, lookup->key, &stolen_key, &stolen_value))
+	{
+		g_free(stolen_key);
+		waiting = stolen_value;
+		self->replay_waiting = self->replay_waiting >= waiting->len ? self->replay_waiting - waiting->len : 0;
+	}
+	if (value == NULL)
+	{
+		/* the store failed: the events stay undecrypted (PENDING) and
+		 * are tried again the next time they are processed */
+		g_warning("E2EE: could not read a Megolm replay record: %s", error->message);
+		replay_lookup_free(lookup);
+		return;
+	}
+	/* a sighting recorded meanwhile wins over what the disk said */
+	if (!g_hash_table_contains(self->replay, lookup->key))
+		replay_cache(self, lookup->key, value);
+	for (i = 0; waiting != NULL && i < waiting->len; i++)
+	{
+		g_autoptr(GObject) event = g_weak_ref_get(g_ptr_array_index(waiting, i));
+
+		if (event != NULL)
+			matrix_crypto_machine_decrypt_room_event(self, MATRIX_ENCRYPTED_EVENT(event), NULL);
+	}
+	replay_lookup_free(lookup);
+}
+
+/* Queues @event behind the store read of @key (one read per key). */
+static void
+replay_wait(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event,
+	const gchar          *session_id,
+	const gchar          *key
+){
+	GPtrArray *waiting;
+	GWeakRef *ref;
+	guint i;
+
+	waiting = g_hash_table_lookup(self->replay_lookups, key);
+	if (waiting == NULL)
+	{
+		ReplayLookup *lookup = g_new0(ReplayLookup, 1);
+
+		waiting = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_e2ee_weak_ref_free);
+		g_hash_table_insert(self->replay_lookups, g_strdup(key), waiting);
+		g_weak_ref_init(&lookup->machine, self);
+		lookup->key = g_strdup(key);
+		lookup->session_id = g_strdup(session_id);
+		matrix_crypto_machine_op_begin_internal(self);
+		matrix_store_run_async_internal(matrix_crypto_machine_get_store_internal(self), read_replay_record,
+		                                g_strdup(key), g_free, g_free, NULL, on_replay_record, lookup);
+	}
+	for (i = 0; i < waiting->len; i++)
+	{
+		g_autoptr(GObject) alive = g_weak_ref_get(g_ptr_array_index(waiting, i));
+
+		if (alive == G_OBJECT(event))
+			return;
+	}
+	/* bounded like the undecryptable list: past it, the event is not
+	 * remembered and is decrypted the next time it is processed */
+	if (self->replay_waiting >= MATRIX_E2EE_MAX_UTD)
+		return;
+	ref = g_new0(GWeakRef, 1);
+	g_weak_ref_init(ref, event);
+	g_ptr_array_add(waiting, ref);
+	self->replay_waiting++;
+}
+
+/* Replay check and record: (session, index) -> (event id, ts). */
+static ReplayVerdict
+check_replay(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event,
+	const gchar          *session_id,
 	guint32              index,
-	const gchar         *event_id,
+	const gchar          *event_id,
 	gint64               ts,
 	GError             **error
 ){
 	g_autofree gchar *key = NULL;
 	g_autofree gchar *expected = NULL;
 	const gchar *seen;
+	guint bound;
 
 	key = g_strdup_printf("%s|%u", session_id, index);
 	expected = g_strdup_printf("%s|%" G_GINT64_FORMAT, event_id, ts);
-	/* The table holds every stored record (restored at start, before
-	 * the machine decrypts anything) and every sighting since. */
 	seen = g_hash_table_lookup(self->replay, key);
-	if (seen != NULL)
+	bound = GPOINTER_TO_UINT(g_hash_table_lookup(self->replay_max, session_id));
+	if (seen == NULL && index < bound)
+	{
+		/* recorded once, perhaps: ask the disk, off the main loop */
+		replay_wait(self, event, session_id, key);
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_PENDING,
+		                    "The replay record of this Megolm message index is being read");
+		return REPLAY_PENDING;
+	}
+	if (seen != NULL && *seen != '\0')
 	{
 		if (strcmp(seen, expected) != 0)
 		{
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_REPLAY,
 			                    "A different event reused this Megolm message index (replay)");
-			return FALSE;
+			return REPLAY_REUSED;
 		}
-		return TRUE;
+		return REPLAY_OK;
 	}
 
-	/* First sighting: remember it persistently. */
+	/* First sighting: remember it persistently, the session's bound
+	 * first (see above). */
 	{
 		g_autoptr(JsonObject) record = NULL;
 
+		if (index >= bound)
+		{
+			g_autoptr(JsonObject) max = json_object_new();
+
+			json_object_set_int_member(max, "max", index);
+			matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_INDEX_MAX, session_id, max);
+			g_hash_table_replace(self->replay_max, g_strdup(session_id), GUINT_TO_POINTER(index + 1));
+		}
 		record = json_object_new();
 		json_object_set_string_member(record, "event_id", event_id);
 		json_object_set_int_member(record, "ts", ts);
 		matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_INDEX, key, record);
-		g_hash_table_replace(self->replay, g_strdup(key), g_steal_pointer(&expected));
+		replay_cache(self, key, expected);
 	}
-	return TRUE;
+	return REPLAY_OK;
 }
 
 /* Remembers an undecryptable event for a retry when its key arrives. */
@@ -675,6 +884,13 @@ fail_event(
  * withheld), %MATRIX_ERROR_REPLAY, %MATRIX_ERROR_PROTOCOL (malformed, or
  * the plaintext names another room), %MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX
  * or %MATRIX_ERROR_NOT_SUPPORTED.
+ *
+ * %G_IO_ERROR_PENDING is not a failure and is not recorded on @event:
+ * the message is an old one (its Megolm index was seen before), and the
+ * replay record that says whether it is this very event is being read
+ * from the store, off the main loop.  @event stays
+ * %MATRIX_EVENT_VERIFICATION_PENDING and is decrypted again, by itself,
+ * when the record is in.
  *
  * Returns: %TRUE if @event was decrypted
  */
@@ -783,11 +999,21 @@ matrix_crypto_machine_decrypt_room_event(
 		                                             "The decrypted event belongs to another room"), error);
 	}
 
-	/* 5. Replay protection: one event per (session, message index). */
-	if (!check_replay(self, session_id, index, event_id, ts, &local_error))
+	/* 5. Replay protection: one event per (session, message index).
+	 *    An old index whose record is not in memory is read on the
+	 *    store's thread first: the event stays PENDING meanwhile and is
+	 *    decrypted again when the record is in. */
+	switch (check_replay(self, event, session_id, index, event_id, ts, &local_error))
 	{
+	case REPLAY_PENDING:
+		g_propagate_error(error, local_error);
+		return FALSE;
+	case REPLAY_REUSED:
 		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_REPLAY, local_error->message);
 		return fail_event(event, local_error, error);
+	case REPLAY_OK:
+	default:
+		break;
 	}
 
 	/* 6. Who sent it, as far as the key can tell. */

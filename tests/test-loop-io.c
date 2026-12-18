@@ -18,9 +18,16 @@
  *                            time (the replay records);
  *   /off-loop/sync-start     starting sync v2 and sliding sync from a
  *                            stored position and filter;
+ *   /off-loop/replay-across-restart
+ *                            an old Megolm index seen again after a
+ *                            restart (its record read on the store's
+ *                            thread, the event waiting), on a store from
+ *                            before the replay bounds;
  *   /off-loop/new-room       a sync batch that brings a room the client
  *                            did not have (restored from the store,
- *                            here a rejoined room with its old name).
+ *                            here a rejoined room with its old name);
+ *   /off-loop/drop           dropping the client and its store while
+ *                            the store's thread is busy.
  */
 
 #include "mock-e2ee.c"
@@ -160,6 +167,8 @@ store_dir_free(
 	static const gchar * const suffixes[] = { "", "-wal", "-shm", NULL };
 	guint i;
 
+	/* a store dropped a moment ago may still be closing */
+	matrix_store_sql_wait_closed_internal(sd->path);
 	for (i = 0; suffixes[i] != NULL; i++)
 	{
 		g_autofree gchar *file = g_strconcat(sd->path, suffixes[i], NULL);
@@ -263,7 +272,9 @@ test_crypto_start(void)
 	g_assert_cmpuint(g_hash_table_size(alice->machine->inbound), >, 0);
 	g_assert_cmpuint(g_hash_table_size(alice->machine->outbound), >, 0);
 	g_assert_cmpuint(g_hash_table_size(alice->machine->olm), >, 0);
-	g_assert_cmpuint(g_hash_table_size(alice->machine->replay), >, 0);
+	/* the replay records stay on disk: only each session's bound */
+	g_assert_cmpuint(g_hash_table_size(alice->machine->replay), ==, 0);
+	g_assert_cmpuint(g_hash_table_size(alice->machine->replay_max), >, 0);
 	g_assert_nonnull(g_hash_table_lookup(alice->machine->users, E2EE_USER_B));
 
 	/* A Megolm index seen for the first time. */
@@ -304,11 +315,49 @@ rebuilt(
 	return MATRIX_ENCRYPTED_EVENT(out);
 }
 
+/* Removes every replay bound from @store: a store from before they
+ * existed (replay records only). */
+static void
+forget_replay_bounds(
+	MatrixStore *store
+){
+	g_auto(GStrv) ids = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	ids = matrix_store_list_pickle_ids(store, MATRIX_E2EE_KIND_INDEX_MAX, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(ids), >, 0);
+	for (i = 0; ids[i] != NULL; i++)
+		g_assert_true(matrix_store_set_pickle(store, MATRIX_E2EE_KIND_INDEX_MAX, ids[i], NULL, &error));
+	g_assert_true(matrix_store_flush(store, &error));
+	g_assert_no_error(error);
+}
+
+/* Decrypts @event, which may have to wait for its replay record to be
+ * read on the store's thread; the result is then on @event. */
+static void
+decrypt_waiting(
+	E2eeDevice           *device,
+	MatrixEncryptedEvent *event
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_crypto_machine_decrypt_room_event(device->machine, event, &error))
+	{
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+		g_assert_cmpint(matrix_encrypted_event_get_verification(event), ==, MATRIX_EVENT_VERIFICATION_PENDING);
+		e2ee_settle_one(device);
+	}
+}
+
 /*
- * The replay records restored at start still refuse a replay across a
- * restart: a message's Megolm index, delivered again under another event
- * id, is MATRIX_ERROR_REPLAY, and the check reads nothing from the store
- * on the main loop.  The original event still decrypts.
+ * A replay is still refused across a restart, though the replay records
+ * stay on disk: a message's Megolm index, delivered again under another
+ * event id, is MATRIX_ERROR_REPLAY once its record is read (on the
+ * store's thread; the event waits, PENDING).  The original event still
+ * decrypts.  The store here predates the replay bounds (only records):
+ * start derives them.  Nothing reads the store on the main loop.
  */
 static void
 test_replay_across_restart(void)
@@ -341,20 +390,37 @@ test_replay_across_restart(void)
 	g_assert_cmpstr(body_of_decrypted(original), ==, "only once");
 	g_assert_true(matrix_store_flush(alice->store, &error));
 	e2ee_device_stop(alice);
-	e2ee_device_start(alice);
-
-	/* the same event again decrypts; the same ciphertext under another
-	 * event id is a replay, known from the record restored at start */
+	forget_replay_bounds(alice->store);
 	g_atomic_int_set(&loop_calls, 0);
-	again = rebuilt(original, matrix_event_get_event_id(original));
-	g_assert_true(matrix_crypto_machine_decrypt_room_event(alice->machine, again, &error));
-	g_assert_no_error(error);
+	e2ee_device_start(alice);
+	g_assert_cmpuint(g_hash_table_size(alice->machine->replay_max), >, 0);
+
+	/* the same ciphertext under another event id first: a replay, once
+	 * its record is read */
 	warnings = alice->warnings;
 	replayed = rebuilt(original, "$replayed:example.org");
 	g_assert_false(matrix_crypto_machine_decrypt_room_event(alice->machine, replayed, &error));
-	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_REPLAY);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_PENDING);
+	g_clear_error(&error);
+	e2ee_settle_one(alice);
+	g_assert_cmpint(matrix_encrypted_event_get_verification(replayed), ==, MATRIX_EVENT_VERIFICATION_UNDECRYPTABLE);
+	g_assert_null(matrix_encrypted_event_get_decrypted(replayed));
 	g_assert_cmpuint(alice->warnings, >, warnings);
+
+	/* the same event again decrypts (its record is cached now) */
+	again = rebuilt(original, matrix_event_get_event_id(original));
+	decrypt_waiting(alice, again);
+	g_assert_cmpstr(body_of_decrypted(MATRIX_EVENT(again)), ==, "only once");
 	g_assert_cmpint(g_atomic_int_get(&loop_calls), ==, 0);
+
+	/* the bounds were written: a further start reads them */
+	e2ee_device_stop(alice);
+	g_assert_true(matrix_store_flush(alice->store, &error));
+	{
+		g_auto(GStrv) ids = matrix_store_list_pickle_ids(alice->store, MATRIX_E2EE_KIND_INDEX_MAX, &error);
+
+		g_assert_cmpuint(g_strv_length(ids), >, 0);
+	}
 
 	e2ee_device_free(alice);
 	e2ee_device_free(bob);
@@ -543,6 +609,72 @@ test_new_room(void)
 	store_dir_free(&sd);
 }
 
+/* ── Dropping the client and the store ───────────────────────────────── */
+
+/* Runs the main loop for @ms. */
+static gboolean
+on_spun(
+	gpointer user_data
+){
+	*(gboolean *)user_data = TRUE;
+	return G_SOURCE_REMOVE;
+}
+
+static void
+spin(
+	guint ms
+){
+	gboolean done = FALSE;
+
+	g_timeout_add(ms, on_spun, &done);
+	while (!done)
+		g_main_context_iteration(NULL, TRUE);
+}
+
+/*
+ * Dropping a client and its store while the store's thread is busy
+ * (every statement stalled, writes queued) never waits for the disk:
+ * the store's thread writes what is queued and closes the connections
+ * by itself, as does the event index's thread.  What was queued is on
+ * disk when the store is opened again.
+ */
+static void
+test_drop(void)
+{
+	StoreDir sd = { 0 };
+	MatrixStore *store;
+	g_autoptr(GError) error = NULL;
+	Client c;
+	guint i;
+
+	store = store_open(&sd);
+	client_new(&c, store);
+	g_object_unref(store);   /* the client holds it now */
+	probe_begin();
+	for (i = 0; i < 8; i++)
+	{
+		g_autofree gchar *key = g_strdup_printf("queued.%u", i);
+
+		/* each one a job of its own, each statement stalled */
+		g_assert_true(matrix_store_set_value(store, key, "written", &error));
+	}
+	client_free(&c);   /* the client, its event index and the store go */
+	spin(STALL_MS);
+	probe_end("drop");
+
+	/* reopening waits for the old store to finish closing */
+	store = store_open(&sd);
+	for (i = 0; i < 8; i++)
+	{
+		g_autofree gchar *key = g_strdup_printf("queued.%u", i);
+		g_autofree gchar *value = matrix_store_get_value(store, key, &error);
+
+		g_assert_cmpstr(value, ==, "written");
+	}
+	g_object_unref(store);
+	store_dir_free(&sd);
+}
+
 int
 main(
 	int   argc,
@@ -555,5 +687,6 @@ main(
 	g_test_add_func("/off-loop/replay-across-restart", test_replay_across_restart);
 	g_test_add_func("/off-loop/sync-start", test_sync_start);
 	g_test_add_func("/off-loop/new-room", test_new_room);
+	g_test_add_func("/off-loop/drop", test_drop);
 	return g_test_run();
 }

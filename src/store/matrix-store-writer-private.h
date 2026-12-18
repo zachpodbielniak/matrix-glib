@@ -52,7 +52,9 @@ matrix_store_writer_new_internal(
 
 G_GNUC_INTERNAL void
 matrix_store_writer_free_internal(
-	MatrixStoreWriter *self
+	MatrixStoreWriter *self,
+	GDestroyNotify     last,
+	gpointer           last_data
 );
 
 G_GNUC_INTERNAL gboolean
@@ -222,6 +224,22 @@ matrix_store_list_pickles_internal(
 	GError     **error
 );
 
+/* For ids "group|number": group -> GUINT_TO_POINTER(largest number + 1)
+ * over every pickle of @kind (on the store's thread). */
+G_GNUC_INTERNAL GHashTable *
+matrix_store_max_index_by_group_internal(
+	MatrixStore *self,
+	const gchar *kind,
+	GError     **error
+);
+
+G_GNUC_INTERNAL GHashTable *
+matrix_store_sql_max_index_by_group_internal(
+	MatrixStoreSql *self,
+	const gchar    *kind,
+	GError        **error
+);
+
 G_GNUC_INTERNAL GPtrArray *
 matrix_store_sql_list_pickles_internal(
 	MatrixStoreSql *self,
@@ -237,6 +255,11 @@ matrix_store_sql_list_pickles_internal(
  * database, on the thread that does.  Tests only.
  */
 typedef void (*MatrixStoreIoHook)(const gchar *what);
+
+G_GNUC_INTERNAL void
+matrix_store_sql_wait_closed_internal(
+	const gchar *path
+);
 
 G_GNUC_INTERNAL void
 matrix_store_sql_set_io_hook_for_testing(
