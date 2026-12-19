@@ -61,6 +61,7 @@ struct _MatrixRtcSession
 	GHashTable              *candidates;        /* senders of any membership seen */
 	GPtrArray               *trusted_services;  /* JWT service URLs the user accepted */
 	gboolean                 members_requested; /* the full member list was asked for */
+	GHashTable              *awaiting;          /* MatrixEncryptedEvent* -> AwaitEntry* (#593) */
 
 	/* Our own participation. */
 	gboolean                 joined;
@@ -101,6 +102,30 @@ static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(MatrixRtcSession, matrix_rtc_session, G_TYPE_OBJECT)
 
+/*
+ * AwaitEntry:
+ * A sticky event the session waits on (#593) and its late-decryption
+ * handler, which goes with it: when it decrypted, left the room's sticky
+ * set, or the session went away.
+ */
+typedef struct
+{
+	MatrixEncryptedEvent *event;
+	gulong                handler;
+} AwaitEntry;
+
+static void
+await_entry_free(
+	gpointer data
+){
+	AwaitEntry *entry;
+
+	entry = data;
+	g_clear_signal_handler(&entry->handler, entry->event);
+	g_object_unref(entry->event);
+	g_free(entry);
+}
+
 static void
 stop_timers(
 	MatrixRtcSession *self
@@ -118,6 +143,7 @@ matrix_rtc_session_dispose(
 	self = MATRIX_RTC_SESSION(object);
 	stop_timers(self);
 	g_clear_handle_id(&self->expiry_source, matrix_source_remove);
+	g_hash_table_remove_all(self->awaiting);
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
 	if (self->room != NULL)
@@ -144,6 +170,7 @@ matrix_rtc_session_finalize(
 	self = MATRIX_RTC_SESSION(object);
 	g_object_unref(self->memberships);
 	g_hash_table_unref(self->candidates);
+	g_hash_table_unref(self->awaiting);
 	g_ptr_array_unref(self->trusted_services);
 	g_clear_object(&self->own_transport);
 	g_free(self->member_id);
@@ -317,6 +344,7 @@ matrix_rtc_session_init(
 	self->cancellable = g_cancellable_new();
 	self->candidates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->trusted_services = g_ptr_array_new_with_free_func(g_free);
+	self->awaiting = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, await_entry_free);
 }
 
 /* ── Memberships ─────────────────────────────────────────────────────── */
@@ -363,6 +391,48 @@ consider(
 	g_hash_table_replace(latest, g_strdup(key), g_object_ref(membership));
 }
 
+/* An awaited sticky event decrypted: stop waiting, rebuild the list. */
+static void
+on_sticky_decrypted(
+	GObject    *object,
+	GParamSpec *pspec,
+	gpointer    user_data
+){
+	MatrixRtcSession *self;
+
+	self = MATRIX_RTC_SESSION(user_data);
+	if (matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(object)) == NULL)
+		return;
+	g_hash_table_remove(self->awaiting, object);
+	matrix_rtc_session_refresh(self);
+}
+
+/*
+ * Waits for @encrypted to decrypt by itself (#593).  An old Megolm index
+ * whose replay record is not cached answers G_IO_ERROR_PENDING: the record
+ * is read on the store's thread and the event decrypts later, notifying
+ * MatrixEncryptedEvent:decrypted.  Nothing else would refresh the session
+ * then (the room announces a sticky event once, on arrival), so a call
+ * member restored or redelivered after a restart stayed out of the list,
+ * and media keys with it, until some unrelated change.  Bounded like the
+ * membership list.
+ */
+static void
+await_decryption(
+	MatrixRtcSession     *self,
+	MatrixEncryptedEvent *encrypted
+){
+	AwaitEntry *entry;
+
+	if (g_hash_table_contains(self->awaiting, encrypted) ||
+	    g_hash_table_size(self->awaiting) >= MATRIX_RTC_MAX_MEMBERSHIPS)
+		return;
+	entry = g_new0(AwaitEntry, 1);
+	entry->event = g_object_ref(encrypted);
+	entry->handler = g_signal_connect(encrypted, "notify::decrypted", G_CALLBACK(on_sticky_decrypted), self);
+	g_hash_table_insert(self->awaiting, encrypted, entry);
+}
+
 /* A sticky event's plaintext and authenticated device (decrypting it
  * when needed and possible). */
 static MatrixEvent *
@@ -384,7 +454,12 @@ sticky_plaintext(
 		g_autoptr(GError) error = NULL;
 
 		if (!matrix_crypto_machine_decrypt_room_event(self->machine, encrypted, &error))
-			g_debug("MatrixRTC: could not decrypt a sticky event: %s", error->message);
+		{
+			if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_PENDING))
+				await_decryption(self, encrypted);
+			else
+				g_debug("MatrixRTC: could not decrypt a sticky event: %s", error->message);
+		}
 		decrypted = matrix_encrypted_event_get_decrypted(encrypted);
 	}
 	if (decrypted == NULL)
@@ -458,9 +533,28 @@ matrix_rtc_session_refresh(
 	}
 	g_clear_object(&events);
 
-	/* Sticky memberships. */
+	/* Sticky memberships.  An awaited event (#593) that is no longer
+	 * among them is not waited on any more. */
 	events = matrix_room_get_sticky_events(self->room);
 	n = g_list_model_get_n_items(events);
+	if (g_hash_table_size(self->awaiting) > 0)
+	{
+		g_autoptr(GHashTable) present = NULL;
+		GHashTableIter await_iter;
+		gpointer key;
+
+		present = g_hash_table_new(g_direct_hash, g_direct_equal);
+		for (i = 0; i < n; i++)
+		{
+			g_autoptr(MatrixEvent) item = g_list_model_get_item(events, i);
+
+			g_hash_table_add(present, item);
+		}
+		g_hash_table_iter_init(&await_iter, self->awaiting);
+		while (g_hash_table_iter_next(&await_iter, &key, NULL))
+			if (!g_hash_table_contains(present, key))
+				g_hash_table_iter_remove(&await_iter);
+	}
 	for (i = 0; i < n && i < MATRIX_RTC_MAX_MEMBERSHIPS; i++)
 	{
 		g_autoptr(MatrixRtcMembership) membership = NULL;

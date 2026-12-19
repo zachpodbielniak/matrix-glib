@@ -885,6 +885,115 @@ test_requirements(void)
 	call_teardown(&c);
 }
 
+/* ── #593: a sticky membership at an old Megolm index ────────────────── */
+
+/* Whether @m's session lists a membership of @user_id. */
+static gboolean
+session_lists(
+	Member      *m,
+	const gchar *user_id
+){
+	GListModel *list;
+	guint i;
+
+	list = matrix_rtc_session_get_memberships(m->session);
+	for (i = 0; i < g_list_model_get_n_items(list); i++)
+	{
+		g_autoptr(MatrixRtcMembership) membership = g_list_model_get_item(list, i);
+
+		if (g_strcmp0(matrix_rtc_membership_get_user_id(membership), user_id) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/* Delivers one sticky event (JSON) to @to's room. */
+static void
+deliver_sticky(
+	Member      *to,
+	const gchar *event
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(GError) error = NULL;
+
+	json = g_strdup_printf("{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" E2EE_ROOM "\":{\"msc4354_sticky\":"
+	                       "{\"events\":[%s]}}}}}", event);
+	root = json_from_string(json, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_process_sync_internal(to->device->client, json_node_get_object(root), &error));
+	g_assert_no_error(error);
+}
+
+/*
+ * Bob's call membership is an encrypted MSC4354 sticky event.  Alice
+ * decrypts it once (a first sighting) and lists him.  Then her replay
+ * cache loses the index (a restart, an eviction) and the same event is
+ * delivered again: its decryption answers G_IO_ERROR_PENDING while the
+ * replay record is read on the store's thread, and the event decrypts by
+ * itself afterwards.  The session must apply it then: Bob is listed again
+ * once the read finishes, without any other change to the room.
+ */
+static void
+test_sticky_old_index_pending(void)
+{
+	Call c;
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(JsonObject) encrypted = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *ciphertext = NULL;
+	g_autofree gchar *event = NULL;
+	JsonObject *application;
+	JsonObject *member;
+	MatrixRoom *room;
+	gint64 now;
+
+	call_setup(&c, TRUE, FALSE);
+	now = g_get_real_time() / 1000;
+
+	/* Bob's sticky m.rtc.member, Megolm-encrypted for the room. */
+	content = json_object_new();
+	json_object_set_string_member(content, "slot_id", "m.call#ROOM");
+	application = json_object_new();
+	json_object_set_string_member(application, "type", "m.call");
+	json_object_set_object_member(content, "application", application);
+	member = json_object_new();
+	json_object_set_string_member(member, "id", "bobsticky");
+	json_object_set_string_member(member, "membership", "join");
+	json_object_set_string_member(member, "device_id", "BOB1");
+	json_object_set_object_member(content, "member", member);
+	json_object_set_string_member(content, "msc4354_sticky_key", "bobsticky");
+	room = matrix_client_get_room(c.bob.device->client, E2EE_ROOM);
+	matrix_crypto_machine_encrypt_async_internal(c.bob.device->machine, room, MATRIX_RTC_MEMBER_TYPE, content, NULL,
+	                                            mock_store_result, &result);
+	mock_await(&result);
+	encrypted = matrix_crypto_machine_encrypt_finish_internal(c.bob.device->machine, result, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(encrypted);
+	sync_all(&c);   /* the room key reaches alice */
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, encrypted);
+	ciphertext = json_to_string(node, FALSE);
+	event = g_strdup_printf("{\"type\":\"m.room.encrypted\",\"sender\":\"" E2EE_USER_B "\",\"event_id\":"
+	                        "\"$bobsticky\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"msc4354_sticky\":"
+	                        "{\"duration_ms\":600000},\"content\":%s}", now, ciphertext);
+
+	/* A first sighting: decrypted at once, Bob is listed. */
+	g_assert_false(session_lists(&c.alice, E2EE_USER_B));
+	deliver_sticky(&c.alice, event);
+	g_assert_true(session_lists(&c.alice, E2EE_USER_B));
+
+	/* The index again, with the replay cache empty: pending, then in. */
+	g_hash_table_remove_all(c.alice.device->machine->replay);
+	deliver_sticky(&c.alice, event);
+	g_assert_false(session_lists(&c.alice, E2EE_USER_B));
+	e2ee_settle(c.alice.device, NULL);
+	g_assert_true(session_lists(&c.alice, E2EE_USER_B));
+	call_teardown(&c);
+}
+
 int
 main(
 	int    argc,
@@ -903,5 +1012,6 @@ main(
 	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);
 	g_test_add_func("/rtc/keys/index-wraparound", test_index_wraparound);
 	g_test_add_func("/rtc/keys/requirements", test_requirements);
+	g_test_add_func("/rtc/keys/sticky-old-index-pending", test_sticky_old_index_pending);
 	return g_test_run();
 }
