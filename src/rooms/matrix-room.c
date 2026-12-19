@@ -1212,11 +1212,13 @@ apply_state(
 		version = matrix_json_object_get_string(content, "room_version");
 		if (version == NULL || *version == '\0' || strlen(version) > 32)
 			version = "1";
-		set_string(self, &self->room_version, version, PROP_0);
-		/* Who holds unlimited power comes from the real create event
-		 * only: stripped state is unsigned (#706). */
+		/* The version (which decides whether creators hold unlimited
+		 * power) and who the creators are come from the real create
+		 * event only: stripped state is unsigned (#706).  is_space,
+		 * below, may come from an invite's, for display. */
 		if (event != NULL)
 		{
+			set_string(self, &self->room_version, version, PROP_0);
 			creator = room_version_number(version) < 11 ? matrix_json_object_get_string(content, "creator") : sender;
 			if (!matrix_id_is_valid_user_id(creator))
 				creator = sender;
@@ -1968,23 +1970,63 @@ process_sticky(
 }
 
 /*
- * tombstone_from_full_state:
- * Once the room has full state (a join or leave entry, a restored joined
- * room) its tombstone is that state's m.room.tombstone with state_key "",
- * or none.  A replacement that only the stripped state of an earlier
- * invite or knock named -- which nobody vouches for -- is cleared (#706).
+ * rederive_from_state:
+ * The fields only real state may set -- the room version, the creators,
+ * the power levels and the tombstone -- derived again from the room's
+ * own state (self->state): each from its event with state key "", or
+ * cleared when the room has none.  With @reapply the events present are
+ * applied again (leaving an invite or a knock: whatever the stripped
+ * state of an older matrix-glib set goes, and what the real state said
+ * before -- a join, a leave, an invite, a join whose sync does not repeat
+ * those events -- comes back); without, only the absent ones are cleared
+ * (after a sync's full state, which applied the present ones already).
+ * Stripped state never reaches self->state, so nothing it said survives
+ * (#706).
  */
 static void
-tombstone_from_full_state(
-	MatrixRoom *self
+rederive_from_state(
+	MatrixRoom *self,
+	gboolean    reapply
 ){
-	g_autofree gchar *key = NULL;
+	static const gchar * const types[] = { "m.room.create", "m.room.power_levels", "m.room.tombstone" };
+	guint i;
 
-	key = g_strconcat("m.room.tombstone", STATE_KEY_SEP, "", NULL);
-	if (g_hash_table_contains(self->state, key))
-		return;
-	set_string(self, &self->tombstone_body, NULL, PROP_0);
-	set_string(self, &self->tombstone_replacement, NULL, PROP_TOMBSTONE_REPLACEMENT);
+	for (i = 0; i < G_N_ELEMENTS(types); i++)
+	{
+		g_autofree gchar *key = NULL;
+		MatrixEvent *event;
+
+		key = g_strconcat(types[i], STATE_KEY_SEP, "", NULL);
+		event = g_hash_table_lookup(self->state, key);
+		if (event != NULL)
+		{
+			/* apply_state() replaces the stored event with itself: take
+			 * a reference across the call. */
+			g_autoptr(MatrixEvent) hold = g_object_ref(event);
+
+			if (reapply)
+				apply_state(self, types[i], "", matrix_event_get_sender(hold),
+				            matrix_event_get_content(hold), hold);
+			continue;
+		}
+		if (i == 0)
+		{
+			set_string(self, &self->room_version, NULL, PROP_0);
+			set_string(self, &self->creator, NULL, PROP_0);
+			g_clear_pointer(&self->additional_creators, g_strfreev);
+			update_member_power_levels(self);
+		}
+		else if (i == 1)
+		{
+			g_clear_pointer(&self->power_levels, json_object_unref);
+			update_member_power_levels(self);
+		}
+		else
+		{
+			set_string(self, &self->tombstone_body, NULL, PROP_0);
+			set_string(self, &self->tombstone_replacement, NULL, PROP_TOMBSTONE_REPLACEMENT);
+		}
+	}
 }
 
 /*
@@ -2041,19 +2083,13 @@ matrix_room_process_sync_internal(
 
 	/*
 	 * Leaving an invite or a knock: the fields only real state may set
-	 * start empty, so nothing the stripped state of the invite said (or
-	 * an older matrix-glib let it set) outlives it (#706).  The full
-	 * state below sets them again.
+	 * are derived again from the room's own state, so nothing an
+	 * invite's stripped state said outlives it, and what the real state
+	 * said before the invite is back even when this sync does not repeat
+	 * it (#706).
 	 */
 	if (self->membership == MATRIX_MEMBERSHIP_INVITE || self->membership == MATRIX_MEMBERSHIP_KNOCK)
-	{
-		set_string(self, &self->creator, NULL, PROP_0);
-		g_clear_pointer(&self->additional_creators, g_strfreev);
-		g_clear_pointer(&self->power_levels, json_object_unref);
-		set_string(self, &self->tombstone_body, NULL, PROP_0);
-		set_string(self, &self->tombstone_replacement, NULL, PROP_TOMBSTONE_REPLACEMENT);
-		update_member_power_levels(self);
-	}
+		rederive_from_state(self, TRUE);
 
 	/* Summary: heroes and member counts. */
 	summary = matrix_json_get_object(room_json, "summary");
@@ -2165,8 +2201,8 @@ matrix_room_process_sync_internal(
 		}
 	}
 
-	/* Full state now: a tombstone only stripped state named goes (#706). */
-	tombstone_from_full_state(self);
+	/* Full state now: what it does not name goes (#706). */
+	rederive_from_state(self, FALSE);
 
 	/* Membership: the section, refined to ban by our own member event. */
 	if (section == MATRIX_MEMBERSHIP_LEAVE)
@@ -2369,7 +2405,7 @@ matrix_room_apply_stored_internal(
 			apply_stripped_state(self, self->stripped);
 		}
 		else
-			tombstone_from_full_state(self);
+			rederive_from_state(self, FALSE);
 
 		self->restoring = FALSE;
 		finish_batch(self);
@@ -2842,23 +2878,24 @@ matrix_room_get_tombstone_body(
  * @self: a #MatrixRoom
  *
  * Who invited the client's own user, while the room is an invite: the
- * `sender` of the invite event itself.
+ * `sender` of the invite event itself, which is the LAST element of the
+ * invite's stripped state.
  *
- * Only the LAST entry of an invite's stripped state, the invite itself,
- * is vouched for by the homeserver.  Synapse (encode_invited) copies the
- * inviting server's unsigned `invite_room_state` and appends the invite
- * event it authenticated last, so an earlier `m.room.member` for the own
- * user can be anything the inviting server planted -- naming whoever it
- * likes as the sender (#705).  So the answer is the last `m.room.member` whose `state_key` is
- * the own user, which must say `invite` and carry a valid user id as its
- * sender; and every other own-user invite in the stripped state must
- * name the same sender.  When they disagree, or the last own-user event
- * is not an invite, there is no answer: %NULL, never a guess.
+ * Only that element is vouched for by the homeserver.  The rest is the
+ * inviting server's unsigned `invite_room_state`, which can hold any
+ * number of forged own-user invites naming anybody (#705).  Synapse
+ * (encode_invited), Dendrite and Conduit append the invite they
+ * authenticated after it; the spec does not promise that order, so a
+ * homeserver that put it elsewhere would make this answer NULL or wrong
+ * -- this relies on the order those servers use.
  *
- * %NULL unless the membership is %MATRIX_MEMBERSHIP_INVITE.  Read from
- * the stripped state the room keeps (and restores from the store), so it
- * is the same after a restart.  The string belongs to that state: copy
- * it to keep it past the next sync.
+ * The last element must be an `m.room.member` whose `state_key` is the
+ * own user, whose `membership` is `invite` and whose sender is a valid
+ * user id; anything else is %NULL.  No other element is read.  %NULL too
+ * unless the membership is %MATRIX_MEMBERSHIP_INVITE.  Read from the
+ * stripped state the room keeps (and restores from the store), so it is
+ * the same after a restart.  The string belongs to that state: copy it
+ * to keep it past the next sync.
  *
  * Returns: (transfer none) (nullable): the inviter's user id, or %NULL
  *
@@ -2869,12 +2906,9 @@ matrix_room_get_invite_sender(
 	MatrixRoom *self
 ){
 	const gchar *own;
-	const gchar *first_sender;
-	const gchar *last_sender;
-	gboolean last_is_invite;
-	gboolean seen;
-	gboolean disagree;
-	guint i;
+	const gchar *sender;
+	JsonNode *element;
+	JsonObject *object;
 	guint n;
 
 	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
@@ -2882,52 +2916,22 @@ matrix_room_get_invite_sender(
 	if (self->membership != MATRIX_MEMBERSHIP_INVITE || self->stripped == NULL)
 		return NULL;
 	own = matrix_room_get_own_user_id_internal(self);
-	if (own == NULL)
+	n = json_array_get_length(self->stripped);
+	if (own == NULL || n == 0)
 		return NULL;
 
-	/*
-	 * Every own-user m.room.member, in order (the bound apply_stripped_state()
-	 * reads to): the last decides, and every invite among them must name
-	 * the same sender.
-	 */
-	first_sender = NULL;
-	last_sender = NULL;
-	last_is_invite = FALSE;
-	seen = FALSE;
-	disagree = FALSE;
-	n = MIN(json_array_get_length(self->stripped), 1000);
-	for (i = 0; i < n; i++)
-	{
-		JsonNode *element;
-		JsonObject *object;
-		const gchar *sender;
-		gboolean invite;
-
-		element = json_array_get_element(self->stripped, i);
-		if (!JSON_NODE_HOLDS_OBJECT(element))
-			continue;
-		object = json_node_get_object(element);
-		if (g_strcmp0(matrix_json_object_get_string(object, "type"), "m.room.member") != 0 ||
-		    g_strcmp0(matrix_json_object_get_string(object, "state_key"), own) != 0)
-			continue;
-		sender = matrix_json_object_get_string(object, "sender");
-		invite = g_strcmp0(matrix_json_object_get_string(matrix_json_get_object(object, "content"),
-		                                                 "membership"), "invite") == 0;
-		if (invite)
-		{
-			if (seen && g_strcmp0(sender, first_sender) != 0)
-				disagree = TRUE;
-			if (!seen)
-				first_sender = sender;
-			seen = TRUE;
-		}
-		last_is_invite = invite;
-		last_sender = sender;
-	}
-
-	if (!seen || disagree || !last_is_invite || !matrix_id_is_valid_user_id(last_sender))
+	/* The last element, whatever the length: no cap a forger can fill. */
+	element = json_array_get_element(self->stripped, n - 1);
+	if (!JSON_NODE_HOLDS_OBJECT(element))
 		return NULL;
-	return last_sender;
+	object = json_node_get_object(element);
+	if (g_strcmp0(matrix_json_object_get_string(object, "type"), "m.room.member") != 0 ||
+	    g_strcmp0(matrix_json_object_get_string(object, "state_key"), own) != 0 ||
+	    g_strcmp0(matrix_json_object_get_string(matrix_json_get_object(object, "content"), "membership"),
+	              "invite") != 0)
+		return NULL;
+	sender = matrix_json_object_get_string(object, "sender");
+	return matrix_id_is_valid_user_id(sender) ? sender : NULL;
 }
 
 /**

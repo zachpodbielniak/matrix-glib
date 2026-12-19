@@ -717,27 +717,49 @@ test_invite_sender(void)
 	/*
 	 * #705: the inviting server planted an own-user invite naming a
 	 * listed user; the invite the homeserver authenticated comes last and
-	 * names somebody else.  They disagree: nobody, never the first.
+	 * names somebody else.  Only the last element is read: the real one.
 	 */
 	feed(&f, INVITE_SYNC("s4a",
 		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}") ","
 		STRIPPED("m.room.member", "@alice:example.org", "@mallory:evil.example", "{\"membership\":\"invite\"}")));
-	g_assert_null(matrix_room_get_invite_sender(r));
-	/* The other order disagrees just the same. */
+	g_assert_cmpstr(matrix_room_get_invite_sender(r), ==, "@mallory:evil.example");
 	feed(&f, INVITE_SYNC("s4b",
 		STRIPPED("m.room.member", "@alice:example.org", "@mallory:evil.example", "{\"membership\":\"invite\"}") ","
 		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
-	g_assert_null(matrix_room_get_invite_sender(r));
-	/* Two that agree: that sender. */
-	feed(&f, INVITE_SYNC("s4c",
-		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}") ","
-		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
 	g_assert_cmpstr(matrix_room_get_invite_sender(r), ==, "@carol:example.org");
-	/* The last own-user event is not the invite: nobody. */
+	/* The last element is the own user's, but not an invite: nobody. */
 	feed(&f, INVITE_SYNC("s4d",
 		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}") ","
 		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"leave\"}")));
 	g_assert_null(matrix_room_get_invite_sender(r));
+	/* The last element is not a member event at all: nobody. */
+	feed(&f, INVITE_SYNC("s4e",
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}") ","
+		STRIPPED("m.room.name", "", "@carol:example.org", "{\"name\":\"Last\"}")));
+	g_assert_null(matrix_room_get_invite_sender(r));
+
+	/*
+	 * #705, the bypass of a capped scan: 1001 forged own-user invites
+	 * from a listed user, then the real one from somebody else.  The real
+	 * one is the answer, and again after a restore.
+	 */
+	{
+		g_autoptr(GString) json = g_string_new("{\"next_batch\":\"s4f\",\"rooms\":{\"invite\":{\"" ROOM
+		                                       "\":{\"invite_state\":{\"events\":[");
+		g_autoptr(MatrixClient) again = NULL;
+		guint i;
+
+		for (i = 0; i < 1001; i++)
+			g_string_append(json, STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org",
+			                               "{\"membership\":\"invite\"}") ",");
+		g_string_append(json, STRIPPED("m.room.member", "@alice:example.org", "@mallory:evil.example",
+		                               "{\"membership\":\"invite\"}") "]}}}}}");
+		feed(&f, json->str);
+		g_assert_cmpstr(matrix_room_get_invite_sender(r), ==, "@mallory:evil.example");
+		again = restore_client(&f);
+		g_assert_cmpstr(matrix_room_get_invite_sender(matrix_client_get_room(again, ROOM)), ==,
+		                "@mallory:evil.example");
+	}
 
 	/* Joined: no longer an invite. */
 	feed(&f, INVITE_SYNC("s5",
@@ -805,6 +827,56 @@ test_tombstone_full_state(void)
 	g_assert_null(matrix_room_get_tombstone_body(r));
 	restored = restore_client(&f);
 	g_assert_null(matrix_room_get_tombstone_replacement(matrix_client_get_room(restored, ROOM)));
+	teardown(&f);
+
+	/*
+	 * A stripped create event's room_version is not the room's either: it
+	 * would decide whether the (real) creators hold unlimited power.
+	 */
+	setup(&f, NULL);
+	feed(&f, INVITE_SYNC("s1",
+		STRIPPED("m.room.create", "", "@mallory:evil.example", "{\"room_version\":\"12\"}") ","
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
+	g_assert_null(matrix_room_get_room_version(room(&f)));
+	teardown(&f);
+}
+
+/*
+ * #706, the other way: a room joined with a real tombstone and power
+ * levels, left, invited to again, and joined with a sync that does not
+ * repeat those events.  They are the room's state still, and stay
+ * derived: the tombstone names its replacement, the power levels hold.
+ */
+static void
+test_rederive_after_invite(void)
+{
+	RoomFixture f;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL,
+		STATE("m.room.create", "", "$c", "@bob:example.org", "{\"room_version\":\"11\"}") ","
+		MEMBER("@alice:example.org", "", "join", "$a1") ","
+		STATE("m.room.power_levels", "", "$pl", "@bob:example.org",
+		      "{\"users\":{\"@bob:example.org\":100,\"@alice:example.org\":50},\"redact\":50}") ","
+		STATE("m.room.tombstone", "", "$t", "@bob:example.org", "{\"replacement_room\":\"!new:example.org\"}"),
+		NULL);
+	r = room(&f);
+	g_assert_cmpstr(matrix_room_get_tombstone_replacement(r), ==, "!new:example.org");
+	g_assert_true(matrix_room_can_user(r, "@alice:example.org", MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL));
+
+	feed(&f, "{\"next_batch\":\"l\",\"rooms\":{\"leave\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         MEMBER("@alice:example.org", "", "leave", "$a2") "]}}}}}");
+	feed(&f, INVITE_SYNC("i",
+		STRIPPED("m.room.member", "@alice:example.org", "@bob:example.org", "{\"membership\":\"invite\"}")));
+	feed_room(&f, NULL, MEMBER("@alice:example.org", "", "join", "$a3"), NULL);
+
+	r = room(&f);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_cmpstr(matrix_room_get_tombstone_replacement(r), ==, "!new:example.org");
+	g_assert_nonnull(matrix_room_get_power_levels(r));
+	g_assert_true(matrix_room_can_user(r, "@alice:example.org", MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL));
+	g_assert_cmpstr(matrix_room_get_room_version(r), ==, "11");
 	teardown(&f);
 }
 
@@ -990,6 +1062,7 @@ main(
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
 	g_test_add_func("/room/invite-sender", test_invite_sender);
 	g_test_add_func("/room/tombstone-full-state", test_tombstone_full_state);
+	g_test_add_func("/room/rederive-after-invite", test_rederive_after_invite);
 	g_test_add_func("/room/load-members", test_load_members);
 	return g_test_run();
 }
