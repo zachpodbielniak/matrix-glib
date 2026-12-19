@@ -1406,6 +1406,141 @@ test_media_info_copy_keeps_order(void)
 	}
 }
 
+/* ── #593: cache setup and clear off the main loop ───────────────────── */
+
+#define SETUP_STALL_MS (150)
+#define SETUP_GAP_MS   (120)
+
+static gint    setup_stall_ms;
+static gint    setup_creates;
+static gint    setup_clears;
+static gint64  beat_last;
+static gint64  beat_max_gap;
+
+/* Stalls cache creation and clearing (on whatever thread runs them),
+ * counting the ones that ran on the main thread as io_on_main. */
+static void
+stall_cache_io(
+	const gchar *operation
+){
+	if (g_strcmp0(operation, "create") == 0)
+		g_atomic_int_inc(&setup_creates);
+	else if (g_strcmp0(operation, "clear") == 0)
+		g_atomic_int_inc(&setup_clears);
+	if (g_thread_self() == io_main_thread)
+		g_atomic_int_inc(&io_on_main);
+	if (g_atomic_int_get(&setup_stall_ms) > 0)
+		g_usleep((gulong)g_atomic_int_get(&setup_stall_ms) * 1000);
+}
+
+static gboolean
+on_setup_beat(
+	gpointer user_data
+){
+	gint64 now = g_get_monotonic_time();
+
+	if (now - beat_last > beat_max_gap)
+		beat_max_gap = now - beat_last;
+	beat_last = now;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * Enabling the cache creates its directory and clearing it walks and
+ * unlinks every entry: with the hook stalling both, the async calls run
+ * them on a worker, never on the main thread, and a heartbeat on the
+ * main context keeps ticking.  Two set_cache_async() in a row: the later
+ * call's cache is the one installed, whichever finishes first.
+ */
+static void
+test_cache_setup_off_main_thread(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GAsyncResult) first = NULL;
+	g_autoptr(GAsyncResult) second = NULL;
+	g_autoptr(GAsyncResult) cleared = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *nested = NULL;
+	guint beat;
+
+	mock = mock_homeserver_new();
+	body = bytes_from_string("setup " MARKER);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	manager = manager_new(mock, NULL);
+	dir = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	other = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	nested = g_build_filename(dir, "nested", NULL);
+	key = cache_key_new();
+
+	io_main_thread = g_thread_self();
+	g_atomic_int_set(&io_on_main, 0);
+	g_atomic_int_set(&setup_creates, 0);
+	g_atomic_int_set(&setup_clears, 0);
+	g_atomic_int_set(&setup_stall_ms, SETUP_STALL_MS);
+	matrix_media_cache_set_io_hook_for_testing(stall_cache_io);
+	beat_last = g_get_monotonic_time();
+	beat_max_gap = 0;
+	beat = g_timeout_add(2, on_setup_beat, NULL);
+
+	/* the first call is superseded by the second */
+	matrix_media_manager_set_cache_async(manager, other, key, 1 << 20, NULL, mock_store_result, &first);
+	matrix_media_manager_set_cache_async(manager, nested, key, 1 << 20, NULL, mock_store_result, &second);
+	mock_await(&first);
+	mock_await(&second);
+	g_assert_true(matrix_media_manager_set_cache_finish(manager, first, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_media_manager_set_cache_finish(manager, second, &error));
+	g_assert_no_error(error);
+	g_assert_true(g_file_test(nested, G_FILE_TEST_IS_DIR));
+
+	/* a download lands in the cache under "nested", then it is cleared */
+	g_atomic_int_set(&setup_stall_ms, 0);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, body));
+	g_atomic_int_set(&setup_stall_ms, SETUP_STALL_MS);
+	matrix_media_manager_clear_cache_async(manager, NULL, mock_store_result, &cleared);
+	mock_await(&cleared);
+	g_assert_true(matrix_media_manager_clear_cache_finish(manager, cleared, &error));
+	g_assert_no_error(error);
+
+	g_atomic_int_set(&setup_stall_ms, 0);
+	on_setup_beat(NULL);
+	g_source_remove(beat);
+	matrix_media_cache_set_io_hook_for_testing(NULL);
+	g_assert_cmpint(g_atomic_int_get(&setup_creates), ==, 2);
+	g_assert_cmpint(g_atomic_int_get(&setup_clears), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&io_on_main), ==, 0);
+	g_assert_cmpint(beat_max_gap / 1000, <, SETUP_GAP_MS);
+	{
+		g_autoptr(GDir) listing = g_dir_open(nested, 0, NULL);
+
+		g_assert_nonnull(listing);
+		g_assert_null(g_dir_read_name(listing));
+	}
+
+	/* a refetch: the cache was emptied, so the server is asked again */
+	g_clear_pointer(&out, g_bytes_unref);
+	out = run_download(manager, "mxc://example.org/abc", &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(nested);
+	remove_dir(dir);
+	remove_dir(other);
+}
+
 int
 main(
 	int    argc,
@@ -1434,6 +1569,7 @@ main(
 	g_test_add_func("/media/url-preview/async", test_url_preview_async);
 	g_test_add_func("/media/info/content-outlives-info", test_media_info_content_outlives_info);
 	g_test_add_func("/media/info/copy-keeps-order", test_media_info_copy_keeps_order);
+	g_test_add_func("/media/cache-setup-off-main-thread", test_cache_setup_off_main_thread);
 
 	return g_test_run();
 }

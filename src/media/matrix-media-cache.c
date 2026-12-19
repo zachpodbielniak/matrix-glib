@@ -129,9 +129,12 @@ is_entry_name(
 	return TRUE;
 }
 
+static void call_io_hook(const gchar *operation);
+
 /*
  * matrix_media_cache_new:
  * Creates the directory (0700) if needed and derives the subkeys.
+ * Blocking disk I/O: call it from a worker thread.
  */
 MatrixMediaCache *
 matrix_media_cache_new(
@@ -157,6 +160,7 @@ matrix_media_cache_new(
 		                    "The media cache key must be exactly 32 bytes");
 		return NULL;
 	}
+	call_io_hook("create");
 	if (g_mkdir_with_parents(directory, 0700) != 0 || g_chmod(directory, 0700) != 0)
 	{
 		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE,
@@ -495,6 +499,7 @@ store_locked(
 /*
  * matrix_media_cache_clear:
  * Removes every entry (and leftover temporary file) from the directory.
+ * Blocking disk I/O: call it from a worker thread.
  */
 gboolean
 matrix_media_cache_clear(
@@ -505,6 +510,7 @@ matrix_media_cache_clear(
 	g_autoptr(GMutexLocker) locker = NULL;
 	const gchar *name;
 
+	call_io_hook("clear");
 	locker = g_mutex_locker_new(&cache->lock);
 	dir = g_dir_open(cache->directory, 0, error);
 	if (dir == NULL)

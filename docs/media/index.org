@@ -48,6 +48,8 @@ All are =GTask=-based async pairs; finish functions return =NULL= with a =GError
 | =matrix_media_manager_preview_url_async(self, url, ts, room_is_encrypted, ...)= | =GET /_matrix/client/v1/media/preview_url?url&ts= | the OpenGraph object (untrusted JSON) |
 | =matrix_media_manager_set_cache(self, directory, cache_key, max_bytes, error)= | — | enables the encrypted cache |
 | =matrix_media_manager_clear_cache(self, error)= | — | deletes every entry |
+| =matrix_media_manager_set_cache_async(self, directory, cache_key, max_bytes, ...)= (0.22.7) | — | =set_cache()= with the directory created on a worker |
+| =matrix_media_manager_clear_cache_async(self, ...)= (0.22.7) | — | =clear_cache()= on a worker |
 | =matrix_media_manager_uses_legacy_media(self)= | — | whether downloads go to the legacy endpoints |
 
 #+begin_src c
@@ -183,7 +185,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 - A corrupt, truncated or tampered entry (tag failure, bad magic, oversized file) is deleted and treated as a miss, so the media is refetched.
 - The directory is created 0700 and every file 0600 (=g_file_set_contents_full()=, atomic replace).
 - *Bounded LRU.* After each store, entries are sorted by modification time (bumped on every hit with =utimensat()=) and the oldest are deleted until the total is at most =max_bytes=. An item larger than the whole cache is not cached.
-- *Never on the main loop.* A lookup (read the whole file, AES-GCM decrypt, bump the mtime) and a store (write, fsync, then the eviction scan that stats every entry) run on a GIO worker thread (=g_task_run_in_thread()=) and complete on the context the download was started from. A download that missed is handed to the caller once it has been written to the cache, so the next request for it is a hit. The cache is reference counted (a job keeps the cache it started with even if =set_cache()= replaces it or the manager goes away) and a mutex serialises lookups, stores, evictions and =clear_cache()= on the directory. =matrix_media_manager_set_cache()= (creating the directory) and =matrix_media_manager_clear_cache()= remain synchronous: call them at setup or from a user action, not per frame.
+- *Never on the main loop.* A lookup (read the whole file, AES-GCM decrypt, bump the mtime) and a store (write, fsync, then the eviction scan that stats every entry) run on a GIO worker thread (=g_task_run_in_thread()=) and complete on the context the download was started from. A download that missed is handed to the caller once it has been written to the cache, so the next request for it is a hit. The cache is reference counted (a job keeps the cache it started with even if =set_cache()= replaces it or the manager goes away) and a mutex serialises lookups, stores, evictions and =clear_cache()= on the directory. Setting the cache up (creating the directory) and clearing it (walking and unlinking every entry) are disk I/O too (0.22.7, #593): =matrix_media_manager_set_cache_async()= and =matrix_media_manager_clear_cache_async()= do it on a worker and complete on the caller's thread-default context, and =matrix_client_enable_media_cache_async()= uses the former, so nothing of the cache touches the disk on the client's main context. The new cache is installed on the caller's context at =_finish()=; when several =set_cache= calls overlap, the one called last wins (an earlier one that finishes later reports success and is not installed). =matrix_media_manager_set_cache()= and =matrix_media_manager_clear_cache()= remain, synchronous and documented as blocking: never on a thread that runs a main loop.
 
 * Tests
 
@@ -206,6 +208,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 | =/media/cache/tampered= | tampered and truncated entries discarded and refetched |
 | =/media/cache/eviction= | total size stays within the bound, LRU order, oversized items not cached |
 | =/media/cache/off-main-thread= | a miss (lookup and store) and a hit (lookup) do all their cache I/O on worker threads, never the main thread; the hit needs no request |
+| =/media/cache-setup-off-main-thread= | #593: with creation and clearing stalled by the test hook, =set_cache_async()= and =clear_cache_async()= do them on a worker (none on the main thread), a heartbeat on the main context keeps ticking, two overlapping =set_cache_async()= install the later one, and a cleared cache refetches |
 | =/media/preview-url= | off by default, refused for encrypted rooms, http(s) only, request shape |
 
 =tests/test-media-async.c=: =/media/async/create-and-upload= (reservation, PUT shape, =M_CANNOT_OVERWRITE_MEDIA=, hostile =content_uri=, hostile mxc URI), =/media/async/config-limit= (server limit enforced before any request for both upload paths, own lower cap, nonsensical config ignored), =/media/async/not-yet-uploaded= (retries until the media exists; error once retries are exhausted).

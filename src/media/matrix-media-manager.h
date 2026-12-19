@@ -142,6 +142,39 @@ matrix_media_manager_clear_cache(
 );
 
 void
+matrix_media_manager_set_cache_async(
+	MatrixMediaManager *self,
+	const gchar        *directory,
+	GBytes             *cache_key,
+	guint64             max_bytes,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_media_manager_set_cache_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+void
+matrix_media_manager_clear_cache_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+gboolean
+matrix_media_manager_clear_cache_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+void
 matrix_media_manager_upload_async(
 	MatrixMediaManager *self,
 	GBytes             *data,

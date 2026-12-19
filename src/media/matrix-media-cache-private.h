@@ -59,8 +59,9 @@ matrix_media_cache_clear(
 	GError          **error
 );
 
-/* Tests only: @hook is called (on the calling thread) at every lookup
- * and store, with "lookup" or "store"; NULL removes it. */
+/* Tests only: @hook is called (on the calling thread) at every lookup,
+ * store, creation and clear, with "lookup", "store", "create" or
+ * "clear"; NULL removes it. */
 typedef void (*MatrixMediaCacheIoHook)(const gchar *operation);
 
 G_GNUC_INTERNAL void

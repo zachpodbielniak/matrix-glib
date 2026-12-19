@@ -45,6 +45,7 @@ struct _MatrixMediaManager
 	MatrixHttp       *http;
 	MatrixServerInfo *server_info;
 	MatrixMediaCache *cache;
+	guint             cache_generation;     /* bumped by every set_cache: a later one wins */
 	guint64           max_upload_size;
 	guint64           max_download_size;
 	gboolean          allow_legacy_media;
@@ -505,6 +506,10 @@ matrix_media_manager_uses_legacy_media(
  * and stored AES-256-GCM encrypted, never in plaintext; a tampered entry
  * is discarded and refetched.  Replaces any previous cache.
  *
+ * This creates the directory: blocking disk I/O, so never call it on a
+ * thread that runs a main loop.  Use matrix_media_manager_set_cache_async()
+ * there.
+ *
  * Returns: %TRUE on success
  */
 gboolean
@@ -523,6 +528,134 @@ matrix_media_manager_set_cache(
 	cache = matrix_media_cache_new(directory, cache_key, max_bytes, error);
 	if (cache == NULL)
 		return FALSE;
+	self->cache_generation++;
+	g_clear_pointer(&self->cache, matrix_media_cache_unref);
+	self->cache = cache;
+	return TRUE;
+}
+
+/* What a set_cache_async() worker needs: copies, nothing of the manager. */
+typedef struct
+{
+	gchar            *directory;
+	GBytes           *key;          /* the caller's (wipe-on-free if theirs was) */
+	guint64           max_bytes;
+	guint             generation;
+} SetCacheJob;
+
+static void
+set_cache_job_free(
+	gpointer data
+){
+	SetCacheJob *job;
+
+	job = data;
+	g_free(job->directory);
+	g_clear_pointer(&job->key, g_bytes_unref);
+	g_free(job);
+}
+
+/* Worker thread: creates the directory and derives the subkeys. */
+static void
+set_cache_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	SetCacheJob *job;
+	MatrixMediaCache *cache;
+	GError *error;
+
+	job = task_data;
+	error = NULL;
+	cache = matrix_media_cache_new(job->directory, job->key, job->max_bytes, &error);
+	if (cache == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, cache, (GDestroyNotify)matrix_media_cache_unref);
+}
+
+/**
+ * matrix_media_manager_set_cache_async:
+ * @self: a #MatrixMediaManager
+ * @directory: (type filename): the cache directory (created 0700)
+ * @cache_key: exactly %MATRIX_MEDIA_CACHE_KEY_LEN bytes of secret key
+ *   material, kept per account in the secret store
+ * @max_bytes: size bound of the cache
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * matrix_media_manager_set_cache() with the directory created on a
+ * worker thread; the cache is installed, and @callback called, on the
+ * thread-default context of the caller.  When several are in flight the
+ * one called last wins (an earlier one that finishes later is not
+ * installed, and reports success).
+ *
+ * Since: 0.22.7
+ */
+void
+matrix_media_manager_set_cache_async(
+	MatrixMediaManager *self,
+	const gchar        *directory,
+	GBytes             *cache_key,
+	guint64             max_bytes,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = NULL;
+	SetCacheJob *job;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_media_manager_set_cache_async);
+	job = g_new0(SetCacheJob, 1);
+	job->directory = g_strdup(directory);
+	job->key = cache_key != NULL ? g_bytes_ref(cache_key) : NULL;
+	job->max_bytes = max_bytes;
+	job->generation = ++self->cache_generation;
+	g_task_set_task_data(task, job, set_cache_job_free);
+	g_task_run_in_thread(task, set_cache_thread);
+}
+
+/**
+ * matrix_media_manager_set_cache_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Installs the cache the worker made, unless a later set_cache call
+ * superseded it.
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.22.7
+ */
+gboolean
+matrix_media_manager_set_cache_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	MatrixMediaCache *cache;
+	SetCacheJob *job;
+
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+
+	cache = g_task_propagate_pointer(G_TASK(result), error);
+	if (cache == NULL)
+		return FALSE;
+	job = g_task_get_task_data(G_TASK(result));
+	if (job->generation != self->cache_generation)
+	{
+		/* superseded: the later call's cache stands */
+		matrix_media_cache_unref(cache);
+		return TRUE;
+	}
 	g_clear_pointer(&self->cache, matrix_media_cache_unref);
 	self->cache = cache;
 	return TRUE;
@@ -534,6 +667,10 @@ matrix_media_manager_set_cache(
  * @error: return location for a #GError
  *
  * Deletes every cache entry.  Without a cache this does nothing.
+ *
+ * This walks and unlinks files: blocking disk I/O, so never call it on a
+ * thread that runs a main loop.  Use
+ * matrix_media_manager_clear_cache_async() there.
  *
  * Returns: %TRUE on success
  */
@@ -547,6 +684,75 @@ matrix_media_manager_clear_cache(
 	if (self->cache == NULL)
 		return TRUE;
 	return matrix_media_cache_clear(self->cache, error);
+}
+
+/* Worker thread: empties the cache the task holds a reference on. */
+static void
+clear_cache_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	GError *error;
+
+	error = NULL;
+	if (task_data == NULL || matrix_media_cache_clear(task_data, &error))
+		g_task_return_boolean(task, TRUE);
+	else
+		g_task_return_error(task, error);
+}
+
+/**
+ * matrix_media_manager_clear_cache_async:
+ * @self: a #MatrixMediaManager
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * matrix_media_manager_clear_cache() on a worker thread: the cache in use
+ * when this is called is emptied; @callback is called on the
+ * thread-default context of the caller.
+ *
+ * Since: 0.22.7
+ */
+void
+matrix_media_manager_clear_cache_async(
+	MatrixMediaManager *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autoptr(GTask) task = NULL;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_media_manager_clear_cache_async);
+	if (self->cache != NULL)
+		g_task_set_task_data(task, matrix_media_cache_ref(self->cache), (GDestroyNotify)matrix_media_cache_unref);
+	g_task_run_in_thread(task, clear_cache_thread);
+}
+
+/**
+ * matrix_media_manager_clear_cache_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.22.7
+ */
+gboolean
+matrix_media_manager_clear_cache_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(MATRIX_IS_MEDIA_MANAGER(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
 }
 
 /* ── upload ──────────────────────────────────────────────────────────── */

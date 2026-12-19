@@ -795,23 +795,40 @@ cache_data_free(
 	g_free(cd);
 }
 
-/* Hands the key to the media manager and completes @task. */
+static void
+on_media_cache_set(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = G_TASK(user_data);
+	error = NULL;
+	if (!matrix_media_manager_set_cache_finish(MATRIX_MEDIA_MANAGER(source), result, &error))
+		g_task_return_error(task, error);
+	else
+		g_task_return_boolean(task, TRUE);
+}
+
+/*
+ * Hands the key to the media manager and completes @task.  The cache
+ * directory is created on a worker (#593): this runs on the client's
+ * main context, which never touches the disk.
+ */
 static void
 apply_cache_key(
 	GTask *task
 ){
 	MatrixClient *self;
 	CacheData *cd;
-	GError *error;
 
 	self = g_task_get_source_object(task);
 	cd = g_task_get_task_data(task);
-	error = NULL;
-	if (!matrix_media_manager_set_cache(matrix_client_get_media_manager(self), cd->directory, cd->key,
-	                                    cd->max_bytes, &error))
-		g_task_return_error(task, error);
-	else
-		g_task_return_boolean(task, TRUE);
+	matrix_media_manager_set_cache_async(matrix_client_get_media_manager(self), cd->directory, cd->key,
+	                                     cd->max_bytes, g_task_get_cancellable(task), on_media_cache_set,
+	                                     g_object_ref(task));
 }
 
 static void
