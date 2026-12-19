@@ -590,6 +590,23 @@ matrix_client_knock_room_finish(
 );
 
 void
+matrix_client_leave_room_async(
+	MatrixClient        *self,
+	const gchar         *room_id,
+	const gchar         *reason,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_client_leave_room_finish(
+	MatrixClient  *self,
+	GAsyncResult  *result,
+	GError       **error
+);
+
+void
 matrix_client_resolve_alias_async(
 	MatrixClient        *self,
 	const gchar         *alias,

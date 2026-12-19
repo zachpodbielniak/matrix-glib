@@ -1522,6 +1522,45 @@ test_client_actions(void)
 	g_clear_pointer(&room_id, g_free);
 	assert_request(&f, "POST", "/_matrix/client/v3/knock/!k:example.org", "let me in");
 
+	/* Leave by room id, with no MatrixRoom for it (#478 part B): the
+	 * request goes out with the reason; an alias or garbage sends nothing;
+	 * a cancelled call reports so. */
+	{
+		gboolean left;
+		guint before;
+		g_autoptr(GCancellable) cancel = g_cancellable_new();
+
+		g_assert_null(matrix_client_get_room(f.client, "!gone:example.org"));
+		mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/rooms/!gone:example.org/leave", 200, "{}",
+		                             NULL, NULL);
+		matrix_client_leave_room_async(f.client, "!gone:example.org", "bye", NULL, mock_store_result, &result);
+		mock_await(&result);
+		left = matrix_client_leave_room_finish(f.client, result, &error);
+		g_assert_no_error(error);
+		g_assert_true(left);
+		g_clear_object(&result);
+		assert_request(&f, "POST", "/_matrix/client/v3/rooms/!gone:example.org/leave", "\"reason\":\"bye\"");
+		g_assert_cmpstr(mock_homeserver_last(f.mock, "/_matrix/client/v3/rooms/!gone:example.org/leave")->authorization,
+		                ==, "Bearer tok");
+
+		before = mock_homeserver_count(f.mock, NULL);
+		matrix_client_leave_room_async(f.client, "#grill:example.org", NULL, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_client_leave_room_finish(f.client, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&error);
+		g_clear_object(&result);
+		g_assert_cmpuint(mock_homeserver_count(f.mock, NULL), ==, before);
+
+		g_cancellable_cancel(cancel);
+		matrix_client_leave_room_async(f.client, "!gone:example.org", NULL, cancel, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_client_leave_room_finish(f.client, result, &error));
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+		g_clear_error(&error);
+		g_clear_object(&result);
+	}
+
 	mock_homeserver_add_response(f.mock, "GET", "/_matrix/client/v3/directory/room/#grill:example.org", 200,
 	                             "{\"room_id\":\"!grill:example.org\",\"servers\":[\"example.org\",\"bad host\"]}", NULL, NULL);
 	matrix_client_resolve_alias_async(f.client, "#grill:example.org", NULL, mock_store_result, &result);

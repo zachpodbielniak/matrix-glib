@@ -4426,6 +4426,89 @@ matrix_client_knock_room_finish(
 }
 
 /**
+ * matrix_client_leave_room_async:
+ * @self: a #MatrixClient
+ * @room_id: a room id
+ * @reason: (nullable): a reason
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Leaves a room by its id with `POST /rooms/{roomId}/leave` -- also
+ * rejecting an invite or withdrawing a knock -- whether or not the client
+ * has a #MatrixRoom for it yet (a room just created or joined, which
+ * appears with the next sync).  matrix_room_leave_async() is the same for
+ * a room the client knows.  @room_id must be a room id (not an alias);
+ * anything else fails with %MATRIX_ERROR_INVALID_ARGUMENT and sends
+ * nothing.  The room leaves the room list with the next sync.
+ *
+ * Since: 0.22.6
+ */
+void
+matrix_client_leave_room_async(
+	MatrixClient        *self,
+	const gchar         *room_id,
+	const gchar         *reason,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	g_autofree gchar *escaped = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *url = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	JsonObject *body;
+	GError *error;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+
+	if (!matrix_id_is_valid_room_id(room_id))
+	{
+		g_task_report_new_error(self, callback, user_data, matrix_client_leave_room_async, MATRIX_ERROR,
+		                        MATRIX_ERROR_INVALID_ARGUMENT, "Not a room id");
+		return;
+	}
+	error = NULL;
+	escaped = matrix_http_escape_path_segment(room_id);
+	path = g_strconcat("/_matrix/client/v3/rooms/", escaped, "/leave", NULL);
+	url = matrix_http_build_url(self->http, path, NULL, &error);
+	if (url == NULL)
+	{
+		g_task_report_error(self, callback, user_data, matrix_client_leave_room_async, error);
+		return;
+	}
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_leave_room_async);
+	body = json_object_new();
+	if (reason != NULL)
+		json_object_set_string_member(body, "reason", reason);
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_take_object(node, body);
+	matrix_http_request_url_async(self->http, "POST", url, NULL, node, MATRIX_HTTP_FLAG_NONE, cancellable,
+	                              on_request_done, task);
+}
+
+/**
+ * matrix_client_leave_room_finish:
+ * @self: a #MatrixClient
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE when the homeserver took the leave
+ *
+ * Since: 0.22.6
+ */
+gboolean
+matrix_client_leave_room_finish(
+	MatrixClient *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, error);
+}
+
+/**
  * matrix_client_resolve_alias_async:
  * @self: a #MatrixClient
  * @alias: a room alias
