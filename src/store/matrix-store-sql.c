@@ -542,9 +542,11 @@ static const gchar * const companion_suffixes[] = { "-wal", "-shm", "-journal", 
  * rollback journal may be a symbolic link: a link planted beside the
  * store would send the log (encrypted, but holding recent pages) or a
  * fresh database somewhere else.  The database file is opened
- * O_NOFOLLOW; the companions, which SQLite creates itself, are checked
- * with lstat() (orm-glib opens the connection without
- * SQLITE_OPEN_NOFOLLOW, which would only cover the database itself).
+ * O_NOFOLLOW here and again by SQLite itself (ORM_OPEN_FLAGS_NOFOLLOW,
+ * set in matrix_store_sql_new()), which closes the window between this
+ * check and SQLite's open; the companions, which SQLite creates itself
+ * and which SQLITE_OPEN_NOFOLLOW does not cover, are checked with
+ * lstat().
  */
 static gboolean
 prepare_paths(
@@ -658,7 +660,16 @@ matrix_store_sql_new(
 	self->path = g_canonicalize_filename(path, NULL);
 	local_error = NULL;
 	self->engine = orm_engine_new_sqlite(path, &local_error);
+	/*
+	 * prepare_paths() opened the file O_NOFOLLOW, but a process of the
+	 * same user could swap a link in before SQLite opens it, and SQLite
+	 * would follow it: a fresh store written wherever the link points.
+	 * SQLite refuses the link itself with NOFOLLOW (VENTURE #594).  The
+	 * flag sits on the engine, so the store thread's own connection
+	 * (sql_open_thread_handle()) opens the same way.
+	 */
 	if (self->engine == NULL ||
+	    !orm_engine_set_open_flags(self->engine, ORM_OPEN_FLAGS_NOFOLLOW, &local_error) ||
 	    !orm_engine_set_encryption_key(self->engine, key_data, key_len, &local_error))
 	{
 		store_error(error, local_error, "open");
@@ -666,10 +677,20 @@ matrix_store_sql_new(
 	}
 
 	/* SQLCipher verifies the key when the connection opens. */
+	call_io_hook("open");
 	self->connection = orm_engine_connect(self->engine, &local_error);
 	if (self->connection == NULL)
 	{
-		if (existed)
+		GStatBuf st;
+
+		/* a link swapped in after prepare_paths() is not a wrong key */
+		if (g_lstat(path, &st) == 0 && S_ISLNK(st.st_mode))
+		{
+			g_clear_error(&local_error);
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE,
+			                    "Refusing to open the store: its database file is a symbolic link");
+		}
+		else if (existed)
 		{
 			g_clear_error(&local_error);
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_KEY,

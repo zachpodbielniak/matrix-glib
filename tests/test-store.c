@@ -5,6 +5,7 @@
  */
 
 #include "matrix-glib.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 #include <sys/stat.h>
@@ -510,6 +511,55 @@ test_sql_symlinks(void)
 	}
 }
 
+/* swap_hook() replaces this path with a link to swap_target at "open" */
+static gchar *swap_path;
+static gchar *swap_target;
+
+static void
+swap_hook(
+	const gchar *what
+){
+	if (g_strcmp0(what, "open") != 0 || swap_path == NULL)
+		return;
+	g_assert_cmpint(g_remove(swap_path), ==, 0);
+	g_assert_cmpint(symlink(swap_target, swap_path), ==, 0);
+}
+
+/*
+ * The database file is checked (opened O_NOFOLLOW) before SQLite opens
+ * it, and a process of the same user could swap a link in between: SQLite
+ * must refuse the link itself (VENTURE #594).  An empty target is what a
+ * following SQLite would happily turn into a fresh store, so the open
+ * succeeding and the target growing are what the fix prevents.
+ */
+static void
+test_sql_symlink_swapped_in(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) key = test_key(0x23);
+	g_autofree gchar *path = db_path();
+	g_autofree gchar *dir = g_path_get_dirname(path);
+	g_autofree gchar *target = g_build_filename(dir, "elsewhere", NULL);
+	GStatBuf st;
+
+	g_assert_cmpint(g_mkdir_with_parents(dir, 0700), ==, 0);
+	g_assert_true(g_file_set_contents(target, "", 0, NULL));
+	swap_path = path;
+	swap_target = target;
+	matrix_store_sql_set_io_hook_for_testing(swap_hook);
+	store = matrix_store_sql_new(path, key, &error);
+	matrix_store_sql_set_io_hook_for_testing(NULL);
+	swap_path = NULL;
+	swap_target = NULL;
+	g_assert_null(store);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_assert_cmpint(g_stat(target, &st), ==, 0);
+	g_assert_cmpint(st.st_size, ==, 0);
+	g_remove(path);
+	g_remove(target);
+}
+
 static void
 on_opened(
 	GObject      *source,
@@ -585,6 +635,7 @@ main(
 	g_test_add_func("/store/sql/keys", test_sql_keys);
 	g_test_add_func("/store/sql/batch", test_sql_batch);
 	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
+	g_test_add_func("/store/sql/symlink-swapped-in", test_sql_symlink_swapped_in);
 	g_test_add_func("/store/sql/new-async", test_sql_new_async);
 	return g_test_run();
 }
