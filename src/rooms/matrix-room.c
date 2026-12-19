@@ -27,6 +27,14 @@
 #include <string.h>
 
 #define MAX_TOPIC_LEN       (16384)
+
+/* The stripped state kept for an invite or a knock (#708): at most this
+ * many events and about this many bytes of them, the last element (the
+ * invite itself, see matrix_room_get_invite_sender()) always included.
+ * An inviting server can send megabytes; the store refuses a value over
+ * MATRIX_STORE_MAX_VALUE, which would fail the whole sync. */
+#define MAX_STRIPPED_EVENTS (256)
+#define MAX_STRIPPED_BYTES  (1024 * 1024)
 #define MAX_RECEIPTS        (20000)
 #define STATE_KEY_SEP       "\x1f"
 /* MSC4354 sticky events: at most this many are kept per room (the server
@@ -2014,6 +2022,12 @@ rederive_from_state(
 			set_string(self, &self->room_version, NULL, PROP_0);
 			set_string(self, &self->creator, NULL, PROP_0);
 			g_clear_pointer(&self->additional_creators, g_strfreev);
+			/* An invite's stripped create may have said "space" (#708). */
+			if (self->is_space)
+			{
+				self->is_space = FALSE;
+				g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_IS_SPACE]);
+			}
 			update_member_power_levels(self);
 		}
 		else if (i == 1)
@@ -2027,6 +2041,92 @@ rederive_from_state(
 			set_string(self, &self->tombstone_replacement, NULL, PROP_TOMBSTONE_REPLACEMENT);
 		}
 	}
+}
+
+/*
+ * drop_stripped_members:
+ * Leaving an invite or a knock (#708): every member the room knows only
+ * from the invite's stripped state -- unsigned, the inviting server's
+ * word -- goes, and every member with a real m.room.member in the room's
+ * state is applied from that event again, so a stripped entry that
+ * overwrote it is gone too.  Real members always come through
+ * apply_state() with their event (sync, lazy members, /members), so a
+ * member with no stored event is one only stripped state named.  Left in
+ * place, a lazy-loading sync never corrects it, and Megolm's share set
+ * (the joined and invited members) would include it.
+ */
+static void
+drop_stripped_members(
+	MatrixRoom *self
+){
+	g_autoptr(GPtrArray) gone = NULL;
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	guint i;
+
+	gone = g_ptr_array_new_with_free_func(g_free);
+	g_hash_table_iter_init(&iter, self->members);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		g_autofree gchar *state_key = NULL;
+		MatrixEvent *event;
+
+		state_key = g_strconcat("m.room.member", STATE_KEY_SEP, (const gchar *)key, NULL);
+		event = g_hash_table_lookup(self->state, state_key);
+		if (event == NULL)
+			g_ptr_array_add(gone, g_strdup(key));
+		else
+			apply_member(self, key, matrix_event_get_content(event));
+	}
+	for (i = 0; i < gone->len; i++)
+	{
+		const gchar *user_id = g_ptr_array_index(gone, i);
+		MatrixRoomMember *member;
+		guint position;
+
+		member = g_hash_table_lookup(self->members, user_id);
+		if (member != NULL && g_list_store_find(self->member_list, member, &position))
+			g_list_store_remove(self->member_list, position);
+		g_hash_table_remove(self->members, user_id);
+	}
+	if (gone->len > 0)
+		self->names_dirty = TRUE;
+}
+
+/*
+ * cap_stripped:
+ * The stripped events kept for an invite or a knock: the first ones up to
+ * MAX_STRIPPED_EVENTS - 1 and MAX_STRIPPED_BYTES, then the last element,
+ * always (#708).  Shared nodes, not copies: the caller copies the result.
+ */
+static JsonArray *
+cap_stripped(
+	JsonArray *events
+){
+	JsonArray *kept;
+	gsize bytes;
+	guint n;
+	guint i;
+
+	kept = json_array_new();
+	n = json_array_get_length(events);
+	if (n == 0)
+		return kept;
+	bytes = 0;
+	for (i = 0; i + 1 < n && i + 1 < MAX_STRIPPED_EVENTS; i++)
+	{
+		JsonNode *element = json_array_get_element(events, i);
+		g_autofree gchar *text = NULL;
+
+		text = json_to_string(element, FALSE);
+		if (bytes + strlen(text) > MAX_STRIPPED_BYTES)
+			break;
+		bytes += strlen(text);
+		json_array_add_element(kept, json_node_copy(element));
+	}
+	json_array_add_element(kept, json_node_copy(json_array_get_element(events, n - 1)));
+	return kept;
 }
 
 /*
@@ -2063,11 +2163,14 @@ matrix_room_process_sync_internal(
 		{
 			g_autoptr(JsonNode) node = NULL;
 			g_autoptr(JsonNode) copy = NULL;
+			g_autoptr(JsonArray) kept = NULL;
 			g_autofree gchar *text = NULL;
 
-			/* A private deep copy (the response tree is not ours). */
+			/* A private deep copy (the response tree is not ours) of
+			 * what is kept: capped, the last element included (#708). */
+			kept = cap_stripped(events);
 			node = json_node_new(JSON_NODE_ARRAY);
-			json_node_set_array(node, events);
+			json_node_set_array(node, kept);
 			text = json_to_string(node, FALSE);
 			copy = json_from_string(text, NULL);
 			if (copy != NULL && JSON_NODE_HOLDS_ARRAY(copy))
@@ -2089,7 +2192,10 @@ matrix_room_process_sync_internal(
 	 * it (#706).
 	 */
 	if (self->membership == MATRIX_MEMBERSHIP_INVITE || self->membership == MATRIX_MEMBERSHIP_KNOCK)
+	{
 		rederive_from_state(self, TRUE);
+		drop_stripped_members(self);
+	}
 
 	/* Summary: heroes and member counts. */
 	summary = matrix_json_get_object(room_json, "summary");

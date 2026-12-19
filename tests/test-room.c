@@ -880,6 +880,107 @@ test_rederive_after_invite(void)
 	teardown(&f);
 }
 
+/* Whether @r's member list (what Megolm shares with: the joined and
+ * invited members, matrix-crypto-megolm.c collect_members()) holds @user_id. */
+static gboolean
+member_listed(
+	MatrixRoom  *r,
+	const gchar *user_id
+){
+	GListModel *members = matrix_room_get_members(r);
+	guint i;
+
+	for (i = 0; i < g_list_model_get_n_items(members); i++)
+	{
+		g_autoptr(MatrixRoomMember) member = g_list_model_get_item(members, i);
+
+		if (g_strcmp0(matrix_room_member_get_user_id(member), user_id) == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
+/*
+ * #708: an invite's stripped state names a forged joined member (and
+ * calls the room a space, and says a real member left).  Joined with a
+ * lazy-loading sync that names only some members, the forged one is
+ * gone -- from matrix_room_get_member() and from the member list Megolm
+ * shares with -- the real member is as its own event says, and the room
+ * is no space; the same after a restore.
+ */
+static void
+test_stripped_members_dropped(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	MatrixRoom *r;
+	MatrixRoomMember *bob;
+
+	setup(&f, NULL);
+	feed(&f, INVITE_SYNC("i",
+		STRIPPED("m.room.create", "", "@mallory:evil.example", "{\"type\":\"m.space\"}") ","
+		STRIPPED("m.room.member", "@mallory:evil.example", "@mallory:evil.example", "{\"membership\":\"join\"}") ","
+		STRIPPED("m.room.member", "@bob:example.org", "@mallory:evil.example", "{\"membership\":\"leave\"}") ","
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
+	r = room(&f);
+	/* Shown for the invite. */
+	g_assert_nonnull(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_true(matrix_room_is_space(r));
+
+	/* Lazy loading: the join names Alice and Bob, nobody else. */
+	feed_room(&f, NULL,
+		MEMBER("@bob:example.org", NAMED("Bob"), "join", "$bj") ","
+		MEMBER("@alice:example.org", "", "join", "$aj"),
+		NULL);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_null(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_false(member_listed(r, "@mallory:evil.example"));
+	bob = matrix_room_get_member(r, "@bob:example.org");
+	g_assert_nonnull(bob);
+	g_assert_cmpint(matrix_room_member_get_membership(bob), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_false(matrix_room_is_space(r));
+
+	restored = restore_client(&f);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_null(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_false(member_listed(r, "@mallory:evil.example"));
+	g_assert_false(matrix_room_is_space(r));
+	teardown(&f);
+}
+
+/*
+ * #708: an invite_state of several megabytes (over the store's
+ * MATRIX_STORE_MAX_VALUE) no longer fails the sync: the kept stripped
+ * state is capped, the last element -- the real invite -- included, so
+ * the inviter is still answered, also after a restore.
+ */
+static void
+test_stripped_capped(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(GString) json = NULL;
+	g_autofree gchar *filler = NULL;
+	guint i;
+
+	setup(&f, NULL);
+	filler = g_strnfill(8000, 'x');
+	json = g_string_new("{\"next_batch\":\"big\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":[");
+	for (i = 0; i < 600; i++)
+		g_string_append_printf(json,
+			"{\"type\":\"m.room.topic\",\"state_key\":\"k%u\",\"sender\":\"@mallory:evil.example\","
+			"\"content\":{\"topic\":\"%s\"}},", i, filler);
+	g_string_append(json, STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org",
+	                               "{\"membership\":\"invite\"}") "]}}}}}");
+	g_assert_cmpuint(json->len, >, 4 * 1024 * 1024);
+	feed(&f, json->str);
+	g_assert_cmpstr(matrix_room_get_invite_sender(room(&f)), ==, "@carol:example.org");
+	restored = restore_client(&f);
+	g_assert_cmpstr(matrix_room_get_invite_sender(matrix_client_get_room(restored, ROOM)), ==,
+	                "@carol:example.org");
+	teardown(&f);
+}
+
 /* Restored history beyond the first page is read from the store. */
 static void
 test_pagination_from_store(void)
@@ -1063,6 +1164,8 @@ main(
 	g_test_add_func("/room/invite-sender", test_invite_sender);
 	g_test_add_func("/room/tombstone-full-state", test_tombstone_full_state);
 	g_test_add_func("/room/rederive-after-invite", test_rederive_after_invite);
+	g_test_add_func("/room/stripped-members-dropped", test_stripped_members_dropped);
+	g_test_add_func("/room/stripped-capped", test_stripped_capped);
 	g_test_add_func("/room/load-members", test_load_members);
 	return g_test_run();
 }
