@@ -981,6 +981,148 @@ test_stripped_capped(void)
 	teardown(&f);
 }
 
+/*
+ * #709: the last element counts against the budget too.  One own-user
+ * invite whose display name is ~4.2 MB used to be kept whole, put the
+ * room summary over MATRIX_STORE_MAX_VALUE and fail every sync; it is cut
+ * down to a minimal member event (the inviter still answered, the name
+ * gone), also beside 600 large filler events, and also after a restore.
+ * A huge last element that is no member event is dropped.
+ */
+static void
+test_stripped_last_capped(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(GString) json = NULL;
+	g_autofree gchar *huge = NULL;
+	g_autofree gchar *filler = NULL;
+	MatrixRoomMember *alice;
+	guint i;
+
+	setup(&f, NULL);
+	huge = g_strnfill(4400 * 1024, 'n');
+	filler = g_strnfill(8000, 'x');
+	json = g_string_new("{\"next_batch\":\"big\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":[");
+	for (i = 0; i < 600; i++)
+		g_string_append_printf(json,
+			"{\"type\":\"m.room.topic\",\"state_key\":\"k%u\",\"sender\":\"@mallory:evil.example\","
+			"\"content\":{\"topic\":\"%s\"}},", i, filler);
+	g_string_append_printf(json,
+		"{\"type\":\"m.room.member\",\"state_key\":\"@alice:example.org\",\"sender\":\"@carol:example.org\","
+		"\"content\":{\"membership\":\"invite\",\"displayname\":\"%s\"}}]}}}}}", huge);
+	g_assert_cmpuint(json->len, >, MATRIX_STORE_MAX_VALUE);
+	feed(&f, json->str);
+	g_assert_cmpstr(matrix_room_get_invite_sender(room(&f)), ==, "@carol:example.org");
+	alice = matrix_room_get_member(room(&f), "@alice:example.org");
+	g_assert_nonnull(alice);
+	g_assert_cmpint(matrix_room_member_get_membership(alice), ==, MATRIX_MEMBERSHIP_INVITE);
+	g_assert_cmpstr(matrix_room_member_get_display_name(alice), ==, "@alice:example.org");
+	restored = restore_client(&f);
+	g_assert_cmpstr(matrix_room_get_invite_sender(matrix_client_get_room(restored, ROOM)), ==,
+	                "@carol:example.org");
+
+	/* The last element alone, and no member event: dropped, not stored. */
+	g_string_truncate(json, 0);
+	g_string_append_printf(json,
+		"{\"next_batch\":\"big2\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":["
+		STRIPPED("m.room.name", "", "@mallory:evil.example", "{\"name\":\"Party\"}") ","
+		"{\"type\":\"m.room.topic\",\"state_key\":\"\",\"sender\":\"@mallory:evil.example\","
+		"\"content\":{\"topic\":\"%s\"}}]}}}}}", huge);
+	feed(&f, json->str);
+	g_assert_null(matrix_room_get_invite_sender(room(&f)));
+	g_assert_cmpstr(matrix_room_get_name(room(&f)), ==, "Party");
+	teardown(&f);
+}
+
+/*
+ * #709: a join sync that does not carry our own m.room.member (lazy
+ * loading, or a server that sends it later) keeps the own member, as
+ * joined -- not the stripped state's word about us, and not missing
+ * until the event arrives.  Leaving the invite by rejecting it does the
+ * same with leave.
+ */
+static void
+test_stripped_own_member_kept(void)
+{
+	RoomFixture f;
+	MatrixRoomMember *alice;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+	feed(&f, INVITE_SYNC("i",
+		STRIPPED("m.room.member", "@mallory:evil.example", "@mallory:evil.example", "{\"membership\":\"join\"}") ","
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org",
+		         "{\"membership\":\"invite\",\"displayname\":\"Forged Alice\"}")));
+	r = room(&f);
+	g_assert_nonnull(matrix_room_get_member(r, "@alice:example.org"));
+
+	/* The join names Bob only. */
+	feed_room(&f, NULL, MEMBER("@bob:example.org", NAMED("Bob"), "join", "$bj"), NULL);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_null(matrix_room_get_member(r, "@mallory:evil.example"));
+	alice = matrix_room_get_member(r, "@alice:example.org");
+	g_assert_nonnull(alice);
+	g_assert_true(member_listed(r, "@alice:example.org"));
+	g_assert_cmpint(matrix_room_member_get_membership(alice), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_cmpstr(matrix_room_member_get_display_name(alice), ==, "@alice:example.org");
+
+	/* The real event, when it comes, is what counts. */
+	feed_room(&f, NULL, MEMBER("@alice:example.org", NAMED("Alice"), "join", "$aj"), NULL);
+	g_assert_cmpstr(matrix_room_member_get_display_name(alice), ==, "Alice");
+	teardown(&f);
+}
+
+#define KNOCK_SYNC(batch, events) \
+	"{\"next_batch\":\"" batch "\",\"rooms\":{\"knock\":{\"" ROOM "\":{\"knock_state\":{\"events\":[" \
+	events "]}}}}}"
+
+/*
+ * #709: the knock -> join variant of /room/stripped-members-dropped.  A
+ * knock's stripped state names a forged joined member and calls the room
+ * a space; once the knock is accepted and the room joined, the forged
+ * member is gone, the real one is as its own event says, and the room is
+ * no space -- the same after a restore.
+ */
+static void
+test_stripped_members_dropped_knock(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	MatrixRoom *r;
+	MatrixRoomMember *bob;
+
+	setup(&f, NULL);
+	feed(&f, KNOCK_SYNC("k",
+		STRIPPED("m.room.create", "", "@mallory:evil.example", "{\"type\":\"m.space\"}") ","
+		STRIPPED("m.room.member", "@mallory:evil.example", "@mallory:evil.example", "{\"membership\":\"join\"}") ","
+		STRIPPED("m.room.member", "@bob:example.org", "@mallory:evil.example", "{\"membership\":\"leave\"}") ","
+		STRIPPED("m.room.member", "@alice:example.org", "@alice:example.org", "{\"membership\":\"knock\"}")));
+	r = room(&f);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_KNOCK);
+	g_assert_nonnull(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_true(matrix_room_is_space(r));
+
+	feed_room(&f, NULL,
+		MEMBER("@bob:example.org", NAMED("Bob"), "join", "$bj") ","
+		MEMBER("@alice:example.org", "", "join", "$aj"),
+		NULL);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_null(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_false(member_listed(r, "@mallory:evil.example"));
+	bob = matrix_room_get_member(r, "@bob:example.org");
+	g_assert_nonnull(bob);
+	g_assert_cmpint(matrix_room_member_get_membership(bob), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_false(matrix_room_is_space(r));
+
+	restored = restore_client(&f);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_null(matrix_room_get_member(r, "@mallory:evil.example"));
+	g_assert_false(member_listed(r, "@mallory:evil.example"));
+	g_assert_false(matrix_room_is_space(r));
+	teardown(&f);
+}
+
 /* Restored history beyond the first page is read from the store. */
 static void
 test_pagination_from_store(void)
@@ -1166,6 +1308,9 @@ main(
 	g_test_add_func("/room/rederive-after-invite", test_rederive_after_invite);
 	g_test_add_func("/room/stripped-members-dropped", test_stripped_members_dropped);
 	g_test_add_func("/room/stripped-capped", test_stripped_capped);
+	g_test_add_func("/room/stripped-last-capped", test_stripped_last_capped);
+	g_test_add_func("/room/stripped-own-member-kept", test_stripped_own_member_kept);
+	g_test_add_func("/room/stripped-members-dropped-knock", test_stripped_members_dropped_knock);
 	g_test_add_func("/room/load-members", test_load_members);
 	return g_test_run();
 }

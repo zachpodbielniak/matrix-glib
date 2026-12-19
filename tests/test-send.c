@@ -1552,6 +1552,27 @@ test_client_actions(void)
 		g_clear_object(&result);
 		g_assert_cmpuint(mock_homeserver_count(f.mock, NULL), ==, before);
 
+		/*
+		 * #709: a room id with characters a path gives meaning to ('/',
+		 * '..', '%', '?', '#', ':') goes out as one escaped segment.  The
+		 * mock sees the path decoded once, so it equals the id exactly
+		 * only when '?' and '#' did not start a query or fragment and the
+		 * '%' was escaped (else "%2F" would arrive as a slash); the query
+		 * is empty.  libsoup's server answers 400 before any handler to a
+		 * decoded path holding "/../", so "..%2F" stands in for it; it
+		 * cannot show whether '/' itself was escaped, which decodes the
+		 * same either way.
+		 */
+		mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/rooms/!a/..%2Fx?y#z:example.org/leave", 200,
+		                             "{}", NULL, NULL);
+		matrix_client_leave_room_async(f.client, "!a/..%2Fx?y#z:example.org", NULL, NULL, mock_store_result, &result);
+		mock_await(&result);
+		left = matrix_client_leave_room_finish(f.client, result, &error);
+		g_assert_no_error(error);
+		g_assert_true(left);
+		g_clear_object(&result);
+		g_assert_null(mock_homeserver_last(f.mock, "/_matrix/client/v3/rooms/!a/..%2Fx?y#z:example.org/leave")->query);
+
 		g_cancellable_cancel(cancel);
 		matrix_client_leave_room_async(f.client, "!gone:example.org", NULL, cancel, mock_store_result, &result);
 		mock_await(&result);

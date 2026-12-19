@@ -35,6 +35,11 @@
  * MATRIX_STORE_MAX_VALUE, which would fail the whole sync. */
 #define MAX_STRIPPED_EVENTS (256)
 #define MAX_STRIPPED_BYTES  (1024 * 1024)
+/* The last element counts against MAX_STRIPPED_BYTES like the rest, and
+ * past the spec's 64 KiB event limit it is cut down (#709): a 4 MB last
+ * element alone was over MATRIX_STORE_MAX_VALUE and wedged the sync. */
+#define MAX_STRIPPED_LAST_BYTES     (64 * 1024)
+#define MAX_STRIPPED_DISPLAYNAME    (256)
 #define MAX_RECEIPTS        (20000)
 #define STATE_KEY_SEP       "\x1f"
 /* MSC4354 sticky events: at most this many are kept per room (the server
@@ -2057,14 +2062,17 @@ rederive_from_state(
  */
 static void
 drop_stripped_members(
-	MatrixRoom *self
+	MatrixRoom      *self,
+	MatrixMembership section
 ){
 	g_autoptr(GPtrArray) gone = NULL;
 	GHashTableIter iter;
+	const gchar *own;
 	gpointer key;
 	gpointer value;
 	guint i;
 
+	own = matrix_room_get_own_user_id_internal(self);
 	gone = g_ptr_array_new_with_free_func(g_free);
 	g_hash_table_iter_init(&iter, self->members);
 	while (g_hash_table_iter_next(&iter, &key, &value))
@@ -2074,10 +2082,34 @@ drop_stripped_members(
 
 		state_key = g_strconcat("m.room.member", STATE_KEY_SEP, (const gchar *)key, NULL);
 		event = g_hash_table_lookup(self->state, state_key);
-		if (event == NULL)
-			g_ptr_array_add(gone, g_strdup(key));
-		else
+		if (event != NULL)
 			apply_member(self, key, matrix_event_get_content(event));
+		else if (own == NULL || g_strcmp0(key, own) != 0)
+			g_ptr_array_add(gone, g_strdup(key));
+	}
+
+	/*
+	 * Our own member (#709): the sync this section came from is our word
+	 * on our membership, so with no real event yet (a join sync that
+	 * omits it) the member stays, rebuilt from the section alone -- what
+	 * the stripped state said about us (a display name, an avatar from
+	 * the inviting server) does not survive.  Dropping it left the own
+	 * member NULL until the event arrived.
+	 */
+	if (own != NULL)
+	{
+		g_autofree gchar *state_key = NULL;
+
+		state_key = g_strconcat("m.room.member", STATE_KEY_SEP, own, NULL);
+		if (g_hash_table_lookup(self->state, state_key) == NULL &&
+		    g_hash_table_lookup(self->members, own) != NULL)
+		{
+			g_autoptr(JsonObject) content = NULL;
+
+			content = json_object_new();
+			json_object_set_string_member(content, "membership", matrix_membership_to_string(section));
+			apply_member(self, own, content);
+		}
 	}
 	for (i = 0; i < gone->len; i++)
 	{
@@ -2095,16 +2127,76 @@ drop_stripped_members(
 }
 
 /*
+ * minimal_stripped_member:
+ * An oversized last element cut down to what is read from it: the type,
+ * state key, sender, membership and a short display name of an
+ * m.room.member (matrix_room_get_invite_sender(), the invite's member
+ * row).  NULL when it is no member event or is still too large (a huge
+ * sender or state key): then it is dropped, and the inviter is unknown,
+ * which beats a sync that can never commit (#709).
+ */
+static JsonNode *
+minimal_stripped_member(
+	JsonNode *element
+){
+	g_autoptr(JsonObject) rebuilt = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *text = NULL;
+	JsonObject *object;
+	JsonObject *content;
+	JsonObject *new_content;
+	const gchar *type;
+	const gchar *state_key;
+	const gchar *sender;
+	const gchar *membership;
+	const gchar *displayname;
+
+	if (!JSON_NODE_HOLDS_OBJECT(element))
+		return NULL;
+	object = json_node_get_object(element);
+	type = matrix_json_object_get_string(object, "type");
+	state_key = matrix_json_object_get_string(object, "state_key");
+	sender = matrix_json_object_get_string(object, "sender");
+	content = matrix_json_get_object(object, "content");
+	membership = matrix_json_object_get_string(content, "membership");
+	if (g_strcmp0(type, "m.room.member") != 0 || state_key == NULL || sender == NULL || membership == NULL)
+		return NULL;
+
+	rebuilt = json_object_new();
+	json_object_set_string_member(rebuilt, "type", type);
+	json_object_set_string_member(rebuilt, "state_key", state_key);
+	json_object_set_string_member(rebuilt, "sender", sender);
+	new_content = json_object_new();
+	json_object_set_string_member(new_content, "membership", membership);
+	displayname = matrix_json_object_get_string(content, "displayname");
+	if (displayname != NULL && strlen(displayname) <= MAX_STRIPPED_DISPLAYNAME)
+		json_object_set_string_member(new_content, "displayname", displayname);
+	json_object_set_object_member(rebuilt, "content", new_content);
+
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, rebuilt);
+	text = json_to_string(node, FALSE);
+	if (strlen(text) > MAX_STRIPPED_LAST_BYTES)
+		return NULL;
+	return g_steal_pointer(&node);
+}
+
+/*
  * cap_stripped:
  * The stripped events kept for an invite or a knock: the first ones up to
- * MAX_STRIPPED_EVENTS - 1 and MAX_STRIPPED_BYTES, then the last element,
- * always (#708).  Shared nodes, not copies: the caller copies the result.
+ * MAX_STRIPPED_EVENTS - 1, then the last element (#708), all within
+ * MAX_STRIPPED_BYTES.  The last element is sized first and its bytes are
+ * reserved, so the whole is bounded; past MAX_STRIPPED_LAST_BYTES it is
+ * cut down to a minimal member event or dropped (#709).  Shared nodes,
+ * not copies: the caller copies the result.
  */
 static JsonArray *
 cap_stripped(
 	JsonArray *events
 ){
 	JsonArray *kept;
+	g_autoptr(JsonNode) last = NULL;
+	g_autofree gchar *last_text = NULL;
 	gsize bytes;
 	guint n;
 	guint i;
@@ -2113,7 +2205,20 @@ cap_stripped(
 	n = json_array_get_length(events);
 	if (n == 0)
 		return kept;
-	bytes = 0;
+
+	/* The last element first: its bytes come off the budget. */
+	last = json_node_copy(json_array_get_element(events, n - 1));
+	last_text = json_to_string(last, FALSE);
+	if (strlen(last_text) > MAX_STRIPPED_LAST_BYTES)
+	{
+		g_clear_pointer(&last, json_node_unref);
+		g_clear_pointer(&last_text, g_free);
+		last = minimal_stripped_member(json_array_get_element(events, n - 1));
+		if (last != NULL)
+			last_text = json_to_string(last, FALSE);
+	}
+	bytes = last_text != NULL ? strlen(last_text) : 0;
+
 	for (i = 0; i + 1 < n && i + 1 < MAX_STRIPPED_EVENTS; i++)
 	{
 		JsonNode *element = json_array_get_element(events, i);
@@ -2125,7 +2230,8 @@ cap_stripped(
 		bytes += strlen(text);
 		json_array_add_element(kept, json_node_copy(element));
 	}
-	json_array_add_element(kept, json_node_copy(json_array_get_element(events, n - 1)));
+	if (last != NULL)
+		json_array_add_element(kept, g_steal_pointer(&last));
 	return kept;
 }
 
@@ -2194,7 +2300,7 @@ matrix_room_process_sync_internal(
 	if (self->membership == MATRIX_MEMBERSHIP_INVITE || self->membership == MATRIX_MEMBERSHIP_KNOCK)
 	{
 		rederive_from_state(self, TRUE);
-		drop_stripped_members(self);
+		drop_stripped_members(self, section);
 	}
 
 	/* Summary: heroes and member counts. */
