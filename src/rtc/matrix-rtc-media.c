@@ -602,6 +602,12 @@ pad_ssrc(
  * loss) becomes a PLI for the pad's SSRC (matrix_rtc_bwe_request_pli()),
  * and goes no further: webrtcbin's rtpsession would send a FIR, which
  * LiveKit does not act on for a subscriber, or nothing.
+ *
+ * Runs on a streaming thread and reads only @self->bwe: set at
+ * construction, freed in dispose only after matrix_rtc_media_stop() has
+ * taken the pipeline to NULL (which joins its streaming threads), and
+ * locked by the estimator itself (#724 checked every streaming-thread
+ * reader in this file; this is the one left there).
  */
 static GstPadProbeReturn
 keyframe_to_pli(
@@ -621,13 +627,22 @@ keyframe_to_pli(
 	return GST_PAD_PROBE_DROP;
 }
 
-/* Builds depay ! decrypt ! decode ! convert ! sink for a new pad (main
- * context, so the identity/sink callbacks run there). */
-static gboolean
-attach_remote_idle(
-	gpointer data
+static void
+remote_data_free(
+	RemoteData *r
 ){
-	RemoteData *r;
+	gst_object_unref(r->pad);
+	g_free(r->identity);
+	g_object_unref(r->self);
+	g_free(r);
+}
+
+/* Builds depay ! decrypt ! decode ! convert ! sink for @r's pad, on the
+ * media's context (the sink callback runs there); takes @r. */
+static void
+attach_remote(
+	RemoteData *r
+){
 	MatrixRtcMedia *self;
 	GstElement *depay;
 	GstElement *decrypt;
@@ -638,7 +653,6 @@ attach_remote_idle(
 	GstPad *sinkpad;
 	gboolean audio;
 
-	r = data;
 	self = r->self;
 	audio = r->kind == MATRIX_RTC_MEDIA_KIND_AUDIO;
 	depay = make(audio ? "rtpopusdepay" : "rtpvp8depay");
@@ -708,19 +722,26 @@ out:
 		gst_object_unref(gst_object_ref_sink(decrypt));
 	if (sink != NULL)
 		gst_object_unref(gst_object_ref_sink(sink));
-	gst_object_unref(r->pad);
-	g_free(r->identity);
-	g_object_unref(r->self);
-	g_free(r);
-	return G_SOURCE_REMOVE;
+	remote_data_free(r);
 }
 
-static void
-on_subscriber_pad(
-	GstElement *webrtc,
-	GstPad     *pad,
-	gpointer    user_data
+/*
+ * A new remote track, on the media's context: which codec, which call
+ * member, which source, then its decoding branch.  Everything here reads
+ * state the context owns -- the offers' msids (replaced by
+ * matrix_rtc_media_set_subscriber_offer()), the identity and sink
+ * callbacks (the call's participant list) -- and "error" is emitted
+ * here, where its handlers expect it.  It ran on webrtcbin's streaming
+ * thread until #724, so a lookup could read an msid string the context
+ * was freeing for a newer offer, and the identity callback walked the
+ * participants while the context changed them.  A track refused here
+ * keeps its hold and is dropped for good.
+ */
+static gboolean
+resolve_remote_idle(
+	gpointer data
 ){
+	RemoteData *r;
 	MatrixRtcMedia *self;
 	g_autoptr(GstCaps) caps = NULL;
 	g_autoptr(GstWebRTCRTPTransceiver) trans = NULL;
@@ -731,19 +752,14 @@ on_subscriber_pad(
 	const gchar *encoding;
 	const gchar *stream;
 	const gchar *track;
-	RemoteData *r;
-	gchar *identity;
+	const gchar *line;
 	guint source;
-	gulong hold;
 
-	self = user_data;
-	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
-		return;
-	/* first, on this streaming thread: nothing may reach the unlinked pad */
-	hold = matrix_rtc_media_hold_pad(pad);
-	caps = gst_pad_get_current_caps(pad);
+	r = data;
+	self = r->self;
+	caps = gst_pad_get_current_caps(r->pad);
 	if (caps == NULL)
-		caps = gst_pad_query_caps(pad, NULL);
+		caps = gst_pad_query_caps(r->pad, NULL);
 	s = caps != NULL && gst_caps_get_size(caps) > 0 ? gst_caps_get_structure(caps, 0) : NULL;
 	media = s != NULL ? gst_structure_get_string(s, "media") : NULL;
 	encoding = s != NULL ? gst_structure_get_string(s, "encoding-name") : NULL;
@@ -754,29 +770,28 @@ on_subscriber_pad(
 	if (media == NULL)
 	{
 		emit_error(self, "A remote track uses an unsupported codec (only Opus and VP8 are)");
-		return;
+		remote_data_free(r);
+		return G_SOURCE_REMOVE;
 	}
-	g_object_get(pad, "transceiver", &trans, NULL);
+	r->kind = strcmp(media, "audio") == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
+	g_object_get(r->pad, "transceiver", &trans, NULL);
 	if (trans != NULL)
 		g_object_get(trans, "mid", &mid, NULL);
 	/* "stream track" from the offer's a=msid for this mid. */
-	if (mid != NULL && g_hash_table_lookup(self->remote_msid, mid) != NULL)
-		msid = g_strsplit(g_hash_table_lookup(self->remote_msid, mid), " ", 2);
+	line = mid != NULL ? g_hash_table_lookup(self->remote_msid, mid) : NULL;
+	if (line != NULL)
+		msid = g_strsplit(line, " ", 2);
 	stream = msid != NULL && msid[0] != NULL ? msid[0] : "";
 	track = msid != NULL && msid[0] != NULL && msid[1] != NULL ? msid[1] : "";
 	source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
-	identity = self->identity_func != NULL ? self->identity_func(track, stream, &source, self->identity_data) : NULL;
-	if (identity == NULL)
+	r->identity = self->identity_func != NULL ? self->identity_func(track, stream, &source, self->identity_data)
+	                                          : NULL;
+	if (r->identity == NULL)
 	{
 		emit_error(self, "A remote track does not belong to a known call member");
-		return;
+		remote_data_free(r);
+		return G_SOURCE_REMOVE;
 	}
-	r = g_new0(RemoteData, 1);
-	r->self = g_object_ref(self);
-	r->pad = gst_object_ref(pad);
-	r->hold = hold;
-	r->identity = identity;
-	r->kind = strcmp(media, "audio") == 0 ? MATRIX_RTC_MEDIA_KIND_AUDIO : MATRIX_RTC_MEDIA_KIND_VIDEO;
 	/* a source that does not fit the media (a screen share "audio" m-line
 	 * claiming to be video, ...) is the camera's or the microphone's */
 	if ((source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && r->kind != MATRIX_RTC_MEDIA_KIND_VIDEO) ||
@@ -784,7 +799,35 @@ on_subscriber_pad(
 	    source > MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
 		source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
 	r->source = source;
-	matrix_idle_add(matrix_context_of(G_OBJECT(self)), attach_remote_idle, r);
+	attach_remote(r);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * webrtcbin's "pad-added", on its streaming thread: hold the pad at once
+ * (matrix_rtc_media_hold_pad()), and nothing else -- every other step
+ * reads or calls into state the media's context owns, so it runs there
+ * (resolve_remote_idle()).  The pad is the only thing carried over.
+ */
+static void
+on_subscriber_pad(
+	GstElement *webrtc,
+	GstPad     *pad,
+	gpointer    user_data
+){
+	MatrixRtcMedia *self;
+	RemoteData *r;
+
+	(void)webrtc;
+	self = user_data;
+	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
+		return;
+	r = g_new0(RemoteData, 1);
+	/* first, on this streaming thread: nothing may reach the unlinked pad */
+	r->hold = matrix_rtc_media_hold_pad(pad);
+	r->self = g_object_ref(self);
+	r->pad = gst_object_ref(pad);
+	matrix_idle_add(matrix_context_of(G_OBJECT(self)), resolve_remote_idle, r);
 }
 
 /* ── Construction ────────────────────────────────────────────────────── */

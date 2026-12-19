@@ -1236,6 +1236,306 @@ test_offer_answer_off_loop(void)
 	g_main_context_pop_thread_default(context);
 }
 
+/* ── Remote tracks are resolved on the media's context (#724) ────────── */
+
+/*
+ * A transceiver and a pad of the test's own, standing in for webrtcbin's:
+ * the media reads only the pad's caps, its "transceiver" and that
+ * transceiver's "mid".
+ */
+#define TEST_TYPE_TRANS (test_trans_get_type())
+G_DECLARE_FINAL_TYPE(TestTrans, test_trans, TEST, TRANS, GstObject)
+
+struct _TestTrans
+{
+	GstObject  parent_instance;
+	gchar     *mid;
+};
+
+G_DEFINE_FINAL_TYPE(TestTrans, test_trans, GST_TYPE_OBJECT)
+
+static void
+test_trans_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	if (prop_id == 1)
+		g_value_set_string(value, TEST_TRANS(object)->mid);
+	else
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+}
+
+static void
+test_trans_finalize(
+	GObject *object
+){
+	g_free(TEST_TRANS(object)->mid);
+	G_OBJECT_CLASS(test_trans_parent_class)->finalize(object);
+}
+
+static void
+test_trans_class_init(
+	TestTransClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->get_property = test_trans_get_property;
+	object_class->finalize = test_trans_finalize;
+	g_object_class_install_property(object_class, 1,
+		g_param_spec_string("mid", NULL, NULL, NULL, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+}
+
+static void
+test_trans_init(
+	TestTrans *self
+){
+	(void)self;
+}
+
+#define TEST_TYPE_RTP_PAD (test_rtp_pad_get_type())
+G_DECLARE_FINAL_TYPE(TestRtpPad, test_rtp_pad, TEST, RTP_PAD, GstPad)
+
+struct _TestRtpPad
+{
+	GstPad     parent_instance;
+	TestTrans *trans;
+};
+
+G_DEFINE_FINAL_TYPE(TestRtpPad, test_rtp_pad, GST_TYPE_PAD)
+
+static void
+test_rtp_pad_get_property(
+	GObject    *object,
+	guint       prop_id,
+	GValue     *value,
+	GParamSpec *pspec
+){
+	if (prop_id == 1)
+		g_value_set_object(value, TEST_RTP_PAD(object)->trans);
+	else
+		G_OBJECT_WARN_INVALID_PROPERTY_ID(object, prop_id, pspec);
+}
+
+static void
+test_rtp_pad_dispose(
+	GObject *object
+){
+	g_clear_object(&TEST_RTP_PAD(object)->trans);
+	G_OBJECT_CLASS(test_rtp_pad_parent_class)->dispose(object);
+}
+
+static void
+test_rtp_pad_class_init(
+	TestRtpPadClass *klass
+){
+	GObjectClass *object_class;
+
+	object_class = G_OBJECT_CLASS(klass);
+	object_class->get_property = test_rtp_pad_get_property;
+	object_class->dispose = test_rtp_pad_dispose;
+	g_object_class_install_property(object_class, 1,
+		g_param_spec_object("transceiver", NULL, NULL, GST_TYPE_OBJECT, G_PARAM_READABLE | G_PARAM_STATIC_STRINGS));
+}
+
+static void
+test_rtp_pad_init(
+	TestRtpPad *self
+){
+	(void)self;
+}
+
+/* How many "pad-added" the streaming thread stand-in emits. */
+#define RACE_PADS (400)
+/* How long the whole exchange may take before the test fails, not hangs. */
+#define RACE_WATCHDOG_US (30 * G_USEC_PER_SEC)
+
+typedef struct
+{
+	GThread *owner;      /* the thread iterating the media's context */
+	gint     calls;      /* identity callback runs */
+	gint     off_thread; /* ... on any other thread */
+	gint     torn;       /* ... handed an msid that no offer carried */
+	gint     errors_off_thread;
+} RaceSeen;
+
+/* The identity callback: where it runs, and whether it was handed one of
+ * the two msids the offers carry, whole.  Counters only, atomically: an
+ * assertion here would fire on the streaming thread. */
+static gchar *
+race_identity(
+	const gchar *track,
+	const gchar *stream,
+	guint       *source,
+	gpointer     user_data
+){
+	RaceSeen *seen;
+
+	(void)source;
+	seen = user_data;
+	if (g_thread_self() != seen->owner)
+		g_atomic_int_inc(&seen->off_thread);
+	if (!((g_strcmp0(stream, "PA|TR_a") == 0 && g_strcmp0(track, "TR_a") == 0) ||
+	      (g_strcmp0(stream, "PB|TR_b") == 0 && g_strcmp0(track, "TR_b") == 0)))
+		g_atomic_int_inc(&seen->torn);
+	g_atomic_int_inc(&seen->calls);
+	/* nobody: the track is refused, and "error" says so */
+	return NULL;
+}
+
+static void
+race_error(
+	GObject *media,
+	GError  *error,
+	gpointer user_data
+){
+	RaceSeen *seen;
+
+	(void)media;
+	(void)error;
+	seen = user_data;
+	if (g_thread_self() != seen->owner)
+		g_atomic_int_inc(&seen->errors_off_thread);
+}
+
+typedef struct
+{
+	GstElement *subscriber;
+	GstPad     *pad;
+	gint        done;
+} PadPusher;
+
+/* A streaming thread's view of it: "pad-added", again and again. */
+static gpointer
+push_pads(
+	gpointer data
+){
+	PadPusher *pusher;
+	guint i;
+
+	pusher = data;
+	for (i = 0; i < RACE_PADS; i++)
+	{
+		g_signal_emit_by_name(pusher->subscriber, "pad-added", pusher->pad);
+		/* a breath, so the other thread's offers interleave */
+		g_usleep(50);
+	}
+	g_atomic_int_set(&pusher->done, TRUE);
+	return NULL;
+}
+
+/* An SFU offer whose single m-line (mid 0) is sent by @who. */
+static gchar *
+race_offer(
+	gchar who
+){
+	return g_strdup_printf("v=0\r\no=- 1 1 IN IP4 0.0.0.0\r\ns=-\r\nt=0 0\r\n"
+	                       "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n"
+	                       "a=mid:0\r\na=msid:P%c|TR_%c TR_%c\r\na=recvonly\r\n"
+	                       "a=rtpmap:111 OPUS/48000/2\r\n",
+	                       g_ascii_toupper(who), who, who);
+}
+
+/*
+ * webrtcbin announces a remote track ("pad-added") on a streaming thread.
+ * Everything after holding the pad -- the msid lookup in the table
+ * matrix_rtc_media_set_subscriber_offer() replaces entries of, the
+ * identity callback (a call walks its participants there), "error" --
+ * must happen on the media's context.  A thread emits "pad-added"
+ * RACE_PADS times while this one feeds offers that move mid 0 between two
+ * senders: every identity call must run on this thread and see one
+ * sender's msid whole, and every "error" too.  Before #724 each ran on
+ * the emitting thread (off_thread == RACE_PADS), reading strings this
+ * thread was freeing.
+ */
+static void
+test_remote_pad_on_context(void)
+{
+	static const gchar * const needed[] = { "webrtcbin", "nicesrc", "nicesink", NULL };
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GstCaps) caps = NULL;
+	g_autoptr(GstPadTemplate) templ = NULL;
+	g_autofree gchar *offer_a = NULL;
+	g_autofree gchar *offer_b = NULL;
+	GstPad *pad;
+	TestTrans *trans;
+	GThread *thread;
+	PadPusher pusher;
+	RaceSeen seen;
+	gint64 deadline;
+	guint offers;
+	GList *children;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(needed) || !matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin and libnice's GStreamer plugin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	memset(&seen, 0, sizeof(seen));
+	seen.owner = g_thread_self();
+	matrix_rtc_media_set_identity_func(media, race_identity, &seen);
+	g_signal_connect(media, "error", G_CALLBACK(race_error), &seen);
+	g_assert_true(matrix_rtc_media_start(media, &error));
+	offer_a = race_offer('a');
+	offer_b = race_offer('b');
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_a, &error));
+	g_assert_no_error(error);
+
+	/* the bin lists its children newest first: subscriber, publisher */
+	children = GST_BIN_CHILDREN(GST_BIN(matrix_rtc_media_get_pipeline(media)));
+	caps = gst_caps_from_string("application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000");
+	templ = gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, caps);
+	pad = gst_object_ref_sink(g_object_new(TEST_TYPE_RTP_PAD, "name", "src", "direction", GST_PAD_SRC,
+	                                       "template", templ, NULL));
+	trans = g_object_new(TEST_TYPE_TRANS, NULL);
+	trans->mid = g_strdup("0");
+	TEST_RTP_PAD(pad)->trans = gst_object_ref_sink(trans);
+	pusher.subscriber = children->data;
+	pusher.pad = pad;
+	pusher.done = FALSE;
+
+	/* The race: pads announced there, msids replaced here. */
+	thread = g_thread_new("pad-added", push_pads, &pusher);
+	deadline = g_get_monotonic_time() + RACE_WATCHDOG_US;
+	offers = 0;
+	while (!g_atomic_int_get(&pusher.done) || g_atomic_int_get(&seen.calls) < RACE_PADS)
+	{
+		if (!g_atomic_int_get(&pusher.done) && offers < 2 * RACE_PADS)
+		{
+			g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offers % 2 == 0 ? offer_b : offer_a,
+			                                                    &error));
+			g_assert_no_error(error);
+			offers++;
+		}
+		g_main_context_iteration(context, FALSE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_thread_join(thread);
+	g_test_message("%u offers while %d pads were resolved", offers, RACE_PADS);
+
+	g_assert_cmpint(g_atomic_int_get(&seen.calls), ==, RACE_PADS);
+	g_assert_cmpint(g_atomic_int_get(&seen.off_thread), ==, 0);
+	g_assert_cmpint(g_atomic_int_get(&seen.torn), ==, 0);
+	g_assert_cmpint(g_atomic_int_get(&seen.errors_off_thread), ==, 0);
+
+	matrix_rtc_media_stop(media);
+	g_clear_object(&media);
+	/* sources the media attached (idles, timeouts) go with the context */
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+	gst_object_unref(pad);
+}
+
 int
 main(
 	int    argc,
@@ -1256,5 +1556,6 @@ main(
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
 	g_test_add_func("/rtc/media/offer-answer-off-loop", test_offer_answer_off_loop);
+	g_test_add_func("/rtc/media/remote-pad-on-context", test_remote_pad_on_context);
 	return g_test_run();
 }
