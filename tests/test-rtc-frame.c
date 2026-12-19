@@ -1081,6 +1081,161 @@ test_webrtcbin_loopback(
 	g_object_unref(l.recv_ring);
 }
 
+/* ── #485: offer and answer never block the main context ─────────────── */
+
+#define BLOCK_MS (300)
+#define BEAT_GAP_MS (150)
+
+static gint64 nb_last;
+static gint64 nb_max_gap;
+
+static gboolean
+on_nb_beat(
+	gpointer user_data
+){
+	gint64 now = g_get_monotonic_time();
+
+	if (now - nb_last > nb_max_gap)
+		nb_max_gap = now - nb_last;
+	nb_last = now;
+	return G_SOURCE_CONTINUE;
+}
+
+/* A promise whose answer holds webrtcbin's operation thread BLOCK_MS. */
+static void
+hold_webrtcbin_thread(
+	GstPromise *promise,
+	gpointer    user_data
+){
+	g_usleep(BLOCK_MS * 1000);
+}
+
+/* Queues an operation on @webrtcbin that keeps its thread busy: every
+ * later operation (ours) is answered only after it. */
+static void
+block_webrtcbin(
+	GstElement *webrtcbin
+){
+	GstPromise *promise;
+
+	promise = gst_promise_new_with_change_func(hold_webrtcbin_thread, NULL, NULL);
+	g_signal_emit_by_name(webrtcbin, "create-offer", NULL, promise);
+	gst_promise_unref(promise);
+}
+
+static void
+on_sdp(
+	GObject     *media,
+	const gchar *sdp,
+	gpointer     user_data
+){
+	gchar **slot = user_data;
+
+	g_free(*slot);
+	*slot = g_strdup(sdp);
+}
+
+static void
+wait_for_sdp(
+	GMainContext *context,
+	gchar       **slot
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (*slot == NULL)
+	{
+		g_main_context_iteration(context, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/*
+ * The publisher offer and the subscriber answer are webrtcbin promises
+ * answered on its own thread.  With that thread held BLOCK_MS by an
+ * operation queued first, the media engine must not wait for them on the
+ * main context: a heartbeat there keeps ticking (no gap near BLOCK_MS)
+ * while the offer, and then the answer to it fed back as the SFU's
+ * subscriber offer, are pending, and both still arrive.  The media and
+ * the heartbeat live on a context of the test's own: some GStreamer or
+ * libnice thread iterates the global default context, which would keep
+ * a heartbeat there ticking while the main thread itself stood still.
+ */
+static void
+test_offer_answer_off_loop(void)
+{
+	static const gchar * const needed[] = { "webrtcbin", "nicesrc", "nicesink", NULL };
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GstCaps) caps = NULL;
+	g_autofree gchar *offer = NULL;
+	g_autofree gchar *answer = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GSource) beat = NULL;
+	GstWebRTCRTPTransceiver *trans;
+	GstElement *publisher;
+	GstElement *subscriber;
+	GList *children;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(needed) || !matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin and libnice's GStreamer plugin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	/* the bin lists its children newest first: subscriber, publisher */
+	children = GST_BIN_CHILDREN(GST_BIN(matrix_rtc_media_get_pipeline(media)));
+	g_assert_cmpuint(g_list_length(children), ==, 2);
+	subscriber = children->data;
+	publisher = children->next->data;
+	caps = gst_caps_from_string("application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000");
+	trans = NULL;
+	g_signal_emit_by_name(publisher, "add-transceiver", GST_WEBRTC_RTP_TRANSCEIVER_DIRECTION_SENDONLY, caps, &trans);
+	g_clear_object(&trans);
+	g_signal_connect(media, "publisher-offer", G_CALLBACK(on_sdp), &offer);
+	g_signal_connect(media, "subscriber-answer", G_CALLBACK(on_sdp), &answer);
+	g_assert_true(matrix_rtc_media_start(media, &error));
+
+	nb_last = g_get_monotonic_time();
+	nb_max_gap = 0;
+	beat = g_timeout_source_new(2);
+	g_source_set_callback(beat, on_nb_beat, NULL, NULL);
+	g_source_attach(beat, context);
+
+	/* The offer, behind a held publisher thread. */
+	block_webrtcbin(publisher);
+	matrix_rtc_media_create_offer(media);
+	wait_for_sdp(context, &offer);
+	on_nb_beat(NULL);   /* a gap that ended with the wait counts too */
+	g_assert_nonnull(strstr(offer, "m=audio"));
+	g_test_message("offer: longest main-context gap %" G_GINT64_FORMAT " ms", nb_max_gap / 1000);
+	g_assert_cmpint(nb_max_gap / 1000, <, BEAT_GAP_MS);
+
+	/* The answer, behind a held subscriber thread. */
+	nb_last = g_get_monotonic_time();
+	nb_max_gap = 0;
+	block_webrtcbin(subscriber);
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer, &error));
+	g_assert_no_error(error);
+	wait_for_sdp(context, &answer);
+	on_nb_beat(NULL);
+	g_assert_nonnull(strstr(answer, "m=audio"));
+	g_test_message("answer: longest main-context gap %" G_GINT64_FORMAT " ms", nb_max_gap / 1000);
+	g_assert_cmpint(nb_max_gap / 1000, <, BEAT_GAP_MS);
+
+	g_source_destroy(beat);
+	matrix_rtc_media_stop(media);
+	g_clear_object(&media);
+	/* sources the media attached (idles, timeouts) go with the context */
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+}
+
 int
 main(
 	int    argc,
@@ -1100,5 +1255,6 @@ main(
 	g_test_add_func("/rtc/pipeline/decrypt-requests-keyframe", test_decrypt_requests_keyframe);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
+	g_test_add_func("/rtc/media/offer-answer-off-loop", test_offer_answer_off_loop);
 	return g_test_run();
 }

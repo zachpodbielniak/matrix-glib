@@ -81,6 +81,8 @@ struct _MatrixRtcMedia
 	gpointer                    sink_data;
 	gboolean                    muted[2];
 	MatrixRtcBwe               *bwe;         /* our REMB, on the subscriber */
+	GQueue                      subscriber_offers; /* GstWebRTCSessionDescription*, waiting */
+	gboolean                    subscriber_busy;   /* one negotiation in flight */
 };
 
 enum
@@ -133,6 +135,7 @@ matrix_rtc_media_finalize(
 
 	self = MATRIX_RTC_MEDIA(object);
 	g_free(self->identity);
+	g_queue_clear_full(&self->subscriber_offers, (GDestroyNotify)gst_webrtc_session_description_free);
 	g_ptr_array_unref(self->local);
 	g_hash_table_unref(self->remote_msid);
 	G_OBJECT_CLASS(matrix_rtc_media_parent_class)->finalize(object);
@@ -216,6 +219,132 @@ emit_error(
 	g_signal_emit(self, signals[SIGNAL_ERROR], 0, error);
 }
 
+/* ── webrtcbin promises, answered on the media's context ─────────────── */
+
+/*
+ * A promise webrtcbin answers from its own thread (#485).  Waiting for it
+ * with gst_promise_wait() on the main context blocked that context for as
+ * long as webrtcbin took (SDP generation, ICE setup, and every operation
+ * queued before it): sync, sends and the UI stood still meanwhile.  The
+ * change func instead hands the answered promise to an idle source on
+ * the context the media object captured, where @done continues the
+ * offer/answer chain.
+ */
+typedef struct _PromiseHop PromiseHop;
+typedef void (*PromiseDone)(PromiseHop *hop);
+
+struct _PromiseHop
+{
+	MatrixRtcMedia *self;       /* ref */
+	GMainContext   *context;    /* ref: where @done runs */
+	PromiseDone     done;
+	GstPromise     *promise;    /* the answered promise, set by the change func */
+	GstPromiseResult result;    /* how it was answered, read there too */
+	gpointer        data;       /* the step's own data, freed with @data_free */
+	GDestroyNotify  data_free;
+	gint            handed;     /* the change func passed the hop to the idle */
+};
+
+static void
+promise_hop_free(
+	gpointer data
+){
+	PromiseHop *hop;
+
+	hop = data;
+	g_object_unref(hop->self);
+	g_main_context_unref(hop->context);
+	if (hop->promise != NULL)
+		gst_promise_unref(hop->promise);
+	if (hop->data != NULL && hop->data_free != NULL)
+		hop->data_free(hop->data);
+	g_free(hop);
+}
+
+/* The promise's own notify: frees a hop the change func never handed on
+ * (a promise dropped unanswered). */
+static void
+promise_hop_release(
+	gpointer data
+){
+	PromiseHop *hop;
+
+	hop = data;
+	if (!g_atomic_int_get(&hop->handed))
+		promise_hop_free(hop);
+}
+
+/* On the media's context: continue the chain. */
+static gboolean
+promise_hop_dispatch(
+	gpointer data
+){
+	PromiseHop *hop;
+
+	hop = data;
+	hop->done(hop);
+	return G_SOURCE_REMOVE;
+}
+
+/* webrtcbin's thread: answered (or interrupted, expired); hop over. */
+static void
+promise_hop_changed(
+	GstPromise *promise,
+	gpointer    user_data
+){
+	PromiseHop *hop;
+
+	hop = user_data;
+	hop->promise = gst_promise_ref(promise);
+	/* Already answered: the change func runs only once it is, so this
+	 * returns at once, on webrtcbin's thread -- the one way to read the
+	 * result, and never on the media's context. */
+	hop->result = gst_promise_wait(promise);
+	g_atomic_int_set(&hop->handed, TRUE);
+	matrix_idle_add_full(hop->context, G_PRIORITY_DEFAULT, promise_hop_dispatch, hop, promise_hop_free);
+}
+
+/*
+ * A promise whose answer reaches @done on @self's context.  @data (with
+ * @data_free) travels with it.  Call on @self's context.
+ */
+static GstPromise *
+promise_to_context(
+	MatrixRtcMedia *self,
+	PromiseDone     done,
+	gpointer        data,
+	GDestroyNotify  data_free
+){
+	PromiseHop *hop;
+
+	hop = g_new0(PromiseHop, 1);
+	hop->self = g_object_ref(self);
+	hop->context = g_main_context_ref(matrix_context_of(G_OBJECT(self)) != NULL
+	                                  ? matrix_context_of(G_OBJECT(self)) : g_main_context_default());
+	hop->done = done;
+	hop->data = data;
+	hop->data_free = data_free;
+	return gst_promise_new_with_change_func(promise_hop_changed, hop, promise_hop_release);
+}
+
+/* The reply's @field, if webrtcbin answered with one. */
+static GstWebRTCSessionDescription *
+promise_description(
+	PromiseHop  *hop,
+	const gchar *field
+){
+	GstWebRTCSessionDescription *description;
+	const GstStructure *reply;
+
+	description = NULL;
+	if (hop->promise == NULL || hop->result != GST_PROMISE_RESULT_REPLIED)
+		return NULL;
+	reply = gst_promise_get_reply(hop->promise);
+	if (reply != NULL && gst_structure_has_field(reply, field))
+		gst_structure_get(reply, field, GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &description, NULL);
+	return description;
+}
+
 /* ── ICE ─────────────────────────────────────────────────────────────── */
 
 typedef struct
@@ -273,7 +402,10 @@ on_ice_candidate(
 	c->target = webrtc == self->publisher ? MATRIX_RTC_LK_TARGET_PUBLISHER : MATRIX_RTC_LK_TARGET_SUBSCRIBER;
 	c->mline = mline;
 	c->candidate = g_strdup(candidate);
-	g_main_context_invoke(NULL, emit_candidate_idle, c);
+	/* an idle on the captured context: g_main_context_invoke() would run
+	 * it right here, on webrtcbin's thread, whenever it could acquire the
+	 * context */
+	matrix_idle_add(matrix_context_of(G_OBJECT(self)), emit_candidate_idle, c);
 }
 
 void
@@ -652,7 +784,7 @@ on_subscriber_pad(
 	    source > MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
 		source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
 	r->source = source;
-	g_main_context_invoke(NULL, attach_remote_idle, r);
+	matrix_idle_add(matrix_context_of(G_OBJECT(self)), attach_remote_idle, r);
 }
 
 /* ── Construction ────────────────────────────────────────────────────── */
@@ -1269,26 +1401,20 @@ rewrite_msids(
 	}
 }
 
+/* The offer is in (on the media's context): describe it locally, emit it. */
 static void
 on_offer_created(
-	GstPromise *promise,
-	gpointer    user_data
+	PromiseHop *hop
 ){
 	MatrixRtcMedia *self;
 	GstWebRTCSessionDescription *offer;
-	const GstStructure *reply;
 	g_autofree gchar *text = NULL;
 
-	self = user_data;
-	offer = NULL;
-	reply = gst_promise_get_reply(promise);
-	if (reply != NULL)
-		gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &offer, NULL);
-	gst_promise_unref(promise);
+	self = hop->self;
+	offer = promise_description(hop, "offer");
 	if (offer == NULL)
 	{
 		emit_error(self, "webrtcbin could not create an offer");
-		g_object_unref(self);
 		return;
 	}
 	rewrite_msids(self, offer->sdp);
@@ -1296,7 +1422,6 @@ on_offer_created(
 	text = gst_sdp_message_as_text(offer->sdp);
 	gst_webrtc_session_description_free(offer);
 	g_signal_emit(self, signals[SIGNAL_PUBLISHER_OFFER], 0, text);
-	g_object_unref(self);
 }
 
 /* How often, and how long at most, an offer waits for the tracks' SSRCs. */
@@ -1359,12 +1484,12 @@ create_offer_when_ready(
 			return G_SOURCE_CONTINUE;
 		g_debug("MatrixRTC: a local track has no SSRC yet; offering without it");
 	}
-	/* webrtcbin answers the promise from its own thread; waiting here
-	 * keeps the result on the main context. */
-	promise = gst_promise_new();
+	/* webrtcbin answers from its own thread; on_offer_created() takes
+	 * the answer on this context, and nothing here waits for it (#485). */
+	promise = promise_to_context(self, on_offer_created, NULL, NULL);
 	g_signal_emit_by_name(self->publisher, "create-offer", NULL, promise);
-	gst_promise_wait(promise);
-	on_offer_created(promise, self);   /* takes the reference */
+	gst_promise_unref(promise);
+	g_object_unref(self);
 	g_free(wait);
 	return G_SOURCE_REMOVE;
 }
@@ -1518,6 +1643,99 @@ request_retransmission(
 	g_array_unref(transceivers);
 }
 
+static void subscriber_negotiate_next(MatrixRtcMedia *self);
+
+/* The answer is in (on the media's context): adjust, apply, emit. */
+static void
+on_answer_created(
+	PromiseHop *hop
+){
+	MatrixRtcMedia *self;
+	GstWebRTCSessionDescription *offer;
+	GstWebRTCSessionDescription *answer;
+	g_autofree gchar *text = NULL;
+
+	self = hop->self;
+	offer = hop->data;
+	answer = promise_description(hop, "answer");
+	if (answer == NULL)
+		emit_error(self, "webrtcbin could not answer the SFU offer");
+	else
+	{
+		matrix_rtc_media_accept_feedback(offer->sdp, answer->sdp);
+		g_signal_emit_by_name(self->subscriber, "set-local-description", answer, NULL);
+		request_retransmission(self->subscriber);
+		text = gst_sdp_message_as_text(answer->sdp);
+		gst_webrtc_session_description_free(answer);
+		g_signal_emit(self, signals[SIGNAL_SUBSCRIBER_ANSWER], 0, text);
+	}
+	self->subscriber_busy = FALSE;
+	subscriber_negotiate_next(self);
+}
+
+/* The SFU's offer is applied (on the media's context): answer it. */
+static void
+on_remote_offer_set(
+	PromiseHop *hop
+){
+	MatrixRtcMedia *self;
+	GstPromise *promise;
+
+	self = hop->self;
+	/* refused (webrtcbin replies with an "error" field) or never applied:
+	 * there is nothing to answer, and the next offer may go */
+	if (hop->result != GST_PROMISE_RESULT_REPLIED ||
+	    (gst_promise_get_reply(hop->promise) != NULL &&
+	     gst_structure_has_field(gst_promise_get_reply(hop->promise), "error")))
+	{
+		emit_error(self, "webrtcbin could not apply the SFU offer");
+		self->subscriber_busy = FALSE;
+		subscriber_negotiate_next(self);
+		return;
+	}
+	/* the RTP session exists now: our REMB goes with its RTCP */
+	if (self->bwe != NULL && !matrix_rtc_bwe_attach(self->bwe, self->subscriber))
+		g_debug("MatrixRTC: no RTP session to send the bandwidth estimate with yet");
+	/* the offer travels on to the answer (for its feedback attributes) */
+	promise = promise_to_context(self, on_answer_created, g_steal_pointer(&hop->data),
+	                             (GDestroyNotify)gst_webrtc_session_description_free);
+	g_signal_emit_by_name(self->subscriber, "create-answer", NULL, promise);
+	gst_promise_unref(promise);
+}
+
+/*
+ * One subscriber negotiation at a time: set-remote-description, then
+ * create-answer once it is applied.  A second SFU offer arriving while
+ * the first is in flight waits here, so its set-remote-description cannot
+ * land between the first one's and that one's create-answer (which would
+ * then answer the second offer twice).
+ */
+static void
+subscriber_negotiate_next(
+	MatrixRtcMedia *self
+){
+	GstWebRTCSessionDescription *offer;
+	GstPromise *promise;
+
+	if (self->subscriber_busy)
+		return;
+	offer = g_queue_pop_head(&self->subscriber_offers);
+	if (offer == NULL)
+		return;
+	self->subscriber_busy = TRUE;
+	promise = promise_to_context(self, on_remote_offer_set, offer,
+	                             (GDestroyNotify)gst_webrtc_session_description_free);
+	g_signal_emit_by_name(self->subscriber, "set-remote-description", offer, promise);
+	gst_promise_unref(promise);
+}
+
+/*
+ * matrix_rtc_media_set_subscriber_offer:
+ *
+ * Applies the SFU's subscriber offer and answers it: "subscriber-answer"
+ * is emitted with the answer, later, on the media's context; a failure of
+ * webrtcbin's is "error".  Only a malformed offer fails here.
+ */
 gboolean
 matrix_rtc_media_set_subscriber_offer(
 	MatrixRtcMedia *self,
@@ -1525,10 +1743,6 @@ matrix_rtc_media_set_subscriber_offer(
 	GError        **error
 ){
 	GstWebRTCSessionDescription *offer;
-	GstWebRTCSessionDescription *answer;
-	const GstStructure *reply;
-	GstPromise *promise;
-	g_autofree gchar *text = NULL;
 	guint m;
 
 	offer = parse_sdp(GST_WEBRTC_SDP_TYPE_OFFER, sdp, error);
@@ -1547,35 +1761,8 @@ matrix_rtc_media_set_subscriber_offer(
 		if (mid != NULL && msid != NULL && strlen(mid) <= 64 && strlen(msid) <= 512)
 			g_hash_table_replace(self->remote_msid, g_strdup(mid), g_strdup(msid));
 	}
-	promise = gst_promise_new();
-	g_signal_emit_by_name(self->subscriber, "set-remote-description", offer, promise);
-	gst_promise_wait(promise);
-	gst_promise_unref(promise);
-	/* the RTP session exists now: our REMB goes with its RTCP */
-	if (self->bwe != NULL && !matrix_rtc_bwe_attach(self->bwe, self->subscriber))
-		g_debug("MatrixRTC: no RTP session to send the bandwidth estimate with yet");
-
-	promise = gst_promise_new();
-	g_signal_emit_by_name(self->subscriber, "create-answer", NULL, promise);
-	gst_promise_wait(promise);
-	answer = NULL;
-	reply = gst_promise_get_reply(promise);
-	if (reply != NULL)
-		gst_structure_get(reply, "answer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &answer, NULL);
-	gst_promise_unref(promise);
-	if (answer == NULL)
-	{
-		gst_webrtc_session_description_free(offer);
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "webrtcbin could not answer the SFU offer");
-		return FALSE;
-	}
-	matrix_rtc_media_accept_feedback(offer->sdp, answer->sdp);
-	gst_webrtc_session_description_free(offer);
-	g_signal_emit_by_name(self->subscriber, "set-local-description", answer, NULL);
-	request_retransmission(self->subscriber);
-	text = gst_sdp_message_as_text(answer->sdp);
-	gst_webrtc_session_description_free(answer);
-	g_signal_emit(self, signals[SIGNAL_SUBSCRIBER_ANSWER], 0, text);
+	g_queue_push_tail(&self->subscriber_offers, offer);
+	subscriber_negotiate_next(self);
 	return TRUE;
 }
 
