@@ -18,7 +18,10 @@ set -euo pipefail
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 bad=0
 
-db=$(make --no-print-directory -C "${root}" -pn GIR=0 RTC=1 \
+# DEBUG/ASAN/UBSAN pinned off: under `make DEBUG=1 ... tests` they
+# reach this sub-make through MAKEFLAGS, the rules then write into
+# build/debug, and build/release has no rule to check at all.
+db=$(make --no-print-directory -C "${root}" -pn GIR=0 RTC=1 DEBUG=0 ASAN=0 UBSAN=0 \
 	build/release/matrix-version-generated.h 2>/dev/null || true)
 
 for target in build/release/matrix-version-generated.h \
