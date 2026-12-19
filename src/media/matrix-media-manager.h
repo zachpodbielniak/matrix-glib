@@ -209,6 +209,23 @@ matrix_media_manager_download_finish(
 );
 
 void
+matrix_media_manager_download_full_async(
+	MatrixMediaManager *self,
+	const gchar        *mxc_uri,
+	guint64             max_bytes,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+);
+
+GBytes *
+matrix_media_manager_download_full_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+void
 matrix_media_manager_thumbnail_async(
 	MatrixMediaManager   *self,
 	const gchar          *mxc_uri,
@@ -255,6 +272,23 @@ matrix_media_manager_download_encrypted_async(
 
 GBytes *
 matrix_media_manager_download_encrypted_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+);
+
+void
+matrix_media_manager_download_encrypted_full_async(
+	MatrixMediaManager  *self,
+	MatrixEncryptedFile *file,
+	guint64              max_bytes,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+GBytes *
+matrix_media_manager_download_encrypted_full_finish(
 	MatrixMediaManager *self,
 	GAsyncResult       *result,
 	GError            **error

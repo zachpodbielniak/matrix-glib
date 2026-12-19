@@ -42,9 +42,11 @@ All are =GTask=-based async pairs; finish functions return =NULL= with a =GError
 |------+---------+--------|
 | =matrix_media_manager_upload_async(self, data, content_type, filename, ...)= | =POST /_matrix/media/v3/upload?filename=...= with the raw body and =Content-Type= | the validated =mxc://= URI from =content_uri= |
 | =matrix_media_manager_download_async(self, mxc_uri, ...)= | =GET /_matrix/client/v1/media/download/{serverName}/{mediaId}= (authenticated) | the body as =GBytes= |
+| =matrix_media_manager_download_full_async(self, mxc_uri, max_bytes, ...)= (0.22.9) | as =download_async()=, with a byte limit for this request (see [[*Per-request download limit]]) | the body as =GBytes= |
 | =matrix_media_manager_thumbnail_async(self, mxc_uri, width, height, method, ...)= | =GET /_matrix/client/v1/media/thumbnail/{serverName}/{mediaId}?width&height&method= | the thumbnail bytes |
 | =matrix_media_manager_upload_encrypted_async(self, plaintext, filename, ...)= | encrypts, then uploads the ciphertext as =application/octet-stream= without a file name | a =MatrixEncryptedFile= with its URL set |
 | =matrix_media_manager_download_encrypted_async(self, file, ...)= | downloads the ciphertext at =file.url=, verifies, decrypts | plaintext (wipe-on-free =GBytes=) |
+| =matrix_media_manager_download_encrypted_full_async(self, file, max_bytes, ...)= (0.22.9) | as =download_encrypted_async()=, with a byte limit for this request | plaintext (wipe-on-free =GBytes=) |
 | =matrix_media_manager_preview_url_async(self, url, ts, room_is_encrypted, ...)= | =GET /_matrix/client/v1/media/preview_url?url&ts= | the OpenGraph object (untrusted JSON) |
 | =matrix_media_manager_set_cache(self, directory, cache_key, max_bytes, error)= | — | enables the encrypted cache |
 | =matrix_media_manager_clear_cache(self, error)= | — | deletes every entry |
@@ -78,6 +80,30 @@ matrix_media_manager_download_async(manager, "mxc://example.org/AbCdEf", NULL, o
 - Upload content types and file names must be bounded printable text (no control characters), so a caller cannot inject headers.
 - Thumbnail sizes must be 1..4096 pixels; the method is =scale= or =crop= (=MatrixThumbnailMethod=).
 - Server answers are untrusted: an upload's =content_uri= must itself be a valid =mxc://= URI (=MATRIX_ERROR_PROTOCOL= otherwise).
+
+** Per-request download limit
+
+=max-download-size= is one cap for every download the manager makes (100 MiB, or whatever the application sets), so before 0.22.9 a caller that wanted at most N bytes of one file -- a tool fetching an attachment for a model, a preview that only needs a small image -- still received up to the client-wide cap before it could refuse the result (VENTURE #737). The =_full= variants take a limit of the request's own:
+
+#+begin_src c
+void    matrix_media_manager_download_full_async (MatrixMediaManager *self, const gchar *mxc_uri,
+                                                  guint64 max_bytes, GCancellable *cancellable,
+                                                  GAsyncReadyCallback callback, gpointer user_data);
+GBytes *matrix_media_manager_download_full_finish (MatrixMediaManager *self, GAsyncResult *result,
+                                                   GError **error);
+void    matrix_media_manager_download_encrypted_full_async (MatrixMediaManager *self, MatrixEncryptedFile *file,
+                                                            guint64 max_bytes, GCancellable *cancellable,
+                                                            GAsyncReadyCallback callback, gpointer user_data);
+GBytes *matrix_media_manager_download_encrypted_full_finish (MatrixMediaManager *self, GAsyncResult *result,
+                                                             GError **error);
+#+end_src
+
+- *The smaller cap wins.* The effective limit is the smaller of =max_bytes= and =max-download-size=; a request can lower the client-wide cap, never raise it. =max_bytes= 0 means no limit of the request's own, which is exactly what =download_async()= and =download_encrypted_async()= do (they are unchanged).
+- *The transfer stops at the limit.* The cap is handed to the transport for that request, which refuses an announced =Content-Length= over it before reading any of the body, and otherwise counts what arrives: the first read that takes the body past the cap closes the stream. At most one read (64 KiB) more than the limit is received, never the rest of the body, whatever the server declared -- a chunked response is not refused by its headers and is still cut short.
+- *The error is typed.* Over the limit is =MATRIX_ERROR_TOO_LARGE= (domain =MATRIX_ERROR=), the same code as the client-wide cap.
+- *Encrypted attachments are limited on the ciphertext*, before it is hashed or decrypted. Attachments are AES-CTR, so the plaintext has the same length.
+- *The cache is held to it too.* A cached entry (stored by an earlier, unlimited download) larger than =max_bytes= fails with =MATRIX_ERROR_TOO_LARGE= without a request; one within it is served as usual.
+- Thumbnails keep the client-wide cap only.
 
 ** URL previews
 
@@ -202,6 +228,11 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 | =/media/download/legacy= | pre-1.11 server: legacy download and thumbnail *without* =Authorization=; disabled legacy falls back to v1 |
 | =/media/download/hostile-mxc= | 17 hostile URIs rejected with zero requests |
 | =/media/download/too-large= | download cap (=MATRIX_ERROR_TOO_LARGE=), error bodies mapped |
+| =/media/download/limit/plain= | #737: a 256 KiB request limit against a server streaming 16 MiB in paced chunks, chunked, with a =Content-Length= declaring less: =MATRIX_ERROR_TOO_LARGE=, and the server wrote more than the limit but at most 1 MiB past it (320 KiB in practice), not the 16 MiB body |
+| =/media/download/limit/encrypted= | the same for =download_encrypted_full_async()= over a genuine 16 MiB ciphertext that would otherwise verify and decrypt |
+| =/media/download/limit/compat= | a body exactly at the limit arrives whole (plain and encrypted); =download_async()=, =download_encrypted_async()= and =max_bytes= 0 read a body four times the limit in full |
+| =/media/download/limit/client-cap-wins= | a request limit above =max-download-size= does not raise it |
+| =/media/download/limit/cache-hit= | a cached entry over the request's limit is refused without a request, plain and encrypted; within the limit and through the old calls it is served from the cache |
 | =/media/thumbnail= | query parameters and size validation |
 | =/media/encrypted/upload-download= | uploaded bytes never contain the plaintext; download decrypts; altered ciphertext rejected |
 | =/media/cache/hit-no-plaintext= | cache hits avoid requests; no file contains the plaintext marker, the ciphertext or the server name; 0700/0600; another key cannot read entries; bad key length refused |

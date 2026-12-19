@@ -1541,6 +1541,521 @@ test_cache_setup_off_main_thread(void)
 	remove_dir(other);
 }
 
+/* ── #737: a byte limit per download request ─────────────────────────── */
+
+#define LIMIT_BYTES  (256 * 1024)          /* the request's own limit */
+#define STREAM_TOTAL (16 * 1024 * 1024)    /* what the hostile server would send */
+#define STREAM_CHUNK (64 * 1024)           /* one paced write */
+#define STREAM_SLACK (1024 * 1024)         /* overshoot allowed past a limit */
+#define WATCHDOG_S   (60)
+
+/*
+ * A server that streams @body in paced chunks with chunked transfer
+ * encoding, so nothing in the headers can be used to refuse it early:
+ * the only `Content-Length` it sends (when @declared is set) names a
+ * size smaller than the body, and chunked framing overrides it.  One
+ * chunk goes out per millisecond, which keeps the socket buffers from
+ * soaking up megabytes the client never read: what the server counts as
+ * written is, within a chunk or two, what the client received.
+ */
+typedef struct
+{
+	GBytes            *body;
+	gsize              offset;     /* next byte to append */
+	guint64            declared;   /* a lying Content-Length, or 0 */
+	SoupServerMessage *msg;        /* the response in flight */
+	GSource           *pace;
+	guint64            written;    /* body bytes the server put on the wire */
+	gboolean           finished;   /* the response ended (done or aborted) */
+	guint              requests;
+} StreamServe;
+
+static void
+stream_serve_stop(
+	StreamServe *serve
+){
+	if (serve->pace != NULL)
+	{
+		g_source_destroy(serve->pace);
+		g_clear_pointer(&serve->pace, g_source_unref);
+	}
+	g_clear_object(&serve->msg);
+}
+
+static void
+on_stream_wrote_body_data(
+	SoupServerMessage *msg,
+	guint              chunk_size,
+	gpointer           user_data
+){
+	((StreamServe *)user_data)->written += chunk_size;
+}
+
+static void
+on_stream_finished(
+	SoupServerMessage *msg,
+	gpointer           user_data
+){
+	StreamServe *serve;
+
+	serve = (StreamServe *)user_data;
+	serve->finished = TRUE;
+	g_signal_handlers_disconnect_by_data(msg, serve);
+	stream_serve_stop(serve);
+}
+
+/* Appends the next chunk (or ends the body) and wakes the writer. */
+static gboolean
+on_stream_pace(
+	gpointer user_data
+){
+	StreamServe *serve;
+	SoupMessageBody *response;
+	gsize total;
+
+	serve = (StreamServe *)user_data;
+	if (serve->msg == NULL)
+		return G_SOURCE_REMOVE;
+	response = soup_server_message_get_response_body(serve->msg);
+	total = g_bytes_get_size(serve->body);
+	if (serve->offset < total)
+	{
+		g_autoptr(GBytes) chunk = NULL;
+		gsize len;
+
+		len = MIN((gsize)STREAM_CHUNK, total - serve->offset);
+		chunk = g_bytes_new_from_bytes(serve->body, serve->offset, len);
+		serve->offset += len;
+		soup_message_body_append_bytes(response, chunk);
+	}
+	if (serve->offset >= total)
+		soup_message_body_complete(response);
+	soup_server_message_unpause(serve->msg);
+	if (serve->offset >= total)
+	{
+		/* the body is complete: nothing more to pace */
+		g_clear_pointer(&serve->pace, g_source_unref);
+		return G_SOURCE_REMOVE;
+	}
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+serve_stream(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	StreamServe *serve;
+	SoupMessageHeaders *headers;
+
+	serve = (StreamServe *)user_data;
+	stream_serve_stop(serve);
+	serve->requests++;
+	serve->offset = 0;
+	serve->written = 0;
+	serve->finished = FALSE;
+	serve->msg = g_object_ref(msg);
+
+	soup_server_message_set_status(msg, 200, NULL);
+	headers = soup_server_message_get_response_headers(msg);
+	soup_message_headers_set_content_type(headers, "application/octet-stream", NULL);
+	soup_message_headers_set_encoding(headers, SOUP_ENCODING_CHUNKED);
+	if (serve->declared > 0)
+	{
+		g_autofree gchar *value = g_strdup_printf("%" G_GUINT64_FORMAT, serve->declared);
+
+		soup_message_headers_append(headers, "Content-Length", value);
+	}
+	g_signal_connect(msg, "wrote-body-data", G_CALLBACK(on_stream_wrote_body_data), serve);
+	g_signal_connect(msg, "finished", G_CALLBACK(on_stream_finished), serve);
+	soup_server_message_pause(msg);
+
+	serve->pace = g_timeout_source_new(1);
+	g_source_set_callback(serve->pace, on_stream_pace, serve, NULL);
+	g_source_attach(serve->pace, NULL);
+}
+
+/* @len bytes of a non-repeating-looking pattern (no compression games). */
+static GBytes *
+pattern_bytes(
+	gsize len
+){
+	guint8 *data;
+	gsize i;
+
+	data = g_malloc(len);
+	for (i = 0; i < len; i++)
+		data[i] = (guint8)((i * 2654435761u) >> 13);
+	return g_bytes_new_take(data, len);
+}
+
+static gboolean
+on_watchdog(
+	gpointer user_data
+){
+	g_error("watchdog: %s did not finish within %d s", (const gchar *)user_data, WATCHDOG_S);
+	return G_SOURCE_REMOVE;
+}
+
+/* Iterates the default context until *@done (or the watchdog fails the
+ * test: no wait in this suite can hang the run). */
+static void
+wait_watched(
+	const gboolean *done,
+	const gchar    *what
+){
+	GSource *watchdog;
+
+	watchdog = g_timeout_source_new_seconds(WATCHDOG_S);
+	g_source_set_callback(watchdog, on_watchdog, (gpointer)what, NULL);
+	g_source_attach(watchdog, NULL);
+	while (!*done)
+		g_main_context_iteration(NULL, TRUE);
+	g_source_destroy(watchdog);
+	g_source_unref(watchdog);
+}
+
+typedef struct
+{
+	GAsyncResult *result;
+	gboolean      done;
+} Await;
+
+static void
+await_store(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Await *await;
+
+	await = (Await *)user_data;
+	await->result = g_object_ref(result);
+	await->done = TRUE;
+}
+
+/* Runs one download: plain when @file is NULL, else encrypted; through
+ * the _full calls when @full, else the original ones.  Waits for the
+ * server side too, so @serve->written is final when this returns. */
+static GBytes *
+run_limited(
+	MatrixMediaManager  *manager,
+	StreamServe         *serve,
+	const gchar         *mxc,
+	MatrixEncryptedFile *file,
+	gboolean             full,
+	guint64              max_bytes,
+	GError             **error
+){
+	Await await;
+	GBytes *bytes;
+
+	memset(&await, 0, sizeof(await));
+	if (file == NULL && full)
+		matrix_media_manager_download_full_async(manager, mxc, max_bytes, NULL, await_store, &await);
+	else if (file == NULL)
+		matrix_media_manager_download_async(manager, mxc, NULL, await_store, &await);
+	else if (full)
+		matrix_media_manager_download_encrypted_full_async(manager, file, max_bytes, NULL, await_store, &await);
+	else
+		matrix_media_manager_download_encrypted_async(manager, file, NULL, await_store, &await);
+	wait_watched(&await.done, "the download");
+
+	if (file == NULL && full)
+		bytes = matrix_media_manager_download_full_finish(manager, await.result, error);
+	else if (file == NULL)
+		bytes = matrix_media_manager_download_finish(manager, await.result, error);
+	else if (full)
+		bytes = matrix_media_manager_download_encrypted_full_finish(manager, await.result, error);
+	else
+		bytes = matrix_media_manager_download_encrypted_finish(manager, await.result, error);
+	g_object_unref(await.result);
+
+	/* a request that reached the server: let its side of the response
+	 * end (aborted by the client's close, or complete) before counting */
+	if (serve != NULL && serve->requests > 0)
+		wait_watched(&serve->finished, "the server's response");
+	return bytes;
+}
+
+/*
+ * A plain download with a 256 KiB limit against a server streaming
+ * 16 MiB and declaring less: the transfer stops just past the limit,
+ * not after the body, and fails with MATRIX_ERROR_TOO_LARGE.  Before
+ * #737 the only cap was the client's (100 MiB), so all 16 MiB arrived.
+ */
+static void
+test_download_limit_plain(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	StreamServe serve;
+
+	memset(&serve, 0, sizeof(serve));
+	serve.body = pattern_bytes(STREAM_TOTAL);
+	serve.declared = LIMIT_BYTES / 2;
+	mock = mock_homeserver_new();
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/huge",
+	                            serve_stream, &serve);
+	manager = manager_new(mock, NULL);
+	g_assert_cmpuint(matrix_media_manager_get_max_download_size(manager), ==, MATRIX_MEDIA_DEFAULT_MAX_SIZE);
+
+	out = run_limited(manager, &serve, "mxc://example.org/huge", NULL, TRUE, LIMIT_BYTES, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	g_assert_cmpuint(serve.requests, ==, 1);
+	g_test_message("plain: %" G_GUINT64_FORMAT " of %d bytes written for a %d-byte limit",
+	               serve.written, STREAM_TOTAL, LIMIT_BYTES);
+	/* it did read past the limit (the cap is on what arrives, the lying
+	 * header refused nothing), and stopped close to it */
+	g_assert_cmpuint(serve.written, >, LIMIT_BYTES);
+	g_assert_cmpuint(serve.written, <=, LIMIT_BYTES + STREAM_SLACK);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	stream_serve_stop(&serve);
+	g_bytes_unref(serve.body);
+}
+
+/*
+ * The same for an encrypted attachment whose ciphertext is genuine
+ * (16 MiB that would hash and decrypt fine): the limit stops the
+ * transfer before anything is hashed or decrypted.
+ */
+static void
+test_download_limit_encrypted(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	StreamServe serve;
+
+	memset(&serve, 0, sizeof(serve));
+	plain = pattern_bytes(STREAM_TOTAL);
+	file = matrix_encrypted_file_encrypt(plain, &serve.body, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/huge-enc", &error));
+	serve.declared = LIMIT_BYTES / 2;
+	mock = mock_homeserver_new();
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/huge-enc",
+	                            serve_stream, &serve);
+	manager = manager_new(mock, NULL);
+
+	out = run_limited(manager, &serve, NULL, file, TRUE, LIMIT_BYTES, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	g_assert_cmpuint(serve.requests, ==, 1);
+	g_test_message("encrypted: %" G_GUINT64_FORMAT " of %d bytes written for a %d-byte limit",
+	               serve.written, STREAM_TOTAL, LIMIT_BYTES);
+	g_assert_cmpuint(serve.written, >, LIMIT_BYTES);
+	g_assert_cmpuint(serve.written, <=, LIMIT_BYTES + STREAM_SLACK);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	stream_serve_stop(&serve);
+	g_bytes_unref(serve.body);
+}
+
+/*
+ * The boundary and the old calls: a body exactly at the limit arrives
+ * whole, plain and encrypted; download_async() and
+ * download_encrypted_async() still read a body far over that limit in
+ * full, as does a _full call with 0 (no limit of its own).
+ */
+static void
+test_download_limit_compat(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GError) error = NULL;
+	StreamServe serve;
+	StreamServe serve_enc;
+	guint i;
+
+	memset(&serve, 0, sizeof(serve));
+	memset(&serve_enc, 0, sizeof(serve_enc));
+	body = pattern_bytes(4 * LIMIT_BYTES);
+	plain = pattern_bytes(4 * LIMIT_BYTES);
+	file = matrix_encrypted_file_encrypt(plain, &serve_enc.body, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/enc", &error));
+	mock = mock_homeserver_new();
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/big",
+	                            serve_stream, &serve);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/enc",
+	                            serve_stream, &serve_enc);
+	manager = manager_new(mock, NULL);
+
+	/* exactly at the limit: accepted */
+	serve.body = g_bytes_ref(body);
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_limited(manager, &serve, "mxc://example.org/big", NULL, TRUE, 4 * LIMIT_BYTES, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, body));
+		g_clear_pointer(&out, g_bytes_unref);
+		out = run_limited(manager, &serve_enc, NULL, file, TRUE, 4 * LIMIT_BYTES, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, plain));
+	}
+
+	/* the old calls and max_bytes 0: whole bodies, four times the limit */
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+		gboolean full;
+
+		full = (i == 1);
+		out = run_limited(manager, &serve, "mxc://example.org/big", NULL, full, 0, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, body));
+		g_assert_cmpuint(serve.written, ==, 4 * LIMIT_BYTES);
+		g_clear_pointer(&out, g_bytes_unref);
+		out = run_limited(manager, &serve_enc, NULL, file, full, 0, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, plain));
+		g_assert_cmpuint(serve_enc.written, ==, 4 * LIMIT_BYTES);
+	}
+	g_assert_cmpuint(serve.requests, ==, 3);
+	g_assert_cmpuint(serve_enc.requests, ==, 3);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	stream_serve_stop(&serve);
+	stream_serve_stop(&serve_enc);
+	g_bytes_unref(serve.body);
+	g_bytes_unref(serve_enc.body);
+}
+
+/*
+ * A request's limit lowers the client-wide cap and never raises it:
+ * with max-download-size at 256 KiB, a _full call allowing 16 MiB still
+ * stops at 256 KiB.
+ */
+static void
+test_download_limit_client_cap_wins(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	StreamServe serve;
+
+	memset(&serve, 0, sizeof(serve));
+	serve.body = pattern_bytes(STREAM_TOTAL);
+	mock = mock_homeserver_new();
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/huge",
+	                            serve_stream, &serve);
+	manager = manager_new(mock, NULL);
+	matrix_media_manager_set_max_download_size(manager, LIMIT_BYTES);
+
+	out = run_limited(manager, &serve, "mxc://example.org/huge", NULL, TRUE, STREAM_TOTAL, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	g_assert_cmpuint(serve.written, <=, LIMIT_BYTES + STREAM_SLACK);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	stream_serve_stop(&serve);
+	g_bytes_unref(serve.body);
+}
+
+/*
+ * A cached copy is held to the request's limit as well: media cached by
+ * an unlimited download is refused to a request with a smaller limit,
+ * with the same error and without a request, plain and encrypted; the
+ * old calls and a large enough limit are still served from the cache.
+ */
+static void
+test_download_limit_cache_hit(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) body = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *dir = NULL;
+	guint i;
+
+	mock = mock_homeserver_new();
+	body = pattern_bytes(2 * LIMIT_BYTES);
+	plain = pattern_bytes(2 * LIMIT_BYTES);
+	file = matrix_encrypted_file_encrypt(plain, &cipher, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/enc", &error));
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/abc",
+	                            serve_bytes, body);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v1/media/download/example.org/enc",
+	                            serve_bytes, cipher);
+	manager = manager_new(mock, NULL);
+	base = g_dir_make_tmp("media-limit-XXXXXX", &error);
+	g_assert_no_error(error);
+	dir = g_build_filename(base, "cache", NULL);
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 16 << 20, &error));
+	g_assert_no_error(error);
+
+	/* fill the cache with unlimited downloads */
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_limited(manager, NULL, "mxc://example.org/abc", NULL, FALSE, 0, &error);
+		g_assert_no_error(error);
+		g_clear_pointer(&out, g_bytes_unref);
+		out = run_limited(manager, NULL, NULL, file, FALSE, 0, &error);
+		g_assert_no_error(error);
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	/* over the limit: refused from the cache, no request */
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_limited(manager, NULL, "mxc://example.org/abc", i == 0 ? NULL : file, TRUE,
+		                  LIMIT_BYTES, &error);
+		g_assert_null(out);
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+		g_clear_error(&error);
+	}
+
+	/* within the limit, and the old calls: served from the cache */
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GBytes) out = NULL;
+
+		out = run_limited(manager, NULL, "mxc://example.org/abc", NULL, i == 0, 2 * LIMIT_BYTES, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, body));
+		g_clear_pointer(&out, g_bytes_unref);
+		out = run_limited(manager, NULL, NULL, file, i == 0, 2 * LIMIT_BYTES, &error);
+		g_assert_no_error(error);
+		g_assert_true(g_bytes_equal(out, plain));
+	}
+	g_assert_cmpuint(mock_homeserver_count(mock, NULL), ==, 2);
+
+	g_assert_true(matrix_media_manager_clear_cache(manager, &error));
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+	g_rmdir(base);
+}
+
 int
 main(
 	int    argc,
@@ -1570,6 +2085,11 @@ main(
 	g_test_add_func("/media/info/content-outlives-info", test_media_info_content_outlives_info);
 	g_test_add_func("/media/info/copy-keeps-order", test_media_info_copy_keeps_order);
 	g_test_add_func("/media/cache-setup-off-main-thread", test_cache_setup_off_main_thread);
+	g_test_add_func("/media/download/limit/plain", test_download_limit_plain);
+	g_test_add_func("/media/download/limit/encrypted", test_download_limit_encrypted);
+	g_test_add_func("/media/download/limit/compat", test_download_limit_compat);
+	g_test_add_func("/media/download/limit/client-cap-wins", test_download_limit_client_cap_wins);
+	g_test_add_func("/media/download/limit/cache-hit", test_download_limit_cache_hit);
 
 	return g_test_run();
 }

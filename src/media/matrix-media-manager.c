@@ -781,6 +781,7 @@ typedef struct
 	gchar               *url;       /* download: for M_NOT_YET_UPLOADED retries */
 	MatrixHttpFlags      flags;
 	guint                attempts;
+	guint64              max_bytes; /* download: this request's cap (0: the manager's) */
 } MediaTaskData;
 
 static void
@@ -1467,7 +1468,29 @@ cache_store_thread(
 	g_task_return_boolean(task, TRUE);
 }
 
-/* Sends the download request prepared in the task data (owns @task). */
+/*
+ * The cap for one download: the request's own limit when it has one,
+ * never above #MatrixMediaManager:max-download-size.  A per-request
+ * limit can only lower the client-wide one: a caller asking for more
+ * than the manager allows would otherwise lift a cap somebody else set.
+ */
+static guint64
+download_limit(
+	MatrixMediaManager *self,
+	MediaTaskData      *data
+){
+	if (data->max_bytes > 0 && data->max_bytes < self->max_download_size)
+		return data->max_bytes;
+	return self->max_download_size;
+}
+
+/*
+ * Sends the download request prepared in the task data (owns @task).
+ * The transport enforces the cap on the bytes as they arrive (and on an
+ * announced Content-Length before reading), closing the stream at the
+ * first chunk that crosses it, so a limited download never reads the
+ * rest of an oversized body.
+ */
 static void
 send_download(
 	GTask *task
@@ -1477,8 +1500,29 @@ send_download(
 
 	self = g_task_get_source_object(task);
 	data = g_task_get_task_data(task);
-	matrix_http_send_raw_internal(self->http, "GET", data->url, NULL, NULL, data->flags, self->max_download_size,
-	                              g_task_get_cancellable(task), on_downloaded, task);
+	matrix_http_send_raw_internal(self->http, "GET", data->url, NULL, NULL, data->flags,
+	                              download_limit(self, data), g_task_get_cancellable(task),
+	                              on_downloaded, task);
+}
+
+/*
+ * Fails @task with %MATRIX_ERROR_TOO_LARGE when @bytes is over the
+ * request's own limit (the same error the transport gives for a body
+ * that crosses it).  Returns TRUE when it did.
+ */
+static gboolean
+data_max_bytes_exceeded(
+	GTask  *task,
+	GBytes *bytes
+){
+	MediaTaskData *data;
+
+	data = g_task_get_task_data(task);
+	if (data->max_bytes == 0 || (guint64)g_bytes_get_size(bytes) <= data->max_bytes)
+		return FALSE;
+	g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+	                        "Media exceeds the %" G_GUINT64_FORMAT "-byte limit", data->max_bytes);
+	return TRUE;
 }
 
 /* The cache answered a lookup: serve the hit, else go to the network. */
@@ -1494,6 +1538,15 @@ on_cache_looked_up(
 	task = G_TASK(user_data);
 	cached = g_task_propagate_pointer(G_TASK(result), NULL);
 	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	/* A cached entry is held to the request's own limit too: the cache
+	 * may hold it from an earlier, unlimited download.  Only a request
+	 * with a limit of its own is checked, so the plain calls behave as
+	 * they always did. */
+	if (cached != NULL && data_max_bytes_exceeded(task, cached))
 	{
 		g_object_unref(task);
 		return;
@@ -1694,6 +1747,8 @@ fetch_start(
  * The URI is validated first (%MATRIX_ERROR_INVALID_ARGUMENT, no
  * request); bodies over #MatrixMediaManager:max-download-size fail with
  * %MATRIX_ERROR_TOO_LARGE.  The cache, if set, is consulted first.
+ * matrix_media_manager_download_full_async() adds a limit of the
+ * request's own.
  */
 void
 matrix_media_manager_download_async(
@@ -1709,6 +1764,70 @@ matrix_media_manager_download_async(
 
 	task = media_task_new(self, matrix_media_manager_download_async, cancellable, callback, user_data);
 	fetch_start(self, task, mxc_uri, 0, 0, MATRIX_THUMBNAIL_METHOD_SCALE);
+}
+
+/**
+ * matrix_media_manager_download_full_async:
+ * @self: a #MatrixMediaManager
+ * @mxc_uri: the content URI
+ * @max_bytes: the largest body this request accepts, in bytes; 0 for
+ *   no limit beyond #MatrixMediaManager:max-download-size
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Like matrix_media_manager_download_async(), with a byte limit for this
+ * request alone.  The effective cap is the smaller of @max_bytes and
+ * #MatrixMediaManager:max-download-size: a request can lower the
+ * client-wide cap, never raise it.  The transport stops reading as soon
+ * as the body passes the cap (an announced `Content-Length` over it
+ * fails before any of the body is read), and the download fails with
+ * %MATRIX_ERROR_TOO_LARGE.  A cached copy larger than @max_bytes fails
+ * the same way, without a request.
+ *
+ * Since: 0.22.9
+ */
+void
+matrix_media_manager_download_full_async(
+	MatrixMediaManager *self,
+	const gchar        *mxc_uri,
+	guint64             max_bytes,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	MediaTaskData *data;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+
+	task = media_task_new(self, matrix_media_manager_download_full_async, cancellable, callback, user_data);
+	data = g_task_get_task_data(task);
+	data->max_bytes = max_bytes;
+	fetch_start(self, task, mxc_uri, 0, 0, MATRIX_THUMBNAIL_METHOD_SCALE);
+}
+
+/**
+ * matrix_media_manager_download_full_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Completes matrix_media_manager_download_full_async().  A body over
+ * the limit is %MATRIX_ERROR_TOO_LARGE.
+ *
+ * Returns: (transfer full) (nullable): the media bytes
+ *
+ * Since: 0.22.9
+ */
+GBytes *
+matrix_media_manager_download_full_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
 /**
@@ -1802,6 +1921,8 @@ matrix_media_manager_thumbnail_finish(
  * Downloads the ciphertext at the file's URL, verifies its SHA-256 hash
  * and only then decrypts.  The cache, if set, stores the ciphertext
  * (itself wrapped in AES-GCM), never the plaintext.
+ * matrix_media_manager_download_encrypted_full_async() adds a limit of
+ * the request's own.
  */
 void
 matrix_media_manager_download_encrypted_async(
@@ -1837,6 +1958,74 @@ matrix_media_manager_download_encrypted_async(
  */
 GBytes *
 matrix_media_manager_download_encrypted_finish(
+	MatrixMediaManager *self,
+	GAsyncResult       *result,
+	GError            **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+/**
+ * matrix_media_manager_download_encrypted_full_async:
+ * @self: a #MatrixMediaManager
+ * @file: the encrypted-file description from the (decrypted) event
+ * @max_bytes: the largest ciphertext this request accepts, in bytes; 0
+ *   for no limit beyond #MatrixMediaManager:max-download-size
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Like matrix_media_manager_download_encrypted_async(), with a byte
+ * limit for this request alone.  Attachments are AES-CTR, so the
+ * plaintext is exactly as long as the ciphertext the limit is applied
+ * to.  The effective cap is the smaller of @max_bytes and
+ * #MatrixMediaManager:max-download-size; the transport stops reading as
+ * soon as the body passes it and the download fails with
+ * %MATRIX_ERROR_TOO_LARGE, before anything is hashed or decrypted.  A
+ * cached ciphertext larger than @max_bytes fails the same way.
+ *
+ * Since: 0.22.9
+ */
+void
+matrix_media_manager_download_encrypted_full_async(
+	MatrixMediaManager  *self,
+	MatrixEncryptedFile *file,
+	guint64              max_bytes,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	MediaTaskData *data;
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_MEDIA_MANAGER(self));
+	g_return_if_fail(file != NULL);
+
+	task = media_task_new(self, matrix_media_manager_download_encrypted_full_async, cancellable,
+	                      callback, user_data);
+	data = g_task_get_task_data(task);
+	data->file = matrix_encrypted_file_ref(file);
+	data->max_bytes = max_bytes;
+	fetch_start(self, task, matrix_encrypted_file_get_url(file), 0, 0, MATRIX_THUMBNAIL_METHOD_SCALE);
+}
+
+/**
+ * matrix_media_manager_download_encrypted_full_finish:
+ * @self: a #MatrixMediaManager
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Completes matrix_media_manager_download_encrypted_full_async().
+ * Errors include %MATRIX_ERROR_TOO_LARGE for a ciphertext over the
+ * limit and %MATRIX_ERROR_SIGNATURE when it does not match its hash.
+ *
+ * Returns: (transfer full) (nullable): the plaintext (wipe-on-free)
+ *
+ * Since: 0.22.9
+ */
+GBytes *
+matrix_media_manager_download_encrypted_full_finish(
 	MatrixMediaManager *self,
 	GAsyncResult       *result,
 	GError            **error
