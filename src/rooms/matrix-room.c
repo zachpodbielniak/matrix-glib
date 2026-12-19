@@ -2786,6 +2786,65 @@ matrix_room_get_tombstone_body(
 }
 
 /**
+ * matrix_room_get_invite_sender:
+ * @self: a #MatrixRoom
+ *
+ * Who invited the client's own user, while the room is an invite: the
+ * `sender` of the `m.room.member` event in the invite's stripped state
+ * whose `state_key` is the own user and whose `membership` is `invite`.
+ * The homeserver vouches for it -- stripped state carries no signatures
+ * -- which is what every client acting on an invite relies on.
+ *
+ * %NULL unless the membership is %MATRIX_MEMBERSHIP_INVITE, and when the
+ * stripped state names no such event or a sender that is not a valid
+ * user id.  Read from the stripped state the room keeps (and restores
+ * from the store), so it is the same after a restart.  The string
+ * belongs to that state: copy it to keep it past the next sync.
+ *
+ * Returns: (transfer none) (nullable): the inviter's user id, or %NULL
+ *
+ * Since: 0.22.5
+ */
+const gchar *
+matrix_room_get_invite_sender(
+	MatrixRoom *self
+){
+	const gchar *own;
+	guint i;
+	guint n;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+
+	if (self->membership != MATRIX_MEMBERSHIP_INVITE || self->stripped == NULL)
+		return NULL;
+	own = matrix_room_get_own_user_id_internal(self);
+	if (own == NULL)
+		return NULL;
+
+	/* The same bound apply_stripped_state() reads to. */
+	n = MIN(json_array_get_length(self->stripped), 1000);
+	for (i = 0; i < n; i++)
+	{
+		JsonNode *element;
+		JsonObject *object;
+		const gchar *sender;
+
+		element = json_array_get_element(self->stripped, i);
+		if (!JSON_NODE_HOLDS_OBJECT(element))
+			continue;
+		object = json_node_get_object(element);
+		if (g_strcmp0(matrix_json_object_get_string(object, "type"), "m.room.member") != 0 ||
+		    g_strcmp0(matrix_json_object_get_string(object, "state_key"), own) != 0 ||
+		    g_strcmp0(matrix_json_object_get_string(matrix_json_get_object(object, "content"), "membership"),
+		              "invite") != 0)
+			continue;
+		sender = matrix_json_object_get_string(object, "sender");
+		return matrix_id_is_valid_user_id(sender) ? sender : NULL;
+	}
+	return NULL;
+}
+
+/**
  * matrix_room_get_pinned_events:
  * @self: a #MatrixRoom
  *

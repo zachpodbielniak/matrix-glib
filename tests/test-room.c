@@ -666,6 +666,64 @@ test_own_receipts_restored(void)
 	teardown(&f);
 }
 
+/* An invite's stripped state, as rooms.invite.ROOM gives it. */
+#define INVITE_SYNC(batch, events) \
+	"{\"next_batch\":\"" batch "\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":[" \
+	events "]}}}}}"
+#define STRIPPED(type, key, sender, content) \
+	"{\"type\":\"" type "\",\"state_key\":\"" key "\",\"sender\":\"" sender "\",\"content\":" content "}"
+
+/*
+ * matrix_room_get_invite_sender(): the sender of the own user's invite in
+ * the stripped state -- not another member's, not a malformed sender --
+ * the same after a restart, and gone once the room is joined.
+ */
+static void
+test_invite_sender(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+
+	/* Somebody else's invite first, then ours: ours counts. */
+	feed(&f, INVITE_SYNC("s1",
+		STRIPPED("m.room.name", "", "@mallory:evil.example", "{\"name\":\"Party\"}") ","
+		STRIPPED("m.room.member", "@bob:example.org", "@mallory:evil.example", "{\"membership\":\"invite\"}") ","
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
+	r = room(&f);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_INVITE);
+	g_assert_cmpstr(matrix_room_get_invite_sender(r), ==, "@carol:example.org");
+
+	/* Restored from the store, before any network: the same. */
+	restored = restore_client(&f);
+	g_assert_cmpstr(matrix_room_get_invite_sender(matrix_client_get_room(restored, ROOM)), ==,
+	                "@carol:example.org");
+
+	/* An invite whose own member event has no valid sender names nobody;
+	 * one with only another user's member event neither. */
+	feed(&f, INVITE_SYNC("s2",
+		STRIPPED("m.room.member", "@alice:example.org", "not a user", "{\"membership\":\"invite\"}")));
+	g_assert_null(matrix_room_get_invite_sender(r));
+	feed(&f, INVITE_SYNC("s3",
+		STRIPPED("m.room.member", "@bob:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
+	g_assert_null(matrix_room_get_invite_sender(r));
+	/* The own member event says something other than invite. */
+	feed(&f, INVITE_SYNC("s4",
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"join\"}")));
+	g_assert_null(matrix_room_get_invite_sender(r));
+
+	/* Joined: no longer an invite. */
+	feed(&f, INVITE_SYNC("s5",
+		STRIPPED("m.room.member", "@alice:example.org", "@carol:example.org", "{\"membership\":\"invite\"}")));
+	g_assert_cmpstr(matrix_room_get_invite_sender(r), ==, "@carol:example.org");
+	feed_room(&f, NULL, MEMBER("@alice:example.org", "", "join", "$aj"), NULL);
+	g_assert_cmpint(matrix_room_get_membership(r), ==, MATRIX_MEMBERSHIP_JOIN);
+	g_assert_null(matrix_room_get_invite_sender(r));
+	teardown(&f);
+}
+
 /* Restored history beyond the first page is read from the store. */
 static void
 test_pagination_from_store(void)
@@ -846,6 +904,7 @@ main(
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
+	g_test_add_func("/room/invite-sender", test_invite_sender);
 	g_test_add_func("/room/load-members", test_load_members);
 	return g_test_run();
 }

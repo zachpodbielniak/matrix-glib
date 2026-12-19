@@ -269,6 +269,11 @@ matrix_room_get_tombstone_body(
 	MatrixRoom *self
 );
 
+const gchar *
+matrix_room_get_invite_sender(
+	MatrixRoom *self
+);
+
 gchar **
 matrix_room_get_pinned_events(
 	MatrixRoom *self
