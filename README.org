@@ -68,7 +68,7 @@ What each one is for:
 - =gobject-introspection= — =Matrix-1.0.gir= and =.typelib= (optional; auto-detected).
 - MatrixRTC only (=RTC=1=, optional; auto-detected): =gstreamer1-devel=, =gstreamer1-plugins-base-devel=, =gstreamer1-plugins-bad-free-devel= to build; =gstreamer1-plugins-base=, =gstreamer1-plugins-good=, =gstreamer1-plugins-bad-free= and =libnice-gstreamer1= to run calls (Debian: =libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libgstreamer-plugins-bad1.0-dev gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-nice=; Arch: =gstreamer gst-plugins-base gst-plugins-good gst-plugins-bad libnice=). =make list-deps= includes them; =RTC=0= builds without.
 
-Two dependencies are git submodules pinned to release tags: =deps/vodozemac= (=0.12.0=) and =deps/orm-glib= (=v0.2.2=).
+Two dependencies are git submodules pinned to release tags: =deps/vodozemac= (=0.12.0=) and =deps/orm-glib= (=v0.3.2=).
 
 * Quick start
 
