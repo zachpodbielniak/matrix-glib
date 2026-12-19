@@ -297,6 +297,7 @@ struct _MatrixCryptoMachine
 	/* Verification. */
 	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
 	gboolean              verification_allow_plaintext; /* :verification-allow-plaintext */
+	gboolean              verification_send_plaintext;  /* tests: send to-device steps in the clear, as Element does */
 
 	/* Dehydrated device (MSC3814). */
 	GBytes               *dehydration_key;     /* 32 bytes, wipe-on-free, or NULL */
@@ -1038,6 +1039,12 @@ matrix_verification_request_new_internal(
 G_GNUC_INTERNAL void
 matrix_verification_set_timeout_for_testing(
 	guint ms
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+	MatrixCryptoMachine *self,
+	gboolean             plaintext
 );
 
 G_GNUC_INTERNAL void

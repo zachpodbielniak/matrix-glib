@@ -46,6 +46,36 @@ exchange(
 	}
 }
 
+/* Delivers pending messages both ways between two devices. */
+static void
+sync_pair(
+	E2eeDevice *a,
+	E2eeDevice *b
+){
+	guint i;
+
+	for (i = 0; i < 6; i++)
+	{
+		e2ee_sync(b);
+		e2ee_settle(a, b, NULL);
+		e2ee_sync(a);
+		e2ee_settle(a, b, NULL);
+	}
+}
+
+/* Keeps the newest verification request a machine announced. */
+static void
+on_alice_request_slot(
+	MatrixCryptoMachine       *machine,
+	MatrixVerificationRequest *request,
+	gpointer                   user_data
+){
+	MatrixVerificationRequest **slot = user_data;
+
+	g_clear_object(slot);
+	*slot = g_object_ref(request);
+}
+
 static void
 flow_setup(
 	Flow    *f,
@@ -77,10 +107,48 @@ flow_setup(
 	e2ee_settle(f->alice, f->bob, NULL);
 	g_signal_connect(f->bob->machine, "verification-request", G_CALLBACK(on_request), f);
 	/* the to-device flows here run in the clear, as Element sends them:
-	 * that needs verification-allow-plaintext (off by default); the
-	 * in-room tests turn it off again */
+	 * that needs verification-allow-plaintext (off by default) and both
+	 * sides sending in the clear (matrix-glib itself sends Olm since
+	 * 0.22.7: flow_olm() and the olm-* tests); the in-room tests turn
+	 * allow-plaintext off again */
 	matrix_crypto_machine_set_verification_allow_plaintext(f->alice->machine, TRUE);
 	matrix_crypto_machine_set_verification_allow_plaintext(f->bob->machine, TRUE);
+	matrix_crypto_machine_set_verification_send_plaintext_for_testing(f->alice->machine, TRUE);
+	matrix_crypto_machine_set_verification_send_plaintext_for_testing(f->bob->machine, TRUE);
+}
+
+/* Both sides as shipped: Olm-encrypted sends, plaintext refused. */
+static void
+flow_olm(
+	Flow *f
+){
+	matrix_crypto_machine_set_verification_send_plaintext_for_testing(f->alice->machine, FALSE);
+	matrix_crypto_machine_set_verification_send_plaintext_for_testing(f->bob->machine, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f->alice->machine, FALSE);
+	matrix_crypto_machine_set_verification_allow_plaintext(f->bob->machine, FALSE);
+}
+
+/* Whether @pair's to-device inbox holds any plaintext verification step. */
+static gboolean
+inbox_has_plain_verification(
+	Flow        *f,
+	const gchar *pair
+){
+	JsonArray *events;
+	guint i;
+
+	if (!json_object_has_member(f->server->inbox, pair))
+		return FALSE;
+	events = json_object_get_array_member(f->server->inbox, pair);
+	for (i = 0; i < json_array_get_length(events); i++)
+	{
+		const gchar *type;
+
+		type = json_object_get_string_member(json_array_get_object_element(events, i), "type");
+		if (g_str_has_prefix(type, "m.key.verification."))
+			return TRUE;
+	}
+	return FALSE;
 }
 
 static void
@@ -193,6 +261,93 @@ test_sas_full(void)
 	                                                                                       E2EE_USER_B)));
 	g_assert_true(matrix_user_identity_is_verified(matrix_crypto_machine_get_user_identity(f.bob->machine,
 	                                                                                       E2EE_USER_A)));
+	flow_teardown(&f);
+}
+
+/*
+ * #603: two matrix-glib devices, both with the default policy
+ * (verification-allow-plaintext off), verify each other over to-device
+ * SAS: every step goes Olm-encrypted to the pinned device (no plaintext
+ * m.key.verification.* in either inbox), the flow is never marked
+ * plaintext-refused, and both end DONE with each other verified.
+ */
+static void
+test_olm_to_device_default_policy(void)
+{
+	Flow f;
+
+	flow_setup(&f, TRUE);
+	flow_olm(&f);
+	run_to_sas(&f);
+	g_assert_true(matrix_verification_request_confirm_sas(f.incoming, NULL));
+	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, NULL));
+	exchange(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_false(matrix_verification_request_get_plaintext_refused(f.outgoing));
+	g_assert_false(matrix_verification_request_get_plaintext_refused(f.incoming));
+	g_assert_false(inbox_has_plain_verification(&f, E2EE_USER_B "|BOB1"));
+	g_assert_false(inbox_has_plain_verification(&f, E2EE_USER_A "|ALICE1"));
+	g_assert_cmpint(matrix_device_get_local_trust(matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_B,
+	                                                                               "BOB1")),
+	                ==, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
+	g_assert_true(matrix_device_is_verified(matrix_crypto_machine_get_device(f.bob->machine, E2EE_USER_A,
+	                                                                         "ALICE1")));
+	flow_teardown(&f);
+}
+
+/* Self-verification: two of alice's own devices, default policy. */
+static void
+test_olm_to_device_self(void)
+{
+	Flow f;
+	E2eeDevice *alice2;
+	MatrixVerificationRequest *alices2 = NULL;
+	g_autoptr(GAsyncResult) r1 = NULL;
+	g_autoptr(GAsyncResult) r2 = NULL;
+	g_autoptr(GError) error = NULL;
+	const gchar *users[] = { E2EE_USER_A, NULL };
+
+	flow_setup(&f, FALSE);
+	flow_olm(&f);
+	alice2 = e2ee_device_new(f.server, E2EE_USER_A, "ALICE2");
+	matrix_crypto_machine_set_verification_allow_plaintext(alice2->machine, FALSE);
+	g_signal_connect(alice2->machine, "verification-request", G_CALLBACK(on_alice_request_slot), &alices2);
+	e2ee_sync(alice2);
+	matrix_crypto_machine_query_keys_async(f.alice->machine, users, NULL, mock_store_result, &r1);
+	matrix_crypto_machine_query_keys_async(alice2->machine, users, NULL, mock_store_result, &r2);
+	mock_await(&r1);
+	mock_await(&r2);
+	e2ee_settle(f.alice, alice2, NULL);
+
+	f.outgoing = matrix_crypto_machine_request_device_verification(f.alice->machine, E2EE_USER_A, "ALICE2", &error);
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, alice2, NULL);
+	e2ee_sync(alice2);
+	e2ee_settle(f.alice, alice2, NULL);
+	g_assert_nonnull(alices2);
+	g_assert_true(matrix_verification_request_accept(alices2, &error));
+	e2ee_settle(f.alice, alice2, NULL);
+	e2ee_sync(f.alice);
+	e2ee_settle(f.alice, alice2, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_READY);
+	g_assert_true(matrix_verification_request_start_sas(f.outgoing, &error));
+	g_assert_no_error(error);
+	sync_pair(f.alice, alice2);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_cmpint(matrix_verification_request_get_state(alices2), ==, MATRIX_VERIFICATION_STATE_KEYS_EXCHANGED);
+	g_assert_true(matrix_verification_request_confirm_sas(f.outgoing, NULL));
+	g_assert_true(matrix_verification_request_confirm_sas(alices2, NULL));
+	sync_pair(f.alice, alice2);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_cmpint(matrix_verification_request_get_state(alices2), ==, MATRIX_VERIFICATION_STATE_DONE);
+	g_assert_false(inbox_has_plain_verification(&f, E2EE_USER_A "|ALICE2"));
+	g_assert_false(inbox_has_plain_verification(&f, E2EE_USER_A "|ALICE1"));
+	g_assert_cmpint(matrix_device_get_local_trust(matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_A,
+	                                                                               "ALICE2")),
+	                ==, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
+	g_clear_object(&alices2);
+	e2ee_device_free(alice2);
 	flow_teardown(&f);
 }
 
@@ -1748,6 +1903,119 @@ test_request_future_timestamp(void)
 	flow_teardown(&f);
 }
 
+/* Takes BOB1's one-time and fallback keys off the server: no claim works. */
+static void
+drain_bob_keys(
+	Flow *f
+){
+	if (json_object_has_member(f->server->otks, E2EE_USER_B "|BOB1"))
+		json_object_remove_member(f->server->otks, E2EE_USER_B "|BOB1");
+	if (json_object_has_member(f->server->fallbacks, E2EE_USER_B "|BOB1"))
+		json_object_remove_member(f->server->fallbacks, E2EE_USER_B "|BOB1");
+}
+
+/* Whether @pair's inbox holds a plaintext event of @type. */
+static gboolean
+inbox_has(
+	Flow        *f,
+	const gchar *pair,
+	const gchar *type
+){
+	return inbox_find(f, pair, type) != NULL;
+}
+
+/*
+ * #603: no Olm session with the pinned device can be had (its one-time
+ * and fallback keys are gone).  With the default the request is never
+ * sent in the clear: the flow ends at once with the local code
+ * MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED, and the only plaintext
+ * step on the wire is the cancel.  With verification-allow-plaintext on,
+ * the request falls back to plaintext.
+ */
+static void
+test_olm_no_session(void)
+{
+	Flow f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixVerificationRequest) second = NULL;
+
+	flow_setup(&f, FALSE);
+	flow_olm(&f);
+	drain_bob_keys(&f);
+	f.outgoing = matrix_crypto_machine_request_device_verification(f.alice->machine, E2EE_USER_B, "BOB1", &error);
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(f.outgoing), ==, MATRIX_VERIFICATION_STATE_CANCELLED);
+	g_assert_cmpstr(matrix_verification_request_get_cancel_code(f.outgoing), ==,
+	                MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED);
+	g_assert_false(inbox_has(&f, E2EE_USER_B "|BOB1", "m.key.verification.request"));
+	g_assert_true(inbox_has(&f, E2EE_USER_B "|BOB1", "m.key.verification.cancel"));
+
+	/* Plaintext allowed: the same request goes in the clear. */
+	matrix_crypto_machine_set_verification_allow_plaintext(f.alice->machine, TRUE);
+	drain_bob_keys(&f);
+	second = matrix_crypto_machine_request_device_verification(f.alice->machine, E2EE_USER_B, "BOB1", &error);
+	g_assert_no_error(error);
+	e2ee_settle(f.alice, NULL);
+	g_assert_cmpint(matrix_verification_request_get_state(second), ==, MATRIX_VERIFICATION_STATE_REQUESTED);
+	g_assert_true(inbox_has(&f, E2EE_USER_B "|BOB1", "m.key.verification.request"));
+	flow_teardown(&f);
+}
+
+/*
+ * #603: in a flow that runs over Olm with the default policy, a sibling
+ * device of alice's (or the homeserver) answering in plaintext with a key
+ * and a MAC is dropped, and so is an Olm-encrypted key from another of
+ * alice's devices; neither verifies anything nor cancels, and the real
+ * flow completes.
+ */
+static void
+test_olm_sibling_injection(void)
+{
+	Flow f;
+	E2eeDevice *alice2;
+	g_autoptr(JsonObject) key = NULL;
+	g_autoptr(JsonObject) mac = NULL;
+	g_autoptr(JsonObject) olm_key = NULL;
+	g_autoptr(GAsyncResult) r1 = NULL;
+	const gchar *users[] = { E2EE_USER_B, NULL };
+	const gchar *flow_id;
+
+	flow_setup(&f, FALSE);
+	flow_olm(&f);
+	run_plain_to_start(&f);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+	flow_id = matrix_verification_request_get_flow_id(f.incoming);
+
+	key = json_object_new();
+	json_object_set_string_member(key, "transaction_id", flow_id);
+	json_object_set_string_member(key, "key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.key", key);
+	mac = json_object_new();
+	json_object_set_string_member(mac, "transaction_id", flow_id);
+	json_object_set_string_member(mac, "keys", "AAAA");
+	json_object_set_object_member(mac, "mac", json_object_new());
+	inject_plain(f.bob, E2EE_USER_A, "m.key.verification.mac", mac);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+
+	alice2 = e2ee_device_new(f.server, E2EE_USER_A, "ALICE2");
+	matrix_crypto_machine_query_keys_async(alice2->machine, users, NULL, mock_store_result, &r1);
+	mock_await(&r1);
+	e2ee_settle(alice2, NULL);
+	olm_key = json_object_new();
+	json_object_set_string_member(olm_key, "transaction_id", flow_id);
+	json_object_set_string_member(olm_key, "key", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+	inject_olm(alice2, f.bob, "m.key.verification.key", olm_key);
+	g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==, MATRIX_VERIFICATION_STATE_STARTED);
+	assert_alice1_unverified(&f);
+	g_assert_false(matrix_verification_request_get_plaintext_refused(f.incoming));
+
+	finish_normally(&f);
+	g_assert_false(inbox_has_plain_verification(&f, E2EE_USER_B "|BOB1"));
+	e2ee_device_free(alice2);
+	flow_teardown(&f);
+}
+
 int
 main(
 	int   argc,
@@ -1755,6 +2023,10 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/e2ee/verification/sas-full", test_sas_full);
+	g_test_add_func("/e2ee/verification/olm-to-device-default-policy", test_olm_to_device_default_policy);
+	g_test_add_func("/e2ee/verification/olm-to-device-self", test_olm_to_device_self);
+	g_test_add_func("/e2ee/verification/olm-no-session", test_olm_no_session);
+	g_test_add_func("/e2ee/verification/olm-sibling-injection", test_olm_sibling_injection);
 	g_test_add_func("/e2ee/verification/mac-mismatch", test_sas_mac_mismatch);
 	g_test_add_func("/e2ee/verification/commitment-mismatch", test_sas_commitment_mismatch);
 	g_test_add_func("/e2ee/verification/mismatched-sas", test_sas_mismatched_sas);

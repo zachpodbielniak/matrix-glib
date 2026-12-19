@@ -529,6 +529,122 @@ send_room_event(
 	}
 }
 
+/* A to-device step on its way through Olm, kept for a plaintext retry. */
+typedef struct
+{
+	MatrixVerificationRequest *request;
+	gchar                     *event_type;
+	JsonObject                *content;   /* may hold a QR secret: wiped */
+} OlmStep;
+
+static void
+olm_step_free(
+	OlmStep *step
+){
+	g_object_unref(step->request);
+	g_free(step->event_type);
+	matrix_e2ee_json_wipe_object(step->content);
+	json_object_unref(step->content);
+	g_free(step);
+}
+
+/*
+ * Whether a step that could not go through Olm may go in the clear: only
+ * with verification-allow-plaintext on (the other side would drop it
+ * otherwise, and the default exists so that nothing unauthenticated
+ * verifies a device), or a cancel, which the other side takes
+ * unauthenticated anyway and which carries nothing.
+ */
+static gboolean
+plaintext_permitted(
+	MatrixVerificationRequest *self,
+	const gchar               *event_type
+){
+	return self->machine->verification_allow_plaintext ||
+	       g_strcmp0(event_type, "m.key.verification.cancel") == 0;
+}
+
+/* Sends one step of a to-device flow in the clear, to its device. */
+static void
+send_plain_step(
+	MatrixVerificationRequest *self,
+	const gchar               *event_type,
+	JsonObject                *content
+){
+	g_autoptr(JsonObject) messages = NULL;
+	JsonObject *per_user;
+
+	messages = json_object_new();
+	per_user = json_object_new();
+	json_object_set_object_member(per_user, self->other_device_id != NULL ? self->other_device_id : "*",
+	                              json_object_ref(content));
+	json_object_set_object_member(messages, self->other_user_id, per_user);
+	matrix_crypto_machine_send_to_device_internal(self->machine, event_type, messages, on_sent, g_object_ref(self));
+}
+
+static void cancel_with(MatrixVerificationRequest *self, const gchar *code, const gchar *reason);
+
+/*
+ * No Olm session with the flow's device could be had and the step may not
+ * go in the clear: the flow cannot go on, so it ends now (telling the
+ * other side, which takes a cancel unauthenticated) rather than sitting
+ * until the timeout with nothing on the wire.
+ */
+static void
+refuse_plaintext_send(
+	MatrixVerificationRequest *self,
+	const gchar               *event_type
+){
+	g_message("E2EE: no Olm session with %s's device for verification flow %s; "
+	          "not sending %s in plaintext (verification-allow-plaintext is off)",
+	          self->other_user_id, self->flow_id, event_type);
+	if (is_final(self))
+		return;
+	cancel_with(self, MATRIX_VERIFICATION_CANCEL_PLAINTEXT_REFUSED,
+	            "No Olm session with the other device, and verification-allow-plaintext is off");
+}
+
+/*
+ * An Olm step finished.  Sent: on to the next.  No session to be had
+ * (MATRIX_ERROR_KEY: the claim found no one-time key, or the device has
+ * none): in the clear where plaintext_permitted() says so, else the flow
+ * ends.  Any other failure (the network) is a lost message like a failed
+ * plaintext send, never a reason to fall back to plaintext.
+ */
+static void
+on_olm_step_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	OlmStep *step;
+	g_autoptr(GError) error = NULL;
+	MatrixVerificationRequest *self;
+
+	step = user_data;
+	self = step->request;
+	if (matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+	{
+		outbox_sent(self);
+		olm_step_free(step);
+		return;
+	}
+	if (self->machine != NULL && g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_KEY))
+	{
+		if (plaintext_permitted(self, step->event_type))
+		{
+			send_plain_step(self, step->event_type, step->content);
+			olm_step_free(step);
+			return;
+		}
+		refuse_plaintext_send(self, step->event_type);
+	}
+	else
+		g_debug("E2EE: a verification message failed: %s", error->message);
+	outbox_sent(self);
+	olm_step_free(step);
+}
+
 /*
  * Sends one queued message (the flow's outbox holds the rest).  Messages
  * of a flow go out one at a time, the next once the previous request
@@ -555,18 +671,43 @@ outbox_send(
 		send_room_event(self->machine, self->room_id, message->event_type, content, NULL, self->other_user_id, self);
 		return;
 	}
+	json_object_set_string_member(content, "transaction_id", self->flow_id);
 	{
-		g_autoptr(JsonObject) messages = NULL;
-		JsonObject *per_user;
+		MatrixDevice *device;
 
-		json_object_set_string_member(content, "transaction_id", self->flow_id);
-		messages = json_object_new();
-		per_user = json_object_new();
-		json_object_set_object_member(per_user, self->other_device_id != NULL ? self->other_device_id : "*",
-		                              json_object_ref(content));
-		json_object_set_object_member(messages, self->other_user_id, per_user);
-		matrix_crypto_machine_send_to_device_internal(self->machine, message->event_type, messages, on_sent,
-		                                              g_object_ref(self));
+		/*
+		 * Olm first (#603): since 0.22.3 the other side drops a plaintext
+		 * ready, start, accept, key or mac by default, because nothing ties
+		 * it to a device.  Our own steps go to the pinned device only,
+		 * encrypted, with a session claimed (asynchronously) when there is
+		 * none yet; on_olm_step_sent() decides what a failure may fall
+		 * back to.
+		 */
+		device = self->other_device_id != NULL && !self->machine->verification_send_plaintext
+		         ? matrix_crypto_machine_get_device(self->machine, self->other_user_id, self->other_device_id)
+		         : NULL;
+		if (device != NULL && !matrix_device_is_deleted(device))
+		{
+			g_autoptr(GPtrArray) devices = NULL;
+			OlmStep *step;
+
+			devices = g_ptr_array_new();
+			g_ptr_array_add(devices, device);
+			step = g_new0(OlmStep, 1);
+			step->request = g_object_ref(self);
+			step->event_type = g_strdup(message->event_type);
+			step->content = matrix_e2ee_json_deep_copy(content);
+			matrix_crypto_machine_send_olm_async_internal(self->machine, devices, message->event_type, content,
+			                                              on_olm_step_sent, step);
+			return;
+		}
+		if (self->machine->verification_send_plaintext || plaintext_permitted(self, message->event_type))
+		{
+			send_plain_step(self, message->event_type, content);
+			return;
+		}
+		refuse_plaintext_send(self, message->event_type);
+		outbox_sent(self);
 	}
 }
 
@@ -2156,6 +2297,20 @@ matrix_crypto_machine_handle_verification_internal(
 }
 
 /* ── Public API ──────────────────────────────────────────────────────── */
+
+/*
+ * matrix_crypto_machine_set_verification_send_plaintext_for_testing:
+ * Tests only: this machine sends its to-device verification steps in the
+ * clear, as Element and matrix-glib before 0.22.7 did, so a suite can
+ * play a plaintext peer.
+ */
+void
+matrix_crypto_machine_set_verification_send_plaintext_for_testing(
+	MatrixCryptoMachine *self,
+	gboolean             plaintext
+){
+	self->verification_send_plaintext = plaintext;
+}
 
 /**
  * matrix_crypto_machine_request_device_verification:

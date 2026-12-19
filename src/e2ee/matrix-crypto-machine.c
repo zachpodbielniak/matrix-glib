@@ -362,8 +362,11 @@ matrix_crypto_machine_class_init(
 	 * in place of the device it is pinned to.  Requests and cancels are
 	 * taken either way.  Set it to %TRUE to verify with a client that
 	 * sends verification messages in the clear (to-device SAS from
-	 * Element, or from another matrix-glib); in-room verification in an
-	 * encrypted room is Megolm and works with the default.
+	 * Element, or from a matrix-glib before 0.22.7); in-room verification
+	 * in an encrypted room is Megolm and works with the default.  Our own
+	 * to-device steps go Olm-encrypted; this property also decides
+	 * whether one may go in the clear when no Olm session with the
+	 * device can be had (a cancel always may).
 	 *
 	 * Since: 0.22.3
 	 */
