@@ -42,8 +42,11 @@ G_BEGIN_DECLS
  *
  * The largest iteration count accepted from a stored key description; a
  * larger (hostile) value is refused rather than spending unbounded CPU.
+ * Four times the count every common client writes (500000); it was
+ * 10000000 before 0.22.10, tens of seconds of CPU for a value the
+ * homeserver chooses.
  */
-#define MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS (10000000)
+#define MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS (2000000)
 
 /**
  * MATRIX_SECRET_CROSS_SIGNING_MASTER:

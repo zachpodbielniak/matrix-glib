@@ -66,6 +66,13 @@ matrix_sym_pbkdf2_sha512(
 	GError      **error
 );
 
+/* Tests: called at the start of every PBKDF2 derivation, on the thread
+ * that runs it (NULL removes it). */
+G_GNUC_INTERNAL void
+matrix_sym_set_pbkdf2_hook_for_testing(
+	void (*hook)(void)
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_sym_aes256_ctr(
 	const guint8 *key,

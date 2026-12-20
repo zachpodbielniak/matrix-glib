@@ -348,6 +348,112 @@ test_ssss_machine(void)
 	mock_e2ee_free(server);
 }
 
+/*
+ * VENTURE #811: the PBKDF2 behind a passphrase key -- 500000 iterations
+ * for a new key, up to the server-supplied count for an existing one --
+ * ran on the client's main context.  A hook stalls every derivation
+ * (whatever thread runs it) and notes the ones on this thread, the one
+ * iterating the context; a heartbeat there records the longest gap.
+ * Creating and unlocking a passphrase key must derive on a worker and
+ * keep the loop ticking.  An iteration count over the cap is refused
+ * without deriving anything.
+ */
+#define SSSS_STALL_MS (600)
+#define SSSS_GAP_MS   (300)
+
+static GThread *ssss_loop_thread;
+static gint     ssss_on_loop;
+static gint     ssss_derivations;
+
+static void
+ssss_pbkdf2_hook(void)
+{
+	g_atomic_int_inc(&ssss_derivations);
+	if (g_thread_self() == ssss_loop_thread)
+		g_atomic_int_inc(&ssss_on_loop);
+	g_usleep(SSSS_STALL_MS * 1000);
+}
+
+typedef struct
+{
+	gint64 last;
+	gint64 max_gap;
+} SsssBeat;
+
+static gboolean
+ssss_beat(
+	gpointer user_data
+){
+	SsssBeat *beat;
+	gint64 now;
+
+	beat = user_data;
+	now = g_get_monotonic_time();
+	if (beat->last != 0 && now - beat->last > beat->max_gap)
+		beat->max_gap = now - beat->last;
+	beat->last = now;
+	return G_SOURCE_CONTINUE;
+}
+
+static void
+test_ssss_passphrase_off_loop(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	g_autoptr(GError) error = NULL;
+	SsssBeat beat = { 0, 0 };
+	GSource *source;
+	JsonObject *data;
+	JsonObject *default_key;
+	JsonObject *description;
+	g_autofree gchar *type = NULL;
+	gchar *recovery;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+
+	ssss_loop_thread = g_thread_self();
+	g_atomic_int_set(&ssss_on_loop, 0);
+	g_atomic_int_set(&ssss_derivations, 0);
+	matrix_sym_set_pbkdf2_hook_for_testing(ssss_pbkdf2_hook);
+	source = g_timeout_source_new(2);
+	g_source_set_callback(source, ssss_beat, &beat, NULL);
+	g_source_attach(source, g_main_context_default());
+
+	recovery = create_ssss(alice, "correct horse battery staple");
+	g_assert_true(unlock_ssss(alice2, NULL, "correct horse battery staple", &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+
+	g_source_destroy(source);
+	g_source_unref(source);
+	g_assert_cmpint(g_atomic_int_get(&ssss_derivations), ==, 2);
+	g_assert_cmpint(g_atomic_int_get(&ssss_on_loop), ==, 0);
+	g_assert_cmpint(beat.max_gap, <, SSSS_GAP_MS * 1000);
+
+	/* A count over the cap, from the server: refused, nothing derived. */
+	data = json_object_get_object_member(server->account_data, E2EE_USER_A);
+	default_key = json_object_get_object_member(data, "m.secret_storage.default_key");
+	type = g_strconcat("m.secret_storage.key.", json_object_get_string_member(default_key, "key"), NULL);
+	description = json_object_get_object_member(data, type);
+	json_object_set_int_member(json_object_get_object_member(description, "passphrase"), "iterations",
+	                           MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS + 1);
+	g_assert_cmpint(MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS, <=, 2000000);
+	g_atomic_int_set(&ssss_derivations, 0);
+	g_assert_false(unlock_ssss(alice2, NULL, "correct horse battery staple", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_assert_cmpint(g_atomic_int_get(&ssss_derivations), ==, 0);
+
+	matrix_sym_set_pbkdf2_hook_for_testing(NULL);
+	matrix_secure_free_string(recovery);
+	e2ee_device_free(alice2);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 static void
 test_secret_sharing(void)
 {
@@ -632,6 +738,7 @@ main(
 	g_test_add_func("/e2ee/ssss/machine", test_ssss_machine);
 	g_test_add_func("/e2ee/own-device-repair", test_own_device_repair);
 	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);
+	g_test_add_func("/e2ee/ssss/passphrase-off-loop", test_ssss_passphrase_off_loop);
 	g_test_add_func("/e2ee/backup/create-upload-restore-untrusted", test_key_backup);
 	return g_test_run();
 }

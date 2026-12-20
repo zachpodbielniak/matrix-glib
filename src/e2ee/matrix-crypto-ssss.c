@@ -20,6 +20,7 @@
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
+#include "util/matrix-source.h"
 
 #include <string.h>
 
@@ -210,6 +211,97 @@ queue_secrets(
 	return TRUE;
 }
 
+/* ── Passphrase keys, off the loop ───────────────────────────────────── */
+
+/*
+ * PBKDF2 with hundreds of thousands of iterations is seconds of CPU, and
+ * the count of an existing key comes from account data: the server's
+ * word.  Both derivations (a new passphrase key at bootstrap, and the
+ * stored key's count at unlock, up to
+ * MATRIX_SECRET_STORAGE_PBKDF2_MAX_ITERATIONS) ran on the client's main
+ * context and froze it for as long (VENTURE #811).  They run on a worker
+ * now; the completion comes back on the machine's context.
+ */
+typedef struct
+{
+	gchar *passphrase; /* secret */
+	gchar *salt;
+	guint  iterations;
+} DeriveJob;
+
+static void
+derive_job_free(
+	gpointer data
+){
+	DeriveJob *job;
+
+	job = data;
+	matrix_secure_free_string(job->passphrase);
+	g_free(job->salt);
+	g_free(job);
+}
+
+static void
+derive_thread(
+	GTask        *task,
+	gpointer      source,
+	gpointer      data,
+	GCancellable *cancellable
+){
+	DeriveJob *job;
+	GBytes *key;
+	GError *error;
+
+	(void)source;
+	(void)cancellable;
+	job = data;
+	error = NULL;
+	key = matrix_secret_storage_derive_passphrase_key(job->passphrase, job->salt, job->iterations, &error);
+	if (key == NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, key, (GDestroyNotify)g_bytes_unref);
+}
+
+/* Derives a passphrase key on a worker; @callback runs on @self's context. */
+static void
+derive_key_async(
+	MatrixCryptoMachine *self,
+	const gchar         *passphrase,
+	const gchar         *salt,
+	guint                iterations,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GMainContext *context;
+	GTask *task;
+	DeriveJob *job;
+
+	/* the completion is attached to the thread-default context at
+	 * creation: make that the machine's, wherever this was reached from */
+	context = matrix_context_of(G_OBJECT(self));
+	g_main_context_push_thread_default(context);
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_main_context_pop_thread_default(context);
+	g_task_set_source_tag(task, derive_key_async);
+	job = g_new0(DeriveJob, 1);
+	job->passphrase = g_strdup(passphrase);
+	job->salt = g_strdup(salt);
+	job->iterations = iterations;
+	g_task_set_task_data(task, job, derive_job_free);
+	g_task_run_in_thread(task, derive_thread);
+	g_object_unref(task);
+}
+
+static GBytes *
+derive_key_finish(
+	GAsyncResult *result,
+	GError      **error
+){
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
 /**
  * matrix_crypto_machine_create_secret_storage_async:
  * @self: a #MatrixCryptoMachine
@@ -226,6 +318,33 @@ queue_secrets(
  * (returned by the finish function) is the only way back if the
  * passphrase is forgotten.
  */
+static void create_with_key(GTask *task, GBytes *key, const gchar *salt);
+
+static void
+on_create_key_derived(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	g_autoptr(GBytes) key = NULL;
+	g_autofree gchar *salt = NULL;
+	GError *error;
+
+	(void)source;
+	task = user_data;
+	error = NULL;
+	salt = g_strdup(((DeriveJob *)g_task_get_task_data(G_TASK(result)))->salt);
+	key = derive_key_finish(result, &error);
+	if (key == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	create_with_key(task, key, salt);
+}
+
 void
 matrix_crypto_machine_create_secret_storage_async(
 	MatrixCryptoMachine *self,
@@ -235,14 +354,10 @@ matrix_crypto_machine_create_secret_storage_async(
 	gpointer             user_data
 ){
 	GTask *task;
-	WriteData *wd;
 	g_autoptr(GBytes) key = NULL;
-	g_autoptr(JsonObject) description = NULL;
-	g_autoptr(JsonObject) default_key = NULL;
 	g_autofree gchar *salt = NULL;
-	g_autofree gchar *key_id = NULL;
-	g_autofree gchar *type = NULL;
 	GError *error;
+	guint8 *raw;
 
 	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
 
@@ -256,27 +371,56 @@ matrix_crypto_machine_create_secret_storage_async(
 		return;
 	}
 
-	/* 1. The key. */
+	/* 1. The key: from the passphrase on a worker, or random. */
 	if (passphrase != NULL)
 	{
 		salt = matrix_random_token(24, &error);
 		if (salt == NULL)
-			goto fail;
-		key = matrix_secret_storage_derive_passphrase_key(passphrase, salt,
-		                                                  MATRIX_SECRET_STORAGE_PBKDF2_ITERATIONS, &error);
+		{
+			g_task_return_error(task, error);
+			g_object_unref(task);
+			return;
+		}
+		derive_key_async(self, passphrase, salt, MATRIX_SECRET_STORAGE_PBKDF2_ITERATIONS, cancellable,
+		                 on_create_key_derived, task);
+		return;
 	}
-	else
+	raw = g_malloc(MATRIX_SECRET_STORAGE_KEY_LEN);
+	if (!matrix_secure_random(raw, MATRIX_SECRET_STORAGE_KEY_LEN, &error))
 	{
-		guint8 *raw;
-
-		raw = g_malloc(MATRIX_SECRET_STORAGE_KEY_LEN);
-		if (matrix_secure_random(raw, MATRIX_SECRET_STORAGE_KEY_LEN, &error))
-			key = matrix_secure_bytes_new_take(raw, MATRIX_SECRET_STORAGE_KEY_LEN);
-		else
-			g_free(raw);
+		g_free(raw);
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
 	}
-	if (key == NULL)
-		goto fail;
+	key = matrix_secure_bytes_new_take(raw, MATRIX_SECRET_STORAGE_KEY_LEN);
+	create_with_key(task, key, NULL);
+}
+
+/* The rest of creating secret storage, once @key exists (@salt: the
+ * passphrase salt, or NULL for a random key).  Consumes @task. */
+static void
+create_with_key(
+	GTask       *task,
+	GBytes      *key,
+	const gchar *salt
+){
+	MatrixCryptoMachine *self;
+	WriteData *wd;
+	g_autoptr(JsonObject) description = NULL;
+	g_autoptr(JsonObject) default_key = NULL;
+	g_autofree gchar *key_id = NULL;
+	g_autofree gchar *type = NULL;
+	GError *error;
+
+	self = g_task_get_source_object(task);
+	error = NULL;
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The machine is not started");
+		g_object_unref(task);
+		return;
+	}
 	key_id = matrix_random_token(16, &error);
 	if (key_id == NULL)
 		goto fail;
@@ -344,6 +488,7 @@ typedef struct
 	gchar  *passphrase;     /* secret */
 	gchar  *key_id;
 	GBytes *key;
+	JsonObject *description; /* the key's description, while the key is derived */
 	guint   next_secret;
 	guint   imported;
 } UnlockData;
@@ -359,6 +504,7 @@ unlock_data_free(
 	matrix_secure_free_string(ud->passphrase);
 	g_free(ud->key_id);
 	g_clear_pointer(&ud->key, g_bytes_unref);
+	g_clear_pointer(&ud->description, json_object_unref);
 	g_free(ud);
 }
 
@@ -470,6 +616,59 @@ on_own_identity_fresh(
 	fetch_next_secret(user_data);
 }
 
+/* The candidate key is in ud->key: check it, then fetch the secrets.
+ * Consumes @task. */
+static void
+unlock_with_key(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	UnlockData *ud;
+	GError *error;
+	const gchar *users[2];
+
+	self = g_task_get_source_object(task);
+	ud = g_task_get_task_data(task);
+	error = NULL;
+
+	/* The key check must pass before any secret is touched. */
+	if (!matrix_secret_storage_check_key(ud->key, ud->description, &error))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+
+	/* Our published identity is what imported seeds are checked against. */
+	users[0] = self->user_id;
+	users[1] = NULL;
+	matrix_crypto_machine_ensure_devices_async_internal(self, users, NULL, on_own_identity_fresh, task);
+}
+
+static void
+on_unlock_key_derived(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	UnlockData *ud;
+	GError *error;
+
+	(void)source;
+	task = user_data;
+	ud = g_task_get_task_data(task);
+	error = NULL;
+	ud->key = derive_key_finish(result, &error);
+	if (ud->key == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	unlock_with_key(task);
+}
+
 static void
 on_key_description(
 	GObject      *source,
@@ -483,21 +682,32 @@ on_key_description(
 	JsonObject *description;
 	JsonObject *pp;
 	GError *error;
-	const gchar *users[2];
 
 	self = MATRIX_CRYPTO_MACHINE(source);
 	task = user_data;
 	ud = g_task_get_task_data(task);
 	error = NULL;
 	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
-	if (root == NULL)
+	if (root == NULL || !JSON_NODE_HOLDS_OBJECT(root) || json_node_get_object(root) == NULL)
+	{
+		if (error == NULL)
+			error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Malformed secret storage key");
 		goto fail;
+	}
 	description = json_node_get_object(root);
+	ud->description = json_object_ref(description);
 
-	/* Derive the candidate key. */
+	/* Derive the candidate key: a recovery key is decoded at once; a
+	 * passphrase is stretched on a worker, with the server's iteration
+	 * count bounded first. */
 	if (ud->recovery_key != NULL)
+	{
 		ud->key = matrix_recovery_key_decode(ud->recovery_key, &error);
-	else
+		if (ud->key == NULL)
+			goto fail;
+		unlock_with_key(task);
+		return;
+	}
 	{
 		gint64 iterations;
 		const gchar *salt;
@@ -512,20 +722,10 @@ on_key_description(
 			                            "The secret storage key cannot be derived from a passphrase");
 			goto fail;
 		}
-		ud->key = matrix_secret_storage_derive_passphrase_key(ud->passphrase, salt, (guint)iterations, &error);
+		derive_key_async(self, ud->passphrase, salt, (guint)iterations, g_task_get_cancellable(task),
+		                 on_unlock_key_derived, task);
+		return;
 	}
-	if (ud->key == NULL)
-		goto fail;
-
-	/* The key check must pass before any secret is touched. */
-	if (!matrix_secret_storage_check_key(ud->key, description, &error))
-		goto fail;
-
-	/* Our published identity is what imported seeds are checked against. */
-	users[0] = self->user_id;
-	users[1] = NULL;
-	matrix_crypto_machine_ensure_devices_async_internal(self, users, NULL, on_own_identity_fresh, task);
-	return;
 
 fail:
 	g_task_return_error(task, error);

@@ -133,7 +133,7 @@ A changed master key flags the identity as changed (=matrix_user_identity_has_ch
 
 ** 31. Secret storage keys are checked, MACs first, work is bounded — enforced
 
-A secret storage key without a key check is not used (=MATRIX_ERROR_UNTRUSTED=); a candidate key must pass the check (=MATRIX_ERROR_SIGNATURE=). Every secret's MAC is verified in constant time before any decryption (a test counts AES operations to prove nothing is decrypted on failure). PBKDF2 iteration counts from stored descriptions are capped at 10,000,000; new passphrase keys use 500,000. Recovery keys carry a parity byte that catches typos. Tests: =/e2ee/ssss/roundtrip-and-mac-first=, =/e2ee/ssss/key-check=, =/e2ee/ssss/machine=, =/e2ee/recovery-key/roundtrip=.
+A secret storage key without a key check is not used (=MATRIX_ERROR_UNTRUSTED=); a candidate key must pass the check (=MATRIX_ERROR_SIGNATURE=). Every secret's MAC is verified in constant time before any decryption (a test counts AES operations to prove nothing is decrypted on failure). PBKDF2 iteration counts from stored descriptions are capped at 2,000,000 (10,000,000 before 0.22.10); new passphrase keys use 500,000; both derivations run on a worker thread, never on the main loop (=/e2ee/ssss/passphrase-off-loop=). Recovery keys carry a parity byte that catches typos. Tests: =/e2ee/ssss/roundtrip-and-mac-first=, =/e2ee/ssss/key-check=, =/e2ee/ssss/machine=, =/e2ee/recovery-key/roundtrip=.
 
 ** 32. Imported secrets must match published keys — enforced
 

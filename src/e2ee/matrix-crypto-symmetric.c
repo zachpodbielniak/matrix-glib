@@ -147,6 +147,16 @@ matrix_sym_hkdf_sha256(
 	return ok;
 }
 
+static void (*pbkdf2_hook)(void);
+
+/* Tests: see the header. */
+void
+matrix_sym_set_pbkdf2_hook_for_testing(
+	void (*hook)(void)
+){
+	g_atomic_pointer_set(&pbkdf2_hook, hook);
+}
+
 /*
  * matrix_sym_pbkdf2_sha512:
  *
@@ -166,7 +176,11 @@ matrix_sym_pbkdf2_sha512(
 ){
 	gsize pass_len;
 	gsize salt_len;
+	void (*hook)(void);
 
+	hook = g_atomic_pointer_get(&pbkdf2_hook);
+	if (hook != NULL)
+		hook();
 	pass_len = strlen(passphrase);
 	salt_len = strlen(salt);
 	if (iterations == 0 || iterations > G_MAXINT || pass_len > G_MAXINT || salt_len > G_MAXINT ||
