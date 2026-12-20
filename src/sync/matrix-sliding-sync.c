@@ -937,6 +937,7 @@ struct _MatrixSlidingSync
 	gchar                      *pos;
 	gchar                      *to_device_since;
 	guint                       timeout_ms;
+	guint                       initial_timeout_ms; /* requests that do not long-poll */
 	guint                       backoff_ms;
 	guint                       failures;
 	GError                     *last_error;
@@ -1264,6 +1265,7 @@ matrix_sliding_sync_init(
 	self->lists = g_ptr_array_new_with_free_func(g_object_unref);
 	self->subscriptions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->timeout_ms = MATRIX_SLIDING_SYNC_DEFAULT_TIMEOUT_MS;
+	self->initial_timeout_ms = MATRIX_SYNC_INITIAL_TIMEOUT_MS;
 	self->backoff_ms = 1000;
 	self->extensions = MATRIX_SLIDING_SYNC_EXTENSION_TO_DEVICE | MATRIX_SLIDING_SYNC_EXTENSION_E2EE |
 	                   MATRIX_SLIDING_SYNC_EXTENSION_ACCOUNT_DATA | MATRIX_SLIDING_SYNC_EXTENSION_RECEIPTS |
@@ -2298,15 +2300,26 @@ request_sync(
 	json_node_take_object(body, matrix_sliding_sync_build_request(self));
 
 	/* The long-poll gets the server's timeout plus a margin; the first
-	 * request may legitimately take minutes. */
+	 * request may legitimately take minutes, so it gets the generous
+	 * MATRIX_SYNC_INITIAL_TIMEOUT_MS -- never none, or a connection that
+	 * died during it waited for ever (#814). */
 	http = matrix_client_get_http(self->client);
 	margin_ms = MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, matrix_http_get_timeout(http) * 1000);
-	limit_ms = poll ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+	limit_ms = poll ? self->timeout_ms + margin_ms : self->initial_timeout_ms;
 	matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client), MATRIX_SYNC_STAGE_WAITING);
 	self->request_sent_us = g_get_monotonic_time();
 	matrix_http_request_with_timeout_internal(http, "POST", MATRIX_SLIDING_SYNC_PATH, query, body,
 	                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
 	                                          g_object_ref(self));
+}
+
+void
+matrix_sliding_sync_set_initial_timeout_internal(
+	MatrixSlidingSync *self,
+	guint              timeout_ms
+){
+	g_return_if_fail(MATRIX_IS_SLIDING_SYNC(self));
+	self->initial_timeout_ms = MAX(timeout_ms, 1u);
 }
 
 /* ── Public accessors ────────────────────────────────────────────────── */

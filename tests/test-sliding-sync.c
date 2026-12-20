@@ -5,6 +5,7 @@
  */
 
 #include "mock-e2ee.c"
+#include "sync/matrix-sync-private.h"
 
 #include <string.h>
 
@@ -454,6 +455,104 @@ test_unknown_pos_resets(void)
 	teardown(&f);
 }
 
+/* Holds the first request (a dead path); answers the rest with @answer. */
+typedef struct
+{
+	SoupServerMessage *held;
+	guint              seen;
+	const gchar       *answer;
+} HoldFirst;
+
+static void
+hold_first(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	HoldFirst *hold = user_data;
+
+	(void)mock;
+	(void)request;
+	if (hold->seen++ == 0)
+	{
+		soup_server_message_pause(msg);
+		hold->held = g_object_ref(msg);
+		return;
+	}
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, hold->answer,
+	                                 strlen(hold->answer));
+}
+
+/* Lets go of a held request after the test is done with it. */
+static void
+release_held(
+	HoldFirst *hold
+){
+	if (hold->held == NULL)
+		return;
+	soup_server_message_set_status(hold->held, 500, NULL);
+	soup_server_message_unpause(hold->held);
+	g_clear_object(&hold->held);
+}
+
+static gboolean
+keep_ticking(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
+/* Spins until the provider stopped or errored, failing after @seconds. */
+static void
+run_until_stopped_within(
+	SsFixture *f,
+	gint64       seconds
+){
+	gint64 deadline;
+	GSource *tick;
+
+	/* A tick wakes the loop, so a request that never ends cannot block
+	 * an iteration past the watchdog. */
+	tick = g_timeout_source_new(100);
+	g_source_set_callback(tick, keep_ticking, NULL, NULL);
+	g_source_attach(tick, NULL);
+	deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
+	while (matrix_client_get_sync_state(f->client) != MATRIX_SYNC_STATE_STOPPED &&
+	       matrix_client_get_sync_state(f->client) != MATRIX_SYNC_STATE_ERROR)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_source_destroy(tick);
+	g_source_unref(tick);
+}
+
+/*
+ * VENTURE #814: a sliding-sync request without a position had no
+ * timeout, so a connection that died during the first one waited for
+ * ever.  It now has a generous limit (shortened here) and backs off.
+ */
+static void
+test_initial_timeout(void)
+{
+	SsFixture f;
+	HoldFirst hold = { NULL, 0, "{\"pos\":\"p1\"}" };
+
+	setup(&f);
+	matrix_sliding_sync_set_initial_timeout_internal(MATRIX_SLIDING_SYNC(matrix_client_get_sync_provider(f.client)),
+	                                                 200);
+	mock_homeserver_add_handler(f.mock, "POST", SS_PATH, hold_first, &hold);
+	matrix_client_start_sync(f.client);
+	run_until_stopped_within(&f, 10);
+	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpuint(hold.seen, ==, 2);
+	release_held(&hold);
+	teardown(&f);
+}
+
 static void
 test_malformed_not_committed(void)
 {
@@ -773,6 +872,7 @@ main(
 	g_test_add_func("/sliding-sync/leave-and-tombstone-filter", test_leave_and_tombstone_filter);
 	g_test_add_func("/sliding-sync/unknown-pos-resets", test_unknown_pos_resets);
 	g_test_add_func("/sliding-sync/malformed-not-committed", test_malformed_not_committed);
+	g_test_add_func("/sliding-sync/initial-timeout", test_initial_timeout);
 	g_test_add_func("/sliding-sync/invalid-token-stops", test_invalid_token_stops);
 	g_test_add_func("/sliding-sync/mode-selection", test_mode_selection);
 	g_test_add_func("/sliding-sync/e2ee", test_e2ee_over_sliding_sync);

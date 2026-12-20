@@ -28,6 +28,18 @@ G_BEGIN_DECLS
 /* Most distinct room ids one MatrixSyncProgress load remembers. */
 #define MATRIX_SYNC_PROGRESS_MAX_ROOMS (10000)
 
+/*
+ * The limit on a sync request that does not long-poll: the first /sync,
+ * and a sliding-sync request without a position or still growing its
+ * windows.  These may legitimately take minutes on a large account, so
+ * the limit is generous -- but it exists: with none, a connection that
+ * died during the first sync waited for ever and the client never
+ * reached SYNCING or BACKOFF (VENTURE #814).  A timed-out attempt backs
+ * off and asks again, and a server that was still computing answers
+ * the retry from its cache.
+ */
+#define MATRIX_SYNC_INITIAL_TIMEOUT_MS (300000)
+
 G_GNUC_INTERNAL MatrixSyncProgress *
 matrix_sync_progress_new_internal(void);
 
@@ -76,6 +88,19 @@ matrix_sync_emit_e2ee_internal(
 	JsonObject         *device_lists,
 	JsonObject         *otk_counts,
 	JsonNode           *fallback_types
+);
+
+/* Tests shorten MATRIX_SYNC_INITIAL_TIMEOUT_MS per provider. */
+G_GNUC_INTERNAL void
+matrix_sync_v2_set_initial_timeout_internal(
+	MatrixSyncV2 *self,
+	guint         timeout_ms
+);
+
+G_GNUC_INTERNAL void
+matrix_sliding_sync_set_initial_timeout_internal(
+	MatrixSlidingSync *self,
+	guint              timeout_ms
 );
 
 G_END_DECLS

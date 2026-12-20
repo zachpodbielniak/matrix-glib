@@ -5,6 +5,7 @@
  */
 
 #include "mock-homeserver.c"
+#include "sync/matrix-sync-private.h"
 
 #include <string.h>
 
@@ -633,6 +634,105 @@ test_sync_backoff(void)
 	fixture_teardown(&f);
 }
 
+/* Holds the first request (a dead path); answers the rest with @answer. */
+typedef struct
+{
+	SoupServerMessage *held;
+	guint              seen;
+	const gchar       *answer;
+} HoldFirst;
+
+static void
+hold_first(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	HoldFirst *hold = user_data;
+
+	(void)mock;
+	(void)request;
+	if (hold->seen++ == 0)
+	{
+		soup_server_message_pause(msg);
+		hold->held = g_object_ref(msg);
+		return;
+	}
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, hold->answer,
+	                                 strlen(hold->answer));
+}
+
+/* Lets go of a held request after the test is done with it. */
+static void
+release_held(
+	HoldFirst *hold
+){
+	if (hold->held == NULL)
+		return;
+	soup_server_message_set_status(hold->held, 500, NULL);
+	soup_server_message_unpause(hold->held);
+	g_clear_object(&hold->held);
+}
+
+static gboolean
+keep_ticking(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
+/* Spins until the provider stopped or errored, failing after @seconds. */
+static void
+run_until_stopped_within(
+	SyncFixture *f,
+	gint64       seconds
+){
+	gint64 deadline;
+	GSource *tick;
+
+	/* A tick wakes the loop, so a request that never ends cannot block
+	 * an iteration past the watchdog. */
+	tick = g_timeout_source_new(100);
+	g_source_set_callback(tick, keep_ticking, NULL, NULL);
+	g_source_attach(tick, NULL);
+	deadline = g_get_monotonic_time() + seconds * G_USEC_PER_SEC;
+	while (matrix_client_get_sync_state(f->client) != MATRIX_SYNC_STATE_STOPPED &&
+	       matrix_client_get_sync_state(f->client) != MATRIX_SYNC_STATE_ERROR)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_source_destroy(tick);
+	g_source_unref(tick);
+}
+
+/*
+ * VENTURE #814: the first /sync had no timeout at all, so a connection
+ * that died during it waited for ever: no BACKOFF, no retry, no SYNCING.
+ * It now has a generous limit (shortened here); a timed-out first sync
+ * backs off and asks again.
+ */
+static void
+test_sync_initial_timeout(void)
+{
+	SyncFixture f;
+	HoldFirst hold = { NULL, 0, "{\"next_batch\":\"after-timeout\"}" };
+
+	fixture_setup(&f, NULL);
+	matrix_sync_v2_set_initial_timeout_internal(MATRIX_SYNC_V2(matrix_client_get_sync_provider(f.client)), 200);
+	mock_homeserver_add_handler(f.mock, "GET", SYNC_PATH, hold_first, &hold);
+	matrix_client_start_sync(f.client);
+	run_until_stopped_within(&f, 10);
+	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpuint(hold.seen, ==, 2);
+	g_assert_cmpuint(count_state(&f, MATRIX_SYNC_STATE_BACKOFF), ==, 1);
+	release_held(&hold);
+	fixture_teardown(&f);
+}
+
 static void
 test_sync_stop_cancels(void)
 {
@@ -901,6 +1001,7 @@ main(
 	g_test_add_func("/sync/commit-after-processing", test_sync_commit_after_processing);
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
+	g_test_add_func("/sync/initial-timeout", test_sync_initial_timeout);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);
 	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);

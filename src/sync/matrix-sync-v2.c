@@ -51,6 +51,7 @@ struct _MatrixSyncV2
 	gchar           *filter_id;
 	gchar           *since;
 	guint            timeout_ms;
+	guint            initial_timeout_ms; /* first /sync (no since) */
 	guint            backoff_ms;
 	guint            failures;
 	gboolean         full_state;
@@ -322,6 +323,7 @@ matrix_sync_v2_init(
 ){
 	matrix_context_capture(G_OBJECT(self));
 	self->timeout_ms = MATRIX_SYNC_V2_DEFAULT_TIMEOUT_MS;
+	self->initial_timeout_ms = MATRIX_SYNC_INITIAL_TIMEOUT_MS;
 	self->backoff_ms = 1000;
 }
 
@@ -677,7 +679,9 @@ request_sync(
 	}
 	/* The long-poll gets its own limit: the server's timeout plus a
 	 * margin (at least the transport's own timeout, and 30 s).  The
-	 * initial sync may legitimately take minutes: no limit. */
+	 * initial sync may legitimately take minutes, so it gets the
+	 * generous MATRIX_SYNC_INITIAL_TIMEOUT_MS -- never none, or a
+	 * connection that died during it waited for ever (#814). */
 	{
 		MatrixHttp *http;
 		guint limit_ms;
@@ -685,13 +689,22 @@ request_sync(
 
 		http = matrix_client_get_http(self->client);
 		margin_ms = MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, matrix_http_get_timeout(http) * 1000);
-		limit_ms = self->since != NULL ? self->timeout_ms + margin_ms : MATRIX_HTTP_TIMEOUT_NONE;
+		limit_ms = self->since != NULL ? self->timeout_ms + margin_ms : self->initial_timeout_ms;
 		matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client),
 		                                        MATRIX_SYNC_STAGE_WAITING);
 		matrix_http_request_with_timeout_internal(http, "GET", "/_matrix/client/v3/sync", query, NULL,
 		                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
 		                                          g_object_ref(self));
 	}
+}
+
+void
+matrix_sync_v2_set_initial_timeout_internal(
+	MatrixSyncV2 *self,
+	guint         timeout_ms
+){
+	g_return_if_fail(MATRIX_IS_SYNC_V2(self));
+	self->initial_timeout_ms = MAX(timeout_ms, 1u);
 }
 
 /* ── Public accessors ────────────────────────────────────────────────── */
