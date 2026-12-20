@@ -67,6 +67,7 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_DEVICES_PER_USER   (1000)
 #define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
+#define MATRIX_E2EE_MAX_PROVISIONAL_OLM    (64)
 #define MATRIX_E2EE_MAX_UTD                (2000)
 /* Megolm replay records kept in memory (most recent sightings and
  * lookups); older ones are read from the store when needed. */
@@ -180,6 +181,7 @@ typedef struct
 	gchar            *sender_key;     /* their Curve25519 key */
 	gint64            created_ms;
 	gint64            last_used_ms;
+	gboolean          provisional;    /* from a sender key no known device has: memory only */
 } MatrixOlmEntry;
 
 typedef enum
@@ -268,6 +270,7 @@ struct _MatrixCryptoMachine
 	/* Olm. */
 	GHashTable           *olm;           /* sender curve25519 -> GPtrArray<MatrixOlmEntry*> */
 	GHashTable           *unwedged;      /* sender curve25519 -> gint64* last attempt */
+	GQueue                olm_provisional; /* sender curve25519 (owned), oldest first: sessions no known device has */
 	GHashTable           *claiming;      /* "user|device" -> GPtrArray<GTask*> waiting on that claim */
 
 	/* Megolm. */

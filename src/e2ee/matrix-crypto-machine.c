@@ -195,6 +195,7 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->users, g_hash_table_unref);
 	g_clear_pointer(&self->query_waiters, g_ptr_array_unref);
 	g_queue_clear_full(&self->pending_to_device, pending_free);
+	g_queue_clear_full(&self->olm_provisional, g_free);
 	g_clear_pointer(&self->olm, g_hash_table_unref);
 	g_clear_pointer(&self->unwedged, g_hash_table_unref);
 	g_clear_pointer(&self->claiming, g_hash_table_unref);
@@ -299,6 +300,7 @@ matrix_crypto_machine_init(
 	self->users = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_user_devices_free);
 	self->query_waiters = g_ptr_array_new_with_free_func(g_object_unref);
 	g_queue_init(&self->pending_to_device);
+	g_queue_init(&self->olm_provisional);
 	self->olm = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 	self->unwedged = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->claiming = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);

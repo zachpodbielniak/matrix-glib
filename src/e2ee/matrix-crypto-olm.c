@@ -58,6 +58,9 @@ save_olm(
 	g_autofree gchar *id = NULL;
 	gchar *pickle;
 
+	/* A provisional session is stored once its device is known. */
+	if (entry->provisional)
+		return;
 	pickle = matrix_olm_session_pickle(entry->session, self->pickle_key, &error);
 	if (pickle == NULL)
 	{
@@ -132,6 +135,100 @@ add_session(
 	if (persist)
 		save_olm(self, entry);
 	return entry;
+}
+
+/*
+ * Provisional sessions (VENTURE #831).  A pre-key message makes a new
+ * inbound session before anything says who sent it: the sender key in
+ * the envelope is the sender's word, and the fallback key can be used
+ * any number of times.  Every such message used to create a session and
+ * persist it, so a flood of pre-key messages under made-up sender keys
+ * grew the session table and the store without bound.  A session whose
+ * sender key belongs to no device we know is now provisional: kept in
+ * memory, never stored, and at most MATRIX_E2EE_MAX_PROVISIONAL_OLM
+ * sender keys of them (the oldest goes first).  It becomes an ordinary,
+ * stored session the moment a payload over it is bound to a known
+ * device (olm_promote()), and is dropped at once when its sender says
+ * the device does not exist.
+ */
+
+/* Forgets @sender_key's provisional sessions (never stored, so memory only). */
+static void
+olm_drop_provisional(
+	MatrixCryptoMachine *self,
+	const gchar         *sender_key
+){
+	GPtrArray *list;
+	GList *link;
+	guint i;
+
+	link = g_queue_find_custom(&self->olm_provisional, sender_key, (GCompareFunc)g_strcmp0);
+	if (link != NULL)
+	{
+		g_free(link->data);
+		g_queue_delete_link(&self->olm_provisional, link);
+	}
+	list = g_hash_table_lookup(self->olm, sender_key);
+	if (list == NULL)
+		return;
+	for (i = list->len; i > 0; i--)
+	{
+		MatrixOlmEntry *entry;
+
+		entry = g_ptr_array_index(list, i - 1);
+		if (entry->provisional)
+			g_ptr_array_remove_index(list, i - 1);
+	}
+	if (list->len == 0)
+		g_hash_table_remove(self->olm, sender_key);
+}
+
+/* Records @sender_key as holding provisional sessions, evicting the oldest
+ * such key past the bound. */
+static void
+olm_note_provisional(
+	MatrixCryptoMachine *self,
+	const gchar         *sender_key
+){
+	if (g_queue_find_custom(&self->olm_provisional, sender_key, (GCompareFunc)g_strcmp0) != NULL)
+		return;
+	g_queue_push_tail(&self->olm_provisional, g_strdup(sender_key));
+	while (g_queue_get_length(&self->olm_provisional) > MATRIX_E2EE_MAX_PROVISIONAL_OLM)
+	{
+		g_autofree gchar *oldest = NULL;
+
+		oldest = g_strdup(g_queue_peek_head(&self->olm_provisional));
+		olm_drop_provisional(self, oldest);
+	}
+}
+
+/* A payload over @sender_key was bound to a known device: its
+ * provisional sessions become ordinary ones and are stored. */
+static void
+olm_promote(
+	MatrixCryptoMachine *self,
+	const gchar         *sender_key
+){
+	GPtrArray *list;
+	GList *link;
+	guint i;
+
+	link = g_queue_find_custom(&self->olm_provisional, sender_key, (GCompareFunc)g_strcmp0);
+	if (link == NULL)
+		return;
+	g_free(link->data);
+	g_queue_delete_link(&self->olm_provisional, link);
+	list = g_hash_table_lookup(self->olm, sender_key);
+	for (i = 0; list != NULL && i < list->len; i++)
+	{
+		MatrixOlmEntry *entry;
+
+		entry = g_ptr_array_index(list, i);
+		if (!entry->provisional)
+			continue;
+		entry->provisional = FALSE;
+		save_olm(self, entry);
+	}
 }
 
 /* Installs every persisted Olm session, read and unpickled on the
@@ -708,6 +805,7 @@ unwedge(
 static GBytes *
 olm_decrypt(
 	MatrixCryptoMachine *self,
+	const gchar         *sender,
 	const gchar         *sender_key,
 	guint                message_type,
 	const gchar         *body,
@@ -716,7 +814,9 @@ olm_decrypt(
 ){
 	GPtrArray *list;
 	MatrixOlmSession *session;
+	MatrixOlmEntry *created;
 	GBytes *plaintext;
+	gboolean provisional;
 	guint i;
 
 	*wedged = FALSE;
@@ -771,7 +871,11 @@ olm_decrypt(
 	session = matrix_olm_account_create_inbound_session(self->account, sender_key, body, &plaintext, error);
 	if (session == NULL)
 		return NULL;
-	add_session(self, sender_key, session, TRUE);
+	provisional = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key) == NULL;
+	created = add_session(self, sender_key, session, !provisional);
+	created->provisional = provisional;
+	if (provisional)
+		olm_note_provisional(self, sender_key);
 	if (!matrix_crypto_machine_save_account_internal(self, NULL))
 		g_warning("E2EE: could not persist the account after using a one-time key");
 	return plaintext;
@@ -839,6 +943,7 @@ check_and_dispatch(
 		                                                "Dropped an Olm message from a dehydrated device");
 		return;
 	}
+	olm_promote(self, sender_key);
 	dispatch_payload(self, sender, device, sender_key, payload);
 }
 
@@ -954,7 +1059,7 @@ matrix_crypto_machine_handle_olm_event_internal(
 		return;
 
 	/* 2. Decrypt. */
-	plaintext = olm_decrypt(self, sender_key, (guint)message_type, body, &wedged, &error);
+	plaintext = olm_decrypt(self, sender, sender_key, (guint)message_type, body, &wedged, &error);
 	if (plaintext == NULL)
 	{
 		g_debug("E2EE: Olm decryption failed: %s", error->message);
@@ -1002,8 +1107,11 @@ matrix_crypto_machine_handle_olm_event_internal(
 		return;
 	}
 	else
+	{
 		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
 		                                                "Dropped an Olm message from a device its sender does "
 		                                                "not list");
+		olm_drop_provisional(self, sender_key);
+	}
 	matrix_json_wipe(node);
 }

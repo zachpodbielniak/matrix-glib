@@ -588,6 +588,174 @@ payload_for(
 	return payload;
 }
 
+/* Olm sessions @device has stored. */
+static guint
+stored_olm_count(
+	E2eeDevice *device
+){
+	g_auto(GStrv) ids = NULL;
+
+	ids = matrix_store_list_pickle_ids(device->store, MATRIX_E2EE_KIND_OLM, NULL);
+	return ids != NULL ? g_strv_length(ids) : 0;
+}
+
+/*
+ * Sends @to one pre-key Olm message from a brand new account (a device
+ * nobody has ever listed) whose payload claims @claimed_sender, using a
+ * fresh one-time key of @to's.
+ */
+static void
+deliver_prekey_from_stranger(
+	E2eeDevice  *to,
+	const gchar *claimed_sender
+){
+	g_autoptr(MatrixOlmAccount) stranger = NULL;
+	g_autoptr(MatrixOlmSession) session = NULL;
+	g_autoptr(GHashTable) otks = NULL;
+	g_autoptr(JsonObject) payload = NULL;
+	g_autoptr(JsonObject) event = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *curve = NULL;
+	g_autofree gchar *ed25519 = NULL;
+	JsonObject *content;
+	JsonObject *ciphertext;
+	JsonObject *entry;
+	JsonObject *keys;
+	GHashTableIter iter;
+	gpointer otk;
+	guint type;
+
+	stranger = matrix_crypto_provider_create_account(to->machine->provider, &error);
+	g_assert_no_error(error);
+	curve = matrix_olm_account_get_curve25519_key(stranger);
+	ed25519 = matrix_olm_account_get_ed25519_key(stranger);
+	g_assert_true(matrix_olm_account_generate_one_time_keys(to->machine->account, 1, &error));
+	otks = matrix_olm_account_get_one_time_keys(to->machine->account, &error);
+	g_assert_no_error(error);
+	g_hash_table_iter_init(&iter, otks);
+	g_assert_true(g_hash_table_iter_next(&iter, NULL, &otk));
+	session = matrix_olm_account_create_outbound_session(stranger, matrix_crypto_machine_get_curve25519_key(to->machine),
+	                                                     otk, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_olm_account_mark_keys_as_published(to->machine->account, &error));
+
+	payload = json_object_new();
+	json_object_set_string_member(payload, "type", "m.dummy");
+	json_object_set_object_member(payload, "content", json_object_new());
+	json_object_set_string_member(payload, "sender", claimed_sender);
+	json_object_set_string_member(payload, "recipient", to->user_id);
+	keys = json_object_new();
+	json_object_set_string_member(keys, "ed25519", matrix_crypto_machine_get_ed25519_key(to->machine));
+	json_object_set_object_member(payload, "recipient_keys", keys);
+	keys = json_object_new();
+	json_object_set_string_member(keys, "ed25519", ed25519);
+	json_object_set_object_member(payload, "keys", keys);
+	json = matrix_json_object_to_string(payload);
+	plaintext = g_bytes_new(json, strlen(json));
+	body = matrix_olm_session_encrypt(session, plaintext, &type, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(type, ==, 0);
+
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", "m.olm.v1.curve25519-aes-sha2");
+	json_object_set_string_member(content, "sender_key", curve);
+	ciphertext = json_object_new();
+	entry = json_object_new();
+	json_object_set_int_member(entry, "type", type);
+	json_object_set_string_member(entry, "body", body);
+	json_object_set_object_member(ciphertext, matrix_crypto_machine_get_curve25519_key(to->machine), entry);
+	json_object_set_object_member(content, "ciphertext", ciphertext);
+	event = json_object_new();
+	json_object_set_string_member(event, "type", "m.room.encrypted");
+	json_object_set_string_member(event, "sender", claimed_sender);
+	json_object_set_object_member(event, "content", content);
+	matrix_crypto_machine_handle_to_device_internal(to->machine, event);
+}
+
+/*
+ * #831 item 4: every pre-key message made and stored a new inbound
+ * session before anything said who sent it, and the sender key in the
+ * envelope is the sender's word -- so pre-key messages under made-up
+ * keys grew the session table and the store without bound.  A session
+ * from a key no known device has is now provisional: never stored, at
+ * most MATRIX_E2EE_MAX_PROVISIONAL_OLM sender keys of them, and dropped
+ * at once when the claimed sender lists no such device.
+ */
+static void
+test_olm_prekey_flood_bounded(void)
+{
+	Pair p;
+	guint sessions;
+	guint stored;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	establish_olm(p.alice, p.bob);
+	sessions = g_hash_table_size(p.bob->machine->olm);
+	stored = stored_olm_count(p.bob);
+	g_assert_cmpuint(stored, >=, 1);
+
+	/* Claiming a user whose device list is known and up to date: the
+	 * device is not on it, so the session goes with the message. */
+	for (i = 0; i < 16; i++)
+		deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
+	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), ==, sessions);
+	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
+
+	/* Claiming a user nobody knows yet (the payload is held): kept in
+	 * memory, bounded, and never stored. */
+	for (i = 0; i < MATRIX_E2EE_MAX_PROVISIONAL_OLM + 16; i++)
+		deliver_prekey_from_stranger(p.bob, "@mallory:example.org");
+	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), <=, sessions + MATRIX_E2EE_MAX_PROVISIONAL_OLM);
+	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
+
+	pair_teardown(&p);
+}
+
+/*
+ * The other half of #831 item 4: a genuine new device whose payload is
+ * held until its owner's devices are queried keeps its session, and the
+ * session is stored once the payload is bound to the device.
+ */
+static void
+test_olm_provisional_promoted(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	const gchar *users[] = { E2EE_USER_B, NULL };
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autofree gchar *prefix = NULL;
+	g_auto(GStrv) ids = NULL;
+	gboolean found;
+	guint i;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	/* Alice knows Bob's device; Bob has never heard of Alice. */
+	matrix_crypto_machine_query_keys_async(alice->machine, users, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_null(matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, "ALICE1"));
+
+	establish_olm(alice, bob);
+	g_assert_nonnull(matrix_crypto_machine_get_device(bob->machine, E2EE_USER_A, "ALICE1"));
+	g_assert_cmpuint(g_queue_get_length(&bob->machine->olm_provisional), ==, 0);
+	prefix = g_strconcat(matrix_crypto_machine_get_curve25519_key(alice->machine), "|", NULL);
+	ids = matrix_store_list_pickle_ids(bob->store, MATRIX_E2EE_KIND_OLM, NULL);
+	found = FALSE;
+	for (i = 0; ids != NULL && ids[i] != NULL; i++)
+		found = found || g_str_has_prefix(ids[i], prefix);
+	g_assert_true(found);
+
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
 static void
 test_olm_plaintext_checks(void)
 {
@@ -1849,6 +2017,8 @@ main(
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
+	g_test_add_func("/e2ee/olm/prekey-flood-bounded", test_olm_prekey_flood_bounded);
+	g_test_add_func("/e2ee/olm/provisional-promoted", test_olm_provisional_promoted);
 	g_test_add_func("/e2ee/olm/unwedge", test_olm_unwedge);
 	g_test_add_func("/e2ee/olm/application-to-device", test_app_to_device);
 	g_test_add_func("/e2ee/megolm/withheld-unverified", test_megolm_withheld_unverified);
