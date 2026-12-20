@@ -104,13 +104,36 @@ fn key32(p: *const u8, what: &str) -> Result<[u8; 32], i32> {
     Ok(out)
 }
 
+/// Copies `value` into a buffer of exactly `len + extra` capacity and
+/// zeroizes `value`.  Growing or shrinking a Vec reallocates and frees the
+/// old buffer as it is -- CString::new() reserves one byte for the NUL,
+/// shrink_to_fit() trims the capacity -- so a key, a pickle or a
+/// plaintext was left behind in freed heap memory every time either
+/// moved it (VENTURE #831).  Copying into an exact allocation and wiping
+/// the source leaves no unwiped copy.
+fn exact_copy(value: &mut Vec<u8>, extra: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(value.len() + extra);
+    out.extend_from_slice(value);
+    value.zeroize();
+    out
+}
+
 fn out_string(dst: *mut *mut c_char, value: String) -> Result<(), i32> {
+    let mut raw = value.into_bytes();
     if dst.is_null() {
+        raw.zeroize();
         return fail(MVZ_ERR_INVALID_ARG, "output pointer is NULL");
     }
-    let c = match CString::new(value) {
+    let mut v = exact_copy(&mut raw, 1);
+    v.push(0);
+    // from_vec_with_nul() boxes the vector; its capacity is already its
+    // length, so that does not reallocate either.
+    let c = match CString::from_vec_with_nul(v) {
         Ok(c) => c,
-        Err(_) => return fail(MVZ_ERR_CRYPTO, "output contained NUL"),
+        Err(e) => {
+            e.into_bytes().zeroize();
+            return fail(MVZ_ERR_CRYPTO, "output contained NUL");
+        }
     };
     // SAFETY: dst checked non-NULL.
     unsafe { *dst = c.into_raw() };
@@ -122,7 +145,9 @@ fn out_bytes(dst: *mut *mut u8, dst_len: *mut usize, mut value: Vec<u8>) -> Resu
         value.zeroize();
         return fail(MVZ_ERR_INVALID_ARG, "output pointer is NULL");
     }
-    value.shrink_to_fit();
+    if value.capacity() != value.len() {
+        value = exact_copy(&mut value, 0);
+    }
     let mut boxed = value.into_boxed_slice();
     let len = boxed.len();
     let p = boxed.as_mut_ptr();
@@ -832,9 +857,13 @@ pub extern "C" fn mvz_pk_decryption_secret_key(d: *const PkDecryption, out: *mut
         if out.is_null() {
             return fail(MVZ_ERR_INVALID_ARG, "output is NULL");
         }
-        let k = dec.secret_key().to_bytes();
+        // to_bytes() is a copy of the secret key in a Box of our own;
+        // vodozemac zeroizes its key on drop, but this copy is ours to
+        // wipe (VENTURE #831).
+        let mut k = dec.secret_key().to_bytes();
         // SAFETY: caller provides 32 bytes.
         unsafe { ptr::copy_nonoverlapping(k.as_ptr(), out, 32) };
+        k.zeroize();
         Ok(())
     })())
 }
