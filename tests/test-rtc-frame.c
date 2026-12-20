@@ -1536,7 +1536,7 @@ test_remote_pad_on_context(void)
 	gst_object_unref(pad);
 }
 
-/* ── A promise's notify after its idle (#748) ─────────────────────── */
+/* ── A promise's notify after its idle (#748), a stopped media (#808) ── */
 
 /* How long a wait below may take before the test fails, not hangs. */
 #define HOP_WATCHDOG_US (10 * G_USEC_PER_SEC)
@@ -1671,6 +1671,100 @@ test_promise_hop_outlives_idle(void)
 	g_mutex_clear(&seen.lock);
 }
 
+/* An identity callback whose owner is gone: counts calls only. */
+static gchar *
+gone_identity(
+	const gchar *track,
+	const gchar *stream,
+	guint       *source,
+	gpointer     user_data
+){
+	(void)track;
+	(void)stream;
+	(void)source;
+	g_atomic_int_inc((gint *)user_data);
+	return g_strdup("@gone:example.org");
+}
+
+/* A sink callback whose owner is gone: counts calls only. */
+static GstElement *
+gone_sink(
+	const gchar        *identity,
+	MatrixRtcMediaKind  kind,
+	guint               source,
+	gpointer            user_data
+){
+	(void)identity;
+	(void)kind;
+	(void)source;
+	g_atomic_int_inc((gint *)user_data);
+	return NULL;
+}
+
+/*
+ * #808: "pad-added" queues the track's resolution on the media's context
+ * with a reference to the media, while the identity and sink callbacks
+ * borrow their owner's pointer.  A call torn down with a track in that
+ * queue freed itself, and the queued step then ran the call's
+ * media_identity on freed memory.  Once the media is stopped, nothing
+ * may call either callback.
+ */
+static void
+test_stop_drops_queued_tracks(void)
+{
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GstCaps) caps = NULL;
+	g_autoptr(GstPadTemplate) templ = NULL;
+	GstElement *subscriber;
+	GstPad *pad;
+	TestTrans *trans;
+	gint identity_calls;
+	gint sink_calls;
+	gint64 deadline;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	identity_calls = 0;
+	sink_calls = 0;
+	matrix_rtc_media_set_identity_func(media, gone_identity, &identity_calls);
+	matrix_rtc_media_set_sink_func(media, gone_sink, &sink_calls);
+
+	/* the bin lists its children newest first: subscriber, publisher */
+	subscriber = GST_BIN_CHILDREN(GST_BIN(matrix_rtc_media_get_pipeline(media)))->data;
+	caps = gst_caps_from_string("application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000");
+	templ = gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, caps);
+	pad = gst_object_ref_sink(g_object_new(TEST_TYPE_RTP_PAD, "name", "src", "direction", GST_PAD_SRC,
+	                                       "template", templ, NULL));
+	trans = g_object_new(TEST_TYPE_TRANS, NULL);
+	trans->mid = g_strdup("0");
+	TEST_RTP_PAD(pad)->trans = gst_object_ref_sink(trans);
+
+	/* a track arrives, and the owner tears down before it is resolved */
+	g_signal_emit_by_name(subscriber, "pad-added", pad);
+	matrix_rtc_media_stop(media);
+	g_clear_object(&media);
+
+	/* the queued step runs now, and must not reach the callbacks */
+	deadline = g_get_monotonic_time() + HOP_WATCHDOG_US;
+	while (g_main_context_iteration(context, FALSE))
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	g_assert_cmpint(identity_calls, ==, 0);
+	g_assert_cmpint(sink_calls, ==, 0);
+
+	g_main_context_pop_thread_default(context);
+	gst_object_unref(pad);
+}
+
 int
 main(
 	int    argc,
@@ -1693,5 +1787,6 @@ main(
 	g_test_add_func("/rtc/media/offer-answer-off-loop", test_offer_answer_off_loop);
 	g_test_add_func("/rtc/media/remote-pad-on-context", test_remote_pad_on_context);
 	g_test_add_func("/rtc/media/promise-hop-outlives-idle", test_promise_hop_outlives_idle);
+	g_test_add_func("/rtc/media/stop-drops-queued-tracks", test_stop_drops_queued_tracks);
 	return g_test_run();
 }

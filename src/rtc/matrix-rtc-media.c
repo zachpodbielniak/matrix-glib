@@ -850,6 +850,18 @@ resolve_remote_idle(
 
 	r = data;
 	self = r->self;
+	/*
+	 * Stopped since the pad arrived: the owner tore the connection down,
+	 * and the identity and sink callbacks it set point at state it may
+	 * already have freed -- the call does exactly that when it is
+	 * disposed with a track in this queue (VENTURE #808).  The track is
+	 * dropped without a word; nobody listens for it any more.
+	 */
+	if (self->stopped)
+	{
+		remote_data_free(r);
+		return G_SOURCE_REMOVE;
+	}
 	caps = gst_pad_get_current_caps(r->pad);
 	if (caps == NULL)
 		caps = gst_pad_query_caps(r->pad, NULL);
@@ -1433,6 +1445,17 @@ void
 matrix_rtc_media_stop(
 	MatrixRtcMedia *self
 ){
+	/*
+	 * The identity and sink callbacks borrow their owner's pointer, and
+	 * a remote track queued by "pad-added" (resolve_remote_idle()) holds
+	 * a reference to us, not to the owner: once stopped, nothing calls
+	 * them again, so the owner may be freed with a track in that queue.
+	 */
+	self->stopped = TRUE;
+	self->identity_func = NULL;
+	self->identity_data = NULL;
+	self->sink_func = NULL;
+	self->sink_data = NULL;
 	if (self->pipeline != NULL)
 		gst_element_set_state(self->pipeline, GST_STATE_NULL);
 }
