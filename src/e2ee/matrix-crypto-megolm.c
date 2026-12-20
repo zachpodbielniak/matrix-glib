@@ -183,6 +183,48 @@ matrix_crypto_machine_lookup_inbound_internal(
 	return g_hash_table_lookup(self->inbound, id);
 }
 
+/* How well a room key's origin is attested: what we made or got over Olm
+ * from its creator, then a key one of our own verified devices forwarded
+ * on request, then a server-side backup entry (unauthenticated). */
+static guint
+key_source_rank(
+	MatrixKeySource source
+){
+	switch (source)
+	{
+	case MATRIX_KEY_SOURCE_DIRECT:
+	case MATRIX_KEY_SOURCE_OWN:
+		return 2;
+	case MATRIX_KEY_SOURCE_FORWARDED:
+		return 1;
+	case MATRIX_KEY_SOURCE_BACKUP:
+		return 0;
+	}
+	return 0;
+}
+
+/* TRUE when @a and @b hold the same ratchet at @index (constant-time
+ * comparison of the exports); FALSE when either cannot export it. */
+static gboolean
+sessions_agree(
+	MatrixMegolmInboundSession *a,
+	MatrixMegolmInboundSession *b,
+	guint32                     index
+){
+	gchar *ea;
+	gchar *eb;
+	gboolean same;
+
+	ea = matrix_megolm_inbound_session_export_at(a, index, NULL);
+	eb = matrix_megolm_inbound_session_export_at(b, index, NULL);
+	same = ea != NULL && eb != NULL && strlen(ea) == strlen(eb) && matrix_secure_equal(ea, eb, strlen(ea));
+	if (ea != NULL)
+		matrix_secure_free_string(ea);
+	if (eb != NULL)
+		matrix_secure_free_string(eb);
+	return same;
+}
+
 /* Stores a new inbound session (taking a ref to @session).  An existing
  * session with the same id is replaced only by a strictly better one
  * (lower first index without losing trust, or more trust without losing
@@ -204,6 +246,8 @@ matrix_crypto_machine_add_inbound_internal(
 	MatrixInboundEntry *entry;
 	gboolean trusted;
 	guint32 first;
+	guint rank;
+	guint old_rank;
 
 	session_id = matrix_megolm_inbound_session_get_session_id(session);
 	if (session_id == NULL || !matrix_id_is_valid_room_id(room_id) || sender_key == NULL)
@@ -226,8 +270,36 @@ matrix_crypto_machine_add_inbound_internal(
 			return FALSE;
 		}
 		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
+		rank = key_source_rank(source);
+		old_rank = key_source_rank(existing->source);
 		better = (trusted >= existing->trusted && first < old_first) ||
-		         (trusted > existing->trusted && first <= old_first);
+		         (rank > old_rank && first <= old_first);
+		/*
+		 * A backup entry is the weakest claim: anyone holding the
+		 * backup's public key -- the homeserver -- can write one, and an
+		 * exported key carries no signature, so the genuine session id
+		 * can be paired with a ratchet that decrypts nothing.  Such an
+		 * entry at index 0 used to block the genuine key from our own
+		 * device (same trust, same or later index) for good.  When two
+		 * claims of different strength meet, they must agree at the
+		 * later of their first indexes; if they do not, the stronger
+		 * one wins whichever index it starts at (VENTURE #831).
+		 */
+		if (rank != old_rank)
+		{
+			gboolean agree;
+
+			agree = sessions_agree(existing->session, session, MAX(first, old_first));
+			if (!agree && rank < old_rank)
+			{
+				matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+				                                                "Refused a room key that contradicts a "
+				                                                "better-attested copy of the session");
+				return TRUE;
+			}
+			if (!agree)
+				better = TRUE;
+		}
 		if (!better)
 		{
 			if (backed_up && !existing->backed_up)
@@ -1039,6 +1111,15 @@ matrix_crypto_machine_decrypt_room_event(
 			remember_utd(self, event, session_id);
 			request_room_key(self, room_id, session_id, entry->sender_key);
 			matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
+		}
+		else if (entry->source == MATRIX_KEY_SOURCE_BACKUP &&
+		         !g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_DECODE))
+		{
+			/* A backup entry that cannot decrypt a well-formed message
+			 * may be a forged ratchet under the genuine session id:
+			 * ask our own devices, whose answer outranks it (#831). */
+			remember_utd(self, event, session_id);
+			request_room_key(self, room_id, session_id, entry->sender_key);
 		}
 		return fail_event(event, local_error, error);
 	}

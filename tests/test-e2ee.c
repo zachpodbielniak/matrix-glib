@@ -1165,6 +1165,137 @@ test_megolm_replay(void)
 	pair_teardown(&p);
 }
 
+/* An exported copy of @genuine at @index with the ratchet replaced by
+ * random bytes: the genuine session id, a ratchet that decrypts nothing
+ * -- what anyone holding the backup's public key can write. */
+static MatrixMegolmInboundSession *
+forged_copy(
+	MatrixMegolmInboundSession *genuine,
+	guint32                     index
+){
+	g_autofree guint8 *raw = NULL;
+	g_autofree gchar *forged = NULL;
+	gchar *exported;
+	gsize len;
+
+	exported = matrix_megolm_inbound_session_export_at(genuine, index, NULL);
+	g_assert_nonnull(exported);
+	raw = matrix_unpadded_base64_decode(exported, 1024, &len, NULL);
+	matrix_secure_free_string(exported);
+	/* version (1), index (4), ratchet (128), signing key (32) */
+	g_assert_cmpuint(len, ==, 165);
+	g_assert_true(matrix_secure_random(raw + 5, 128, NULL));
+	forged = matrix_unpadded_base64_encode(raw, len);
+	return matrix_crypto_provider_import_megolm_inbound_session(matrix_crypto_provider_get_default(), forged, NULL);
+}
+
+/* A copy of @genuine starting at @index. */
+static MatrixMegolmInboundSession *
+genuine_copy(
+	MatrixMegolmInboundSession *genuine,
+	guint32                     index
+){
+	MatrixMegolmInboundSession *copy;
+	gchar *exported;
+
+	exported = matrix_megolm_inbound_session_export_at(genuine, index, NULL);
+	g_assert_nonnull(exported);
+	copy = matrix_crypto_provider_import_megolm_inbound_session(matrix_crypto_provider_get_default(), exported, NULL);
+	matrix_secure_free_string(exported);
+	g_assert_nonnull(copy);
+	return copy;
+}
+
+/*
+ * #831 item 5: a backup entry is unauthenticated -- anyone with the
+ * backup's public key can write one -- and an exported key carries no
+ * signature, so the genuine session id can be paired with a ratchet that
+ * decrypts nothing.  At index 0 it blocked the genuine key forwarded by
+ * our own device (same trust, same or later index) for good.  A stronger
+ * claim that disagrees with it now replaces it at any index, a weaker
+ * one that disagrees with a stronger one is refused, and a failure to
+ * decrypt with a backup entry asks our own devices for the key.
+ */
+static void
+test_megolm_forged_backup_entry(void)
+{
+	Pair p;
+	E2eeDevice *bob2;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEncryptedEvent) attempt = NULL;
+	g_autoptr(MatrixMegolmInboundSession) genuine = NULL;
+	g_autoptr(MatrixMegolmInboundSession) forged = NULL;
+	g_autoptr(MatrixMegolmInboundSession) forwarded = NULL;
+	g_autoptr(MatrixMegolmInboundSession) forged_early = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pair = NULL;
+	g_autofree gchar *sender_key = NULL;
+	g_autofree gchar *sender_ed25519 = NULL;
+	MatrixInboundEntry *entry;
+	const gchar *session_id;
+
+	pair_setup(&p, TRUE);
+	/* Bob has a second, verified device to ask for keys. */
+	bob2 = e2ee_device_new(p.server, E2EE_USER_B, "BOB2");
+	e2ee_trust(p.bob, bob2);
+	send_text(p.alice, "history worth keeping");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	session_id = matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(event));
+	entry = matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, session_id);
+	g_assert_nonnull(entry);
+	genuine = g_object_ref(entry->session);
+	sender_key = g_strdup(entry->sender_key);
+	sender_ed25519 = g_strdup(entry->sender_ed25519);
+
+	/* Bob forgets the session; the backup offers a forged one at index 0. */
+	pair = matrix_e2ee_pair_key(session_id, E2EE_ROOM);
+	g_assert_true(g_hash_table_remove(p.bob->machine->inbound, pair));
+	forged = forged_copy(genuine, 0);
+	g_assert_nonnull(forged);
+	g_assert_true(matrix_crypto_machine_add_inbound_internal(p.bob->machine, forged, E2EE_ROOM, sender_key,
+	                                                         sender_ed25519, NULL, MATRIX_KEY_SOURCE_BACKUP,
+	                                                         TRUE, NULL));
+
+	/* It decrypts nothing, and that sends a key request to Bob's device. */
+	attempt = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event));
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(p.bob->machine, attempt, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	g_clear_object(&attempt);
+	g_assert_true(g_hash_table_contains(p.bob->machine->requested, pair));
+
+	/* The genuine key, forwarded at index 0, replaces it ... */
+	forwarded = genuine_copy(genuine, 0);
+	g_assert_true(matrix_crypto_machine_add_inbound_internal(p.bob->machine, forwarded, E2EE_ROOM, sender_key,
+	                                                         sender_ed25519, NULL, MATRIX_KEY_SOURCE_FORWARDED,
+	                                                         FALSE, NULL));
+	attempt = rebuilt(event, E2EE_ROOM, matrix_event_get_event_id(event), matrix_event_get_origin_server_ts(event));
+	g_assert_true(matrix_crypto_machine_decrypt_room_event(p.bob->machine, attempt, &error));
+	g_assert_no_error(error);
+	g_clear_object(&attempt);
+
+	/* ... and a forged entry at an earlier index than a forwarded copy
+	 * (genuine from index 1) does not displace it. */
+	g_clear_object(&forwarded);
+	g_assert_true(g_hash_table_remove(p.bob->machine->inbound, pair));
+	forwarded = genuine_copy(genuine, 1);
+	g_assert_true(matrix_crypto_machine_add_inbound_internal(p.bob->machine, forwarded, E2EE_ROOM, sender_key,
+	                                                         sender_ed25519, NULL, MATRIX_KEY_SOURCE_FORWARDED,
+	                                                         FALSE, NULL));
+	forged_early = forged_copy(genuine, 0);
+	g_assert_true(matrix_crypto_machine_add_inbound_internal(p.bob->machine, forged_early, E2EE_ROOM, sender_key,
+	                                                         sender_ed25519, NULL, MATRIX_KEY_SOURCE_BACKUP,
+	                                                         TRUE, NULL));
+	entry = matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, session_id);
+	g_assert_true(entry->session == forwarded);
+	g_assert_cmpint(entry->source, ==, MATRIX_KEY_SOURCE_FORWARDED);
+
+	e2ee_device_free(bob2);
+	pair_teardown(&p);
+}
+
 static void
 test_megolm_room_mismatch(void)
 {
@@ -2026,6 +2157,7 @@ main(
 	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
 	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
 	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
+	g_test_add_func("/e2ee/megolm/forged-backup-entry", test_megolm_forged_backup_entry);
 	g_test_add_func("/e2ee/megolm/unknown-device", test_megolm_unknown_device);
 	g_test_add_func("/e2ee/megolm/relations-and-attachments", test_megolm_relations_and_attachments);
 	g_test_add_func("/e2ee/megolm/encrypted-relations-applied", test_megolm_encrypted_relations_applied);
