@@ -1541,8 +1541,6 @@ apply_receipts(
 
 				if (!matrix_id_is_valid_user_id(user_id) || !JSON_NODE_HOLDS_OBJECT(data_node))
 					continue;
-				if (g_hash_table_size(self->receipts) >= MAX_RECEIPTS)
-					break;
 				data = json_node_get_object(data_node);
 				if (!matrix_json_object_get_int(data, "ts", &ts) || ts < 0)
 					ts = 0;
@@ -1551,6 +1549,19 @@ apply_receipts(
 					thread = NULL;
 				key = g_strdup_printf("%s" STATE_KEY_SEP "%d" STATE_KEY_SEP "%s", user_id, (gint)rtype,
 				                      thread != NULL ? thread : "");
+				/*
+				 * The cap bounds how many receipts are kept, not which
+				 * ones may move: a full table still updates a key it
+				 * holds and only refuses a new one.  Checked before the
+				 * key was built, the cap froze every receipt in the room
+				 * once 20000 were held (VENTURE #815).
+				 */
+				if (g_hash_table_size(self->receipts) >= MAX_RECEIPTS &&
+				    !g_hash_table_contains(self->receipts, key))
+				{
+					g_free(key);
+					continue;
+				}
 				g_hash_table_replace(self->receipts, key,
 				                     matrix_receipt_new(user_id, event_id, rtype, ts, thread));
 				changed = TRUE;
@@ -2400,8 +2411,10 @@ matrix_room_process_sync_internal(
 				guint *counts;
 				gint64 n;
 
+				/* Full: a thread already counted still updates (#815, #817). */
 				if (!matrix_id_is_valid_event_id(root_id) || !JSON_NODE_HOLDS_OBJECT(value) ||
-				    g_hash_table_size(self->thread_counts) >= MATRIX_THREAD_MAX_REPLIES)
+				    (g_hash_table_size(self->thread_counts) >= MATRIX_THREAD_MAX_REPLIES &&
+				     !g_hash_table_contains(self->thread_counts, root_id)))
 					continue;
 				counts = g_new0(guint, 2);
 				if (matrix_json_object_get_int(json_node_get_object(value), "notification_count", &n) && n >= 0)

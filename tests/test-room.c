@@ -513,6 +513,43 @@ test_misc_state(void)
 	teardown(&f);
 }
 
+/*
+ * VENTURE #815: with 20000 receipts held, the sync path broke out of its
+ * loop before it looked the key up, so a user already in the table could
+ * never move their receipt again.  A full table refuses new keys only.
+ */
+static void
+test_receipt_cap_updates(void)
+{
+	RoomFixture f;
+	MatrixRoom *r;
+	GString *json;
+	guint i;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL, STATE("m.room.create", "", "$c", "@alice:example.org", "{}"), NULL);
+	r = room(&f);
+
+	/* bob plus 19999 others: the table is exactly full. */
+	json = g_string_new("{\"next_batch\":\"y\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	                    "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{\"$a\":{\"m.read\":{"
+	                    "\"@bob:example.org\":{\"ts\":1}");
+	for (i = 1; i < 20000; i++)
+		g_string_append_printf(json, ",\"@u%u:example.org\":{\"ts\":1}", i);
+	g_string_append(json, "}}}}]}}}}}");
+	feed(&f, json->str);
+	g_string_free(json, TRUE);
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@bob:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$a");
+
+	/* bob moves on; a newcomer is refused. */
+	feed(&f, "{\"next_batch\":\"z\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{\"$b\":{\"m.read\":{"
+	         "\"@new:example.org\":{\"ts\":2},\"@bob:example.org\":{\"ts\":2}}}}}]}}}}}");
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@bob:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b");
+	g_assert_null(matrix_room_get_user_receipt(r, "@new:example.org", MATRIX_RECEIPT_TYPE_READ));
+	teardown(&f);
+}
+
 /* ── Pagination ──────────────────────────────────────────────────────── */
 
 #define MESSAGES_PATH "/_matrix/client/v3/rooms/" ROOM "/messages"
@@ -1299,6 +1336,7 @@ main(
 	g_test_add_func("/room/relations", test_relations);
 	g_test_add_func("/room/edits-encrypted", test_edits_encrypted);
 	g_test_add_func("/room/misc-state", test_misc_state);
+	g_test_add_func("/room/receipt-cap-updates", test_receipt_cap_updates);
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
