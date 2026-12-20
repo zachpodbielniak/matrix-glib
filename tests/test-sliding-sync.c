@@ -308,6 +308,9 @@ test_request_body(void)
 	g_assert_true(json_object_has_member(extensions, "receipts"));
 	g_assert_false(json_object_has_member(extensions, "io.element.msc4308.thread_subscriptions"));
 	g_assert_false(json_object_has_member(json_object_get_object_member(extensions, "to_device"), "since"));
+	/* #831: a batch carries at most this many to-device events. */
+	g_assert_cmpint(json_object_get_int_member(json_object_get_object_member(extensions, "to_device"), "limit"), ==,
+	                MATRIX_SYNC_MAX_TO_DEVICE);
 
 	g_assert_true(matrix_sliding_sync_remove_list(sync, "dms"));
 	g_assert_false(matrix_sliding_sync_remove_list(sync, "dms"));

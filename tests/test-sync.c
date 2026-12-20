@@ -733,6 +733,37 @@ test_sync_initial_timeout(void)
 	fixture_teardown(&f);
 }
 
+/*
+ * VENTURE #831 item 6: to-device events past the 1000th of a batch were
+ * skipped while the batch's token committed, and the server deletes what
+ * an acknowledged batch carried -- so they were lost.  Every one is
+ * handed on.
+ */
+static void
+test_sync_to_device_all(void)
+{
+	SyncFixture f;
+	GString *json;
+	g_autofree gchar *token = NULL;
+	guint i;
+
+	fixture_setup(&f, NULL);
+	json = g_string_new("{\"next_batch\":\"td\",\"to_device\":{\"events\":[");
+	for (i = 0; i < 1500; i++)
+		g_string_append_printf(json, "%s{\"type\":\"m.dummy\",\"sender\":\"@bob:example.org\",\"content\":{\"n\":%u}}",
+		                       i > 0 ? "," : "", i);
+	g_string_append(json, "]}}");
+	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, json->str, NULL, NULL);
+	g_string_free(json, TRUE);
+	matrix_client_start_sync(f.client);
+	run_until_stopped_within(&f, 30);
+	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpuint(f.to_device, ==, 1500);
+	token = matrix_store_get_sync_token(f.store, NULL);
+	g_assert_cmpstr(token, ==, "td");
+	fixture_teardown(&f);
+}
+
 static void
 test_sync_stop_cancels(void)
 {
@@ -1002,6 +1033,7 @@ main(
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
 	g_test_add_func("/sync/initial-timeout", test_sync_initial_timeout);
+	g_test_add_func("/sync/to-device-all", test_sync_to_device_all);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);
 	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);

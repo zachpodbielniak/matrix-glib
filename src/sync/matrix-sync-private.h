@@ -20,7 +20,8 @@ G_BEGIN_DECLS
 
 /* Longest sync token (next_batch, pos, to-device since) accepted. */
 #define MATRIX_SYNC_MAX_TOKEN_LEN   (4096)
-/* Most to-device events handled per batch. */
+/* Most to-device events sliding sync asks for per batch (its extension's
+ * limit).  Every event a batch carries is handled: one skipped is lost. */
 #define MATRIX_SYNC_MAX_TO_DEVICE   (1000)
 /* Most user ids taken from device_lists.changed / left. */
 #define MATRIX_SYNC_MAX_DEVICE_LIST (10000)

@@ -34,7 +34,7 @@ Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must
 |--------+---------|
 | =start()= / =stop()= | run or stop the loop; =stop()= cancels the request in flight and discards its result |
 | =state= property | =STOPPED=, =INITIAL= (no stored token yet), =SYNCING=, =ERROR= (needs the application, e.g. an invalid token), =BACKOFF= (waiting to retry) |
-| =to-device-event= (=JsonObject=) | each well-formed to-device event (=type=, valid =sender=, =content= object; at most 1000 per batch) |
+| =to-device-event= (=JsonObject=) | each well-formed to-device event (=type=, valid =sender=, =content= object); every one a batch carries, because the server deletes what an acknowledged batch carried -- a cap of 1000 used to lose the rest while the token committed (#831). The count is bounded by the response body cap, and sliding sync asks for at most 1000 per batch (the extension's =limit=) |
 | =device-lists-changed= (=GStrv= changed, =GStrv= left) | =device_lists=, valid user ids only |
 | =one-time-keys-count= (=JsonObject= counts, nullable =GStrv=) | =device_one_time_keys_count= (non-negative integers only) and =device_unused_fallback_key_types= (=NULL= when the server did not send it) |
 | =synced= (=gboolean= initial) | a batch was processed and its token committed |
@@ -213,6 +213,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sync/commit-after-processing= | a store that fails mid-batch: back-off, no token committed, every retry from scratch, commit once the store heals |
 | =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
 | =/sync/stop-cancels= | stop during the initial request commits nothing |
+| =/sync/to-device-all= | #831: 1500 to-device events in one batch are all emitted, and the token commits |
 | =/sync/initial-timeout= | #814: an initial /sync that never answers times out (limit shortened by the test), backs off once, and the retry syncs |
 | =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |
 | =/sync/request-waits-for-refresh= | an ordinary request that hits the expired token waits for the refresh and succeeds with the new token; a failed refresh fails it with its own =M_UNKNOWN_TOKEN= and invalidates the session |

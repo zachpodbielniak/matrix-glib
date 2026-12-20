@@ -1535,6 +1535,7 @@ matrix_sliding_sync_build_request(
 		JsonObject *to_device;
 
 		to_device = enabled_extension();
+		json_object_set_int_member(to_device, "limit", MATRIX_SYNC_MAX_TO_DEVICE);
 		if (self->to_device_since != NULL)
 			json_object_set_string_member(to_device, "since", self->to_device_since);
 		json_object_set_object_member(extensions, "to_device", to_device);

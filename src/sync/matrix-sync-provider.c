@@ -226,8 +226,16 @@ matrix_sync_emit_e2ee_internal(
 ){
 	guint i;
 
-	/* to_device: each event checked for shape, then handed on. */
-	for (i = 0; to_device != NULL && i < json_array_get_length(to_device) && i < MATRIX_SYNC_MAX_TO_DEVICE; i++)
+	/*
+	 * to_device: each event checked for shape, then handed on -- every
+	 * one of them.  The server deletes what a batch carried once the
+	 * batch's token is acknowledged, so an event skipped here is gone:
+	 * a cap of 1000 lost the room keys and verification messages past it
+	 * while the token committed (VENTURE #831).  The number is bounded
+	 * by the response body cap; sliding sync also asks for at most
+	 * MATRIX_SYNC_MAX_TO_DEVICE per batch.
+	 */
+	for (i = 0; to_device != NULL && i < json_array_get_length(to_device); i++)
 	{
 		JsonNode *element;
 		JsonObject *event;
