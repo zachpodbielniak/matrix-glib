@@ -65,6 +65,7 @@ struct _MatrixTimeline
 	StoreState   store_state;
 	gint64       store_before;   /* store cursor while STORE_READING */
 	gboolean     paginating;
+	guint        generation;     /* bumped by every reset (a gap) */
 };
 
 enum
@@ -948,6 +949,9 @@ reset(
 		    state != MATRIX_SEND_STATE_CANCELLED)
 			g_ptr_array_add(keep_echoes, g_object_ref(event));
 	}
+	/* A page requested before this reset describes history that is no
+	 * longer next to what we show (#807). */
+	self->generation++;
 	removed = self->items->len;
 	g_ptr_array_set_size(self->items, 0);
 	g_hash_table_remove_all(self->by_id);
@@ -1424,6 +1428,7 @@ typedef struct
 {
 	gchar *from;
 	guint  limit;
+	guint  generation;   /* the timeline's when the page was asked for */
 } PaginateData;
 
 static void
@@ -1469,6 +1474,22 @@ on_messages(
 		return;
 	}
 	object = json_node_get_object(root);
+
+	/*
+	 * A limited sync arrived while the page was in flight: it reset the
+	 * list and set the gap's prev_batch.  The page continues the old
+	 * history, so applying it would prepend events from before the gap
+	 * to the events after it and replace the new token with the old
+	 * page's end -- the gap would never be filled (VENTURE #807).  The
+	 * page is dropped; the next call pages from the new token.
+	 */
+	if (pd->generation != self->generation)
+	{
+		g_debug("Dropping a back-pagination page: a gap reset the timeline while it was in flight");
+		notify_can_paginate(self);
+		g_task_return_boolean(task, TRUE);
+		return;
+	}
 
 	/* Lazy-loaded members for the senders of this page. */
 	state = matrix_json_get_array(object, "state");
@@ -1592,7 +1613,10 @@ on_store_read(
  * with `GET /rooms/{roomId}/messages?dir=b`.  New items appear at the
  * front of the list.  When there is nothing older,
  * #MatrixTimeline:can-paginate-backwards becomes %FALSE and the call
- * completes successfully without changes.
+ * completes successfully without changes.  A limited sync that resets
+ * the timeline while a page is in flight makes the page stale: it is
+ * dropped and the call completes successfully without changes, and the
+ * next call pages back from the gap.
  */
 void
 matrix_timeline_paginate_backwards_async(
@@ -1662,6 +1686,7 @@ matrix_timeline_paginate_backwards_async(
 	pd = g_new0(PaginateData, 1);
 	pd->from = g_strdup(self->prev_batch);
 	pd->limit = limit;
+	pd->generation = self->generation;
 	g_task_set_task_data(task, pd, paginate_data_free);
 
 	room = matrix_http_escape_path_segment(self->room_id);

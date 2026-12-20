@@ -615,6 +615,97 @@ test_pagination(void)
 	teardown(&f);
 }
 
+/* Holds the first request open for the test to answer; later ones get an empty page. */
+typedef struct
+{
+	SoupServerMessage *held;
+	guint              seen;
+} HoldOnce;
+
+static void
+hold_first_request(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	HoldOnce *hold = user_data;
+	static const gchar empty[] = "{\"chunk\":[]}";
+
+	(void)mock;
+	(void)request;
+	if (hold->seen++ == 0)
+	{
+		soup_server_message_pause(msg);
+		hold->held = g_object_ref(msg);
+		return;
+	}
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, empty, strlen(empty));
+}
+
+/*
+ * VENTURE #807: a back-pagination in flight across a limited sync.  The
+ * sync reset the list and set the gap's prev_batch; the old page then
+ * prepended events from before the gap and replaced the token with its
+ * own end, so the gap was never filled.  The stale page is dropped.
+ */
+static void
+test_pagination_across_gap(void)
+{
+	RoomFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(MatrixEvent) first = NULL;
+	HoldOnce hold = { NULL, 0 };
+	MatrixTimeline *timeline;
+	const MockRequest *request;
+	gint64 until;
+	const gchar *page;
+
+	setup(&f, NULL);
+	feed(&f, "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"old\","
+	         "\"events\":[" MSG("$a2", "@bob:example.org", "200", TEXT("a2")) "]}}}}}");
+	timeline = matrix_room_get_timeline(room(&f));
+
+	/* The page from "old" is held until a new gap has arrived. */
+	mock_homeserver_add_handler(f.mock, "GET", MESSAGES_PATH, hold_first_request, &hold);
+	matrix_timeline_paginate_backwards_async(timeline, 20, NULL, mock_store_result, &result);
+	until = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (hold.held == NULL && g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_nonnull(hold.held);
+
+	feed(&f, "{\"next_batch\":\"t\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"gap\","
+	         "\"events\":[" MSG("$b2", "@bob:example.org", "900", TEXT("b2")) "]}}}}}");
+
+	page = "{\"start\":\"old\",\"end\":\"older\",\"chunk\":[" MSG("$a1", "@bob:example.org", "100", TEXT("a1")) "]}";
+	soup_server_message_set_status(hold.held, 200, NULL);
+	soup_server_message_set_response(hold.held, "application/json", SOUP_MEMORY_COPY, page, strlen(page));
+	soup_server_message_unpause(hold.held);
+	g_clear_object(&hold.held);
+	mock_await(&result);
+	g_assert_true(matrix_timeline_paginate_backwards_finish(timeline, result, &error));
+	g_assert_no_error(error);
+	g_clear_object(&result);
+
+	/* Only the post-gap event; nothing from before the gap. */
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, 1);
+	first = g_list_model_get_item(G_LIST_MODEL(timeline), 0);
+	g_assert_cmpstr(matrix_event_get_event_id(first), ==, "$b2");
+	g_assert_null(matrix_timeline_lookup_event(timeline, "$a1"));
+
+	/* The next page continues from the new gap, not the old page's end. */
+	matrix_timeline_paginate_backwards_async(timeline, 20, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_timeline_paginate_backwards_finish(timeline, result, &error));
+	g_assert_no_error(error);
+	request = mock_homeserver_last(f.mock, MESSAGES_PATH);
+	g_assert_nonnull(strstr(request->query, "from=gap"));
+	g_assert_cmpuint(hold.seen, ==, 2);
+	teardown(&f);
+}
+
 /* A restored client with the same session over @store. */
 static MatrixClient *
 restore_client(
@@ -1339,6 +1430,7 @@ main(
 	g_test_add_func("/room/receipt-cap-updates", test_receipt_cap_updates);
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
+	g_test_add_func("/room/pagination-across-gap", test_pagination_across_gap);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
 	g_test_add_func("/room/invite-sender", test_invite_sender);
