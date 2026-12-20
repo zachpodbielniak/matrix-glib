@@ -1536,6 +1536,141 @@ test_remote_pad_on_context(void)
 	gst_object_unref(pad);
 }
 
+/* ── A promise's notify after its idle (#748) ─────────────────────── */
+
+/* How long a wait below may take before the test fails, not hangs. */
+#define HOP_WATCHDOG_US (10 * G_USEC_PER_SEC)
+
+typedef struct
+{
+	GThread *owner;     /* the thread iterating the media's context */
+	gint     done;      /* the step ran */
+	gint     done_off;  /* ... on another thread */
+	gint     answered;  /* ... with the reply in the promise */
+	gint     freed;     /* the step's data was freed */
+	GMutex   lock;
+	GCond    cond;
+	gboolean let_go;    /* the stand-in may drop its promise now */
+	GstPromise *promise;
+} HopSeen;
+
+static void
+hop_done(
+	gpointer data,
+	gpointer user_data
+){
+	HopSeen *seen;
+	GstPromise *promise;
+
+	seen = data;
+	promise = user_data;
+	if (g_thread_self() != seen->owner)
+		g_atomic_int_inc(&seen->done_off);
+	if (promise != NULL && gst_promise_get_reply(promise) != NULL)
+		g_atomic_int_inc(&seen->answered);
+	g_atomic_int_inc(&seen->done);
+}
+
+static void
+hop_data_free(
+	gpointer data
+){
+	HopSeen *seen;
+
+	seen = data;
+	g_atomic_int_inc(&seen->freed);
+}
+
+/* webrtcbin's task, in the order _execute_op and _free_op run: reply,
+ * then -- after the media's context has run the step and let go -- drop
+ * the last reference to the promise, which runs its notify. */
+static gpointer
+hop_webrtc_task(
+	gpointer data
+){
+	HopSeen *seen;
+	gint64 deadline;
+
+	seen = data;
+	gst_promise_reply(seen->promise, gst_structure_new_empty("answer"));
+	deadline = g_get_monotonic_time() + HOP_WATCHDOG_US;
+	g_mutex_lock(&seen->lock);
+	while (!seen->let_go)
+	{
+		if (!g_cond_wait_until(&seen->cond, &seen->lock, deadline))
+			break;
+	}
+	g_mutex_unlock(&seen->lock);
+	gst_promise_unref(seen->promise);
+	return NULL;
+}
+
+/*
+ * #748: a promise of the offer/answer chain is answered on webrtcbin's
+ * thread, its step runs on the media's context, and webrtcbin drops the
+ * promise only afterwards.  The step's idle used to free the hop, and the
+ * promise's notify then read it (ASan: heap-use-after-free) and could
+ * free it again.  The step must run once, on the context, with the reply,
+ * and its data be freed exactly once.
+ */
+static void
+test_promise_hop_outlives_idle(void)
+{
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	GstPromise *promise;
+	GThread *thread;
+	HopSeen seen;
+	gint64 deadline;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	memset(&seen, 0, sizeof(seen));
+	seen.owner = g_thread_self();
+	g_mutex_init(&seen.lock);
+	g_cond_init(&seen.cond);
+
+	promise = matrix_rtc_media_promise_for_testing(media, hop_done, &seen, hop_data_free);
+	seen.promise = gst_promise_ref(promise);   /* webrtcbin's reference */
+	gst_promise_unref(promise);                /* ours, as the chain drops it */
+	thread = g_thread_new("webrtcbin", hop_webrtc_task, &seen);
+
+	/* the step runs here, and its idle lets go of the hop */
+	deadline = g_get_monotonic_time() + HOP_WATCHDOG_US;
+	while (g_atomic_int_get(&seen.freed) == 0)
+	{
+		g_main_context_iteration(context, FALSE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	/* only now does webrtcbin drop the promise: its notify runs last */
+	g_mutex_lock(&seen.lock);
+	seen.let_go = TRUE;
+	g_cond_signal(&seen.cond);
+	g_mutex_unlock(&seen.lock);
+	g_thread_join(thread);
+
+	g_assert_cmpint(g_atomic_int_get(&seen.done), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&seen.done_off), ==, 0);
+	g_assert_cmpint(g_atomic_int_get(&seen.answered), ==, 1);
+	g_assert_cmpint(g_atomic_int_get(&seen.freed), ==, 1);
+
+	g_clear_object(&media);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_main_context_pop_thread_default(context);
+	g_cond_clear(&seen.cond);
+	g_mutex_clear(&seen.lock);
+}
+
 int
 main(
 	int    argc,
@@ -1557,5 +1692,6 @@ main(
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
 	g_test_add_func("/rtc/media/offer-answer-off-loop", test_offer_answer_off_loop);
 	g_test_add_func("/rtc/media/remote-pad-on-context", test_remote_pad_on_context);
+	g_test_add_func("/rtc/media/promise-hop-outlives-idle", test_promise_hop_outlives_idle);
 	return g_test_run();
 }

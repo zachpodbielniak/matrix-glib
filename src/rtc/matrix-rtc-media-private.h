@@ -204,6 +204,22 @@ matrix_rtc_media_release_pad(
 	gulong  hold
 );
 
+/*
+ * matrix_rtc_media_promise_for_testing:
+ * A promise built the way the offer/answer chain builds them: once it is
+ * answered, @done runs with @data on @self's context, and @data_free
+ * frees @data there (or wherever the promise is dropped, unanswered).
+ * Tests only: it lets a test answer and drop the promise from another
+ * thread in the order webrtcbin does.
+ */
+G_GNUC_INTERNAL GstPromise *
+matrix_rtc_media_promise_for_testing(
+	MatrixRtcMedia *self,
+	GFunc           done,
+	gpointer        data,
+	GDestroyNotify  data_free
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_RTC_MEDIA_PRIVATE_H */

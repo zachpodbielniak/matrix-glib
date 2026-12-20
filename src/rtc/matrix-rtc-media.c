@@ -83,6 +83,7 @@ struct _MatrixRtcMedia
 	MatrixRtcBwe               *bwe;         /* our REMB, on the subscriber */
 	GQueue                      subscriber_offers; /* GstWebRTCSessionDescription*, waiting */
 	gboolean                    subscriber_busy;   /* one negotiation in flight */
+	gboolean                    stopped;           /* matrix_rtc_media_stop() ran */
 };
 
 enum
@@ -235,7 +236,8 @@ typedef void (*PromiseDone)(PromiseHop *hop);
 
 struct _PromiseHop
 {
-	MatrixRtcMedia *self;       /* ref */
+	gint            refs;       /* atomic: the promise's notify, plus the idle once handed */
+	MatrixRtcMedia *self;       /* ref, dropped with the payload */
 	GMainContext   *context;    /* ref: where @done runs */
 	PromiseDone     done;
 	GstPromise     *promise;    /* the answered promise, set by the change func */
@@ -245,24 +247,50 @@ struct _PromiseHop
 	gint            handed;     /* the change func passed the hop to the idle */
 };
 
+/*
+ * Drops what the hop carries: the media, the context, the step's data
+ * and the answered promise.  Runs once: from the idle's destroy, on the
+ * media's context, when the promise was answered; else from the
+ * promise's notify.
+ */
 static void
-promise_hop_free(
-	gpointer data
+promise_hop_drop_payload(
+	PromiseHop *hop
 ){
-	PromiseHop *hop;
+	GstPromise *promise;
 
-	hop = data;
-	g_object_unref(hop->self);
-	g_main_context_unref(hop->context);
-	if (hop->promise != NULL)
-		gst_promise_unref(hop->promise);
+	g_clear_object(&hop->self);
+	g_clear_pointer(&hop->context, g_main_context_unref);
 	if (hop->data != NULL && hop->data_free != NULL)
 		hop->data_free(hop->data);
-	g_free(hop);
+	hop->data = NULL;
+	/* Last: this may be the promise's last reference, and its notify
+	 * then drops the notify's reference to the hop -- never the last
+	 * one, since the caller still holds its own. */
+	promise = g_steal_pointer(&hop->promise);
+	if (promise != NULL)
+		gst_promise_unref(promise);
 }
 
-/* The promise's own notify: frees a hop the change func never handed on
- * (a promise dropped unanswered). */
+static void
+promise_hop_unref(
+	PromiseHop *hop
+){
+	if (g_atomic_int_dec_and_test(&hop->refs))
+		g_free(hop);
+}
+
+/*
+ * The promise's own notify.  webrtcbin drops its last reference to a
+ * promise after replying to it, and that can come after the idle below
+ * has already run and let go: the hop used to be freed by that idle, and
+ * this notify then read its "handed" flag from freed memory and could
+ * free it a second time (VENTURE #748).  So the hop is counted -- the
+ * notify holds one reference from creation, the idle a second from the
+ * moment the change func hands it on -- and the struct goes with the
+ * last of them.  A promise dropped unanswered was never handed, so its
+ * notify drops the payload as well.
+ */
 static void
 promise_hop_release(
 	gpointer data
@@ -271,7 +299,22 @@ promise_hop_release(
 
 	hop = data;
 	if (!g_atomic_int_get(&hop->handed))
-		promise_hop_free(hop);
+		promise_hop_drop_payload(hop);
+	promise_hop_unref(hop);
+}
+
+/* The idle's destroy, on the media's context: the step ran (or the
+ * context is going away).  The payload goes here, where the media and
+ * the step's data belong, with the idle's reference. */
+static void
+promise_hop_idle_done(
+	gpointer data
+){
+	PromiseHop *hop;
+
+	hop = data;
+	promise_hop_drop_payload(hop);
+	promise_hop_unref(hop);
 }
 
 /* On the media's context: continue the chain. */
@@ -300,8 +343,10 @@ promise_hop_changed(
 	 * returns at once, on webrtcbin's thread -- the one way to read the
 	 * result, and never on the media's context. */
 	hop->result = gst_promise_wait(promise);
+	/* the idle's reference, taken before anything can run the idle */
+	g_atomic_int_inc(&hop->refs);
 	g_atomic_int_set(&hop->handed, TRUE);
-	matrix_idle_add_full(hop->context, G_PRIORITY_DEFAULT, promise_hop_dispatch, hop, promise_hop_free);
+	matrix_idle_add_full(hop->context, G_PRIORITY_DEFAULT, promise_hop_dispatch, hop, promise_hop_idle_done);
 }
 
 /*
@@ -318,6 +363,7 @@ promise_to_context(
 	PromiseHop *hop;
 
 	hop = g_new0(PromiseHop, 1);
+	hop->refs = 1;          /* the promise's notify */
 	hop->self = g_object_ref(self);
 	hop->context = g_main_context_ref(matrix_context_of(G_OBJECT(self)) != NULL
 	                                  ? matrix_context_of(G_OBJECT(self)) : g_main_context_default());
@@ -325,6 +371,53 @@ promise_to_context(
 	hop->data = data;
 	hop->data_free = data_free;
 	return gst_promise_new_with_change_func(promise_hop_changed, hop, promise_hop_release);
+}
+
+/* matrix_rtc_media_promise_for_testing()'s step: the test's callback
+ * and data, carried as the hop's own data. */
+typedef struct
+{
+	GFunc          done;
+	gpointer       data;
+	GDestroyNotify data_free;
+} TestingStep;
+
+static void
+testing_step_free(
+	gpointer data
+){
+	TestingStep *step;
+
+	step = data;
+	if (step->data_free != NULL)
+		step->data_free(step->data);
+	g_free(step);
+}
+
+static void
+testing_step_done(
+	PromiseHop *hop
+){
+	TestingStep *step;
+
+	step = hop->data;
+	step->done(step->data, hop->promise);
+}
+
+GstPromise *
+matrix_rtc_media_promise_for_testing(
+	MatrixRtcMedia *self,
+	GFunc           done,
+	gpointer        data,
+	GDestroyNotify  data_free
+){
+	TestingStep *step;
+
+	step = g_new0(TestingStep, 1);
+	step->done = done;
+	step->data = data;
+	step->data_free = data_free;
+	return promise_to_context(self, testing_step_done, step, testing_step_free);
 }
 
 /* The reply's @field, if webrtcbin answered with one. */
