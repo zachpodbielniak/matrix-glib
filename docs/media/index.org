@@ -207,7 +207,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 - Two subkeys are derived with HKDF-SHA-256 (separate =info= labels): one names entries, one encrypts them.
 - *Names*: an entry's file name is the hex HMAC-SHA-256 of its logical name (=download:<mxc>= or =thumbnail:<w>:<h>:<method>:<mxc>=), so the directory listing reveals neither URIs nor servers.
 - *Contents*: =MMC1= || 12-byte random nonce || AES-256-GCM ciphertext || 16-byte tag, with the magic and the file name as associated data, so an entry cannot be altered or swapped for another without the tag check failing.
-- *No plaintext on disk, ever.* Ordinary media is stored GCM-encrypted; encrypted attachments are cached as their (already encrypted) ciphertext, wrapped again in GCM, and are hash-verified and decrypted on every read.
+- *No plaintext on disk, ever.* Ordinary media is stored GCM-encrypted; encrypted attachments are cached as their (already encrypted) ciphertext, wrapped again in GCM, and are hash-verified and decrypted on every read. A downloaded attachment is hash-verified *before* it is cached, so ciphertext that fails =hashes.sha256= is never stored; a cache hit that fails the hash (cached by a release before 0.22.10, or by a plain download of the same URI, which stores what it got) is removed and the file fetched again, once (#831). Before that fix a bad entry stayed in the cache and every later request failed the same hash without a request.
 - A corrupt, truncated or tampered entry (tag failure, bad magic, oversized file) is deleted and treated as a miss, so the media is refetched.
 - The directory is created 0700 and every file 0600 (=g_file_set_contents_full()=, atomic replace).
 - *Bounded LRU.* After each store, entries are sorted by modification time (bumped on every hit with =utimensat()=) and the oldest are deleted until the total is at most =max_bytes=. An item larger than the whole cache is not cached.
@@ -237,6 +237,7 @@ gboolean matrix_media_manager_set_cache (MatrixMediaManager *self, const gchar *
 | =/media/encrypted/upload-download= | uploaded bytes never contain the plaintext; download decrypts; altered ciphertext rejected |
 | =/media/cache/hit-no-plaintext= | cache hits avoid requests; no file contains the plaintext marker, the ciphertext or the server name; 0700/0600; another key cannot read entries; bad key length refused |
 | =/media/cache/tampered= | tampered and truncated entries discarded and refetched |
+| =/media/cache/hash-mismatch-evicted= | #831: ciphertext that fails its attachment hash is not cached, the next request fetches again and succeeds; a bad entry already in the cache is removed and refetched, and the good copy is then served from the cache |
 | =/media/cache/eviction= | total size stays within the bound, LRU order, oversized items not cached |
 | =/media/cache/off-main-thread= | a miss (lookup and store) and a hit (lookup) do all their cache I/O on worker threads, never the main thread; the hit needs no request |
 | =/media/cache-setup-off-main-thread= | #593: with creation and clearing stalled by the test hook, =set_cache_async()= and =clear_cache_async()= do them on a worker (none on the main thread), a heartbeat on the main context keeps ticking, two overlapping =set_cache_async()= install the later one, and a cleared cache refetches |

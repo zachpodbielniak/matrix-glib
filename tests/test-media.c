@@ -931,6 +931,99 @@ test_cache_hit_no_plaintext(void)
 	g_rmdir(base);
 }
 
+/*
+ * VENTURE #831 item 1: an encrypted attachment's ciphertext was cached
+ * before its hash was checked, and a cache hit that failed the hash was
+ * served as the error for good -- the cache never went back to the
+ * network.  A download that fails the hash must leave nothing behind, and
+ * an entry already in the cache that fails it (cached by an earlier
+ * version, or by a plain download of the same URI) must be removed and
+ * the file fetched again.
+ */
+static void
+test_cache_hash_mismatch_evicted(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixMediaManager) manager = NULL;
+	g_autoptr(MatrixEncryptedFile) file = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GBytes) secret = NULL;
+	g_autoptr(GBytes) cipher = NULL;
+	g_autoptr(GBytes) tampered = NULL;
+	g_autoptr(GBytes) out = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *dir = NULL;
+	const gchar *path;
+	guint8 *copy;
+	gsize len;
+	guint n_files;
+
+	mock = mock_homeserver_new();
+	manager = manager_new(mock, NULL);
+	base = g_dir_make_tmp("media-cache-XXXXXX", &error);
+	g_assert_no_error(error);
+	dir = g_build_filename(base, "cache", NULL);
+	key = cache_key_new();
+	g_assert_true(matrix_media_manager_set_cache(manager, dir, key, 1 << 20, &error));
+	g_assert_no_error(error);
+
+	secret = bytes_from_string("e2ee " MARKER " e2ee");
+	file = matrix_encrypted_file_encrypt(secret, &cipher, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_encrypted_file_set_url(file, "mxc://example.org/enc", &error));
+	copy = g_bytes_unref_to_data(g_bytes_ref(cipher), &len);
+	copy[0] ^= 0x80;
+	tampered = g_bytes_new_take(copy, len);
+	path = "/_matrix/client/v1/media/download/example.org/enc";
+
+	/* Bad ciphertext from the server: refused, and not cached. */
+	mock_homeserver_add_handler(mock, "GET", path, serve_bytes, tampered);
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_null(out);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE);
+	g_clear_error(&error);
+	dir_total_size(dir, &n_files);
+	g_assert_cmpuint(n_files, ==, 0);
+
+	/* The server now has the right bytes: the next request fetches them. */
+	mock_homeserver_add_handler(mock, "GET", path, serve_bytes, cipher);
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, secret));
+	g_assert_cmpuint(mock_homeserver_count(mock, path), ==, 2);
+	g_clear_pointer(&out, g_bytes_unref);
+
+	/* A bad entry already in the cache (a plain download of the same URI
+	 * stores what it got, unchecked): removed, and the file refetched. */
+	g_assert_true(matrix_media_manager_clear_cache(manager, &error));
+	g_assert_no_error(error);
+	mock_homeserver_add_handler(mock, "GET", path, serve_bytes, tampered);
+	out = run_download(manager, "mxc://example.org/enc", &error);
+	g_assert_no_error(error);
+	g_clear_pointer(&out, g_bytes_unref);
+	dir_total_size(dir, &n_files);
+	g_assert_cmpuint(n_files, ==, 1);
+
+	mock_homeserver_add_handler(mock, "GET", path, serve_bytes, cipher);
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, secret));
+	g_assert_cmpuint(mock_homeserver_count(mock, path), ==, 4);
+	g_clear_pointer(&out, g_bytes_unref);
+
+	/* And the good copy is what the cache holds now: no further request. */
+	out = run_download_encrypted(manager, file, &error);
+	g_assert_no_error(error);
+	g_assert_true(g_bytes_equal(out, secret));
+	g_assert_cmpuint(mock_homeserver_count(mock, path), ==, 4);
+
+	g_clear_object(&manager);
+	mock_homeserver_free(mock);
+	remove_dir(dir);
+	g_rmdir(base);
+}
+
 static void
 test_cache_tampered(void)
 {
@@ -2076,6 +2169,7 @@ main(
 	g_test_add_func("/media/encrypted/upload-download", test_encrypted_upload_download);
 	g_test_add_func("/media/cache/hit-no-plaintext", test_cache_hit_no_plaintext);
 	g_test_add_func("/media/cache/tampered", test_cache_tampered);
+	g_test_add_func("/media/cache/hash-mismatch-evicted", test_cache_hash_mismatch_evicted);
 	g_test_add_func("/media/cache/eviction", test_cache_eviction);
 	g_test_add_func("/media/cache/off-main-thread", test_cache_off_main_thread);
 	g_test_add_func("/media/preview-url", test_preview_url);

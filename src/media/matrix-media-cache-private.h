@@ -53,6 +53,15 @@ matrix_media_cache_store(
 	GError          **error
 );
 
+/* Removes the entry for @name, if any (an entry that decrypted but whose
+ * content failed a check above the cache, such as an attachment hash).
+ * Blocking disk I/O: run it on a worker thread. */
+G_GNUC_INTERNAL void
+matrix_media_cache_remove(
+	MatrixMediaCache *cache,
+	const gchar      *name
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_media_cache_clear(
 	MatrixMediaCache *cache,
@@ -60,8 +69,8 @@ matrix_media_cache_clear(
 );
 
 /* Tests only: @hook is called (on the calling thread) at every lookup,
- * store, creation and clear, with "lookup", "store", "create" or
- * "clear"; NULL removes it. */
+ * store, creation, removal and clear, with "lookup", "store", "create",
+ * "remove" or "clear"; NULL removes it. */
 typedef void (*MatrixMediaCacheIoHook)(const gchar *operation);
 
 G_GNUC_INTERNAL void

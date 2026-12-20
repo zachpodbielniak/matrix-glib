@@ -497,6 +497,32 @@ store_locked(
 }
 
 /*
+ * matrix_media_cache_remove:
+ * The cache authenticates its own encryption only; whether the bytes are
+ * the right bytes (an attachment's SHA-256) is the caller's question, and
+ * an entry that fails it must go, or every later lookup serves the same
+ * bad bytes and never refetches (VENTURE #831).
+ */
+void
+matrix_media_cache_remove(
+	MatrixMediaCache *cache,
+	const gchar      *name
+){
+	g_autofree gchar *file_name = NULL;
+	g_autofree gchar *path = NULL;
+
+	call_io_hook("remove");
+	g_mutex_lock(&cache->lock);
+	file_name = entry_file_name(cache, name);
+	if (file_name != NULL)
+	{
+		path = g_build_filename(cache->directory, file_name, NULL);
+		g_unlink(path);
+	}
+	g_mutex_unlock(&cache->lock);
+}
+
+/*
  * matrix_media_cache_clear:
  * Removes every entry (and leftover temporary file) from the directory.
  * Blocking disk I/O: call it from a worker thread.

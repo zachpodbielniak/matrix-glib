@@ -782,6 +782,8 @@ typedef struct
 	MatrixHttpFlags      flags;
 	guint                attempts;
 	guint64              max_bytes; /* download: this request's cap (0: the manager's) */
+	GBytes              *plain;     /* encrypted download: verified plaintext */
+	gboolean             refetched; /* a cache hit failed its hash; now from the network */
 } MediaTaskData;
 
 static void
@@ -792,6 +794,7 @@ media_task_data_free(
 
 	data = (MediaTaskData *)user_data;
 	g_clear_pointer(&data->file, matrix_encrypted_file_unref);
+	g_clear_pointer(&data->plain, g_bytes_unref);
 	g_free(data->cache_name);
 	g_free(data->url);
 	g_free(data);
@@ -1369,6 +1372,12 @@ return_media(
 	MediaTaskData *data;
 
 	data = g_task_get_task_data(task);
+	if (data->plain != NULL)
+	{
+		/* Already verified and decrypted before it was cached. */
+		g_task_return_pointer(task, g_steal_pointer(&data->plain), (GDestroyNotify)g_bytes_unref);
+		return;
+	}
 	if (data->file != NULL)
 	{
 		GError *error;
@@ -1468,6 +1477,20 @@ cache_store_thread(
 	g_task_return_boolean(task, TRUE);
 }
 
+static void
+cache_remove_thread(
+	GTask        *task,
+	gpointer      source_object,
+	gpointer      task_data,
+	GCancellable *cancellable
+){
+	CacheJob *job;
+
+	job = (CacheJob *)task_data;
+	matrix_media_cache_remove(job->cache, job->name);
+	g_task_return_boolean(task, TRUE);
+}
+
 /*
  * The cap for one download: the request's own limit when it has one,
  * never above #MatrixMediaManager:max-download-size.  A per-request
@@ -1525,6 +1548,19 @@ data_max_bytes_exceeded(
 	return TRUE;
 }
 
+static void on_cache_removed(GObject *source, GAsyncResult *result, gpointer user_data);
+
+/* TRUE when @task downloads an encrypted attachment. */
+static gboolean
+data_encrypted(
+	GTask *task
+){
+	MediaTaskData *data;
+
+	data = g_task_get_task_data(task);
+	return data->file != NULL;
+}
+
 /* The cache answered a lookup: serve the hit, else go to the network. */
 static void
 on_cache_looked_up(
@@ -1551,9 +1587,66 @@ on_cache_looked_up(
 		g_object_unref(task);
 		return;
 	}
+	if (cached != NULL && data_encrypted(task))
+	{
+		MatrixMediaManager *self;
+		MediaTaskData *data;
+		GError *error;
+
+		/*
+		 * The attachment hash is checked here, not by the cache: the
+		 * cache only proves the entry is what it wrote.  An entry that
+		 * fails the hash is removed and the file fetched again; serving
+		 * the error would repeat it on every later request for good
+		 * (VENTURE #831).
+		 */
+		self = g_task_get_source_object(task);
+		data = g_task_get_task_data(task);
+		error = NULL;
+		data->plain = matrix_encrypted_file_decrypt(data->file, cached, &error);
+		if (data->plain == NULL)
+		{
+			GTask *job;
+
+			if (!g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_SIGNATURE) || data->refetched)
+			{
+				g_task_return_error(task, error);
+				g_object_unref(task);
+				return;
+			}
+			g_clear_error(&error);
+			data->refetched = TRUE;
+			g_debug("media cache: an entry failed its attachment hash; refetching");
+			job = cache_job_new(self, data->cache_name, NULL, on_cache_removed, task);
+			g_task_run_in_thread(job, cache_remove_thread);
+			g_object_unref(job);
+			return;
+		}
+		return_media(task, cached);
+		g_object_unref(task);
+		return;
+	}
 	if (cached != NULL)
 	{
 		return_media(task, cached);
+		g_object_unref(task);
+		return;
+	}
+	send_download(task);
+}
+
+/* A cache entry that failed its hash is gone: fetch it again. */
+static void
+on_cache_removed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+
+	task = G_TASK(user_data);
+	if (g_task_return_error_if_cancelled(task))
+	{
 		g_object_unref(task);
 		return;
 	}
@@ -1628,6 +1721,23 @@ on_downloaded(
 		}
 		g_task_return_error(task, error);
 		return;
+	}
+
+	/*
+	 * An encrypted attachment is verified (and decrypted) before it is
+	 * cached.  It used to be cached first and checked on the way out, so
+	 * corrupt ciphertext -- a truncated transfer, a hostile server --
+	 * stayed in the cache and every later request failed the same hash
+	 * without going back to the network (VENTURE #831).
+	 */
+	if (data->file != NULL)
+	{
+		data->plain = matrix_encrypted_file_decrypt(data->file, bytes, &error);
+		if (data->plain == NULL)
+		{
+			g_task_return_error(task, error);
+			return;
+		}
 	}
 
 	/* Cache what came over the wire (ciphertext for encrypted files), on
