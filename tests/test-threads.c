@@ -343,6 +343,94 @@ test_context(void)
 	teardown(&f);
 }
 
+/* Files a reply to @root with @id and @ts straight into the room's threads. */
+static void
+note_reply(
+	Fixture     *f,
+	const gchar *id,
+	gint64       ts,
+	const gchar *root,
+	gboolean     live
+){
+	g_autofree gchar *json = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(GError) error = NULL;
+
+	json = g_strdup_printf("{\"type\":\"m.room.message\",\"event_id\":\"%s\",\"sender\":\"@bob:example.org\","
+	                       "\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"msgtype\":\"m.text\",\"body\":\"r\","
+	                       "\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"%s\"}}}", id, ts, root);
+	node = json_from_string(json, &error);
+	g_assert_no_error(error);
+	event = matrix_event_new_from_json(node, ROOM, &error);
+	g_assert_no_error(error);
+	matrix_room_note_thread_event_internal(f->room, event, live);
+}
+
+/*
+ * VENTURE #817: once a thread held MATRIX_THREAD_MAX_REPLIES replies, or
+ * a room that many threads, everything new was refused for good -- the
+ * newest replies and new threads were the ones lost.  Full, the cap keeps
+ * the newest: the oldest reply and the quietest thread make room, and an
+ * older back-paginated reply is the one dropped.
+ */
+static void
+test_thread_caps_keep_newest(void)
+{
+	Fixture f;
+	MatrixThread *thread;
+	GHashTable *threads;
+	gchar id[64];
+	guint i;
+
+	setup(&f);
+	thread = matrix_room_get_thread(f.room, "$root");
+	g_assert_nonnull(thread);
+	/* $t1 and $t2 are loaded; fill to the cap with live replies. */
+	for (i = 2; i < MATRIX_THREAD_MAX_REPLIES; i++)
+	{
+		g_snprintf(id, sizeof id, "$f%u", i);
+		note_reply(&f, id, 1000 + (gint64)i, "$root", TRUE);
+	}
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(thread)), ==, MATRIX_THREAD_MAX_REPLIES);
+
+	/* A new live reply is kept; the oldest ($t1) makes room. */
+	note_reply(&f, "$newest", 10000000, "$root", TRUE);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(thread)), ==, MATRIX_THREAD_MAX_REPLIES);
+	g_assert_cmpstr(matrix_event_get_event_id(matrix_thread_get_latest_event(thread)), ==, "$newest");
+	{
+		g_autoptr(MatrixEvent) first = g_list_model_get_item(G_LIST_MODEL(thread), 0);
+
+		g_assert_cmpstr(matrix_event_get_event_id(first), ==, "$t2");
+	}
+
+	/* An older page than anything kept is dropped, not the newest. */
+	note_reply(&f, "$ancient", 5, "$root", FALSE);
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(thread)), ==, MATRIX_THREAD_MAX_REPLIES);
+	g_assert_cmpstr(matrix_event_get_event_id(matrix_thread_get_latest_event(thread)), ==, "$newest");
+
+	/* Fill the room's thread table; $root is the busiest. */
+	for (i = 1; i < MATRIX_THREAD_MAX_REPLIES; i++)
+	{
+		gchar root_id[64];
+
+		g_snprintf(root_id, sizeof root_id, "$r%u", i);
+		g_snprintf(id, sizeof id, "$rr%u", i);
+		note_reply(&f, id, 100 + (gint64)i, root_id, TRUE);
+	}
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_room_get_threads(f.room)), ==, MATRIX_THREAD_MAX_REPLIES);
+
+	/* A new thread is filed; the quietest ($r1) is the one evicted. */
+	note_reply(&f, "$fr", 20000000, "$fresh", TRUE);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_room_get_threads(f.room)), ==, MATRIX_THREAD_MAX_REPLIES);
+	/* Looked up in the table: matrix_room_get_thread() would create one. */
+	threads = matrix_room_get_thread_table_internal(f.room);
+	g_assert_nonnull(g_hash_table_lookup(threads, "$fresh"));
+	g_assert_null(g_hash_table_lookup(threads, "$r1"));
+	g_assert_nonnull(g_hash_table_lookup(threads, "$root"));
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -355,5 +443,6 @@ main(
 	g_test_add_func("/threads/list", test_list_threads);
 	g_test_add_func("/threads/relations", test_relations);
 	g_test_add_func("/threads/context", test_context);
+	g_test_add_func("/threads/caps-keep-newest", test_thread_caps_keep_newest);
 	return g_test_run();
 }

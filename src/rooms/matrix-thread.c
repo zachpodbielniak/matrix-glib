@@ -309,14 +309,33 @@ add_reply(
 	guint position;
 
 	event_id = matrix_event_get_event_id(event);
-	if (event_id == NULL || g_hash_table_contains(self->by_id, event_id) ||
-	    self->replies->len >= MATRIX_THREAD_MAX_REPLIES)
+	if (event_id == NULL || g_hash_table_contains(self->by_id, event_id))
 		return;
 	position = self->replies->len;
 	if (!live)
 		while (position > 0 && matrix_event_get_origin_server_ts(g_ptr_array_index(self->replies, position - 1)) >
 		                       matrix_event_get_origin_server_ts(event))
 			position--;
+
+	/*
+	 * Full: the cap keeps the newest replies.  It used to refuse
+	 * whatever arrived once 10000 were loaded, so a busy thread stopped
+	 * showing new replies for good (VENTURE #817).  A reply older than
+	 * everything kept (a back-paginated page) is the one that goes;
+	 * otherwise the oldest kept reply makes room.
+	 */
+	if (self->replies->len >= MATRIX_THREAD_MAX_REPLIES)
+	{
+		MatrixEvent *oldest;
+
+		if (position == 0)
+			return;
+		oldest = g_ptr_array_index(self->replies, 0);
+		g_hash_table_remove(self->by_id, matrix_event_get_event_id(oldest));
+		g_ptr_array_remove_index(self->replies, 0);
+		g_list_model_items_changed(G_LIST_MODEL(self), 0, 1, 0);
+		position--;
+	}
 	g_ptr_array_insert(self->replies, (gint)position, g_object_ref(event));
 	g_hash_table_insert(self->by_id, (gpointer)event_id, event);
 	set_participated(self, is_own(self, matrix_event_get_sender(event)));
@@ -369,6 +388,65 @@ set_root(
 	set_participated(self, is_own(self, matrix_event_get_sender(root)));
 }
 
+/* The time of the newest thing known in @thread: its latest reply or root. */
+static gint64
+thread_activity(
+	MatrixThread *thread
+){
+	MatrixEvent *latest;
+
+	latest = matrix_thread_get_latest_event(thread);
+	if (latest == NULL)
+		latest = thread->root;
+	return latest != NULL ? matrix_event_get_origin_server_ts(latest) : G_MININT64;
+}
+
+/*
+ * evict_quietest_thread:
+ * The thread table is full: drop the thread whose newest activity is
+ * oldest, so a new thread can be filed.  The table used to refuse every
+ * new thread once full, for the life of the room (VENTURE #817).  A
+ * caller holding the evicted #MatrixThread keeps a working object; the
+ * room just stops filing into it.
+ */
+static void
+evict_quietest_thread(
+	MatrixRoom *room
+){
+	GListStore *store;
+	MatrixThread *victim;
+	guint victim_position;
+	gint64 victim_activity;
+	guint n;
+	guint i;
+
+	store = matrix_room_get_thread_store_internal(room);
+	n = g_list_model_get_n_items(G_LIST_MODEL(store));
+	victim = NULL;
+	victim_position = 0;
+	victim_activity = G_MAXINT64;
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixThread) thread = NULL;
+		gint64 activity;
+
+		thread = g_list_model_get_item(G_LIST_MODEL(store), i);
+		activity = thread_activity(thread);
+		if (victim == NULL || activity < victim_activity)
+		{
+			victim = thread;
+			victim_position = i;
+			victim_activity = activity;
+		}
+	}
+	if (victim == NULL)
+		return;
+	g_object_ref(victim);
+	g_list_store_remove(store, victim_position);
+	g_hash_table_remove(matrix_room_get_thread_table_internal(room), victim->root_id);
+	g_object_unref(victim);
+}
+
 /* The room's thread for @root_id, created on first use. */
 static MatrixThread *
 ensure_thread(
@@ -383,7 +461,7 @@ ensure_thread(
 	if (self != NULL)
 		return self;
 	if (g_hash_table_size(threads) >= MATRIX_THREAD_MAX_REPLIES)
-		return NULL;
+		evict_quietest_thread(room);
 	self = g_object_new(MATRIX_TYPE_THREAD, NULL);
 	self->room = room;
 	g_object_add_weak_pointer(G_OBJECT(room), (gpointer *)&self->room);

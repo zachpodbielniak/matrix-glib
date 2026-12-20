@@ -141,7 +141,7 @@ The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-st
 
 ** MatrixThread
 
-Each room keeps one =MatrixThread= per thread root it has seen: created when a reply (=rel_type= =m.thread=) arrives live, from history or the store, when a root arrives with a bundled summary (=unsigned.m.relations.m.thread=: =count=, =latest_event=, =current_user_participated=), or on demand with =matrix_room_get_thread(room, root_id)=. =matrix_room_get_threads()= lists them (a =GListModel=, discovery order). A thread is a =GListModel= of its loaded replies, oldest first; replies stay items of the main timeline too (a client showing threads separately filters them by relation). The relation is in the clear part of encrypted events, so encrypted replies are filed before they decrypt.
+Each room keeps one =MatrixThread= per thread root it has seen: created when a reply (=rel_type= =m.thread=) arrives live, from history or the store, when a root arrives with a bundled summary (=unsigned.m.relations.m.thread=: =count=, =latest_event=, =current_user_participated=), or on demand with =matrix_room_get_thread(room, root_id)=. =matrix_room_get_threads()= lists them (a =GListModel=, discovery order). A thread is a =GListModel= of its loaded replies, oldest first; replies stay items of the main timeline too (a client showing threads separately filters them by relation). The relation is in the clear part of encrypted events, so encrypted replies are filed before they decrypt. Caps keep the newest: a thread holds at most =MATRIX_THREAD_MAX_REPLIES= (10000) loaded replies and a room at most that many threads; when full, a new reply evicts the oldest loaded one (a back-paginated reply older than everything kept is the one dropped), and a new thread evicts the thread whose newest activity is oldest (#817; before, a full thread or room refused everything new for good).
 
 | Accessor | Meaning |
 |----------+---------|
@@ -214,7 +214,7 @@ State events, room and global account data, timelines (with gap markers) and pag
 
 * Tests
 
-=tests/test-threads.c=: =/threads/model= (summary, participation, server counts, live replies), =/threads/send-fallback= (=is_falling_back= and the fallback target), =/threads/paginate= (order, foreign replies ignored, end of history), =/threads/list=, =/threads/relations= (path, =recurse=, order, hostile token, invalid arguments send nothing), =/threads/context= (order, position, tokens, missing event).
+=tests/test-threads.c=: =/threads/model= (summary, participation, server counts, live replies), =/threads/send-fallback= (=is_falling_back= and the fallback target), =/threads/paginate= (order, foreign replies ignored, end of history), =/threads/list=, =/threads/relations= (path, =recurse=, order, hostile token, invalid arguments send nothing), =/threads/context= (order, position, tokens, missing event), =/threads/caps-keep-newest= (#817: at the reply cap a new live reply is kept and the oldest goes, an older page is dropped; at the thread cap a new thread is filed and the quietest is evicted).
 
 =tests/test-account.c= (room part): =/rooms/summary= (stable path with =via=, sanitised name, non-mxc avatar dropped, unstable fallback, invalid input, missing room id), =/rooms/server-acl= (matching order, case, IP literals, own-server lockout refused, invalid entries), =/rooms/restricted-join= (allow list, version check), =/rooms/upgrade-links= (both directions, impostor predecessor refused).
 

@@ -193,7 +193,7 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 
 ** test-threads.c
 
-6 tests under =/threads/=: the thread model and summaries, the reply fallback, pagination, =/threads=, =/relations= and =/context=. See [[file:../rooms-timeline/index.org][rooms and timelines]].
+7 tests under =/threads/=: the thread model and summaries, the reply fallback, pagination, =/threads=, =/relations=, =/context= and the caps that keep the newest replies and threads. See [[file:../rooms-timeline/index.org][rooms and timelines]].
 
 ** test-rich-content.c
 
