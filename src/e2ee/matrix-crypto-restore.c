@@ -148,6 +148,11 @@ unpickle(
  * (Olm: sender key and session id; inbound: session and room), checked
  * before anything is unpickled.  @sessions: unpickle each record's
  * session, dropping records whose session does not open.
+ *
+ * Returns: (transfer full) (nullable): the records, or %NULL with @error
+ *   set when the store could not be read.  A failed read is never an
+ *   empty list: the machine would start without those sessions and
+ *   devices and write new ones over them (VENTURE #747).
  */
 static GPtrArray *
 read_kind(
@@ -156,20 +161,20 @@ read_kind(
 	const gchar  *kind,
 	gboolean      split_id,
 	gboolean      sessions,
-	GCancellable *cancellable
+	GCancellable *cancellable,
+	GError      **error
 ){
 	g_autoptr(GPtrArray) rows = NULL;
-	g_autoptr(GError) error = NULL;
 	GPtrArray *out;
 	guint i;
 
-	out = g_ptr_array_new_with_free_func(matrix_crypto_loaded_free_internal);
-	rows = matrix_store_list_pickles_internal(handle, kind, &error);
+	rows = matrix_store_list_pickles_internal(handle, kind, error);
 	if (rows == NULL)
 	{
-		g_warning("E2EE: could not read the stored %s records: %s", kind, error->message);
-		return out;
+		g_prefix_error(error, "Could not read the stored %s records: ", kind);
+		return NULL;
 	}
+	out = g_ptr_array_new_with_free_func(matrix_crypto_loaded_free_internal);
 	for (i = 0; i < rows->len; i++)
 	{
 		MatrixStorePickleRow *row = g_ptr_array_index(rows, i);
@@ -215,20 +220,24 @@ read_kind(
 static GHashTable *
 read_replay_max(
 	MatrixStore  *handle,
-	GCancellable *cancellable
+	GCancellable *cancellable,
+	GError      **read_error
 ){
 	g_autoptr(GPtrArray) rows = NULL;
 	g_autoptr(GError) error = NULL;
 	GHashTable *max;
 	guint i;
 
-	max = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	rows = matrix_store_list_pickles_internal(handle, MATRIX_E2EE_KIND_INDEX_MAX, &error);
+	/* A failed read is an error, not "no bounds": with none, every index
+	 * looks above its session's largest and replay detection never looks
+	 * up a record (VENTURE #747). */
+	rows = matrix_store_list_pickles_internal(handle, MATRIX_E2EE_KIND_INDEX_MAX, read_error);
 	if (rows == NULL)
 	{
-		g_warning("E2EE: could not read the Megolm replay bounds: %s", error->message);
-		return max;
+		g_prefix_error(read_error, "Could not read the Megolm replay bounds: ");
+		return NULL;
 	}
+	max = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	for (i = 0; i < rows->len && !g_cancellable_is_cancelled(cancellable); i++)
 	{
 		MatrixStorePickleRow *row = g_ptr_array_index(rows, i);
@@ -250,11 +259,12 @@ read_replay_max(
 		gpointer value;
 		gboolean batched;
 
-		derived = matrix_store_max_index_by_group_internal(handle, MATRIX_E2EE_KIND_INDEX, &error);
+		derived = matrix_store_max_index_by_group_internal(handle, MATRIX_E2EE_KIND_INDEX, read_error);
 		if (derived == NULL)
 		{
-			g_warning("E2EE: could not derive the Megolm replay bounds: %s", error->message);
-			return max;
+			g_prefix_error(read_error, "Could not derive the Megolm replay bounds: ");
+			g_hash_table_unref(max);
+			return NULL;
 		}
 		if (g_hash_table_size(derived) == 0)
 			return max;
@@ -278,30 +288,40 @@ read_replay_max(
 }
 
 /* The account record, and the account itself when the record is this
- * very device's and the pickle key is known. */
-static void
+ * very device's and the pickle key is known.  FALSE with @error set when
+ * the store could not be read: that is not "no account", and treating it
+ * as one made start create a new Olm account over this device's
+ * identity -- new keys, every Olm session lost (VENTURE #747). */
+static gboolean
 read_account(
 	MatrixStore        *handle,
 	ReadRequest        *request,
-	MatrixCryptoStored *stored
+	MatrixCryptoStored *stored,
+	GError            **error
 ){
-	g_autoptr(GError) error = NULL;
+	GError *local_error;
 	gchar *json;
 
-	json = matrix_store_get_pickle(handle, MATRIX_E2EE_KIND_ACCOUNT, "account", &error);
-	if (json == NULL && error != NULL)
-		g_warning("E2EE: could not read the stored account: %s", error->message);
+	local_error = NULL;
+	json = matrix_store_get_pickle(handle, MATRIX_E2EE_KIND_ACCOUNT, "account", &local_error);
+	if (local_error != NULL)
+	{
+		g_free(json);
+		g_propagate_prefixed_error(error, local_error, "Could not read the stored Olm account: ");
+		return FALSE;
+	}
 	stored->account = parse_record(MATRIX_E2EE_KIND_ACCOUNT, json);
 	g_free(json);
 	if (stored->account == NULL || request->pickle_key == NULL ||
 	    g_strcmp0(matrix_json_object_get_string(stored->account, "user_id"), request->user_id) != 0 ||
 	    g_strcmp0(matrix_json_object_get_string(stored->account, "device_id"), request->device_id) != 0 ||
 	    matrix_json_object_get_string(stored->account, "pickle") == NULL)
-		return;
+		return TRUE;
 	stored->olm_account = matrix_crypto_provider_unpickle_account(request->provider,
 	                                                              matrix_json_object_get_string(stored->account,
 	                                                                                            "pickle"),
 	                                                              request->pickle_key, &stored->account_error);
+	return TRUE;
 }
 
 /* The job, on the store's thread with its handle. */
@@ -314,27 +334,44 @@ read_stored(
 ){
 	ReadRequest *request = data;
 	MatrixCryptoStored *stored;
+	GError *local_error;
 
+	/*
+	 * Every read below either succeeds or fails the whole restore: start
+	 * then fails with the store's error instead of carrying on with what
+	 * it could read, because carrying on writes over the rest -- a new
+	 * Olm account over this device's, new sessions over the old, no
+	 * replay bounds (VENTURE #747).
+	 */
+	local_error = NULL;
 	stored = g_new0(MatrixCryptoStored, 1);
-	read_account(handle, request, stored);
+	if (!read_account(handle, request, stored, &local_error))
+		goto failed;
 	/* without a key, or with one that does not open our own account (a
 	 * wrong key: start refuses it), nothing else is read or unpickled */
 	if (request->pickle_key == NULL || stored->account_error != NULL)
 		return stored;
 
 	stored->full = TRUE;
-	stored->users = read_kind(handle, request, MATRIX_E2EE_KIND_USER, FALSE, FALSE, cancellable);
-	stored->olm = read_kind(handle, request, MATRIX_E2EE_KIND_OLM, TRUE, TRUE, cancellable);
-	stored->inbound = read_kind(handle, request, MATRIX_E2EE_KIND_INBOUND, TRUE, TRUE, cancellable);
-	stored->outbound = read_kind(handle, request, MATRIX_E2EE_KIND_OUTBOUND, FALSE, TRUE, cancellable);
-	stored->replay_max = read_replay_max(handle, cancellable);
+	if ((stored->users = read_kind(handle, request, MATRIX_E2EE_KIND_USER, FALSE, FALSE, cancellable,
+	                               &local_error)) == NULL ||
+	    (stored->olm = read_kind(handle, request, MATRIX_E2EE_KIND_OLM, TRUE, TRUE, cancellable,
+	                             &local_error)) == NULL ||
+	    (stored->inbound = read_kind(handle, request, MATRIX_E2EE_KIND_INBOUND, TRUE, TRUE, cancellable,
+	                                 &local_error)) == NULL ||
+	    (stored->outbound = read_kind(handle, request, MATRIX_E2EE_KIND_OUTBOUND, FALSE, TRUE, cancellable,
+	                                  &local_error)) == NULL ||
+	    (stored->replay_max = read_replay_max(handle, cancellable, &local_error)) == NULL)
+		goto failed;
 	{
-		g_autoptr(GError) local_error = NULL;
 		g_autofree gchar *json = NULL;
 
 		json = matrix_store_get_value(handle, MATRIX_E2EE_KEY_BACKUP, &local_error);
 		if (local_error != NULL)
-			g_warning("E2EE: could not read the key backup state: %s", local_error->message);
+		{
+			g_prefix_error(&local_error, "Could not read the key backup state: ");
+			goto failed;
+		}
 		stored->backup = parse_record("backup", json);
 	}
 	if (g_cancellable_set_error_if_cancelled(cancellable, error))
@@ -343,6 +380,11 @@ read_stored(
 		return NULL;
 	}
 	return stored;
+
+failed:
+	matrix_crypto_stored_free_internal(stored);
+	g_propagate_error(error, local_error);
+	return NULL;
 }
 
 /*

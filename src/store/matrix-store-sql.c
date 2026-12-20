@@ -282,7 +282,39 @@ sql_query(
 	return result;
 }
 
-/* First column of the first row as a string; NULL (no error) if none. */
+/*
+ * Steps @result.  orm_result_next() answers FALSE both at the end of the
+ * rows and when SQLite fails a step (an I/O error, SQLITE_BUSY past the
+ * timeout, out of memory, a corrupt page), with the error kept on the
+ * result only: read as "no row", a failed read of the Olm account
+ * looked like a device with no account, and restore made a new one --
+ * new identity keys, every Olm session lost (VENTURE #747).  Every loop
+ * here steps through this, so a failure is an error and never a short
+ * list.  Returns TRUE for a row; FALSE at the end or on an error, with
+ * *failed TRUE and @error set for the latter.
+ */
+static gboolean
+sql_next(
+	OrmResult   *result,
+	const gchar *what,
+	gboolean    *failed,
+	GError     **error
+){
+	const GError *step_error;
+
+	if (orm_result_next(result))
+		return TRUE;
+	step_error = orm_result_get_error(result);
+	if (step_error != NULL && !*failed)
+	{
+		*failed = TRUE;
+		store_error(error, g_error_copy(step_error), what);
+	}
+	return FALSE;
+}
+
+/* First column of the first row as a string; NULL if none (no error) or
+ * if the read failed (@error set). */
 static gchar *
 sql_query_string(
 	MatrixStoreSql *self,
@@ -293,9 +325,11 @@ sql_query_string(
 ){
 	g_autoptr(OrmResult) result = NULL;
 	OrmRow *row;
+	gboolean failed;
 
+	failed = FALSE;
 	result = sql_query(self, sql, params, what, error);
-	if (result == NULL || !orm_result_next(result))
+	if (result == NULL || !sql_next(result, what, &failed, error))
 		return NULL;
 	row = orm_result_get_row(result);
 	if (row == NULL || orm_row_is_null(row, 0))
@@ -314,12 +348,14 @@ sql_query_strv(
 ){
 	g_autoptr(OrmResult) result = NULL;
 	GPtrArray *out;
+	gboolean failed;
 
+	failed = FALSE;
 	result = sql_query(self, sql, params, what, error);
 	if (result == NULL)
 		return NULL;
-	out = g_ptr_array_new();
-	while (orm_result_next(result))
+	out = g_ptr_array_new_with_free_func(g_free);
+	while (sql_next(result, what, &failed, error))
 	{
 		OrmRow *row;
 
@@ -327,6 +363,12 @@ sql_query_strv(
 		if (row != NULL && !orm_row_is_null(row, 0))
 			g_ptr_array_add(out, g_strdup(orm_row_get_string(row, 0)));
 	}
+	if (failed)
+	{
+		g_ptr_array_unref(out);
+		return NULL;
+	}
+	g_ptr_array_set_free_func(out, NULL);
 	g_ptr_array_add(out, NULL);
 	return (gchar **)g_ptr_array_free(out, FALSE);
 }
@@ -524,6 +566,12 @@ configure_connection(
 		if (mode == NULL)
 			return FALSE;
 		row = orm_result_next(mode) ? orm_result_get_row(mode) : NULL;
+		if (row == NULL && orm_result_get_error(mode) != NULL)
+		{
+			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Store open failed: %s",
+			            orm_result_get_error(mode)->message);
+			return FALSE;
+		}
 		if (row == NULL || orm_row_is_null(row, 0) || g_ascii_strcasecmp(orm_row_get_string(row, 0), "wal") != 0)
 		{
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Write-ahead logging could not be turned on");
@@ -1053,7 +1101,9 @@ sql_get_state_events(
 	gpointer key;
 	gpointer value;
 	GPtrArray *out;
+	gboolean failed;
 
+	failed = FALSE;
 	if (self->writer != NULL)
 	{
 		prefix = g_strconcat("s\x1f", room_id, "\x1f", type != NULL ? type : "", type != NULL ? "\x1f" : "", NULL);
@@ -1078,7 +1128,7 @@ sql_get_state_events(
 	                     param_str(param_str(NULL, room_id), type), "read", error);
 	if (result == NULL)
 		return NULL;
-	while (orm_result_next(result))
+	while (sql_next(result, "read", &failed, error))
 	{
 		OrmRow *row = orm_result_get_row(result);
 
@@ -1087,6 +1137,8 @@ sql_get_state_events(
 		g_tree_replace(rows, g_strconcat(orm_row_get_string(row, 0), "\x1f", orm_row_get_string(row, 1), NULL),
 		               g_strdup(orm_row_get_string(row, 2)));
 	}
+	if (failed)
+		return NULL;
 	g_hash_table_iter_init(&iter, pending);
 	while (g_hash_table_iter_next(&iter, &key, &value))
 	{
@@ -1127,7 +1179,7 @@ sql_query_int(
 		*failed = TRUE;
 		return FALSE;
 	}
-	if (!orm_result_next(result))
+	if (!sql_next(result, "read", failed, error))
 		return FALSE;
 	row = orm_result_get_row(result);
 	if (row == NULL || orm_row_is_null(row, 0))
@@ -1245,7 +1297,9 @@ sql_get_timeline(
 	g_autoptr(OrmResult) result = NULL;
 	GPtrArray *out;
 	guint i;
+	gboolean failed;
 
+	failed = FALSE;
 	*oldest_position = before;
 	/* the room's queued writes first (the store's own reads run on its
 	 * thread, after them; this waits only for a direct caller) */
@@ -1258,8 +1312,8 @@ sql_get_timeline(
 	if (result == NULL)
 		return NULL;
 
-	out = g_ptr_array_new();
-	while (orm_result_next(result))
+	out = g_ptr_array_new_with_free_func(g_free);
+	while (sql_next(result, "read", &failed, error))
 	{
 		OrmRow *row;
 
@@ -1269,6 +1323,14 @@ sql_get_timeline(
 		g_ptr_array_add(out, g_strdup(orm_row_get_string(row, 0)));
 		*oldest_position = orm_row_get_integer(row, 1);
 	}
+	if (failed)
+	{
+		/* a partial page would read as the start of the room */
+		*oldest_position = before;
+		g_ptr_array_unref(out);
+		return NULL;
+	}
+	g_ptr_array_set_free_func(out, NULL);
 
 	/* Newest-first from SQL; callers get oldest first. */
 	for (i = 0; i < out->len / 2; i++)
@@ -1424,13 +1486,15 @@ matrix_store_sql_list_pickles_internal(
 ){
 	g_autoptr(OrmResult) result = NULL;
 	GPtrArray *out;
+	gboolean failed;
 
+	failed = FALSE;
 	result = sql_query(self, "SELECT id, pickle FROM pickles WHERE kind = ? ORDER BY id",
 	                   param_str(NULL, kind), "read", error);
 	if (result == NULL)
 		return NULL;
 	out = g_ptr_array_new_with_free_func(matrix_store_pickle_row_free_internal);
-	while (orm_result_next(result))
+	while (sql_next(result, "read", &failed, error))
 	{
 		MatrixStorePickleRow *row;
 		OrmRow *orm_row;
@@ -1442,6 +1506,12 @@ matrix_store_sql_list_pickles_internal(
 		row->id = g_strdup(orm_row_get_string(orm_row, 0));
 		row->pickle = g_strdup(orm_row_get_string(orm_row, 1));
 		g_ptr_array_add(out, row);
+	}
+	if (failed)
+	{
+		/* a partial list would restore as if the rest never existed */
+		g_ptr_array_unref(out);
+		return NULL;
 	}
 	return out;
 }
@@ -1463,7 +1533,9 @@ matrix_store_sql_max_index_by_group_internal(
 ){
 	g_autoptr(OrmResult) result = NULL;
 	GHashTable *out;
+	gboolean failed;
 
+	failed = FALSE;
 	result = sql_query(self,
 	                   "SELECT substr(id, 1, instr(id, '|') - 1), "
 	                   "max(CAST(substr(id, instr(id, '|') + 1) AS INTEGER)) "
@@ -1472,7 +1544,7 @@ matrix_store_sql_max_index_by_group_internal(
 	if (result == NULL)
 		return NULL;
 	out = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
-	while (orm_result_next(result))
+	while (sql_next(result, "read", &failed, error))
 	{
 		OrmRow *row = orm_result_get_row(result);
 		gint64 max;
@@ -1483,6 +1555,11 @@ matrix_store_sql_max_index_by_group_internal(
 		if (max < 0 || max >= G_MAXUINT32)
 			continue;
 		g_hash_table_replace(out, g_strdup(orm_row_get_string(row, 0)), GUINT_TO_POINTER((guint)max + 1));
+	}
+	if (failed)
+	{
+		g_hash_table_unref(out);
+		return NULL;
 	}
 	return out;
 }
@@ -1674,7 +1751,9 @@ sql_query_index(
 	const gchar *text;
 	const gchar *dir;
 	gboolean prefix;
+	gboolean failed;
 
+	failed = FALSE;
 	sql = g_string_new("SELECT " INDEX_COLUMNS " FROM event_index WHERE 1");
 	params = NULL;
 	params = where_in(sql, params, "room_id", matrix_event_query_get_rooms(query));
@@ -1721,13 +1800,18 @@ sql_query_index(
 	if (result == NULL)
 		return NULL;
 	out = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_indexed_event_unref);
-	while (orm_result_next(result))
+	while (sql_next(result, "index query", &failed, error))
 	{
 		OrmRow *row;
 
 		row = orm_result_get_row(result);
 		if (row != NULL)
 			g_ptr_array_add(out, row_to_event(row));
+	}
+	if (failed)
+	{
+		g_ptr_array_unref(out);
+		return NULL;
 	}
 	return out;
 }

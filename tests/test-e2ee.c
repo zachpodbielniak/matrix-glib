@@ -8,6 +8,9 @@
  */
 
 #include "mock-e2ee.c"
+#include "store/matrix-store-writer-private.h"
+
+#include <orm.h>
 
 /* ── Fixture: alice and bob, one device each, in one encrypted room ──── */
 
@@ -1611,6 +1614,108 @@ test_persistence(void)
 	pair_teardown(&p);
 }
 
+/* Runs @sql on the closed SQL store at @path, with its key. */
+static void
+run_on_store_file(
+	const gchar *path,
+	GBytes      *key,
+	const gchar *sql
+){
+	g_autoptr(OrmEngine) engine = NULL;
+	g_autoptr(OrmConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	gconstpointer data;
+	gsize len;
+
+	matrix_store_sql_wait_closed_internal(path);
+	engine = orm_engine_new_sqlite(path, &error);
+	g_assert_no_error(error);
+	data = g_bytes_get_data(key, &len);
+	g_assert_true(orm_engine_set_encryption_key(engine, data, len, &error));
+	connection = orm_engine_connect(engine, &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_connection_execute(connection, sql, &error));
+	g_assert_no_error(error);
+	orm_connection_close(connection);
+}
+
+/*
+ * VENTURE #747: a store read that fails at the step (an I/O error,
+ * SQLITE_BUSY, a corrupt page) read as "no account", and start created a
+ * new Olm account over this device's -- new identity keys, every Olm
+ * session gone.  Start must fail with the store's error instead, and the
+ * device must come back with its own keys once the store reads again.
+ */
+static void
+test_persistence_store_read_error(void)
+{
+	MockE2ee *server;
+	E2eeDevice *bob;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *ed = NULL;
+	guint8 raw[MATRIX_STORE_KEY_LEN];
+
+	memset(raw, 0x5a, sizeof(raw));
+	key = matrix_secure_bytes_new(raw, sizeof(raw));
+	base = g_dir_make_tmp("matrix-e2ee-store-XXXXXX", NULL);
+	g_assert_nonnull(base);
+	path = g_build_filename(base, "state", "store.db", NULL);
+
+	/* a device whose account lives in an SQL store */
+	server = mock_e2ee_new();
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	e2ee_device_stop(bob);
+	g_clear_object(&bob->store);
+	bob->store = MATRIX_STORE(matrix_store_sql_new(path, key, &error));
+	g_assert_no_error(error);
+	e2ee_device_start(bob);
+	ed = g_strdup(matrix_crypto_machine_get_ed25519_key(bob->machine));
+	e2ee_device_stop(bob);
+	g_clear_object(&bob->store);
+
+	/* every read of the pickles now fails when stepped */
+	run_on_store_file(path, key,
+	                  "ALTER TABLE pickles RENAME TO pickles_real; "
+	                  "CREATE VIEW pickles AS SELECT * FROM pickles_real "
+	                  "WHERE abs(-9223372036854775807 - 1) IS NOT NULL");
+	bob->store = MATRIX_STORE(matrix_store_sql_new(path, key, &error));
+	g_assert_no_error(error);
+	{
+		g_autoptr(MatrixHttp) http = NULL;
+		g_autoptr(MatrixSession) session = NULL;
+
+		http = mock_http_new(server->mock);
+		matrix_http_set_max_retries(http, 0);
+		bob->client = matrix_client_new(http, bob->secrets, bob->store);
+		session = matrix_session_new(mock_homeserver_get_url(server->mock), bob->user_id, bob->device_id,
+		                             bob->token);
+		g_assert_true(matrix_client_set_session(bob->client, session, NULL));
+		bob->machine = matrix_crypto_machine_new(bob->client, e2ee_next_provider);
+		matrix_crypto_machine_start_async(bob->machine, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_crypto_machine_start_finish(bob->machine, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+		g_clear_error(&error);
+		g_assert_null(matrix_client_get_encryptor(bob->client));
+	}
+	e2ee_device_stop(bob);
+	g_clear_object(&bob->store);
+
+	/* mended: the same device, the same identity */
+	run_on_store_file(path, key, "DROP VIEW pickles; ALTER TABLE pickles_real RENAME TO pickles");
+	bob->store = MATRIX_STORE(matrix_store_sql_new(path, key, &error));
+	g_assert_no_error(error);
+	e2ee_device_start(bob);
+	g_assert_cmpstr(matrix_crypto_machine_get_ed25519_key(bob->machine), ==, ed);
+
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
 int
 main(
 	int   argc,
@@ -1638,5 +1743,6 @@ main(
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);
+	g_test_add_func("/e2ee/persistence/store-read-error", test_persistence_store_read_error);
 	return g_test_run();
 }

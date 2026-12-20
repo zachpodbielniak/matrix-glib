@@ -221,7 +221,7 @@ The client's main context never waits for the store: a test hook stalls every SQ
 
 ** test-e2ee.c
 
-The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to end (verified sender), withheld to unverified devices and the policy opt-ins, rotation, replay, room mismatch, unknown-device attribution, relations in the clear and encrypted attachments, device signature checks, every Olm payload binding broken in turn, unwedging (rate-limited), key request and forwarding between own devices (and refusal of unrequested or foreign forwarded keys), persistence across restarts (no session key in the store in clear; a wrong pickle key refused). See [[file:../e2ee/olm-megolm.org][olm-megolm.org]].
+The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to end (verified sender), withheld to unverified devices and the policy opt-ins, rotation, replay, room mismatch, unknown-device attribution, relations in the clear and encrypted attachments, device signature checks, every Olm payload binding broken in turn, unwedging (rate-limited), key request and forwarding between own devices (and refusal of unrequested or foreign forwarded keys), persistence across restarts (no session key in the store in clear; a wrong pickle key refused; a store read that fails refused, the identity kept). See [[file:../e2ee/olm-megolm.org][olm-megolm.org]].
 
 ** test-e2ee-trust.c
 

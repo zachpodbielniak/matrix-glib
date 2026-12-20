@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <glib/gstdio.h>
+#include <orm.h>
 
 /* SQL-injection-shaped identifiers: stored and returned verbatim. */
 #define EVIL_ROOM  "!r'; DROP TABLE kv; --:example.org"
@@ -623,6 +624,124 @@ test_sql_new_async(void)
 	g_assert_cmpstr(value, ==, "v");
 }
 
+/*
+ * Runs @sql on the closed store file at @path through orm-glib directly,
+ * with the store's key (SQLCipher).
+ */
+static void
+run_on_file(
+	const gchar *path,
+	GBytes      *key,
+	const gchar *sql
+){
+	g_autoptr(OrmEngine) engine = NULL;
+	g_autoptr(OrmConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	gconstpointer data;
+	gsize len;
+
+	matrix_store_sql_wait_closed_internal(path);
+	engine = orm_engine_new_sqlite(path, &error);
+	g_assert_no_error(error);
+	data = g_bytes_get_data(key, &len);
+	g_assert_true(orm_engine_set_encryption_key(engine, data, len, &error));
+	g_assert_no_error(error);
+	connection = orm_engine_connect(engine, &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_connection_execute(connection, sql, &error));
+	g_assert_no_error(error);
+	orm_connection_close(connection);
+}
+
+/*
+ * A table replaced by a view of it that fails when stepped: the read
+ * prepares fine and SQLite reports the failure at the first step, the
+ * way an I/O error, SQLITE_BUSY or a corrupt page does.
+ */
+#define BREAK_TABLE(t) \
+	"ALTER TABLE " t " RENAME TO " t "_real; " \
+	"CREATE VIEW " t " AS SELECT * FROM " t "_real WHERE abs(-9223372036854775807 - 1) IS NOT NULL"
+
+/*
+ * VENTURE #747: orm_result_next() answers FALSE at the end of the rows
+ * and when a step fails, with the error left on the result.  Read as
+ * "no row", a failed read of the Olm account looked like no account and
+ * restore made a new one; lists came back short as success.  Every read
+ * must report the failure.
+ */
+static void
+test_sql_step_error(void)
+{
+	g_autoptr(MatrixStoreSql) store = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *value = NULL;
+	g_auto(GStrv) strv = NULL;
+	gint64 oldest;
+
+	path = db_path();
+	key = test_key(0x47);
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_true(matrix_store_set_pickle(MATRIX_STORE(store), "e2ee.account", "account", "{\"p\":1}", &error));
+	g_assert_true(matrix_store_set_pickle(MATRIX_STORE(store), "e2ee.olm", "k|1", "{\"p\":2}", &error));
+	g_assert_true(matrix_store_set_value(MATRIX_STORE(store), "k", "v", &error));
+	g_assert_true(matrix_store_add_timeline_event(MATRIX_STORE(store), "!r:x", "$a", "{\"a\":1}", FALSE, NULL,
+	                                              &error));
+	g_assert_true(matrix_store_set_state_event(MATRIX_STORE(store), "!r:x", "m.room.name", "", "{\"n\":1}",
+	                                           &error));
+	g_assert_no_error(error);
+	g_clear_object(&store);
+
+	run_on_file(path, key, BREAK_TABLE("pickles") "; " BREAK_TABLE("kv") "; " BREAK_TABLE("timeline") "; "
+	            BREAK_TABLE("state_events"));
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+
+	/* one row: an error, not "none" */
+	value = matrix_store_get_pickle(MATRIX_STORE(store), "e2ee.account", "account", &error);
+	g_assert_null(value);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	value = matrix_store_get_value(MATRIX_STORE(store), "k", &error);
+	g_assert_null(value);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+
+	/* lists: an error, not a short or empty list */
+	rows = matrix_store_list_pickles_internal(MATRIX_STORE(store), "e2ee.olm", &error);
+	g_assert_null(rows);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	strv = matrix_store_list_pickle_ids(MATRIX_STORE(store), "e2ee.olm", &error);
+	g_assert_null(strv);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	strv = matrix_store_get_timeline(MATRIX_STORE(store), "!r:x", G_MAXINT64, 10, &oldest, &error);
+	g_assert_null(strv);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	strv = matrix_store_get_state_events(MATRIX_STORE(store), "!r:x", NULL, &error);
+	g_assert_null(strv);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	g_clear_object(&store);
+
+	/* mended, everything reads back: the failure was the read's */
+	run_on_file(path, key,
+	            "DROP VIEW pickles; ALTER TABLE pickles_real RENAME TO pickles; "
+	            "DROP VIEW kv; ALTER TABLE kv_real RENAME TO kv; "
+	            "DROP VIEW timeline; ALTER TABLE timeline_real RENAME TO timeline; "
+	            "DROP VIEW state_events; ALTER TABLE state_events_real RENAME TO state_events");
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	value = matrix_store_get_pickle(MATRIX_STORE(store), "e2ee.account", "account", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(value, ==, "{\"p\":1}");
+}
+
 int
 main(
 	int   argc,
@@ -637,5 +756,6 @@ main(
 	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
 	g_test_add_func("/store/sql/symlink-swapped-in", test_sql_symlink_swapped_in);
 	g_test_add_func("/store/sql/new-async", test_sql_new_async);
+	g_test_add_func("/store/sql/step-error", test_sql_step_error);
 	return g_test_run();
 }
