@@ -134,7 +134,7 @@ src/e2ee/                           the E2EE protocol layer, provider-independen
                                     matrix-crypto-symmetric-private (OpenSSL AES-CTR/HMAC/HKDF/PBKDF2/SHA-256)
 crypto-shim/                        Rust staticlib "mvz": C ABI over vodozemac (include/mvz.h, src/lib.rs)
 deps/vodozemac/                     submodule, pinned to tag 0.12.0
-deps/orm-glib/                      submodule, pinned to tag v0.3.2 (built with SQLCipher)
+deps/orm-glib/                      submodule, pinned to tag v0.3.3 (built with SQLCipher)
 src/games/                          matrix-game-crypto: commitments, CSPRNG permutations, MatrixGameSraKey (mental poker)
 src/rtc/                            the optional MatrixRTC library (libmatrix-glib-rtc-1.0, RTC=1): matrix-glib-rtc.h,
                                     MatrixRtcCall, MatrixRtcSession, memberships, transports, SFU tokens, ringing,
@@ -221,7 +221,7 @@ One bump per landing, the highest kind it contains: a run of commits that lands 
   ```
 
 - Tag only a commit whose `config.mk` matches the tag, after its build and tests pass. **Never move or delete a pushed tag**; a broken release is fixed by the next micro.
-- **Dependencies are pinned to tags.** `deps/orm-glib` (currently `v0.3.2`) and `deps/vodozemac` (currently `0.12.0`) are bumped deliberately to an upstream tag, with `crypto-shim/Cargo.lock` regenerated and reviewed in the same commit, as `build(deps): <dep> vX.Y.Z -- why`. The full release gate runs against the new pin before it lands. A change needed in orm-glib lands there first, tagged, and is then pinned here.
+- **Dependencies are pinned to tags.** `deps/orm-glib` (currently `v0.3.3`) and `deps/vodozemac` (currently `0.12.0`) are bumped deliberately to an upstream tag, with `crypto-shim/Cargo.lock` regenerated and reviewed in the same commit, as `build(deps): <dep> vX.Y.Z -- why`. The full release gate runs against the new pin before it lands. A change needed in orm-glib lands there first, tagged, and is then pinned here.
 - A version bump is always pushed together with its tag. Anything else still waits for the user to ask.
 
 ## Event Loop
