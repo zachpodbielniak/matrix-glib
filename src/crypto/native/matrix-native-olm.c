@@ -137,6 +137,29 @@ parse_message(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE, "Incomplete Olm message");
 		return FALSE;
 	}
+
+	/*
+	 * Only the canonical encoding is accepted: the bytes received must
+	 * be exactly what encode_message() writes for the fields read.  The
+	 * MAC used to be checked over a re-encoding, so a message carrying
+	 * an unknown field, a repeated one or a padded varint still
+	 * authenticated (VENTURE #912).  Every conforming sender (vodozemac,
+	 * libolm) writes the canonical form, so this rejects only messages
+	 * somebody altered; and with the received bytes equal to the
+	 * re-encoding, the MAC over one is the MAC over the other.
+	 */
+	{
+		g_autoptr(GByteArray) canonical = NULL;
+
+		canonical = encode_message(msg->ratchet_key, msg->chain_index, msg->ciphertext,
+		                           msg->ciphertext_len);
+		if (canonical->len != body || memcmp(canonical->data, raw, body) != 0)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE,
+			                    "Olm message is not canonically encoded");
+			return FALSE;
+		}
+	}
 	msg->mac = raw + body;
 	return TRUE;
 }
@@ -347,18 +370,18 @@ decrypt_with_key(
 	OlmMessage   *msg,
 	GError      **error
 ){
-	g_autoptr(GByteArray) mac_bytes = NULL;
 	guint8 keys[80];
 	guint8 mac[32];
 	GBytes *plaintext;
 
-	(void)raw;
-	(void)raw_len;
 	if (!mn_cipher_keys(mk, MN_KEY_LEN, "OLM_KEYS", keys, error))
 		return NULL;
-	/* MAC over the re-encoded message, as vodozemac does. */
-	mac_bytes = encode_message(msg->ratchet_key, msg->chain_index, msg->ciphertext, msg->ciphertext_len);
-	mn_hmac_sha256(keys + 32, MN_KEY_LEN, mac_bytes->data, mac_bytes->len, mac);
+	/*
+	 * MAC over the bytes as received.  parse_message() has already
+	 * required them to be the canonical encoding, which is what
+	 * vodozemac MACs, so the two agree on every message it accepts.
+	 */
+	mn_hmac_sha256(keys + 32, MN_KEY_LEN, raw, raw_len - MN_MAC_TRUNCATED, mac);
 	if (!mn_equal(mac, msg->mac, MN_MAC_TRUNCATED))
 	{
 		mn_wipe(keys, sizeof(keys));

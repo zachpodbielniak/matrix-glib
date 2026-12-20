@@ -43,7 +43,7 @@ All formats are taken from the Olm/Megolm specifications and checked byte-for-by
 | limits | 5 receiver chains; 40 skipped message keys per chain (oldest evicted); a gap over 2000 is refused; non-contributory DH (all-zero) refused |
 | one-time keys | at most 50 generated per call (=get_max_one_time_keys()=), 5000 stored; a used one-time key is removed, a fallback key (current and previous) stays |
 
-The MAC is computed over the re-encoded message, as vodozemac does, so a peer cannot vary the encoding of an authenticated message.
+Only the canonical encoding is accepted: the bytes received must be exactly what the encoder writes for the fields read (no unknown field, no repeated field, no padded varint), or the message is refused with =MATRIX_ERROR_DECODE= before any key is used. The MAC is then checked over the bytes as received, which are the bytes vodozemac re-encodes and MACs. Up to 0.22.10 the MAC was checked over a re-encoding alone, so a message carrying an extra field still authenticated (malleability, not forgery: the fields that mean anything were covered; VENTURE #912). vodozemac (prost) ignores unknown fields and re-encodes, libolm checks the received bytes; every conforming sender writes the canonical form, which both accept, so the native provider is stricter than either only on messages somebody altered. Test: =/crypto-native/non-canonical=.
 
 ** Megolm (=m.megolm.v1.aes-sha2=)
 
@@ -54,7 +54,7 @@ The MAC is computed over the re-encoded message, as vodozemac does, so a peer ca
 | message | =0x03=, ={1: message index (varint), 2: ciphertext}=, HMAC truncated to 8, Ed25519 signature (64) over everything before it |
 | session key | =0x02 \vert{}\vert{} index (BE32) \vert{}\vert{} R \vert{}\vert{} Ed25519 public key \vert{}\vert{} signature=, verified on import |
 | exported key | =0x01 \vert{}\vert{} index \vert{}\vert{} R \vert{}\vert{} public key= (unsigned) |
-| order | signature checked first, then the ratchet is found (an index before the first known one is =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX=), then the MAC, then decryption |
+| order | canonical encoding checked first (anything else is =MATRIX_ERROR_DECODE=), then the signature over the bytes as received, then the ratchet is found (an index before the first known one is =MATRIX_ERROR_UNKNOWN_MESSAGE_INDEX=), then the MAC over the received body, then decryption |
 
 As with vodozemac, Megolm itself accepts replays; the E2EE layer rejects them.
 

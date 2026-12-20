@@ -490,10 +490,24 @@ inbound_decrypt(
 		return NULL;
 	}
 
-	/* 2. The signature over the re-encoded body and MAC. */
+	/*
+	 * 2. Only the canonical encoding, then the signature over the bytes
+	 * as received.  The signature and the MAC used to be checked over a
+	 * re-encoding of the two fields read, so a message carrying an
+	 * unknown field, a repeated one or a padded varint still verified
+	 * (VENTURE #912).  Every conforming sender (vodozemac, libolm)
+	 * writes the canonical form, so this rejects only altered messages,
+	 * and the received bytes are then exactly what vodozemac verifies.
+	 */
 	body = encode_body((guint32)index, ct, ct_len);
-	g_byte_array_append(body, raw + end, MN_MAC_TRUNCATED);
-	if (!mn_ed_verify(self->signing_key, body->data, body->len, raw + end + MN_MAC_TRUNCATED, error))
+	if (body->len != end || memcmp(body->data, raw, end) != 0)
+	{
+		g_free(raw);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE,
+		                    "Megolm message is not canonically encoded");
+		return NULL;
+	}
+	if (!mn_ed_verify(self->signing_key, raw, end + MN_MAC_TRUNCATED, raw + end + MN_MAC_TRUNCATED, error))
 	{
 		g_free(raw);
 		return NULL;
@@ -514,8 +528,7 @@ inbound_decrypt(
 		g_free(raw);
 		return NULL;
 	}
-	g_byte_array_set_size(body, body->len - MN_MAC_TRUNCATED);
-	mn_hmac_sha256(keys + 32, 32, body->data, body->len, mac);
+	mn_hmac_sha256(keys + 32, 32, raw, end, mac);
 	if (!mn_equal(mac, raw + end, MN_MAC_TRUNCATED))
 	{
 		mn_wipe(keys, sizeof(keys));

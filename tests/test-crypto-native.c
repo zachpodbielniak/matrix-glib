@@ -625,6 +625,120 @@ megolm_interop(
 	}
 }
 
+/* ── Canonical encoding (VENTURE #912) ──────────────────────────────── */
+
+/* Unpadded base64 (Matrix's form) to bytes. */
+static GByteArray *
+b64_bytes(
+	const gchar *b64
+){
+	g_autoptr(GString) padded = g_string_new(b64);
+	guchar *data;
+	gsize len;
+
+	while (padded->len % 4 != 0)
+		g_string_append_c(padded, '=');
+	data = g_base64_decode(padded->str, &len);
+	return g_byte_array_new_take(data, len);
+}
+
+/* Bytes to unpadded base64. */
+static gchar *
+bytes_b64(
+	const GByteArray *bytes
+){
+	gchar *out = g_base64_encode(bytes->data, bytes->len);
+	gchar *eq = strchr(out, '=');
+
+	if (eq != NULL)
+		*eq = '\0';
+	return out;
+}
+
+/*
+ * @message (base64) with an unknown protobuf field (3: varint 1)
+ * inserted just before its @suffix trailing bytes (MAC, or MAC and
+ * signature): the fields that were authenticated are unchanged.
+ */
+static gchar *
+with_unknown_field(
+	const gchar *message,
+	gsize        suffix
+){
+	g_autoptr(GByteArray) raw = b64_bytes(message);
+	g_autoptr(GByteArray) out = g_byte_array_new();
+	static const guint8 extra[] = { 0x18, 0x01 };
+
+	g_assert_cmpuint(raw->len, >, suffix + 1);
+	g_byte_array_append(out, raw->data, raw->len - suffix);
+	g_byte_array_append(out, extra, sizeof(extra));
+	g_byte_array_append(out, raw->data + raw->len - suffix, suffix);
+	return bytes_b64(out);
+}
+
+/*
+ * The native provider checked the Megolm signature and MAC, and the Olm
+ * MAC, over a re-encoding of the fields it read, so a message with an
+ * extra field still authenticated.  It now accepts only the canonical
+ * encoding -- the form every conforming sender writes -- and checks the
+ * bytes it received.
+ */
+static void
+test_native_rejects_non_canonical(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixMegolmSession) out = NULL;
+	g_autoptr(MatrixMegolmInboundSession) in = NULL;
+	g_autoptr(GBytes) got = NULL;
+	g_autofree gchar *session_key = NULL;
+	g_autofree gchar *body = NULL;
+	g_autofree gchar *altered = NULL;
+	OlmPair p;
+	guint32 index;
+	guint type;
+
+	/* Megolm, sent by vodozemac: MAC (8) and signature (64) trail */
+	out = matrix_crypto_provider_create_megolm_session(vz, &error);
+	g_assert_no_error(error);
+	session_key = matrix_megolm_session_get_session_key(out, &error);
+	in = matrix_crypto_provider_create_megolm_inbound_session(nat, session_key, &error);
+	g_assert_no_error(error);
+	body = megolm_encrypt(out, "canonical");
+	altered = with_unknown_field(body, 8 + 64);
+	g_assert_null(matrix_megolm_inbound_session_decrypt(in, altered, &index, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+	g_clear_error(&error);
+	got = matrix_megolm_inbound_session_decrypt(in, body, &index, &error);
+	g_assert_no_error(error);
+	g_assert_true(bytes_is(got, "canonical"));
+	g_clear_pointer(&got, g_bytes_unref);
+	g_clear_pointer(&body, g_free);
+	g_clear_pointer(&altered, g_free);
+
+	/*
+	 * Olm normal message, vodozemac (Alice) to native (Bob): the MAC
+	 * (8) trails.  Bob answering first makes Alice's next one normal.
+	 */
+	olm_pair_init(&p, vz, nat);
+	olm_send(p.b, p.a, "bob replies", 1);
+	{
+		g_autoptr(GBytes) pt = text("normal message");
+
+		body = matrix_olm_session_encrypt(p.a, pt, &type, &error);
+		g_assert_no_error(error);
+		g_assert_cmpuint(type, ==, 1);
+	}
+	altered = with_unknown_field(body, 8);
+	g_assert_null(matrix_olm_session_decrypt(p.b, type, altered, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_DECODE);
+	g_clear_error(&error);
+	/* The refusal consumed nothing: the real message still opens */
+	got = matrix_olm_session_decrypt(p.b, type, body, &error);
+	g_assert_no_error(error);
+	g_assert_true(bytes_is(got, "normal message"));
+	olm_pair_clear(&p);
+}
+
 static void
 test_megolm_vz_to_native(void)
 {
@@ -997,6 +1111,7 @@ main(
 	g_test_add_func("/crypto-native/megolm/vodozemac-to-native", test_megolm_vz_to_native);
 	g_test_add_func("/crypto-native/megolm/native-to-vodozemac", test_megolm_native_to_vz);
 	g_test_add_func("/crypto-native/megolm/ratchet-jumps", test_megolm_ratchet_jumps);
+	g_test_add_func("/crypto-native/non-canonical", test_native_rejects_non_canonical);
 	g_test_add_func("/crypto-native/sas", test_sas_interop);
 	g_test_add_func("/crypto-native/pk", test_pk_interop);
 	g_test_add_func("/crypto-native/ed25519", test_ed25519_interop);
