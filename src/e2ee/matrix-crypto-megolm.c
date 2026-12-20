@@ -1452,6 +1452,10 @@ matrix_crypto_machine_handle_key_request_internal(
 	g_ptr_array_add(devices, device);
 	matrix_crypto_machine_send_olm_async_internal(self, devices, "m.forwarded_room_key", forward,
 	                                              on_forward_sent, NULL);
+	/* The send keeps a private copy; this one holds the exported session
+	 * key and was freed unwiped (VENTURE #831), unlike the m.room_key and
+	 * m.secret.send paths beside it. */
+	matrix_e2ee_json_wipe_object(forward);
 }
 
 /* ── Encryption jobs ─────────────────────────────────────────────────── */
