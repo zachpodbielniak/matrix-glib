@@ -90,6 +90,19 @@ matrix_key_request_free(
 	g_free(request);
 }
 
+void
+matrix_withheld_notice_free(
+	gpointer data
+){
+	MatrixWithheldNotice *notice;
+
+	notice = data;
+	g_free(notice->sender);
+	g_free(notice->sender_key);
+	g_free(notice->code);
+	g_free(notice);
+}
+
 /* ── Inbound sessions ────────────────────────────────────────────────── */
 
 static const gchar *
@@ -544,7 +557,25 @@ matrix_crypto_machine_handle_room_key_internal(
 	}
 }
 
-/* Records an m.room_key.withheld notice (informational, unauthenticated). */
+/*
+ * Records an m.room_key.withheld notice.
+ *
+ * The notice travels in the clear, so its content proves nothing; the
+ * to-device sender is the homeserver's word for which user sent it.  It
+ * used to be stored for any sender with any (or no) sender_key, keyed
+ * only by session and room, so anybody could mark anyone's session as
+ * withheld -- and a withheld session was never requested from our own
+ * devices or looked up in the backup, so a forged notice made a message
+ * permanently unreadable.  The table also grew without bound
+ * (VENTURE #809).
+ *
+ * Now: the sender_key must be the Curve25519 key of a known device of
+ * the sending user; the notice is kept with that sender and key, and
+ * explains an undecryptable event only when the event comes from the
+ * same user and key (decrypt_room_event()).  It never stops the key
+ * request or the backup lookup.  At most MATRIX_E2EE_MAX_WITHHELD are
+ * kept, the oldest evicted first.
+ */
 void
 matrix_crypto_machine_handle_withheld_internal(
 	MatrixCryptoMachine *self,
@@ -554,16 +585,37 @@ matrix_crypto_machine_handle_withheld_internal(
 	const gchar *room_id;
 	const gchar *session_id;
 	const gchar *code;
+	const gchar *sender_key;
+	MatrixWithheldNotice *notice;
 	g_autofree gchar *pair = NULL;
 
 	room_id = matrix_json_object_get_string(content, "room_id");
 	session_id = matrix_json_object_get_string(content, "session_id");
 	code = matrix_json_object_get_string(content, "code");
+	sender_key = matrix_json_object_get_string(content, "sender_key");
 	if (!matrix_id_is_valid_room_id(room_id) || session_id == NULL || strlen(session_id) > 128 || code == NULL ||
-	    strlen(code) > 64)
+	    strlen(code) > 64 || sender_key == NULL || strlen(sender_key) != 43)
 		return;
+	if (matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key) == NULL)
+	{
+		g_debug("E2EE: ignoring a withheld notice from a device the sender does not have");
+		return;
+	}
+
+	notice = g_new0(MatrixWithheldNotice, 1);
+	notice->sender = g_strdup(sender);
+	notice->sender_key = g_strdup(sender_key);
+	notice->code = matrix_sanitize_server_text(code);
 	pair = matrix_e2ee_pair_key(session_id, room_id);
-	g_hash_table_replace(self->withheld_in, g_steal_pointer(&pair), matrix_sanitize_server_text(code));
+	if (!g_hash_table_contains(self->withheld_in, pair))
+		g_queue_push_tail(&self->withheld_order, g_strdup(pair));
+	g_hash_table_replace(self->withheld_in, g_steal_pointer(&pair), notice);
+	while (g_queue_get_length(&self->withheld_order) > MATRIX_E2EE_MAX_WITHHELD)
+	{
+		g_autofree gchar *oldest = g_queue_pop_head(&self->withheld_order);
+
+		g_hash_table_remove(self->withheld_in, oldest);
+	}
 	matrix_crypto_machine_retry_utd_internal(self, session_id);
 }
 
@@ -953,16 +1005,27 @@ matrix_crypto_machine_decrypt_room_event(
 	if (entry == NULL)
 	{
 		g_autofree gchar *pair = NULL;
-		const gchar *withheld;
+		const gchar *event_sender_key;
+		MatrixWithheldNotice *withheld;
 
 		remember_utd(self, event, session_id);
+		event_sender_key = matrix_encrypted_event_get_sender_key(event);
+
+		/* Our own devices and the backup may still hold the key, whatever
+		 * the sender said: a withheld notice never stops either. */
+		request_room_key(self, room_id, session_id, event_sender_key);
+		matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
+
+		/* A notice explains this event only if it came from the event's
+		 * own sender, and from its device key when the event names one
+		 * (newer senders omit the deprecated field; the notice's key was
+		 * checked against the sender's devices when it arrived). */
 		pair = matrix_e2ee_pair_key(session_id, room_id);
 		withheld = g_hash_table_lookup(self->withheld_in, pair);
-		if (withheld != NULL)
+		if (withheld != NULL && g_strcmp0(withheld->sender, sender) == 0 &&
+		    (event_sender_key == NULL || g_strcmp0(withheld->sender_key, event_sender_key) == 0))
 			return fail_event(event, g_error_new(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
-			                                     "The sender withheld the key (%s)", withheld), error);
-		request_room_key(self, room_id, session_id, matrix_encrypted_event_get_sender_key(event));
-		matrix_crypto_machine_lookup_backup_session_internal(self, room_id, session_id);
+			                                     "The sender withheld the key (%s)", withheld->code), error);
 		return fail_event(event, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_KEY,
 		                                             "The room key for this message is not available"), error);
 	}

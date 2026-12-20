@@ -1459,6 +1459,127 @@ test_key_request_flow(void)
 	pair_teardown(&p);
 }
 
+#ifndef MATRIX_E2EE_MAX_WITHHELD
+#define MATRIX_E2EE_MAX_WITHHELD (2000) /* the bound, for a build without it */
+#endif
+
+/* Delivers a plaintext m.room_key.withheld to @device's machine. */
+static void
+inject_withheld(
+	E2eeDevice  *device,
+	const gchar *sender,
+	const gchar *sender_key,
+	const gchar *session_id,
+	const gchar *code
+){
+	g_autoptr(JsonObject) event = NULL;
+	JsonObject *content;
+
+	event = json_object_new();
+	json_object_set_string_member(event, "type", "m.room_key.withheld");
+	json_object_set_string_member(event, "sender", sender);
+	content = json_object_new();
+	json_object_set_string_member(content, "algorithm", MATRIX_MEGOLM_ALGORITHM);
+	json_object_set_string_member(content, "room_id", E2EE_ROOM);
+	json_object_set_string_member(content, "session_id", session_id);
+	json_object_set_string_member(content, "code", code);
+	if (sender_key != NULL)
+		json_object_set_string_member(content, "sender_key", sender_key);
+	json_object_set_object_member(event, "content", content);
+	matrix_crypto_machine_handle_to_device_internal(device->machine, event);
+}
+
+/*
+ * VENTURE #809: m.room_key.withheld arrives in the clear and was taken
+ * from anybody, for any session.  A withheld session was then never
+ * requested from our own devices nor looked up in the backup, so a
+ * forged notice made a message permanently unreadable; and the table had
+ * no bound.  Here bob forges notices for alice's session before ALICE2
+ * sees the message: ALICE2 still asks ALICE1, gets the key and reads it.
+ * A notice whose sender_key is not one of the sender's devices is not
+ * kept at all, a genuine one from alice still does not stop the request,
+ * and the table stays bounded.
+ */
+static void
+test_withheld_forged_does_not_block(void)
+{
+	Pair p;
+	E2eeDevice *alice2;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autofree gchar *session_id = NULL;
+	g_autofree gchar *pair = NULL;
+	MatrixOutboundEntry *entry;
+	const gchar *bob_curve;
+	const gchar *alice_curve;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "the key is not withheld");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_nonnull(entry);
+	session_id = g_strdup(entry->session_id);
+	pair = matrix_e2ee_pair_key(session_id, E2EE_ROOM);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+
+	alice2 = e2ee_device_new(p.server, E2EE_USER_A, "ALICE2");
+	e2ee_trust(alice2, p.alice);
+	e2ee_trust(p.alice, alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	bob_curve = matrix_crypto_machine_get_curve25519_key(p.bob->machine);
+	alice_curve = matrix_crypto_machine_get_curve25519_key(p.alice->machine);
+
+	/* bob claims alice's device key: not a device of bob's, not kept */
+	inject_withheld(alice2, E2EE_USER_B, alice_curve, session_id, "m.unverified");
+	g_assert_false(g_hash_table_contains(alice2->machine->withheld_in, pair));
+	/* no sender_key at all: not kept */
+	inject_withheld(alice2, E2EE_USER_B, NULL, session_id, "m.unverified");
+	g_assert_false(g_hash_table_contains(alice2->machine->withheld_in, pair));
+	/* bob, with his own key, about alice's session: kept as his word,
+	 * which says nothing about alice's events */
+	inject_withheld(alice2, E2EE_USER_B, bob_curve, session_id, "m.blacklisted");
+
+	/* ALICE2 sees the message: bob's notice is not about alice's event,
+	 * and the request to ALICE1 goes out regardless. */
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	event = last_event(alice2);
+	g_assert_null(body_of_decrypted(event));
+	g_assert_true(g_error_matches(matrix_encrypted_event_get_decryption_error(MATRIX_ENCRYPTED_EVENT(event)),
+	                              MATRIX_ERROR, MATRIX_ERROR_KEY));
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, 1);
+
+	/* Even alice's own notice explains the error but stops nothing. */
+	inject_withheld(alice2, E2EE_USER_A, alice_curve, session_id, "m.unverified");
+	g_assert_true(g_error_matches(matrix_encrypted_event_get_decryption_error(MATRIX_ENCRYPTED_EVENT(event)),
+	                              MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED));
+
+	/* ALICE1 answers and ALICE2 reads the message. */
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "the key is not withheld");
+
+	/* Bounded: a flood keeps the newest MATRIX_E2EE_MAX_WITHHELD. */
+	for (i = 0; i < MATRIX_E2EE_MAX_WITHHELD + 50; i++)
+	{
+		g_autofree gchar *flood = g_strdup_printf("flood-session-%u", i);
+
+		inject_withheld(alice2, E2EE_USER_B, bob_curve, flood, "m.unverified");
+	}
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->withheld_in), <=, MATRIX_E2EE_MAX_WITHHELD);
+	{
+		g_autofree gchar *newest = g_strdup_printf("flood-session-%u", MATRIX_E2EE_MAX_WITHHELD + 49);
+		g_autofree gchar *newest_pair = matrix_e2ee_pair_key(newest, E2EE_ROOM);
+
+		g_assert_true(g_hash_table_contains(alice2->machine->withheld_in, newest_pair));
+	}
+
+	e2ee_device_free(alice2);
+	pair_teardown(&p);
+}
+
 static void
 test_key_request_unverified_ignored(void)
 {
@@ -1741,6 +1862,7 @@ main(
 	g_test_add_func("/e2ee/megolm/edit-own-after-remote-echo", test_megolm_edit_own_after_remote_echo);
 	g_test_add_func("/e2ee/megolm/voice-message", test_megolm_voice_message);
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
+	g_test_add_func("/e2ee/megolm/withheld-forged-does-not-block", test_withheld_forged_does_not_block);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);
 	g_test_add_func("/e2ee/persistence/store-read-error", test_persistence_store_read_error);

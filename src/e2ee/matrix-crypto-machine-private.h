@@ -71,10 +71,24 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
 #define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
 #define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
+/* m.room_key.withheld notices remembered (oldest evicted first). */
+#define MATRIX_E2EE_MAX_WITHHELD           (2000)
 #define MATRIX_E2EE_MAX_PLAINTEXT          (64 * 1024)
 #define MATRIX_E2EE_UNWEDGE_INTERVAL_MS    (G_GINT64_CONSTANT(60) * 60 * 1000)
 #define MATRIX_E2EE_OTK_TARGET_DIVISOR     (2)
 #define MATRIX_E2EE_TO_DEVICE_BATCH        (100)
+
+/*
+ * An m.room_key.withheld notice we accepted: who sent it and from which
+ * device key.  It explains an undecryptable event only when the event
+ * comes from that same user and Curve25519 key (VENTURE #809).
+ */
+typedef struct
+{
+	gchar *sender;
+	gchar *sender_key;
+	gchar *code;
+} MatrixWithheldNotice;
 
 /* ── Devices and identities ──────────────────────────────────────────── */
 
@@ -263,7 +277,8 @@ struct _MatrixCryptoMachine
 	guint                 replay_waiting;/* events in replay_lookups */
 	GHashTable           *utd;           /* session_id -> GPtrArray<GWeakRef*> */
 	guint                 utd_count;
-	GHashTable           *withheld_in;   /* "session_id|room_id" -> code received */
+	GHashTable           *withheld_in;   /* "session_id|room_id" -> MatrixWithheldNotice* */
+	GQueue                withheld_order;/* its keys, oldest first (eviction) */
 	GHashTable           *room_jobs;     /* room_id -> GQueue<GTask*> of encrypt jobs */
 	GHashTable           *members_loaded;/* room_id -> GHashTable of user ids from /members */
 	GHashTable           *key_requests;  /* request_id -> MatrixKeyRequest* */
@@ -759,6 +774,11 @@ matrix_outbound_entry_free(
 
 G_GNUC_INTERNAL void
 matrix_key_request_free(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_withheld_notice_free(
 	gpointer data
 );
 

@@ -48,14 +48,14 @@ A normal message no session can decrypt means the session is wedged: the machine
 
 A key for a known session id with a *different* sender key is refused. An existing session is replaced only by a strictly better one: a lower first known index without losing trust, or more trust without losing history. Trust is never upgraded for forwarded or backup keys. New keys emit =room-key-received=, schedule a backup upload and retry remembered undecryptable events of that session.
 
-=m.room_key.withheld= notices are recorded (sanitised code) and reported on undecryptable events; they are unauthenticated and informational only.
+=m.room_key.withheld= notices are recorded (sanitised code, sender, sender key; at most 2000, oldest evicted first) and reported on undecryptable events; they are unauthenticated and informational only. A notice whose =sender_key= is not a known device of the to-device sender is dropped; one is reported on an event only when the event's sender (and sender key, when present) matches; and a withheld session is still requested from our own devices and looked up in the backup (invariant 35).
 
 ** Decrypting
 
 =matrix_crypto_machine_decrypt_room_event()=, called by the timeline hook:
 
 1. Shape: =m.megolm.v1.aes-sha2=, room, session id, ciphertext, event id, sender.
-2. Session lookup by (room, session id). Missing: the event is remembered (weakly, at most 2000) for a retry, a key request is sent (below), and the failure is =MATRIX_ERROR_KEY=, or =MATRIX_ERROR_UNTRUSTED= naming the withheld code.
+2. Session lookup by (room, session id). Missing: the event is remembered (weakly, at most 2000) for a retry, a key request is sent (below), and the failure is =MATRIX_ERROR_KEY=, or =MATRIX_ERROR_UNTRUSTED= naming the withheld code when the event's own sender withheld it; the request and the backup lookup go out either way.
 3. Megolm decryption (an unknown message index is remembered and requested too).
 4. The plaintext must be an object with a string =type= (not =m.room.encrypted=), an object =content=, and a =room_id= equal to the event's room (=MATRIX_ERROR_PROTOCOL= otherwise). This is checked *before* the replay record, so a copy moved to another room cannot claim the index.
 5. Replay: (session id, message index) → (event id, =origin_server_ts=) is looked up in a bounded cache and, for an index at or below the session's recorded bound that the cache does not hold, read from the store on its own thread while the event waits (=G_IO_ERROR_PENDING=, decrypted again when the record is in); it is recorded on first sight. The same event again is fine; another event id or timestamp at a used index is =MATRIX_ERROR_REPLAY= with a security warning. See [[file:machine.org::*Replay checks without the main loop][machine]].

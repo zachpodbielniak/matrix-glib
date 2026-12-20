@@ -149,7 +149,7 @@ Only =curve25519-hkdf-sha256=, =sha256= and =hkdf-hmac-sha256.v2= are accepted. 
 
 ** 35. Withheld notices are informational only — enforced
 
-=m.room_key.withheld= is unauthenticated; it only changes the error shown for an undecryptable event (=MATRIX_ERROR_UNTRUSTED= naming the code, sanitised) and never affects keys or trust. Test: =/e2ee/megolm/withheld-unverified=.
+=m.room_key.withheld= is unauthenticated; it only changes the error shown for an undecryptable event (=MATRIX_ERROR_UNTRUSTED= naming the code, sanitised) and never affects keys or trust. A notice is kept only when its =sender_key= is the Curve25519 key of a known device of the to-device sender, and it explains an event only when that event comes from the same user (and the same device key, when the event names one). It never stops the key request to our own verified devices or the backup lookup: before 0.22.10 a notice from anybody, about anybody's session, did both, so a forged one made a message permanently unreadable (VENTURE #809). At most 2000 notices are kept, the oldest evicted first. Tests: =/e2ee/megolm/withheld-unverified=, =/e2ee/megolm/withheld-forged-does-not-block=.
 
 ** 36. In-room verification messages get a session of their own — enforced
 

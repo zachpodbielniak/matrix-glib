@@ -206,6 +206,7 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->replay_lookups, g_hash_table_unref);
 	g_clear_pointer(&self->utd, g_hash_table_unref);
 	g_clear_pointer(&self->withheld_in, g_hash_table_unref);
+	g_queue_clear_full(&self->withheld_order, g_free);
 	g_clear_pointer(&self->room_jobs, g_hash_table_unref);
 	g_clear_pointer(&self->members_loaded, g_hash_table_unref);
 	g_clear_pointer(&self->key_requests, g_hash_table_unref);
@@ -308,7 +309,8 @@ matrix_crypto_machine_init(
 	self->replay_lookups = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                             (GDestroyNotify)g_ptr_array_unref);
 	self->utd = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, utd_list_free);
-	self->withheld_in = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	self->withheld_in = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, matrix_withheld_notice_free);
+	g_queue_init(&self->withheld_order);
 	self->room_jobs = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, job_queue_free);
 	self->members_loaded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
 	                                             (GDestroyNotify)g_hash_table_unref);
