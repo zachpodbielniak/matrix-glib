@@ -225,6 +225,7 @@ matrix_crypto_machine_finalize(
 	g_free(self->backup_public_key);
 	g_clear_pointer(&self->backup_key, g_bytes_unref);
 	g_clear_pointer(&self->verifications, g_hash_table_unref);
+	g_clear_pointer(&self->verifications_ended, g_hash_table_unref);
 	G_OBJECT_CLASS(matrix_crypto_machine_parent_class)->finalize(object);
 }
 
@@ -319,6 +320,7 @@ matrix_crypto_machine_init(
 	self->backup_lookups = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->secret_requests = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->verifications = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	self->verifications_ended = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->backup_state = MATRIX_KEY_BACKUP_STATE_UNKNOWN;
 }
 

@@ -1886,6 +1886,55 @@ test_request_cap_per_sender(void)
 	flow_teardown(&f);
 }
 
+/*
+ * VENTURE #810: a flow stayed in the machine's table for good once it
+ * began, so a peer that sent request after request and cancelled each
+ * grew it without end.  Ended flows are removed now; their ids are
+ * remembered, so the same request replayed is still not a new flow.
+ */
+static void
+test_request_ended_flows_removed(void)
+{
+	Flow f;
+	gint64 now;
+	guint requests;
+	guint i;
+
+	flow_setup(&f, FALSE);
+	now = g_get_real_time() / 1000;
+	for (i = 0; i < 40; i++)
+	{
+		g_autofree gchar *flow_id = g_strdup_printf("spam-%u", i);
+		g_autoptr(JsonObject) cancel = NULL;
+
+		inject_request(&f, E2EE_USER_A, "ALICE1", flow_id, now);
+		cancel = json_object_new();
+		json_object_set_string_member(cancel, "transaction_id", flow_id);
+		json_object_set_string_member(cancel, "code", "m.user");
+		json_object_set_string_member(cancel, "reason", "never mind");
+		inject_plain(f.bob, E2EE_USER_A, "m.key.verification.cancel", cancel);
+		e2ee_settle(f.alice, f.bob, NULL);
+		g_assert_cmpint(matrix_verification_request_get_state(f.incoming), ==,
+		                MATRIX_VERIFICATION_STATE_CANCELLED);
+	}
+	g_assert_cmpuint(f.requests, ==, 40);
+	/* at most the last one waits for the next message to be pruned */
+	g_assert_cmpuint(g_hash_table_size(f.bob->machine->verifications), <=, 1);
+
+	/* A replay of an ended request is not a new flow. */
+	requests = f.requests;
+	inject_request(&f, E2EE_USER_A, "ALICE1", "spam-3", now);
+	g_assert_cmpuint(f.requests, ==, requests);
+	g_assert_cmpuint(g_hash_table_size(f.bob->machine->verifications), ==, 0);
+
+	/* A fresh one is still taken, and the ended one the application
+	 * holds is detached, not freed. */
+	inject_request(&f, E2EE_USER_A, "ALICE1", "after-spam", now);
+	g_assert_cmpuint(f.requests, ==, requests + 1);
+	g_assert_cmpstr(matrix_verification_request_get_flow_id(f.incoming), ==, "after-spam");
+	flow_teardown(&f);
+}
+
 /* Over 5 minutes in the future: ignored.  Within: taken. */
 static void
 test_request_future_timestamp(void)
@@ -2049,6 +2098,7 @@ main(
 	g_test_add_func("/e2ee/verification/request-device-id-control-chars", test_request_device_id_control_chars);
 	g_test_add_func("/e2ee/verification/request-unlisted-device", test_request_unlisted_device);
 	g_test_add_func("/e2ee/verification/request-cap-per-sender", test_request_cap_per_sender);
+	g_test_add_func("/e2ee/verification/ended-flows-removed", test_request_ended_flows_removed);
 	g_test_add_func("/e2ee/verification/request-future-timestamp", test_request_future_timestamp);
 	g_test_add_func("/e2ee/verification/allow-plaintext-property", test_allow_plaintext_property);
 	g_test_add_func("/e2ee/verification/default-plaintext-sibling-injection",

@@ -145,7 +145,7 @@ A cross-signing seed from secret storage or secret sharing is accepted only if i
 
 ** 34. SAS: nothing is revealed or trusted early — enforced
 
-Only =curve25519-hkdf-sha256=, =sha256= and =hkdf-hmac-sha256.v2= are accepted. The commitment is checked in constant time. The other side's MAC is checked only after the local user confirmed and, if it already arrived, before our MAC is sent, so a mismatch never hands out a valid MAC. Unknown key ids are ignored but the other device's own key must verify. Devices and master keys are marked verified only after both MACs verified. Any unexpected message cancels the flow; third parties cannot affect it; flows time out after ten minutes and stale requests are ignored. Every message is bound to the flow's device (invariant 69). Tests: =/e2ee/verification/*=.
+Only =curve25519-hkdf-sha256=, =sha256= and =hkdf-hmac-sha256.v2= are accepted. The commitment is checked in constant time. The other side's MAC is checked only after the local user confirmed and, if it already arrived, before our MAC is sent, so a mismatch never hands out a valid MAC. Unknown key ids are ignored but the other device's own key must verify. Devices and master keys are marked verified only after both MACs verified. Any unexpected message cancels the flow; third parties cannot affect it; flows time out after ten minutes and stale requests are ignored; an ended flow leaves the machine's table and its id is refused as a new request while it could still be fresh (=/e2ee/verification/ended-flows-removed=). Every message is bound to the flow's device (invariant 69). Tests: =/e2ee/verification/*=.
 
 ** 35. Withheld notices are informational only — enforced
 

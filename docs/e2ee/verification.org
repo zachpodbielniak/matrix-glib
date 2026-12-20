@@ -110,6 +110,10 @@ A request reaches the application (=MatrixCryptoMachine::verification-request=) 
 
 The flow's ten-minute timeout runs from the start, so a request waiting for the device list still times out.
 
+* Ended flows
+
+A flow that has ended (done or cancelled) and has nothing left to send is taken out of the machine's table the next time a verification message arrives or a flow is started, and detached from the machine: an application that still holds it keeps a final, read-only object. Its flow id is remembered until a request carrying it could no longer pass the freshness check (=MATRIX_VERIFICATION_TIMEOUT_MS= plus =MATRIX_VERIFICATION_FUTURE_SKEW_MS=, at most 1024 ids, oldest dropped first), so a replayed or re-read request is not a new flow. Before 0.22.10 nothing was ever removed, and a peer that sent request after request and cancelled each grew the table for the life of the machine (VENTURE #810). Test: =/e2ee/verification/ended-flows-removed=.
+
 * In-room verification
 
 In an encrypted room the request and every later message are Megolm messages. Each one is encrypted in a one-message session of its own, shared with our devices by policy and with every non-blocked device of the other party, so in-room verification works under the default policy (=MATRIX_KEY_SHARE_VERIFIED=) with Element and other clients. The room's own session is never shared this way: other messages stay withheld from the unverified devices. See invariant 36 in [[file:../security/stricter-than-spec.org][stricter than spec]]. A failure to encrypt the opening request cancels the flow (=m.user=). In-room messages from ourselves (our own echo) are ignored; only live events start or advance a flow.

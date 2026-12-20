@@ -2090,6 +2090,87 @@ dispatch(
 		cancel_with(self, "m.unexpected_message", "Unknown verification message");
 }
 
+/*
+ * Takes ended flows out of the machine's table.
+ *
+ * A flow went into the table when it began and nothing ever took it
+ * out, so every request a peer sent and cancelled -- or that timed out,
+ * or that we refused -- stayed for the life of the machine, with its
+ * SAS state and outbox (VENTURE #810).  A flow that has ended and has
+ * nothing left to send is removed and detached (the application may
+ * still hold it; it is final and needs the machine no more).  Its id is
+ * remembered until a request carrying it could no longer pass the
+ * freshness check (the timeout plus the allowed clock skew), so a
+ * replayed or re-read request is not a new flow; at most
+ * MATRIX_E2EE_MAX_ENDED_FLOWS ids, the oldest dropped first.
+ *
+ * Called where flows are added or looked up, never from inside a flow's
+ * own code, so no flow is in use while it runs.
+ */
+void
+matrix_crypto_machine_prune_verifications_internal(
+	MatrixCryptoMachine *self
+){
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+	gint64 now;
+	gint64 horizon;
+
+	if (self->verifications == NULL || self->verifications_ended == NULL)
+		return;
+	now = g_get_real_time() / 1000;
+	horizon = now - MATRIX_VERIFICATION_TIMEOUT_MS - MATRIX_VERIFICATION_FUTURE_SKEW_MS;
+
+	/* 1. Forget ended ids that can no longer come back fresh. */
+	g_hash_table_iter_init(&iter, self->verifications_ended);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		if (*(gint64 *)value < horizon)
+			g_hash_table_iter_remove(&iter);
+	}
+
+	/* 2. Move ended flows with nothing in flight out of the table (an
+	 *    in-room flow can be there under two keys). */
+	g_hash_table_iter_init(&iter, self->verifications);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		MatrixVerificationRequest *request;
+		gint64 *ended;
+
+		request = value;
+		if (!is_final(request) || request->sending || !g_queue_is_empty(&request->outbox))
+			continue;
+		ended = g_new(gint64, 1);
+		*ended = now;
+		g_hash_table_replace(self->verifications_ended, g_strdup(key), ended);
+		matrix_verification_request_detach_internal(request);
+		g_hash_table_iter_remove(&iter);
+	}
+
+	/* 3. Bound the remembered ids: drop the oldest. */
+	while (g_hash_table_size(self->verifications_ended) > MATRIX_E2EE_MAX_ENDED_FLOWS)
+	{
+		gpointer oldest_key;
+		gint64 oldest;
+
+		oldest_key = NULL;
+		oldest = G_MAXINT64;
+		g_hash_table_iter_init(&iter, self->verifications_ended);
+		while (g_hash_table_iter_next(&iter, &key, &value))
+		{
+			if (*(gint64 *)value < oldest)
+			{
+				oldest = *(gint64 *)value;
+				oldest_key = key;
+			}
+		}
+		if (oldest_key == NULL)
+			break;
+		g_hash_table_remove(self->verifications_ended, oldest_key);
+	}
+}
+
 /* How many incoming flows @sender has open with us. */
 static guint
 open_incoming_flows(
@@ -2215,6 +2296,7 @@ matrix_crypto_machine_handle_verification_internal(
 
 	if (content == NULL || sender == NULL)
 		return;
+	matrix_crypto_machine_prune_verifications_internal(self);
 	from_device = matrix_json_object_get_string(content, "from_device");
 	/* Our own echo (in-room) is not a message to us. */
 	if (g_strcmp0(sender, self->user_id) == 0 && (from_device == NULL || g_strcmp0(from_device, self->device_id) == 0))
@@ -2252,6 +2334,7 @@ matrix_crypto_machine_handle_verification_internal(
 		    timestamp < now - MATRIX_VERIFICATION_TIMEOUT_MS || timestamp > now + MATRIX_VERIFICATION_FUTURE_SKEW_MS ||
 		    !methods_usable(content) ||
 		    g_hash_table_contains(self->verifications, flow_id) ||
+		    g_hash_table_contains(self->verifications_ended, flow_id) ||
 		    (g_strcmp0(sender, self->user_id) == 0 && g_strcmp0(from_device, self->device_id) == 0))
 		{
 			g_debug("E2EE: ignored a verification request from %s", sender);
@@ -2347,6 +2430,7 @@ matrix_crypto_machine_request_device_verification(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Unknown device");
 		return NULL;
 	}
+	matrix_crypto_machine_prune_verifications_internal(self);
 	now = g_get_real_time() / 1000;
 	flow_id = matrix_http_new_transaction_id();
 	request = matrix_verification_request_new_internal(self, flow_id, NULL, user_id, device_id, TRUE, now);
@@ -2394,6 +2478,7 @@ matrix_crypto_machine_request_user_verification(
 		return NULL;
 	}
 
+	matrix_crypto_machine_prune_verifications_internal(self);
 	/* The flow id becomes the request's event id once it is sent. */
 	placeholder = matrix_http_new_transaction_id();
 	request = matrix_verification_request_new_internal(self, placeholder, matrix_room_get_room_id(room), user_id,

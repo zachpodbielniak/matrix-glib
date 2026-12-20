@@ -61,6 +61,9 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_SECRET_DEHYDRATED    "e2ee-dehydrated-device-key"
 
 /* Bounds on state derived from the network. */
+/* Ended verification flow ids remembered (so a replayed request is not
+ * a new flow) until the request could no longer be fresh. */
+#define MATRIX_E2EE_MAX_ENDED_FLOWS        (1024)
 #define MATRIX_E2EE_MAX_DEVICES_PER_USER   (1000)
 #define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
@@ -310,7 +313,8 @@ struct _MatrixCryptoMachine
 	guint                 backup_lookups_in_flight;
 
 	/* Verification. */
-	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* */
+	GHashTable           *verifications; /* flow id -> MatrixVerificationRequest* (open or just ended) */
+	GHashTable           *verifications_ended; /* flow id -> gint64* ms it ended: refused if seen again */
 	gboolean              verification_allow_plaintext; /* :verification-allow-plaintext */
 	gboolean              verification_send_plaintext;  /* tests: send to-device steps in the clear, as Element does */
 
@@ -1070,6 +1074,11 @@ matrix_crypto_machine_set_verification_send_plaintext_for_testing(
 G_GNUC_INTERNAL void
 matrix_verification_request_detach_internal(
 	MatrixVerificationRequest *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_prune_verifications_internal(
+	MatrixCryptoMachine *self
 );
 
 /*
