@@ -1554,10 +1554,14 @@ apply_receipts(
 				 * ones may move: a full table still updates a key it
 				 * holds and only refuses a new one.  Checked before the
 				 * key was built, the cap froze every receipt in the room
-				 * once 20000 were held (VENTURE #815).
+				 * once 20000 were held (VENTURE #815).  Our own
+				 * receipts are never refused: they are a handful (one
+				 * per kind and thread) and the unread counts start at
+				 * them.
 				 */
 				if (g_hash_table_size(self->receipts) >= MAX_RECEIPTS &&
-				    !g_hash_table_contains(self->receipts, key))
+				    !g_hash_table_contains(self->receipts, key) &&
+				    g_strcmp0(user_id, matrix_room_get_own_user_id_internal(self)) != 0)
 				{
 					g_free(key);
 					continue;
@@ -2394,11 +2398,20 @@ matrix_room_process_sync_internal(
 		}
 	}
 
-	/* Per-thread server counts (filter unread_thread_notifications). */
+	/*
+	 * Per-thread server counts (filter unread_thread_notifications).  The
+	 * server lists only threads that have notifications, and leaves the
+	 * object out when none has: an entry that carries the room's counts
+	 * (unread_notifications) replaces every thread's, so a thread read
+	 * here or elsewhere is no longer kept unread for the rest of the
+	 * session by its last nonzero count.
+	 */
 	{
 		JsonObject *by_thread;
 
 		by_thread = matrix_json_get_object(room_json, "unread_thread_notifications");
+		if ((unread != NULL || by_thread != NULL) && g_hash_table_size(self->thread_counts) > 0)
+			g_hash_table_remove_all(self->thread_counts);
 		if (by_thread != NULL)
 		{
 			JsonObjectIter iter;
@@ -4444,13 +4457,75 @@ timeline_position(
 	return -1;
 }
 
-/* Whether anyone but @user_id sent an event after @position (local
- * echoes are ours and do not count). */
+/*
+ * matrix_room_event_thread_internal:
+ *
+ * The thread @event belongs to: the root id of a thread reply, read from
+ * the decrypted content when there is one (megolm keeps m.relates_to in
+ * the clear, and decryption copies it in), else "" for the main timeline.
+ * A thread root is part of the main timeline.
+ */
+const gchar *
+matrix_room_event_thread_internal(
+	MatrixEvent *event
+){
+	MatrixEvent *subject;
+	MatrixRelation *relation;
+
+	subject = event;
+	if (MATRIX_IS_ENCRYPTED_EVENT(event) &&
+	    matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)) != NULL)
+		subject = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
+	relation = matrix_event_get_relation(subject);
+	if (relation != NULL && matrix_relation_get_relation_type(relation) == MATRIX_RELATION_TYPE_THREAD &&
+	    matrix_relation_get_event_id(relation) != NULL)
+		return matrix_relation_get_event_id(relation);
+	return "";
+}
+
+/*
+ * matrix_room_get_own_receipt_internal:
+ *
+ * Our own receipt of @receipt_type for @thread_id (NULL or "" for the
+ * unthreaded one, "main", or a thread root), with its timestamp, which
+ * the unread counts fall back to when its event is not loaded.
+ *
+ * Returns: (transfer none) (nullable): the receipt
+ */
+MatrixReceipt *
+matrix_room_get_own_receipt_internal(
+	MatrixRoom        *self,
+	MatrixReceiptType  receipt_type,
+	const gchar       *thread_id
+){
+	g_autofree gchar *key = NULL;
+	const gchar *user_id;
+
+	user_id = matrix_room_get_own_user_id_internal(self);
+	if (user_id == NULL)
+		return NULL;
+	key = g_strdup_printf("%s" STATE_KEY_SEP "%d" STATE_KEY_SEP "%s", user_id, (gint)receipt_type,
+	                      thread_id != NULL ? thread_id : "");
+	return g_hash_table_lookup(self->receipts, key);
+}
+
+/*
+ * newer_from_others:
+ *
+ * Whether anyone but @user_id sent an event after @position that a
+ * receipt for @scope does not cover: every event for an unthreaded
+ * receipt (@scope NULL), the main timeline's for a main-timeline one
+ * (""), the thread's replies for a thread receipt (its root id).  Local
+ * echoes are ours and do not count.  Scoped, a thread just read is not
+ * kept unread by a later message in the main timeline (or another
+ * thread), which its receipt never covered.
+ */
 static gboolean
 newer_from_others(
 	MatrixRoom  *self,
 	gint64       position,
-	const gchar *user_id
+	const gchar *user_id,
+	const gchar *scope
 ){
 	guint n;
 	guint i;
@@ -4461,7 +4536,9 @@ newer_from_others(
 		g_autoptr(MatrixEvent) item = NULL;
 
 		item = g_list_model_get_item(G_LIST_MODEL(self->timeline), i);
-		if (!matrix_event_is_local_echo(item) && g_strcmp0(matrix_event_get_sender(item), user_id) != 0)
+		if (matrix_event_is_local_echo(item) || g_strcmp0(matrix_event_get_sender(item), user_id) == 0)
+			continue;
+		if (scope == NULL || strcmp(matrix_room_event_thread_internal(item), scope) == 0)
 			return TRUE;
 	}
 	return FALSE;
@@ -4478,12 +4555,15 @@ newer_from_others(
  * 1. The receipt goes into the room's receipts, as a sync would put it,
  *    but never backwards: a receipt already on a later loaded event
  *    stays (servers ignore a receipt older than the current one).
- * 2. When nothing from anyone else came after the receipt's event in the
- *    loaded timeline, the server's counts for what the receipt covers
- *    are zero, and are set so: the room's notification and highlight
- *    counts for an unthreaded or main-timeline receipt, every thread's
- *    for an unthreaded one, the thread's own for a thread receipt.  An
- *    event the timeline does not hold leaves the counts to the server.
+ * 2. When nothing from anyone else that the receipt covers (everything
+ *    for an unthreaded receipt, the main timeline for a main one, the
+ *    thread's replies for a thread one) came after the receipt's event
+ *    in the loaded timeline, the server's counts for what the receipt
+ *    covers are zero, and are set so: the room's notification and
+ *    highlight counts for an unthreaded or main-timeline receipt, every
+ *    thread's for an unthreaded one, the thread's own for a thread
+ *    receipt.  An event the timeline does not hold leaves the counts to
+ *    the server, except a thread receipt on the thread's newest reply.
  * 3. The fully-read marker the read markers moved.
  *
  * The next sync still replaces all of it with what the server says.
@@ -4494,6 +4574,7 @@ apply_own_receipt(
 	const OwnReceipt *receipt
 ){
 	const gchar *user_id;
+	const gchar *scope;
 	gint64 position;
 
 	user_id = matrix_room_get_own_user_id_internal(self);
@@ -4528,8 +4609,8 @@ apply_own_receipt(
 					return;
 			}
 		}
-		else if (g_hash_table_size(self->receipts) >= MAX_RECEIPTS)
-			store = FALSE;
+		/* never refused for a full table: the unread counts start at
+		 * our own receipts (see apply_receipts()) */
 		if (store)
 		{
 			g_hash_table_replace(self->receipts, g_steal_pointer(&key),
@@ -4539,8 +4620,19 @@ apply_own_receipt(
 		}
 	}
 
-	/* 2. the counts it clears */
-	if (position < 0 || newer_from_others(self, position, user_id))
+	/* 2. the counts it clears.  A thread receipt on the thread's newest
+	 *    reply clears the thread even when the room's timeline does not
+	 *    hold that reply (it came from /relations): nothing can be newer. */
+	scope = receipt->thread_id == NULL ? NULL
+	      : strcmp(receipt->thread_id, "main") == 0 ? "" : receipt->thread_id;
+	if (position < 0)
+	{
+		if (scope != NULL && *scope != '\0' &&
+		    g_strcmp0(matrix_room_thread_latest_internal(self, scope), receipt->event_id) == 0)
+			g_hash_table_remove(self->thread_counts, scope);
+		return;
+	}
+	if (newer_from_others(self, position, user_id, scope))
 		return;
 	if (receipt->thread_id == NULL || strcmp(receipt->thread_id, "main") == 0)
 	{

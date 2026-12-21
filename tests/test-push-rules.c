@@ -475,10 +475,11 @@ test_unread_counts(void)
 	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{"
 	          "\"$u1\":{\"m.read\":{\"" ME "\":{\"ts\":1}}}}}]}}}}}");
 
-	/* Main timeline after $u1: $u2 (notify), $u4 (highlight); own and
-	 * notice don't count; the thread reply is not main timeline. */
+	/* Main timeline after $u1: our own $u3 reads up to it, so only $u4
+	 * (highlight) counts; the notice doesn't; the thread reply is not
+	 * main timeline. */
 	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, &h));
-	g_assert_cmpuint(n, ==, 2);
+	g_assert_cmpuint(n, ==, 1);
 	g_assert_cmpuint(h, ==, 1);
 	g_assert_true(matrix_room_compute_unread_counts(room, "$u1", &n, &h));
 	g_assert_cmpuint(n, ==, 1);
@@ -503,6 +504,78 @@ test_unread_counts(void)
 	         MSG("$u6", "@bob:example.org", "{\"msgtype\":\"m.text\",\"body\":\"later\"}") "]}}}}}");
 	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, &h));
 	g_assert_cmpuint(n, ==, 0);
+	teardown(&f);
+}
+
+#define MSG_AT(id, sender, ts, content) \
+	"{\"type\":\"m.room.message\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":" ts "," \
+	"\"room_id\":\"" ROOM "\",\"content\":" content "}"
+#define PLAIN "{\"msgtype\":\"m.text\",\"body\":\"hello\"}"
+
+/*
+ * Where the local counts start: the newest of our receipts, the
+ * fully-read marker and our own newest message; a receipt whose event is
+ * not loaded counts by its time.  Without any, the whole window counts.
+ */
+static void
+test_unread_read_position(void)
+{
+	Fixture f;
+	MatrixRoom *room;
+	guint n;
+
+	setup(&f);
+	room = make_room(&f, TRUE);
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         MSG_AT("$p1", "@bob:example.org", "100", PLAIN) ","
+	         MSG_AT("$p2", "@bob:example.org", "200", PLAIN) ","
+	         MSG_AT("$p3", "@bob:example.org", "300", PLAIN) "]}}}}}");
+	/* nothing to start from: everything loaded is unread */
+	g_assert_false(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 3);
+
+	/* a receipt on an event not loaded (a gap, older history): what was
+	 * sent before it is read */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{"
+	         "\"$gone\":{\"m.read\":{\"" ME "\":{\"ts\":250}}}}}]}}}}}");
+	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 1);
+
+	/* the fully-read marker (another client moved only it) */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"account_data\":{\"events\":[{\"type\":\"m.fully_read\","
+	         "\"content\":{\"event_id\":\"$p3\"}}]}}}}}");
+	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 0);
+
+	/* our own message from another device: read up to it; a thread
+	 * reply of ours reads the thread, not the main timeline */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         MSG_AT("$p4", "@bob:example.org", "400", PLAIN) ","
+	         MSG_AT("$p5", "@bob:example.org", "500", "{\"msgtype\":\"m.text\",\"body\":\"t\","
+	                "\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"$p1\"}}") ","
+	         MSG_AT("$p6", ME, "600", PLAIN) ","
+	         MSG_AT("$p7", ME, "700", "{\"msgtype\":\"m.text\",\"body\":\"t\","
+	                "\"m.relates_to\":{\"rel_type\":\"m.thread\",\"event_id\":\"$p1\"}}") ","
+	         MSG_AT("$p8", "@bob:example.org", "800", PLAIN) "]}}}}}");
+	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 1);                              /* $p8 */
+	g_assert_true(matrix_room_compute_unread_counts(room, "$p1", &n, NULL));
+	g_assert_cmpuint(n, ==, 0);                              /* $p5 before $p7 */
+
+	/* the unthreaded receipt is not the fully-read marker's: a newer
+	 * receipt moves past it */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{"
+	         "\"$p8\":{\"m.read\":{\"" ME "\":{\"ts\":900}}}}}]}}}}}");
+	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 0);
+
+	/* a receipt without a time, on an event not loaded, says nothing */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         MSG_AT("$p9", "@bob:example.org", "1000", PLAIN) "]},"
+	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{"
+	         "\"$gone2\":{\"m.read.private\":{\"" ME "\":{}}}}}]}}}}}");
+	g_assert_true(matrix_room_compute_unread_counts(room, NULL, &n, NULL));
+	g_assert_cmpuint(n, ==, 1);
 	teardown(&f);
 }
 
@@ -812,6 +885,7 @@ main(
 	g_test_add_func("/push-rules/from-json-negative", test_rules_from_json_negative);
 	g_test_add_func("/push-rules/encrypted-after-decryption", test_encrypted_after_decryption);
 	g_test_add_func("/push-rules/unread-counts", test_unread_counts);
+	g_test_add_func("/push-rules/unread-read-position", test_unread_read_position);
 	g_test_add_func("/push-rules/room-scoped-without-room-id", test_room_scoped_without_room_id);
 	g_test_add_func("/push-rules/ignored-users", test_ignored_users_filtered);
 	g_test_add_func("/push-rules/editing", test_editing);

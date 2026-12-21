@@ -547,6 +547,14 @@ test_receipt_cap_updates(void)
 	         "\"@new:example.org\":{\"ts\":2},\"@bob:example.org\":{\"ts\":2}}}}}]}}}}}");
 	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@bob:example.org", MATRIX_RECEIPT_TYPE_READ), ==, "$b");
 	g_assert_null(matrix_room_get_user_receipt(r, "@new:example.org", MATRIX_RECEIPT_TYPE_READ));
+
+	/* our own receipts are never refused, even a new kind: the unread
+	 * counts start at them */
+	feed(&f, "{\"next_batch\":\"zz\",\"rooms\":{\"join\":{\"" ROOM "\":{"
+	         "\"ephemeral\":{\"events\":[{\"type\":\"m.receipt\",\"content\":{\"$b\":{\"m.read.private\":{"
+	         "\"@alice:example.org\":{\"ts\":3}}}}}]}}}}}");
+	g_assert_cmpstr(matrix_room_get_user_receipt(r, "@alice:example.org", MATRIX_RECEIPT_TYPE_READ_PRIVATE), ==,
+	                "$b");
 	teardown(&f);
 }
 
