@@ -431,6 +431,15 @@ test_thread_caps_keep_newest(void)
 	teardown(&f);
 }
 
+/* receipts-changed: the thread's count as a handler sees it */
+static void
+on_receipts_seen(
+	MatrixRoom *room,
+	gpointer    user_data
+){
+	matrix_room_get_thread_notification_counts(room, "$root", (guint *)user_data, NULL);
+}
+
 /* Sends a threaded receipt on @event_id in the thread at @root. */
 static void
 thread_receipt(
@@ -501,8 +510,17 @@ test_thread_counts_follow_server(void)
 	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
 	g_assert_cmpuint(n, ==, 2);
 
-	/* on the newest reply, known from the summary only ($t9): read */
-	thread_receipt(&f, "$t9", "$root");
+	/* on the newest reply, known from the summary only ($t9): read, and
+	 * a receipts-changed handler already sees it read */
+	{
+		guint seen = 99;
+		gulong id;
+
+		id = g_signal_connect(f.room, "receipts-changed", G_CALLBACK(on_receipts_seen), &seen);
+		thread_receipt(&f, "$t9", "$root");
+		g_signal_handler_disconnect(f.room, id);
+		g_assert_cmpuint(seen, ==, 0);
+	}
 	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
 	g_assert_cmpuint(n, ==, 0);
 

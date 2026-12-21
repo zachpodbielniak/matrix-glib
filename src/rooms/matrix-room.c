@@ -4566,7 +4566,9 @@ newer_from_others(
  *    the server, except a thread receipt on the thread's newest reply.
  * 3. The fully-read marker the read markers moved.
  *
- * The next sync still replaces all of it with what the server says.
+ * receipts-changed is emitted once the counts are cleared, so a handler
+ * that recounts on it sees them as they now are.  The next sync still
+ * replaces all of it with what the server says.
  */
 static void
 apply_own_receipt(
@@ -4576,6 +4578,7 @@ apply_own_receipt(
 	const gchar *user_id;
 	const gchar *scope;
 	gint64 position;
+	gboolean stored;
 
 	user_id = matrix_room_get_own_user_id_internal(self);
 	if (user_id == NULL)
@@ -4587,6 +4590,7 @@ apply_own_receipt(
 	position = timeline_position(self, receipt->event_id);
 
 	/* 1. the receipt, never backwards */
+	stored = FALSE;
 	{
 		g_autofree gchar *key = NULL;
 		MatrixReceipt *existing;
@@ -4616,7 +4620,7 @@ apply_own_receipt(
 			g_hash_table_replace(self->receipts, g_steal_pointer(&key),
 			                     matrix_receipt_new(user_id, receipt->event_id, receipt->type,
 			                                        g_get_real_time() / 1000, receipt->thread_id));
-			g_signal_emit(self, signals[SIGNAL_RECEIPTS_CHANGED], 0);
+			stored = TRUE;
 		}
 	}
 
@@ -4630,27 +4634,33 @@ apply_own_receipt(
 		if (scope != NULL && *scope != '\0' &&
 		    g_strcmp0(matrix_room_thread_latest_internal(self, scope), receipt->event_id) == 0)
 			g_hash_table_remove(self->thread_counts, scope);
-		return;
 	}
-	if (newer_from_others(self, position, user_id, scope))
-		return;
-	if (receipt->thread_id == NULL || strcmp(receipt->thread_id, "main") == 0)
+	else if (!newer_from_others(self, position, user_id, scope))
 	{
-		if (self->notification_count != 0)
+		if (scope == NULL || *scope == '\0')
 		{
-			self->notification_count = 0;
-			g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_NOTIFICATION_COUNT]);
+			if (self->notification_count != 0)
+			{
+				self->notification_count = 0;
+				g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_NOTIFICATION_COUNT]);
+			}
+			if (self->highlight_count != 0)
+			{
+				self->highlight_count = 0;
+				g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_HIGHLIGHT_COUNT]);
+			}
 		}
-		if (self->highlight_count != 0)
-		{
-			self->highlight_count = 0;
-			g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_HIGHLIGHT_COUNT]);
-		}
+		if (scope == NULL)
+			g_hash_table_remove_all(self->thread_counts);
+		else if (*scope != '\0')
+			g_hash_table_remove(self->thread_counts, scope);
 	}
-	if (receipt->thread_id == NULL)
-		g_hash_table_remove_all(self->thread_counts);
-	else if (strcmp(receipt->thread_id, "main") != 0)
-		g_hash_table_remove(self->thread_counts, receipt->thread_id);
+
+	/* 3. receipts-changed last: a handler recounting the threads (or the
+	 *    local counts) on it sees the counts this receipt cleared, not
+	 *    the ones from before it */
+	if (stored)
+		g_signal_emit(self, signals[SIGNAL_RECEIPTS_CHANGED], 0);
 }
 
 /* ── Our own tags ────────────────────────────────────────────────────── */
