@@ -431,6 +431,113 @@ test_thread_caps_keep_newest(void)
 	teardown(&f);
 }
 
+/* receipts-changed: the thread's count as a handler sees it */
+static void
+on_receipts_seen(
+	MatrixRoom *room,
+	gpointer    user_data
+){
+	matrix_room_get_thread_notification_counts(room, "$root", (guint *)user_data, NULL);
+}
+
+/* Sends a threaded receipt on @event_id in the thread at @root. */
+static void
+thread_receipt(
+	Fixture     *f,
+	const gchar *event_id,
+	const gchar *root
+){
+	g_autofree gchar *path = NULL;
+	g_autoptr(GError) error = NULL;
+	GAsyncResult *result;
+
+	path = g_strdup_printf("/_matrix/client/v3/rooms/" ROOM "/receipt/m.read/%s", event_id);
+	mock_homeserver_add_response(f->mock, "POST", path, 200, "{}", NULL, NULL);
+	result = NULL;
+	matrix_room_send_read_receipt_async(f->room, event_id, MATRIX_RECEIPT_TYPE_READ, root, NULL,
+	                                    mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_room_send_read_receipt_finish(f->room, result, &error));
+	g_assert_no_error(error);
+	g_object_unref(result);
+}
+
+#define THREAD_COUNTS(n) \
+	"{\"rooms\":{\"join\":{\"" ROOM "\":{\"unread_notifications\":{\"notification_count\":0," \
+	"\"highlight_count\":0},\"unread_thread_notifications\":{\"$root\":{\"notification_count\":" n "}}}}}}"
+
+/*
+ * The server lists only threads with notifications and leaves the object
+ * out when none has: a room entry that carries the room's counts
+ * replaces every thread's, so a thread read (here or on another device)
+ * is not kept unread by its last nonzero count.  A threaded receipt on
+ * the thread's newest reply clears it at once, even when only the
+ * bundled summary holds that reply.
+ */
+static void
+test_thread_counts_follow_server(void)
+{
+	Fixture f;
+	guint n;
+
+	setup(&f);
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 3);
+
+	/* an entry without counts (a timeline only) keeps them */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         TEXT("$y", "@bob:example.org", "50", "more") "]}}}}}");
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 3);
+
+	/* the room's counts without the thread: it was read */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"unread_notifications\":{\"notification_count\":0,"
+	         "\"highlight_count\":0}}}}}");
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 0);
+
+	/* malformed thread counts (not an object) clear them too */
+	feed(&f, THREAD_COUNTS("2"));
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"unread_notifications\":{\"notification_count\":0},"
+	         "\"unread_thread_notifications\":[1,2]}}}}");
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 0);
+
+	/* a receipt on an older reply the timeline does not hold: the
+	 * server decides */
+	feed(&f, THREAD_COUNTS("2"));
+	thread_receipt(&f, "$old", "$root");
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 2);
+
+	/* on the newest reply, known from the summary only ($t9): read, and
+	 * a receipts-changed handler already sees it read */
+	{
+		guint seen = 99;
+		gulong id;
+
+		id = g_signal_connect(f.room, "receipts-changed", G_CALLBACK(on_receipts_seen), &seen);
+		thread_receipt(&f, "$t9", "$root");
+		g_signal_handler_disconnect(f.room, id);
+		g_assert_cmpuint(seen, ==, 0);
+	}
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 0);
+
+	/* a thread receipt is not undone by a later main-timeline message:
+	 * it never covered the main timeline */
+	feed(&f, "{\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	         REPLY("$t11", "@bob:example.org", "110", "$root") ","
+	         TEXT("$z", "@bob:example.org", "120", "main") "]},"
+	         "\"unread_notifications\":{\"notification_count\":1,\"highlight_count\":0},"
+	         "\"unread_thread_notifications\":{\"$root\":{\"notification_count\":1}}}}}}");
+	thread_receipt(&f, "$t11", "$root");
+	matrix_room_get_thread_notification_counts(f.room, "$root", &n, NULL);
+	g_assert_cmpuint(n, ==, 0);
+	g_assert_cmpuint(matrix_room_get_notification_count(f.room), ==, 1);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -444,5 +551,6 @@ main(
 	g_test_add_func("/threads/relations", test_relations);
 	g_test_add_func("/threads/context", test_context);
 	g_test_add_func("/threads/caps-keep-newest", test_thread_caps_keep_newest);
+	g_test_add_func("/threads/counts-follow-server", test_thread_counts_follow_server);
 	return g_test_run();
 }

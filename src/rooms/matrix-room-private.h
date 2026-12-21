@@ -186,6 +186,23 @@ matrix_room_thread_latest_internal(
 	const gchar *root_id
 );
 
+/* The thread @event belongs to: its root id for a thread reply (by the
+ * decrypted content's relation when there is one), "" for the main
+ * timeline (a thread root is part of it). */
+G_GNUC_INTERNAL const gchar *
+matrix_room_event_thread_internal(
+	MatrixEvent *event
+);
+
+/* Our own receipt of @receipt_type for @thread_id ("" or NULL:
+ * unthreaded, "main", or a root id), or NULL. */
+G_GNUC_INTERNAL MatrixReceipt *
+matrix_room_get_own_receipt_internal(
+	MatrixRoom        *self,
+	MatrixReceiptType  receipt_type,
+	const gchar       *thread_id
+);
+
 G_GNUC_INTERNAL MatrixRoom *
 matrix_room_new_internal(
 	MatrixClient *client,

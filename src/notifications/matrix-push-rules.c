@@ -1598,22 +1598,110 @@ matrix_push_rules_evaluate(
 
 /* ── Unread counts ───────────────────────────────────────────────────── */
 
-/* The thread an event belongs to ("" for the main timeline). */
-static const gchar *
-event_thread(
-	MatrixEvent *event
+/*
+ * own_position:
+ *
+ * The newest index in @timeline (of @n events) that the user has read in
+ * the scope @wanted ("" for the main timeline, else a thread root), and
+ * the time up to which the user read when a receipt's event is not
+ * loaded:
+ *
+ * 1. every applicable receipt of ours, public or private: the unthreaded
+ *    one, and the main-timeline one or the thread's own.  One whose event
+ *    is loaded gives its position; one whose event is not (older than
+ *    the loaded window, in a gap, or a thread reply only /relations
+ *    brought) gives its timestamp instead;
+ * 2. the fully-read marker, for the main timeline;
+ * 3. the user's own newest non-state event in the scope: what the user
+ *    sent from any device was read up to there.
+ */
+static gint64
+own_position(
+	MatrixRoom     *room,
+	MatrixTimeline *timeline,
+	guint           n,
+	const gchar    *thread_id,
+	const gchar    *wanted,
+	const gchar    *user_id,
+	gint64         *read_ts
 ){
-	MatrixEvent *subject;
-	MatrixRelation *relation;
+	const gchar *markers[6];
+	gint64 stamps[6];
+	guint n_markers;
+	gint64 start;
+	guint i;
+	gint t;
 
-	subject = event;
-	if (MATRIX_IS_ENCRYPTED_EVENT(event) &&
-	    matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event)) != NULL)
-		subject = matrix_encrypted_event_get_decrypted(MATRIX_ENCRYPTED_EVENT(event));
-	relation = matrix_event_get_relation(subject);
-	if (relation != NULL && matrix_relation_get_relation_type(relation) == MATRIX_RELATION_TYPE_THREAD)
-		return matrix_relation_get_event_id(relation);
-	return "";
+	/* 1. the receipts (and 2. the fully-read marker) to look for */
+	n_markers = 0;
+	*read_ts = -1;
+	for (t = 0; t < 2; t++)
+	{
+		MatrixReceiptType type;
+		const gchar *threads[2];
+		guint j;
+
+		type = t == 0 ? MATRIX_RECEIPT_TYPE_READ : MATRIX_RECEIPT_TYPE_READ_PRIVATE;
+		threads[0] = "";                                    /* unthreaded */
+		threads[1] = thread_id != NULL ? thread_id : "main";
+		for (j = 0; j < 2; j++)
+		{
+			MatrixReceipt *receipt;
+
+			receipt = matrix_room_get_own_receipt_internal(room, type, threads[j]);
+			if (receipt == NULL || matrix_receipt_get_event_id(receipt) == NULL)
+				continue;
+			markers[n_markers] = matrix_receipt_get_event_id(receipt);
+			stamps[n_markers] = matrix_receipt_get_ts(receipt);
+			n_markers++;
+		}
+	}
+	if (thread_id == NULL && matrix_room_get_fully_read(room) != NULL)
+	{
+		markers[n_markers] = matrix_room_get_fully_read(room);
+		stamps[n_markers] = 0;                              /* no time of its own */
+		n_markers++;
+	}
+
+	/* one pass from the newest event: the first marker or own event in
+	 * scope that is met is the newest read position */
+	start = -1;
+	for (i = n; i > 0 && start < 0; i--)
+	{
+		g_autoptr(MatrixEvent) item = NULL;
+		const gchar *event_id;
+		guint k;
+
+		item = g_list_model_get_item(G_LIST_MODEL(timeline), i - 1);
+		if (matrix_event_is_local_echo(item))
+			continue;
+		event_id = matrix_event_get_event_id(item);
+		for (k = 0; k < n_markers; k++)
+			if (markers[k] != NULL && g_strcmp0(markers[k], event_id) == 0)
+			{
+				markers[k] = NULL;
+				start = (gint64)(i - 1);
+			}
+		/* 3. our own newest event in the scope (a message, not state a
+		 *    device of ours set by itself, such as a call membership) */
+		if (start < 0 && !matrix_event_is_state(item) &&
+		    g_strcmp0(matrix_event_get_sender(item), user_id) == 0 &&
+		    strcmp(matrix_room_event_thread_internal(item), wanted) == 0)
+			start = (gint64)(i - 1);
+	}
+
+	/* receipts whose event was not met: their time.  One met below the
+	 * start was found too, but not reached by the pass, which stops at
+	 * the newest position: look for it before taking its time. */
+	for (i = 0; i < n_markers; i++)
+	{
+		if (markers[i] == NULL || stamps[i] <= 0)
+			continue;
+		if (matrix_timeline_lookup_event(timeline, markers[i]) != NULL)
+			continue;
+		*read_ts = MAX(*read_ts, stamps[i]);
+	}
+	return start;
 }
 
 /*
@@ -1624,17 +1712,20 @@ event_thread(
  * @notifications: (out) (optional): events that notify
  * @highlights: (out) (optional): events that highlight
  *
- * Counts, over the loaded timeline, the events after the user's latest
- * read receipt (public or private; threaded receipts for a thread, the
- * unthreaded receipt counting for every thread) that the client's push
- * rules say notify or highlight.  The user's own events never count.
- * This is the spec's client-side computation for encrypted rooms, whose
- * server-side counts cannot see the decrypted content; it works for any
- * room.  Events before the loaded window are not seen.
+ * Counts, over the loaded timeline, the events after the user's read
+ * position that the client's push rules say notify or highlight.  The
+ * read position is the newest of the user's read receipts (public or
+ * private; threaded receipts for a thread, the unthreaded receipt
+ * counting for every thread), the fully-read marker (main timeline) and
+ * the user's own newest event in the same timeline or thread.  A receipt
+ * whose event is not loaded still counts by its timestamp: events sent
+ * before it are read.  The user's own events never count.  This is the
+ * spec's client-side computation for encrypted rooms, whose server-side
+ * counts cannot see the decrypted content; it works for any room.
+ * Events before the loaded window are not seen.
  *
- * Returns: %TRUE when the user's read receipt was found in the loaded
- *   timeline (the counts are exact); %FALSE when the counts cover the
- *   whole loaded window
+ * Returns: %TRUE when a read position was found (the counts are exact);
+ *   %FALSE when the counts cover the whole loaded window
  */
 gboolean
 matrix_room_compute_unread_counts(
@@ -1649,11 +1740,11 @@ matrix_room_compute_unread_counts(
 	const gchar *user_id;
 	const gchar *wanted;
 	gint64 start;
+	gint64 read_ts;
 	guint n_notify;
 	guint n_highlight;
 	guint n;
 	guint i;
-	gint t;
 
 	g_return_val_if_fail(MATRIX_IS_ROOM(room), FALSE);
 	if (notifications != NULL)
@@ -1669,54 +1760,27 @@ matrix_room_compute_unread_counts(
 	n = g_list_model_get_n_items(G_LIST_MODEL(timeline));
 	wanted = thread_id != NULL ? thread_id : "";
 
-	/* 1. The newest position any applicable receipt points at. */
-	start = -1;
-	for (t = 0; t < 2; t++)
-	{
-		MatrixReceiptType type;
-		const gchar *threads[3];
-		guint j;
+	/* 1. where the user read up to */
+	start = own_position(room, timeline, n, thread_id, wanted, user_id, &read_ts);
 
-		type = t == 0 ? MATRIX_RECEIPT_TYPE_READ : MATRIX_RECEIPT_TYPE_READ_PRIVATE;
-		threads[0] = "";                                    /* unthreaded */
-		threads[1] = thread_id != NULL ? thread_id : "main";
-		threads[2] = NULL;
-		for (j = 0; threads[j] != NULL; j++)
-		{
-			const gchar *receipt_event;
-
-			receipt_event = matrix_room_get_user_thread_receipt(room, user_id, type, threads[j]);
-			if (receipt_event == NULL)
-				continue;
-			for (i = n; i > 0; i--)
-			{
-				g_autoptr(MatrixEvent) item = NULL;
-
-				item = g_list_model_get_item(G_LIST_MODEL(timeline), i - 1);
-				if (g_strcmp0(matrix_event_get_event_id(item), receipt_event) == 0)
-				{
-					start = MAX(start, (gint64)(i - 1));
-					break;
-				}
-			}
-		}
-	}
-
-	/* 2. Evaluate what came after it. */
+	/* 2. evaluate what came after it */
 	n_notify = 0;
 	n_highlight = 0;
 	for (i = (guint)(start + 1); i < n; i++)
 	{
 		g_autoptr(MatrixEvent) item = NULL;
 		g_autoptr(MatrixPushResult) result = NULL;
-		const gchar *in_thread;
+		gint64 ts;
 
 		item = g_list_model_get_item(G_LIST_MODEL(timeline), i);
 		if (matrix_event_is_local_echo(item) || g_strcmp0(matrix_event_get_sender(item), user_id) == 0)
 			continue;
-		in_thread = event_thread(item);
 		/* A thread root is part of the main timeline. */
-		if (strcmp(in_thread, wanted) != 0)
+		if (strcmp(matrix_room_event_thread_internal(item), wanted) != 0)
+			continue;
+		/* sent before a receipt whose event is not loaded: read */
+		ts = matrix_event_get_origin_server_ts(item);
+		if (read_ts > 0 && ts > 0 && ts <= read_ts)
 			continue;
 		result = matrix_push_rules_evaluate(rules, item, room, user_id);
 		if (result->notify)
@@ -1728,7 +1792,7 @@ matrix_room_compute_unread_counts(
 		*notifications = n_notify;
 	if (highlights != NULL)
 		*highlights = n_highlight;
-	return start >= 0;
+	return start >= 0 || read_ts > 0;
 }
 
 /* ── Editing ─────────────────────────────────────────────────────────── */
