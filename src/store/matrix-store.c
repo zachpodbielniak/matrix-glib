@@ -1091,7 +1091,10 @@ matrix_store_run_async_internal(
 		return;
 	}
 	g_task_set_task_data(task, (gpointer)result_free, NULL);
-	matrix_store_writer_run_async_internal(writer, func, data, data_free, NULL, cancellable, on_ran, task);
+	/* the writer's task frees the result too: cancelled after @func ran
+	 * (a sync stopped while its start read was on the thread), it is
+	 * never propagated to on_ran(), and without @result_free it leaked */
+	matrix_store_writer_run_async_internal(writer, func, data, data_free, result_free, cancellable, on_ran, task);
 }
 
 gpointer

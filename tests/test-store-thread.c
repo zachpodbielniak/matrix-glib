@@ -480,6 +480,68 @@ test_sync_waits_for_disk(void)
 	teardown(&f);
 }
 
+/* ── A result nobody takes ───────────────────────────────────────────── */
+
+static gpointer
+make_result(
+	MatrixStore  *handle,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	return data;            /* the counter, handed back as the result */
+}
+
+static void
+count_free(
+	gpointer data
+){
+	(*(guint *)data)++;
+}
+
+static void
+on_cancelled_run(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_null(matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	*(gboolean *)user_data = TRUE;
+}
+
+/*
+ * A job that ran on the store's thread and was cancelled before its
+ * answer reached the main loop (a sync stopped while its start read was
+ * out): the caller gets G_IO_ERROR_CANCELLED and the result is freed
+ * once.  It leaked: the writer's task had no free function for it.
+ */
+static void
+test_cancelled_result_freed(void)
+{
+	Fixture f;
+	Gate gate;
+	g_autoptr(GCancellable) cancellable = g_cancellable_new();
+	guint freed = 0;
+	gboolean done = FALSE;
+
+	setup(&f);
+	matrix_store_run_async_internal(f.store, make_result, &freed, NULL, count_free, cancellable,
+	                                on_cancelled_run, &done);
+	/* the gate queued behind it is entered only once the job has run */
+	gate_close(&f, &gate);
+	g_cancellable_cancel(cancellable);
+	gate_open(&gate);
+	while (!done)
+		g_main_context_iteration(NULL, TRUE);
+	spin(20);
+	g_assert_cmpuint(freed, ==, 1);
+	teardown(&f);
+}
+
+
 int
 main(
 	int   argc,
@@ -489,5 +551,6 @@ main(
 	g_test_add_func("/store-thread/writes", test_writes);
 	g_test_add_func("/store-thread/restore", test_restore);
 	g_test_add_func("/store-thread/sync-waits-for-disk", test_sync_waits_for_disk);
+	g_test_add_func("/store-thread/cancelled-result-freed", test_cancelled_result_freed);
 	return g_test_run();
 }
