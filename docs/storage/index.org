@@ -63,7 +63,7 @@ The in-memory store has no thread: its calls apply at once, =flush= completes at
 
 ** Tests
 
-=tests/test-store-thread.c= holds the thread on a gate (a job that waits until the test opens it) and checks what the main loop does meanwhile: =/store-thread/writes= (a batch committed at once, every kind of read answered from the queue, nothing on disk; a rolled-back batch leaves no trace; a queued deletion hides the disk; closing writes what is queued), =/store-thread/restore= (no room appears until the thread runs; then the room with its name and newest messages; back-pagination from the store reads there too; the synchronous load still works), =/store-thread/sync-waits-for-disk= (a sync batch is applied but not done until it is on disk; its room is known before the gate closes, since a room a batch brings first is read on the thread before the batch applies).
+=tests/test-store-thread.c= holds the thread on a gate (a job that waits until the test opens it) and checks what the main loop does meanwhile: =/store-thread/writes= (a batch committed at once, every kind of read answered from the queue, nothing on disk; a rolled-back batch leaves no trace; a queued deletion hides the disk; closing writes what is queued), =/store-thread/restore= (no room appears until the thread runs; then the room with its name and newest messages; back-pagination from the store reads there too; the synchronous load still works), =/store-thread/sync-waits-for-disk= (a sync batch is applied but not done until it is on disk; its room is known before the gate closes, since a room a batch brings first is read on the thread before the batch applies)), =/store-thread/cancelled-result-freed= (a job that ran on the thread and was cancelled before its answer reached the main loop: the caller gets =G_IO_ERROR_CANCELLED= and the result is freed once).
 
 * The main loop never touches the disk
 
@@ -83,7 +83,7 @@ Everything matrix-glib reads from the store on its own initiative runs on a work
 
 What is left on the calling thread is the public synchronous API, for programs without a main loop and for tests: the =matrix_store_*= getters, =matrix_store_flush()=, =matrix_store_sql_new()=, =matrix_store_sql_get_schema_version()=, =matrix_client_load_from_store()= and =matrix_client_query_events()=. Dropping a store or a client does not wait for anything: both threads (the store's, the event index's) finish their queues, close their connections and end by themselves.
 
-=matrix_store_run_async_internal()= is the tool: a function run on the store's thread with the thread's own connection, after every write queued before it, its result delivered on the calling context. =matrix_store_list_pickles_internal()= reads every pickle of a kind with its id in one query there.
+=matrix_store_run_async_internal()= is the tool: a function run on the store's thread with the thread's own connection, after every write queued before it, its result delivered on the calling context. A result whose job ran but was cancelled before its answer came back is freed with the job's free function (it leaked before; =/store-thread/cancelled-result-freed=). =matrix_store_list_pickles_internal()= reads every pickle of a kind with its id in one query there.
 
 ** Proving it
 
