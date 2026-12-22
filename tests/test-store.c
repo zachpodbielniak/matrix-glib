@@ -561,6 +561,50 @@ test_sql_symlink_swapped_in(void)
 	g_remove(target);
 }
 
+/*
+ * A link in the directories above the store is not the store being a
+ * link: a home reached through /home -> var/home (ostree systems) opens,
+ * closes and opens again with the same key, and its data is there.
+ */
+static void
+test_sql_linked_parent(void)
+{
+	g_autoptr(GBytes) key = test_key(0x24);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *base = NULL;
+	g_autofree gchar *real = NULL;
+	g_autofree gchar *link = NULL;
+	g_autofree gchar *path = NULL;
+	MatrixStoreSql *store;
+	g_autofree gchar *got = NULL;
+
+	base = g_dir_make_tmp("matrix-store-XXXXXX", NULL);
+	g_assert_nonnull(base);
+	real = g_build_filename(base, "var-home", NULL);
+	link = g_build_filename(base, "home", NULL);
+	g_assert_cmpint(g_mkdir_with_parents(real, 0700), ==, 0);
+	g_assert_cmpint(symlink("var-home", link), ==, 0);
+	path = g_build_filename(link, "state", "store.db", NULL);
+
+	/* first open creates it through the link */
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(store);
+	g_assert_true(matrix_store_set_account_data(MATRIX_STORE(store), NULL, "m.test", "{\"a\":1}", &error));
+	g_assert_no_error(error);
+	g_object_unref(store);
+	matrix_store_sql_wait_closed_internal(path);
+
+	/* second open finds the same database, through the link again */
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(store);
+	got = matrix_store_get_account_data(MATRIX_STORE(store), NULL, "m.test", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(got, ==, "{\"a\":1}");
+	g_object_unref(store);
+}
+
 static void
 on_opened(
 	GObject      *source,
@@ -755,6 +799,7 @@ main(
 	g_test_add_func("/store/sql/batch", test_sql_batch);
 	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
 	g_test_add_func("/store/sql/symlink-swapped-in", test_sql_symlink_swapped_in);
+	g_test_add_func("/store/sql/linked-parent", test_sql_linked_parent);
 	g_test_add_func("/store/sql/new-async", test_sql_new_async);
 	g_test_add_func("/store/sql/step-error", test_sql_step_error);
 	return g_test_run();

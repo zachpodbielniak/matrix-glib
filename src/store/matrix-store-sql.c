@@ -15,6 +15,7 @@
 #include "matrix-glib.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
@@ -647,6 +648,48 @@ prepare_paths(
 	return TRUE;
 }
 
+/*
+ * resolve_store_path:
+ * @path: the database file; its directory exists (prepare_paths())
+ * @error: return location for a #GError
+ *
+ * The path SQLite is given: the directory's real path (every symbolic
+ * link in it resolved) and the file's own name, unresolved.
+ * SQLITE_OPEN_NOFOLLOW refuses a link anywhere in the path, not only
+ * the database file, so a home under a linked directory (/home ->
+ * var/home on ostree systems) would never open.  Resolving the
+ * directory keeps NOFOLLOW guarding the one component it is meant to:
+ * a link planted as the database file is still refused.
+ *
+ * Returns: (transfer full) (nullable): the path to open, or %NULL
+ */
+static gchar *
+resolve_store_path(
+	const gchar *path,
+	GError     **error
+){
+	g_autofree gchar *dir = NULL;
+	g_autofree gchar *base = NULL;
+	gchar *real_dir;
+	gchar *resolved;
+
+	dir = g_path_get_dirname(path);
+	base = g_path_get_basename(path);
+	real_dir = realpath(dir, NULL);
+	if (real_dir == NULL)
+	{
+		gint saved;
+
+		saved = errno;
+		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "Cannot resolve the store directory %s: %s", dir,
+		            g_strerror(saved));
+		return NULL;
+	}
+	resolved = g_build_filename(real_dir, base, NULL);
+	free(real_dir);
+	return resolved;
+}
+
 /**
  * matrix_store_sql_new:
  * @path: the database file (its directory is created 0700 if needed)
@@ -661,7 +704,8 @@ prepare_paths(
  * existing database that does not open with @key (wrong key, or not a
  * store) fails with %MATRIX_ERROR_KEY.  The database file and the files
  * SQLite keeps beside it ("-wal", "-shm", "-journal") must not be
- * symbolic links (%MATRIX_ERROR_STORE).
+ * symbolic links (%MATRIX_ERROR_STORE); the directories above them may
+ * be (a home under /home -> var/home opens).
  *
  * This blocks on disk I/O (opening, key check, migrations): never call
  * it on a thread that runs a main loop.  Use matrix_store_sql_new_async()
@@ -681,6 +725,7 @@ matrix_store_sql_new(
 	gconstpointer key_data;
 	gsize key_len;
 	gboolean existed;
+	g_autofree gchar *open_path = NULL;
 
 	g_return_val_if_fail(path != NULL, NULL);
 	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
@@ -703,11 +748,15 @@ matrix_store_sql_new(
 	matrix_store_sql_wait_closed_internal(path);
 	if (!prepare_paths(path, &existed, error))
 		return NULL;
+	/* SQLite sees the directory's real path: NOFOLLOW is for the file */
+	open_path = resolve_store_path(path, error);
+	if (open_path == NULL)
+		return NULL;
 
 	self = g_object_new(MATRIX_TYPE_STORE_SQL, NULL);
 	self->path = g_canonicalize_filename(path, NULL);
 	local_error = NULL;
-	self->engine = orm_engine_new_sqlite(path, &local_error);
+	self->engine = orm_engine_new_sqlite(open_path, &local_error);
 	/*
 	 * prepare_paths() opened the file O_NOFOLLOW, but a process of the
 	 * same user could swap a link in before SQLite opens it, and SQLite
@@ -732,7 +781,7 @@ matrix_store_sql_new(
 		GStatBuf st;
 
 		/* a link swapped in after prepare_paths() is not a wrong key */
-		if (g_lstat(path, &st) == 0 && S_ISLNK(st.st_mode))
+		if (g_lstat(open_path, &st) == 0 && S_ISLNK(st.st_mode))
 		{
 			g_clear_error(&local_error);
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE,
