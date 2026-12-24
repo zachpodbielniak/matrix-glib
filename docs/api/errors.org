@@ -83,6 +83,7 @@ Error messages describe the failing operation and a key-free reason (e.g. ="Ed25
 | =MATRIX_SERVER_ERROR_UNKNOWN_POS= | =M_UNKNOWN_POS= (sliding sync) |
 | =MATRIX_SERVER_ERROR_NOT_YET_UPLOADED= | =M_NOT_YET_UPLOADED= |
 | =MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA= (38) | =M_CANNOT_OVERWRITE_MEDIA= |
+| =MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION= (39) | =M_WRONG_ROOM_KEYS_VERSION= |
 
 * errcode mapping functions
 

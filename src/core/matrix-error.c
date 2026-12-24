@@ -54,9 +54,10 @@ static const gchar * const server_errcodes[] = {
 	"M_UNKNOWN_POS",
 	"M_NOT_YET_UPLOADED",
 	"M_CANNOT_OVERWRITE_MEDIA",
+	"M_WRONG_ROOM_KEYS_VERSION",
 };
 
-G_STATIC_ASSERT(G_N_ELEMENTS(server_errcodes) == MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA + 1);
+G_STATIC_ASSERT(G_N_ELEMENTS(server_errcodes) == MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION + 1);
 
 static const GEnumValue matrix_error_values[] = {
 	{ MATRIX_ERROR_FAILED, "MATRIX_ERROR_FAILED", "failed" },
@@ -117,6 +118,8 @@ static const GEnumValue matrix_server_error_values[] = {
 	{ MATRIX_SERVER_ERROR_UNKNOWN_POS, "MATRIX_SERVER_ERROR_UNKNOWN_POS", "unknown-pos" },
 	{ MATRIX_SERVER_ERROR_NOT_YET_UPLOADED, "MATRIX_SERVER_ERROR_NOT_YET_UPLOADED", "not-yet-uploaded" },
 	{ MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA, "MATRIX_SERVER_ERROR_CANNOT_OVERWRITE_MEDIA", "cannot-overwrite-media" },
+	{ MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION, "MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION",
+	  "wrong-room-keys-version" },
 	{ 0, NULL, NULL }
 };
 

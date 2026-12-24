@@ -663,8 +663,13 @@ on_batch_uploaded(
 	if (root == NULL)
 	{
 		self->backup_uploading = FALSE;
-		/* M_WRONG_ROOM_KEYS_VERSION: the backup changed under us. */
-		matrix_crypto_machine_set_backup_state_internal(self, MATRIX_KEY_BACKUP_STATE_UNKNOWN);
+		/* The backup changed or went under us: it must be checked
+		 * again.  Any other failure (a dropped connection, a 5xx)
+		 * says nothing about it and used to end the backing up of
+		 * keys for the whole run. */
+		if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION) ||
+		    g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+			matrix_crypto_machine_set_backup_state_internal(self, MATRIX_KEY_BACKUP_STATE_UNKNOWN);
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
@@ -830,11 +835,22 @@ on_auto_uploaded(
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	MatrixCryptoMachine *self;
 	g_autoptr(GError) error = NULL;
 
-	matrix_crypto_machine_upload_room_keys_finish(MATRIX_CRYPTO_MACHINE(source), result, &error);
-	if (error != NULL)
-		g_debug("E2EE: automatic key backup failed: %s", error->message);
+	self = MATRIX_CRYPTO_MACHINE(source);
+	matrix_crypto_machine_upload_room_keys_finish(self, result, &error);
+	if (error == NULL)
+	{
+		self->backup_retry_us = 0;
+		self->backup_retry_s = 0;
+		return;
+	}
+	g_debug("E2EE: automatic key backup failed: %s", error->message);
+	/* again after a later sync, even if no new key comes */
+	self->backup_retry_s = CLAMP(self->backup_retry_s * 2, MATRIX_E2EE_BACKUP_RETRY_MIN_S,
+	                             MATRIX_E2EE_BACKUP_RETRY_MAX_S);
+	self->backup_retry_us = g_get_monotonic_time() + (gint64)self->backup_retry_s * G_USEC_PER_SEC;
 }
 
 static gboolean

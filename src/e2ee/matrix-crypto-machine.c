@@ -1479,7 +1479,7 @@ matrix_crypto_machine_handle_sync_internal(
 }
 
 /* Work after each sync batch: refresh outdated device lists, publish
- * keys, retry held to-device payloads. */
+ * keys, retry held to-device payloads and a failed key backup. */
 void
 matrix_crypto_machine_after_sync_internal(
 	MatrixCryptoMachine *self
@@ -1489,6 +1489,11 @@ matrix_crypto_machine_after_sync_internal(
 	matrix_crypto_machine_query_outdated_internal(self);
 	if (self->otk_upload_needed || self->fallback_needed)
 		matrix_crypto_machine_upload_keys_internal(self);
+	if (self->backup_retry_us != 0 && g_get_monotonic_time() >= self->backup_retry_us)
+	{
+		self->backup_retry_us = 0;
+		matrix_crypto_machine_schedule_backup_internal(self);
+	}
 }
 
 static void

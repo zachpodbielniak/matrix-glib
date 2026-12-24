@@ -11,7 +11,7 @@ Room keys are uploaded encrypted to a Curve25519 public key whose private half o
 
 | State | Meaning |
 |-------+---------|
-| =UNKNOWN= | not checked (or an upload hit a version change) |
+| =UNKNOWN= | not checked (or an upload found the backup changed or gone) |
 | =NONE= | no backup on the server |
 | =UNTRUSTED= | a backup exists but is not trusted; nothing is ever uploaded to it |
 | =TRUSTED_NO_KEY= | trusted, but this device lacks the decryption key; keys are still uploaded |
@@ -27,7 +27,7 @@ Room keys are uploaded encrypted to a Curve25519 public key whose private half o
 
 * Uploading
 
-New inbound sessions are uploaded automatically (coalesced into one upload per main-loop iteration); =matrix_crypto_machine_upload_room_keys_async()= forces it and returns the count. Refused with =MATRIX_ERROR_UNTRUSTED= unless the backup is =ENABLED= or =TRUSTED_NO_KEY=. Each session is exported at its first known index; =session_data= (algorithm, sender key, claimed Ed25519 key, forwarding chain, session key) is encrypted with =matrix_crypto_provider_pk_encrypt()= and sent in batches of 100 with =first_message_index=, =forwarded_count= and =is_verified= (our "trusted" flag).
+New inbound sessions are uploaded automatically (coalesced into one upload per main-loop iteration); =matrix_crypto_machine_upload_room_keys_async()= forces it and returns the count. An upload that fails leaves the state as it is, and the keys not backed up yet go again with the next new session or after a sync at least a minute later (doubling to an hour); only =M_WRONG_ROOM_KEYS_VERSION= and =M_NOT_FOUND= make it =UNKNOWN=, until the backup is checked again. Refused with =MATRIX_ERROR_UNTRUSTED= unless the backup is =ENABLED= or =TRUSTED_NO_KEY=. Each session is exported at its first known index; =session_data= (algorithm, sender key, claimed Ed25519 key, forwarding chain, session key) is encrypted with =matrix_crypto_provider_pk_encrypt()= and sent in batches of 100 with =first_message_index=, =forwarded_count= and =is_verified= (our "trusted" flag).
 
 * Restoring
 

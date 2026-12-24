@@ -78,6 +78,9 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_REPLAY_CACHE           (4096)
 #define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
 #define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
+/* After a failed automatic key backup: the first wait, doubled up to the last. */
+#define MATRIX_E2EE_BACKUP_RETRY_MIN_S     (60)
+#define MATRIX_E2EE_BACKUP_RETRY_MAX_S     (3600)
 #define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
 /* With that many out, one unanswered this long makes room for another. */
 #define MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS  (G_GINT64_CONSTANT(10) * 60 * 1000)
@@ -327,6 +330,8 @@ struct _MatrixCryptoMachine
 	GBytes               *pending_backup_key; /* received before the backup was checked; wipe-on-free */
 	gboolean              backup_uploading;
 	guint                 backup_timer;
+	gint64                backup_retry_us; /* monotonic: when a failed automatic upload goes again; 0 = none did */
+	guint                 backup_retry_s;  /* the last wait */
 	guint                 restore_max_sessions; /* tests: overrides MATRIX_BACKUP_RESTORE_MAX_SESSIONS when non-zero */
 	GHashTable           *backup_lookups; /* "session_id|room_id" -> MatrixBackupLookup (not NONE) */
 	guint                 backup_lookups_in_flight;
