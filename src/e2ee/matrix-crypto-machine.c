@@ -1058,23 +1058,37 @@ upload_keys(
 	}
 	self->otk_upload_needed = FALSE;
 
-	/* 3. A fallback key when the server has none unused. */
-	if (self->fallback_needed || !self->device_keys_uploaded)
+	/*
+	 * 3. A fallback key when the server has none unused.  One from an
+	 * upload that failed goes again: the account keeps the current and
+	 * the previous key only, so a new one per attempt dropped the private
+	 * half of the key the server still hands out.
+	 */
 	{
 		g_autoptr(GHashTable) fallback = NULL;
 		JsonObject *signed_fallback;
 
-		if (!matrix_olm_account_generate_fallback_key(self->account, &error))
-			goto fail;
 		fallback = matrix_olm_account_get_fallback_key(self->account, &error);
 		if (fallback == NULL)
 			goto fail;
+		if (g_hash_table_size(fallback) == 0)
+		{
+			if (!self->fallback_needed && self->device_keys_uploaded)
+				goto no_fallback;
+			g_clear_pointer(&fallback, g_hash_table_unref);
+			if (!matrix_olm_account_generate_fallback_key(self->account, &error))
+				goto fail;
+			fallback = matrix_olm_account_get_fallback_key(self->account, &error);
+			if (fallback == NULL)
+				goto fail;
+		}
 		signed_fallback = build_signed_keys(self, fallback, TRUE, &error);
 		if (signed_fallback == NULL)
 			goto fail;
 		json_object_set_object_member(body, "fallback_keys", signed_fallback);
 		self->fallback_needed = FALSE;
 	}
+no_fallback:
 
 	/* an empty upload still asks the server how many keys it holds */
 	if (json_object_get_size(body) == 0 && self->server_otk_count >= 0)

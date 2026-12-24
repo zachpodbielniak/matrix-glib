@@ -294,6 +294,61 @@ hold_request(
 	*held = g_object_ref(msg);
 }
 
+/* refuses a key upload and remembers the fallback keys it carried */
+static void
+refuse_upload(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	g_autoptr(JsonObject) body = e2ee_parse(request->body);
+	GPtrArray *seen = user_data;
+
+	(void)mock;
+	g_assert_true(json_object_has_member(body, "fallback_keys"));
+	g_ptr_array_add(seen, matrix_json_object_to_string(json_object_get_object_member(body, "fallback_keys")));
+	e2ee_reply_text(msg, 400, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"not now\"}");
+}
+
+/* The fallback key of an upload that failed is the one sent again, so
+ * the account still has the private half of the one on the server. */
+static void
+test_keys_fallback_retried(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GPtrArray) seen = g_ptr_array_new_with_free_func(g_free);
+	JsonObject *mine;
+	GList *ids;
+	guint i;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	json_object_remove_member(server->fallbacks, E2EE_USER_A "|ALICE1");
+	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/upload", refuse_upload, seen);
+	for (i = 0; i < 3; i++)
+	{
+		g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*key upload failed*");
+		e2ee_sync(alice);
+		e2ee_settle_one(alice);
+		g_test_assert_expected_messages();
+	}
+	g_assert_cmpuint(seen->len, ==, 3);
+	mock_homeserver_add_handler(server->mock, "POST", "/_matrix/client/v3/keys/upload", h_keys_upload, server);
+	e2ee_sync(alice);
+	e2ee_settle_one(alice);
+	g_assert_true(json_object_has_member(server->fallbacks, E2EE_USER_A "|ALICE1"));
+	mine = json_object_get_object_member(server->fallbacks, E2EE_USER_A "|ALICE1");
+	ids = json_object_get_members(mine);
+	g_assert_cmpuint(g_list_length(ids), ==, 1);
+	for (i = 0; i < seen->len; i++)
+		g_assert_nonnull(strstr(g_ptr_array_index(seen, i), ids->data));
+	g_list_free(ids);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
 /*
  * test_keys_upload_stopped:
  *
@@ -2395,6 +2450,7 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/e2ee/keys/upload-and-replenish", test_keys_upload);
 	g_test_add_func("/e2ee/keys/upload-stopped", test_keys_upload_stopped);
+	g_test_add_func("/e2ee/keys/fallback-retried", test_keys_fallback_retried);
 	g_test_add_func("/e2ee/keys/restart-no-pileup", test_keys_restart_no_pileup);
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
 	g_test_add_func("/e2ee/devices/query-failures", test_query_failures);
