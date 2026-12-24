@@ -15,8 +15,9 @@
  * reports M_UNKNOWN_TOKEN with soft_logout and a refresh token exists,
  * the client stops syncing, refreshes (at the OAuth 2.0 issuer's token
  * endpoint for an OAuth session, with /refresh otherwise), saves the new
- * session and resumes; otherwise (or if the refresh fails) it emits
- * MatrixClient::session-invalidated.
+ * session and resumes; otherwise (or if the server refuses the refresh)
+ * it emits MatrixClient::session-invalidated.  A refresh that gets no
+ * answer refuses nothing: it is tried again until one comes.
  */
 
 #include "matrix-glib.h"
@@ -24,6 +25,7 @@
 #include "rooms/matrix-room-list-private.h"
 #include "events/matrix-event-private.h"
 #include "http/matrix-http-private.h"
+#include "auth/matrix-auth-private.h"
 #include "util/matrix-util-private.h"
 #include "util/matrix-source.h"
 #include "client/matrix-client-private.h"
@@ -33,6 +35,11 @@
 #include "notifications/matrix-push-private.h"
 
 #include <string.h>
+
+/* Wait before a token refresh that got no answer is tried again:
+ * doubled each time up to the maximum. */
+#define REFRESH_RETRY_MS     (1000u)
+#define REFRESH_RETRY_MAX_MS (60000u)
 
 struct _MatrixClient
 {
@@ -61,6 +68,8 @@ struct _MatrixClient
 	GPtrArray          *load_waiters;   /* GTask*: matrix_client_load_from_store_async() callers */
 	gboolean            refreshing;
 	gboolean            resume_sync;
+	guint               refresh_timer;    /* the next attempt, after one that got no answer */
+	guint               refresh_failures; /* such attempts in a row */
 	gulong              token_invalid_id;
 	gboolean            index_events;    /* keep the event index (off by default) */
 	gboolean            index_encrypted; /* index decrypted messages too */
@@ -148,6 +157,22 @@ matrix_room_preset_get_type(void)
 
 /* ── GObject ─────────────────────────────────────────────────────────── */
 
+/* Ends a refresh that waits for its next attempt: the session it was
+ * for is replaced (@refreshed: by one with a token), or we are going. */
+static void
+abandon_refresh(
+	MatrixClient *self,
+	gboolean      refreshed
+){
+	if (self->refresh_timer == 0)
+		return;
+	matrix_source_remove(self->refresh_timer);
+	self->refresh_timer = 0;
+	self->refreshing = FALSE;
+	self->resume_sync = FALSE;
+	matrix_http_end_token_refresh_internal(self->http, refreshed);
+}
+
 static void
 matrix_client_dispose(
 	GObject *object
@@ -178,6 +203,8 @@ matrix_client_dispose(
 		matrix_send_queue_detach_internal(self->send_queue);
 		g_clear_object(&self->send_queue);
 	}
+	if (self->http != NULL)
+		abandon_refresh(self, FALSE);
 	if (self->http != NULL && self->token_invalid_id != 0)
 	{
 		g_signal_handler_disconnect(self->http, self->token_invalid_id);
@@ -342,8 +369,9 @@ matrix_client_class_init(
 	 * @self: the client
 	 * @soft_logout: whether the server signalled a soft logout
 	 *
-	 * The access token is no longer valid and could not be refreshed;
-	 * sync has stopped.  Log in again (with the same device id after a
+	 * The access token is no longer valid and the server refused to
+	 * refresh it (a refresh that gets no answer is tried again
+	 * instead); sync has stopped.  Log in again (with the same device id after a
 	 * soft logout, to keep the encryption state).
 	 */
 	signals[SIGNAL_SESSION_INVALIDATED] = g_signal_new("session-invalidated", G_TYPE_FROM_CLASS(klass),
@@ -1262,6 +1290,7 @@ matrix_client_set_session(
 	if (session != NULL)
 		self->session = matrix_session_copy(session);
 	matrix_http_set_access_token(self->http, session != NULL ? matrix_session_get_access_token(session) : NULL);
+	abandon_refresh(self, session != NULL);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_USER_ID]);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_DEVICE_ID]);
 	g_signal_emit(self, signals[SIGNAL_SESSION_CHANGED], 0);
@@ -1584,6 +1613,8 @@ matrix_client_logout_finish(
 
 /* ── Soft logout and refresh ─────────────────────────────────────────── */
 
+static void retry_refresh(MatrixClient *self);
+
 static void
 on_refreshed_saved(
 	GObject      *source,
@@ -1602,16 +1633,30 @@ on_refreshed_saved(
 	g_object_unref(self);
 }
 
-/* The refreshed session (from either grant) goes in and is saved. */
+/*
+ * refreshed_with:
+ * The refreshed session (from either grant) goes in and is saved.
+ * Without one: @transient failures are tried again later; anything else
+ * is the server's refusal, and the session is over.
+ */
 static void
 refreshed_with(
 	MatrixClient  *self,
 	MatrixSession *session,
-	GError        *error
+	GError        *error,
+	gboolean       transient
 ){
 	g_autoptr(GError) local_error = error;
 	GTask *task;
 
+	if (session == NULL && transient && !self->disposed && self->session != NULL)
+	{
+		g_debug("Token refresh got no answer, trying again: %s", local_error->message);
+		retry_refresh(self);
+		matrix_http_put_off_token_refresh_internal(self->http);
+		g_object_unref(self);
+		return;
+	}
 	if (session == NULL || !matrix_client_set_session(self, session, &local_error))
 	{
 		g_debug("Token refresh failed: %s", local_error != NULL ? local_error->message : "no session");
@@ -1639,7 +1684,7 @@ on_oidc_refreshed(
 	GError *error = NULL;
 
 	session = matrix_login_oidc_refresh_finish(MATRIX_LOGIN_OIDC(source), result, &error);
-	refreshed_with(MATRIX_CLIENT(user_data), session, error);
+	refreshed_with(MATRIX_CLIENT(user_data), session, error, matrix_auth_failure_is_transient_internal(result));
 }
 
 /*
@@ -1666,7 +1711,7 @@ on_oidc_discovered(
 
 	if (!matrix_login_oidc_discover_finish(oidc, result, &error))
 	{
-		refreshed_with(self, NULL, error);
+		refreshed_with(self, NULL, error, matrix_auth_failure_is_transient_internal(result));
 		g_object_unref(oidc);
 		return;
 	}
@@ -1675,7 +1720,7 @@ on_oidc_discovered(
 	{
 		g_set_error_literal(&error, MATRIX_ERROR, MATRIX_ERROR_FAILED,
 		                    "The homeserver's OAuth 2.0 issuer changed; not sending the refresh token");
-		refreshed_with(self, NULL, error);
+		refreshed_with(self, NULL, error, FALSE);
 		g_object_unref(oidc);
 		return;
 	}
@@ -1691,26 +1736,57 @@ on_refreshed(
 	gpointer      user_data
 ){
 	g_autoptr(MatrixSession) session = NULL;
-	g_autoptr(GError) error = NULL;
-	MatrixClient *self;
-	GTask *task;
+	GError *error = NULL;
 
-	self = MATRIX_CLIENT(user_data);
 	session = matrix_session_refresh_finish(result, &error);
-	if (session == NULL || !matrix_client_set_session(self, session, &error))
+	refreshed_with(MATRIX_CLIENT(user_data), session, error, matrix_auth_failure_is_transient_internal(result));
+}
+
+/* One attempt to refresh the session's access token. */
+static void
+start_refresh(
+	MatrixClient *self
+){
+	/* an OAuth 2.0 session refreshes at its issuer's token endpoint */
+	if (matrix_session_get_oidc_issuer(self->session) != NULL)
 	{
-		g_debug("Token refresh failed: %s", error->message);
-		self->refreshing = FALSE;
-		matrix_http_end_token_refresh_internal(self->http, FALSE);
-		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
-		g_object_unref(self);
+		/* a refresh uses neither the redirect nor the name; the client
+		 * id comes from the session */
+		MatrixLoginOidc *oidc = matrix_login_oidc_new("http://127.0.0.1/", "matrix-glib", NULL);
+
+		matrix_login_oidc_discover_async(oidc, self->http, NULL, on_oidc_discovered, g_object_ref(self));
 		return;
 	}
-	/* the waiting requests go out with the new token */
-	matrix_http_end_token_refresh_internal(self->http, TRUE);
-	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
-	save_session(self, task);
-	g_object_unref(self);
+	matrix_session_refresh_async(self->session, self->http, NULL, on_refreshed, g_object_ref(self));
+}
+
+static gboolean
+on_refresh_timer(
+	gpointer user_data
+){
+	MatrixClient *self = MATRIX_CLIENT(user_data);
+
+	self->refresh_timer = 0;
+	start_refresh(self);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * retry_refresh:
+ * The last attempt could not reach the server (or it was failing): that
+ * says nothing about the refresh token, so the session stands and the
+ * refresh is tried again, less and less often.  The timer holds no
+ * reference: a client dropped meanwhile goes (dispose abandons this).
+ */
+static void
+retry_refresh(
+	MatrixClient *self
+){
+	guint wait;
+
+	wait = MIN(REFRESH_RETRY_MS << MIN(self->refresh_failures, 10), REFRESH_RETRY_MAX_MS);
+	self->refresh_failures++;
+	self->refresh_timer = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), wait, on_refresh_timer, self);
 }
 
 /*
@@ -1738,17 +1814,8 @@ on_token_invalid(
 		self->resume_sync = was_syncing;
 		/* the requests that hit the expired token wait for the new one */
 		matrix_http_begin_token_refresh_internal(self->http);
-		/* an OAuth 2.0 session refreshes at its issuer's token endpoint */
-		if (matrix_session_get_oidc_issuer(self->session) != NULL)
-		{
-			/* a refresh uses neither the redirect nor the name; the client
-			 * id comes from the session */
-			MatrixLoginOidc *oidc = matrix_login_oidc_new("http://127.0.0.1/", "matrix-glib", NULL);
-
-			matrix_login_oidc_discover_async(oidc, self->http, NULL, on_oidc_discovered, g_object_ref(self));
-			return;
-		}
-		matrix_session_refresh_async(self->session, self->http, NULL, on_refreshed, g_object_ref(self));
+		self->refresh_failures = 0;
+		start_refresh(self);
 		return;
 	}
 	g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, soft_logout);
@@ -3023,6 +3090,16 @@ matrix_client_start_sync(
 	 * internal()) */
 	if (!self->loaded)
 		matrix_client_load_from_store_async(self, NULL, NULL, NULL);
+	/* nothing syncs with an expired token: once it is refreshed, which
+	 * is worth trying now */
+	if (self->refresh_timer != 0)
+	{
+		self->resume_sync = TRUE;
+		matrix_source_remove(self->refresh_timer);
+		self->refresh_timer = 0;
+		start_refresh(self);
+		return;
+	}
 	matrix_sync_provider_start(self->sync);
 }
 
@@ -3037,6 +3114,7 @@ matrix_client_stop_sync(
 	MatrixClient *self
 ){
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	self->resume_sync = FALSE;   /* also not once a running refresh is done */
 	if (self->sync != NULL)
 		matrix_sync_provider_stop(self->sync);
 }

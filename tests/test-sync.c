@@ -889,6 +889,141 @@ test_request_waits_for_refresh(void)
 	fixture_teardown(&f);
 }
 
+#define REFRESH_PATH "/_matrix/client/v3/refresh"
+
+/*
+ * A refresh the server could not answer (here a proxy's 502) refuses
+ * nothing: the session stands, the application is not told to log in
+ * again, a request that waited fails as if there were no connection, and
+ * the refresh is tried again and sync resumes.
+ */
+static void
+test_soft_logout_refresh_retried(void)
+{
+	SyncFixture f;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixHttp *http;
+	guint status = 1;
+
+	fixture_setup(&f, NULL);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	matrix_client_set_session(f.client, session, NULL);
+	http = matrix_client_get_http(f.client);
+	matrix_http_set_max_retries(http, 0);
+	mock_homeserver_add_response(f.mock, "GET", WHOAMI_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\",\"soft_logout\":true}",
+	                             NULL, NULL);
+	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 502, "<html>bad gateway</html>", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 200,
+	                             "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"expires_in_ms\":60000}",
+	                             NULL, NULL);
+	matrix_http_request_async(http, "GET", WHOAMI_PATH, NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, mock_store_result,
+	                          &result);
+	mock_await(&result);
+	g_assert_null(matrix_http_request_finish(http, result, &status, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_assert_cmpuint(status, ==, 0);
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, REFRESH_PATH), ==, 1);
+
+	/* sync asked for meanwhile starts with the new token */
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0 && f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	run_until_stopped(&f);
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, REFRESH_PATH), ==, 2);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer fresh");
+	fixture_teardown(&f);
+}
+
+/* The same with sync running and nobody asking: it resumes by itself.
+ * A client dropped while it waits for the next attempt goes. */
+static void
+test_soft_logout_refresh_retried_alone(void)
+{
+	SyncFixture f;
+	g_autoptr(MatrixSession) session = NULL;
+	gpointer weak;
+	guint round;
+
+	for (round = 0; round < 2; round++)
+	{
+		fixture_setup(&f, NULL);
+		g_clear_pointer(&session, matrix_session_free);
+		session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+		matrix_session_set_refresh_token(session, "r1");
+		matrix_client_set_session(f.client, session, NULL);
+		matrix_http_set_max_retries(matrix_client_get_http(f.client), 0);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 401,
+		                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\","
+		                             "\"soft_logout\":true}", NULL, NULL);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+		mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 500,
+		                             "{\"errcode\":\"M_UNKNOWN\",\"error\":\"Internal server error\"}", NULL,
+		                             NULL);
+		mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 200, "{\"access_token\":\"fresh\"}", NULL,
+		                             NULL);
+		matrix_client_start_sync(f.client);
+		if (round == 0)
+		{
+			while (f.synced == 0 && f.invalidated == 0)
+				g_main_context_iteration(NULL, TRUE);
+			run_until_stopped(&f);
+			g_assert_cmpuint(f.invalidated, ==, 0);
+			g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer fresh");
+			fixture_teardown(&f);
+			continue;
+		}
+		while (mock_homeserver_count(f.mock, REFRESH_PATH) == 0)
+			g_main_context_iteration(NULL, TRUE);
+		{
+			gint64 until = g_get_monotonic_time() + G_USEC_PER_SEC / 5;
+
+			while (g_get_monotonic_time() < until)
+				g_main_context_iteration(NULL, FALSE);
+		}
+		weak = f.client;
+		g_object_add_weak_pointer(G_OBJECT(f.client), &weak);
+		g_clear_object(&f.client);
+		while (weak != NULL)
+			g_main_context_iteration(NULL, FALSE);
+		fixture_teardown(&f);
+	}
+}
+
+/* An OAuth 2.0 session: the same when the issuer fails, while its
+ * refusal of the refresh token ends the session. */
+static void
+oidc_session_fixture(SyncFixture *f, const gchar *issuer_suffix, const gchar *token_endpoint, const gchar *pinned);
+
+static void
+test_soft_logout_oidc_retried(void)
+{
+	SyncFixture f;
+
+	oidc_session_fixture(&f, "", NULL, NULL);
+	matrix_http_set_max_retries(matrix_client_get_http(f.client), 0);
+	/* only the answers scripted here */
+	g_queue_clear_full(&mock_find_route(f.mock, "POST", "/token")->responses, canned_response_free);
+	mock_homeserver_add_response(f.mock, "POST", "/token", 503, "busy", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", "/token", 400, "{\"error\":\"invalid_grant\"}", NULL, NULL);
+	matrix_client_start_sync(f.client);
+	while (mock_homeserver_count(f.mock, "/token") < 2)
+	{
+		g_assert_cmpuint(f.invalidated, ==, 0);
+		g_main_context_iteration(NULL, TRUE);
+	}
+	while (f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(f.synced, ==, 0);
+	fixture_teardown(&f);
+}
+
 /*
  * An OAuth 2.0 session that soft-logs-out refreshes at its issuer's token
  * endpoint (never /refresh), then sync resumes with the new token; a
@@ -1036,6 +1171,9 @@ main(
 	g_test_add_func("/sync/to-device-all", test_sync_to_device_all);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);
 	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
+	g_test_add_func("/sync/soft-logout-refresh-retried", test_soft_logout_refresh_retried);
+	g_test_add_func("/sync/soft-logout-refresh-retried-alone", test_soft_logout_refresh_retried_alone);
+	g_test_add_func("/sync/soft-logout-oidc-retried", test_soft_logout_oidc_retried);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
 	g_test_add_func("/sync/soft-logout-oidc-token-endpoint-moved", test_sync_soft_logout_oidc_token_endpoint_moved);

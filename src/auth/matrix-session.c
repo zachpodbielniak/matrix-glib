@@ -10,6 +10,7 @@
 
 #include "matrix-glib.h"
 #include "util/matrix-util-private.h"
+#include "auth/matrix-auth-private.h"
 
 #include <string.h>
 
@@ -645,12 +646,14 @@ on_refreshed(
 	const gchar *refresh_token;
 	gint64 expires;
 	GError *error;
+	guint status;
 
 	task = G_TASK(user_data);
 	error = NULL;
-	node = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
+	node = matrix_http_request_finish(MATRIX_HTTP(source), result, &status, &error);
 	if (node == NULL)
 	{
+		matrix_auth_note_failure_internal(task, error, status);
 		g_task_return_error(task, error);
 		return;
 	}

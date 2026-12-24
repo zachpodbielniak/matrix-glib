@@ -399,3 +399,32 @@ matrix_auth_post_login(
 	/* The body was serialised into a wiped buffer; wipe the tree too. */
 	matrix_json_node_free_wiped(body);
 }
+
+/* ── What a failed request says ──────────────────────────────────────── */
+
+#define TRANSIENT_KEY "matrix-auth-transient"
+
+void
+matrix_auth_note_failure_internal(
+	GTask        *task,
+	const GError *error,
+	guint         status
+){
+	gboolean transient;
+
+	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		transient = FALSE;
+	else if (status == 0)   /* no answer: the network, a proxy, TLS */
+		transient = g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) || error->domain == G_IO_ERROR;
+	else
+		transient = status == 408 || status == 429 || status >= 500 ||
+		            g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED);
+	g_object_set_data(G_OBJECT(task), TRANSIENT_KEY, GINT_TO_POINTER(transient));
+}
+
+gboolean
+matrix_auth_failure_is_transient_internal(
+	GAsyncResult *result
+){
+	return GPOINTER_TO_INT(g_object_get_data(G_OBJECT(result), TRANSIENT_KEY)) != 0;
+}

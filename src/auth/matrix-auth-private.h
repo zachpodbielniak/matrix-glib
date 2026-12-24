@@ -42,6 +42,25 @@ matrix_auth_check_text(
 	gsize        max_len
 );
 
+/*
+ * Records on @task, whose request failed with @error and HTTP @status,
+ * whether that says anything about the credentials: no answer at all,
+ * a rate limit or a server failure (408, 429, 5xx) does not.
+ */
+G_GNUC_INTERNAL void
+matrix_auth_note_failure_internal(
+	GTask        *task,
+	const GError *error,
+	guint         status
+);
+
+/* Whether a failed @result was only a passing failure: worth asking
+ * again with the same credentials. */
+G_GNUC_INTERNAL gboolean
+matrix_auth_failure_is_transient_internal(
+	GAsyncResult *result
+);
+
 /* Tests: fixed device-grant poll interval in ms (0 = the server's). */
 G_GNUC_INTERNAL void
 matrix_login_oidc_set_poll_interval_for_testing(

@@ -60,7 +60,7 @@ The token of a batch is committed *only together with the last of the data it co
 
 | Failure | Behaviour |
 |---------+-----------|
-| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client refreshes the session (soft logout with a refresh token) and restarts, or emits =MatrixClient::session-invalidated= |
+| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client refreshes the session (soft logout with a refresh token), trying again while the server does not answer, and restarts, or emits =MatrixClient::session-invalidated= |
 | HTTP 5xx, 429 / =M_LIMIT_EXCEEDED=, transport errors, malformed responses, store failures | =BACKOFF=: wait =backoff-ms= × 2^failures (capped at 60 s), then retry from the same token. The back-off source is attached to the main context captured when the provider was constructed (=matrix_context_capture()=), not the process-global default, so an embedder that iterates only its own context still retries |
 | cancellation (=stop()=) | silent; nothing is committed |
 

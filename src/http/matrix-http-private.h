@@ -103,6 +103,11 @@ matrix_http_begin_token_refresh_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_http_put_off_token_refresh_internal(
+	MatrixHttp *self
+);
+
+G_GNUC_INTERNAL void
 matrix_http_end_token_refresh_internal(
 	MatrixHttp *self,
 	gboolean    refreshed

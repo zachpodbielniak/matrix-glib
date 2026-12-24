@@ -1718,6 +1718,38 @@ matrix_http_begin_token_refresh_internal(
 }
 
 /**
+ * matrix_http_put_off_token_refresh_internal:
+ * @self: a #MatrixHttp
+ *
+ * The refresh got no answer and will be tried again later.  The requests
+ * that waited for it do not wait on: they fail like any request without
+ * a connection (%MATRIX_ERROR_HTTP, no status), so whoever retries those
+ * retries these.  Requests that hit the expired token from now on wait
+ * for the next attempt.
+ */
+void
+matrix_http_put_off_token_refresh_internal(
+	MatrixHttp *self
+){
+	g_autoptr(GPtrArray) parked = NULL;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_HTTP(self));
+	parked = g_steal_pointer(&self->parked);
+	for (i = 0; parked != NULL && i < parked->len; i++)
+	{
+		GTask *task = g_ptr_array_index(parked, i);
+		RequestData *data = g_task_get_task_data(task);
+
+		data->status = 0;
+		g_clear_error(&data->parked_error);
+		return_http_error(task, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                                            "The access token expired and could not be refreshed yet: "
+		                                            "the server did not answer"));
+	}
+}
+
+/**
  * matrix_http_end_token_refresh_internal:
  * @self: a #MatrixHttp
  * @refreshed: whether a new access token is set

@@ -478,6 +478,7 @@ on_metadata(
 			               "/_matrix/client/unstable/org.matrix.msc2965/auth_metadata");
 			return;
 		}
+		matrix_auth_note_failure_internal(task, error, status);
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
@@ -1732,13 +1733,17 @@ on_refreshed(
 	JsonNode *node;
 	MatrixSession *fresh;
 	GError *error;
+	guint status;
 
 	task = G_TASK(user_data);
 	data = g_task_get_task_data(task);
 	error = NULL;
-	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	node = matrix_http_request_url_finish(MATRIX_HTTP(source), result, &status, &error);
 	if (node == NULL)
+	{
+		matrix_auth_note_failure_internal(task, error, status);
 		check_client_rejected(MATRIX_LOGIN_OIDC(g_task_get_source_object(task)), error);
+	}
 	if (node == NULL || !parse_token_response(node, data, &error))
 	{
 		matrix_json_node_free_wiped(node);
