@@ -225,6 +225,88 @@ test_identity_reset(void)
 
 /* ── Secret storage ──────────────────────────────────────────────────── */
 
+/* account data, but the last secret cannot be written */
+static void
+refuse_secret(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	if (strcmp(request->method, "PUT") != 0 ||
+	    !g_str_has_suffix(request->path, MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING))
+	{
+		h_account_data(mock, msg, request, user_data);
+		return;
+	}
+	e2ee_reply_text(msg, 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"not now\"}");
+}
+
+/* Creating secret storage fails halfway: the account keeps the storage
+ * it had, whole, and only a creation that worked replaces it. */
+static void
+test_ssss_create_failed(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *alice3;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = NULL;
+	g_autofree gchar *old_id = NULL;
+	JsonObject *data;
+	JsonObject *encrypted;
+	gchar *recovery;
+	gchar *renewed;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice, NULL);
+	data = json_object_get_object_member(server->account_data, E2EE_USER_A);
+	old_id = g_strdup(json_object_get_string_member(json_object_get_object_member(data,
+	                                                                               "m.secret_storage.default_key"), "key"));
+	g_assert_cmpstr(alice->machine->ssss_key_id, ==, old_id);
+
+	path = g_strconcat("/_matrix/client/v3/user/" E2EE_USER_A "/account_data/",
+	                   MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING, NULL);
+	mock_homeserver_add_handler(server->mock, "PUT", path, refuse_secret, server);
+	matrix_crypto_machine_create_secret_storage_async(alice->machine, NULL, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_null(matrix_crypto_machine_create_secret_storage_finish(alice->machine, result, &error));
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_FORBIDDEN);
+	g_clear_error(&error);
+	e2ee_settle_one(alice);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(data, "m.secret_storage.default_key"),
+	                                              "key"), ==, old_id);
+	g_assert_cmpstr(alice->machine->ssss_key_id, ==, old_id);
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	g_assert_true(unlock_ssss(alice2, recovery, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice2->machine));
+
+	/* it works again: the new key opens everything, the old one nothing */
+	mock_homeserver_add_handler(server->mock, "PUT", path, h_account_data, server);
+	renewed = create_ssss(alice, NULL);
+	g_assert_cmpstr(alice->machine->ssss_key_id, !=, old_id);
+	encrypted = json_object_get_object_member(json_object_get_object_member(data, MATRIX_SECRET_CROSS_SIGNING_MASTER),
+	                                          "encrypted");
+	g_assert_cmpuint(json_object_get_size(encrypted), ==, 1);
+	g_assert_true(json_object_has_member(encrypted, alice->machine->ssss_key_id));
+	alice3 = e2ee_device_new(server, E2EE_USER_A, "ALICE3");
+	g_assert_true(unlock_ssss(alice3, renewed, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_has_cross_signing_keys(alice3->machine));
+
+	matrix_secure_free_string(recovery);
+	matrix_secure_free_string(renewed);
+	e2ee_device_free(alice);
+	e2ee_device_free(alice2);
+	e2ee_device_free(alice3);
+	mock_e2ee_free(server);
+}
+
 static void
 test_ssss_machine(void)
 {
@@ -802,6 +884,7 @@ main(
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/e2ee/cross-signing/trust-matrix", test_cross_signing_trust);
 	g_test_add_func("/e2ee/cross-signing/identity-reset", test_identity_reset);
+	g_test_add_func("/e2ee/ssss/create-failed", test_ssss_create_failed);
 	g_test_add_func("/e2ee/ssss/machine", test_ssss_machine);
 	g_test_add_func("/e2ee/own-device-repair", test_own_device_repair);
 	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);

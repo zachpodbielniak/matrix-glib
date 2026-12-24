@@ -87,11 +87,23 @@ import_secret(
 
 /* ── Sequential account data writes ──────────────────────────────────── */
 
+/*
+ * Creating secret storage: the key description, each secret, and the
+ * default key last, so that until everything is stored the account
+ * keeps pointing at the key it had (or none), whose recovery key the
+ * user knows.  For the same reason a secret is first written beside the
+ * copies under other keys; those go once the new key is the default.
+ */
 typedef struct
 {
 	GPtrArray *paths;    /* gchar* */
 	GPtrArray *bodies;   /* JsonNode* */
+	guint      n_secrets;/* paths[1 .. n_secrets] are secrets */
 	guint      next;
+	gboolean   merged;   /* a secret has copies under other keys */
+	gboolean   cleaning; /* the new key is the default: dropping those */
+	GBytes    *key;
+	gchar     *key_id;
 	gchar     *result;   /* the recovery key (secret) */
 } WriteData;
 
@@ -104,6 +116,8 @@ write_data_free(
 	wd = data;
 	g_ptr_array_unref(wd->paths);
 	g_ptr_array_unref(wd->bodies);
+	g_clear_pointer(&wd->key, g_bytes_unref);
+	g_free(wd->key_id);
 	matrix_secure_free_string(wd->result);
 	g_free(wd);
 }
@@ -117,19 +131,109 @@ on_written(
 	gpointer      user_data
 ){
 	GTask *task;
+	WriteData *wd;
 	g_autoptr(JsonNode) root = NULL;
 	GError *error;
 
 	task = user_data;
+	wd = g_task_get_task_data(task);
 	error = NULL;
 	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
 	if (root == NULL)
 	{
+		if (wd->cleaning)
+		{
+			/* the new storage is complete: its key must be shown */
+			g_warning("E2EE: a secret keeps its copy under an earlier secret storage key: %s",
+			          error->message);
+			g_error_free(error);
+			write_next(task);
+			return;
+		}
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
 	}
 	write_next(task);
+}
+
+/* Got what is stored under a secret's name: adds our copy to it. */
+static void
+on_secret_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	WriteData *wd;
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	JsonObject *stored;
+	GError *error;
+	guint i;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	wd = g_task_get_task_data(task);
+	i = wd->next - 1;
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	if (root == NULL && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	g_clear_error(&error);
+	stored = root != NULL && JSON_NODE_HOLDS_OBJECT(root) ?
+	         matrix_json_get_object(json_node_get_object(root), "encrypted") : NULL;
+	if (stored != NULL && json_object_get_size(stored) > 0)
+	{
+		JsonObject *ours;
+		JsonObject *content;
+		JsonObject *encrypted;
+		JsonObjectIter iter;
+		const gchar *id;
+		JsonNode *copy;
+
+		ours = matrix_json_get_object(json_node_get_object(g_ptr_array_index(wd->bodies, i)), "encrypted");
+		content = json_object_new();
+		encrypted = json_object_new();
+		json_object_iter_init(&iter, stored);
+		while (json_object_iter_next(&iter, &id, &copy))
+			json_object_set_member(encrypted, id, json_node_copy(copy));
+		json_object_set_object_member(encrypted, wd->key_id,
+		                              json_object_ref(json_object_get_object_member(ours, wd->key_id)));
+		json_object_set_object_member(content, "encrypted", encrypted);
+		node = json_node_new(JSON_NODE_OBJECT);
+		json_node_take_object(node, content);
+		wd->merged = TRUE;
+	}
+	matrix_crypto_machine_request_internal(self, "PUT", g_ptr_array_index(wd->paths, i), NULL,
+	                                       node != NULL ? node : g_ptr_array_index(wd->bodies, i), on_written, task);
+}
+
+/* Everything is stored: from now on this session writes under the new
+ * key.  Secrets that came while it was being written follow. */
+static void
+storage_created(
+	MatrixCryptoMachine *self,
+	WriteData           *wd
+){
+	guint i;
+
+	g_clear_pointer(&self->ssss_key, g_bytes_unref);
+	self->ssss_key = g_steal_pointer(&wd->key);
+	g_free(self->ssss_key_id);
+	self->ssss_key_id = g_steal_pointer(&wd->key_id);
+	for (i = 0; SECRET_NAMES[i] != NULL; i++)
+	{
+		g_autofree gchar *path = account_data_path(self, SECRET_NAMES[i]);
+
+		if (!g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, NULL))
+			matrix_crypto_machine_store_in_ssss_internal(self, SECRET_NAMES[i]);
+	}
 }
 
 static void
@@ -142,7 +246,13 @@ write_next(
 
 	self = g_task_get_source_object(task);
 	wd = g_task_get_task_data(task);
-	if (wd->next >= wd->paths->len)
+	if (!wd->cleaning && wd->next >= wd->paths->len)
+	{
+		storage_created(self, wd);
+		wd->cleaning = TRUE;
+		wd->next = 1;
+	}
+	if (wd->cleaning && (!wd->merged || wd->next > wd->n_secrets))
 	{
 		gchar *recovery;
 
@@ -153,6 +263,12 @@ write_next(
 		return;
 	}
 	i = wd->next++;
+	if (!wd->cleaning && i >= 1 && i <= wd->n_secrets)
+	{
+		matrix_crypto_machine_request_internal(self, "GET", g_ptr_array_index(wd->paths, i), NULL, NULL,
+		                                       on_secret_read, task);
+		return;
+	}
 	matrix_crypto_machine_request_internal(self, "PUT", g_ptr_array_index(wd->paths, i), NULL,
 	                                       g_ptr_array_index(wd->bodies, i), on_written, task);
 }
@@ -429,27 +545,27 @@ create_with_key(
 	if (description == NULL)
 		goto fail;
 
-	/* 2. Writes: key description, default key, then each secret. */
+	/* 2. Writes: key description, each secret, then the default key. */
 	wd = g_new0(WriteData, 1);
 	wd->paths = g_ptr_array_new_with_free_func(g_free);
 	wd->bodies = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
 	g_task_set_task_data(task, wd, write_data_free);
 	type = g_strconcat("m.secret_storage.key.", key_id, NULL);
 	queue_write(self, wd, type, description);
+	if (!queue_secrets(self, wd, key, key_id, &error))
+		goto fail;
+	wd->n_secrets = wd->paths->len - 1;
 	default_key = json_object_new();
 	json_object_set_string_member(default_key, "key", key_id);
 	queue_write(self, wd, "m.secret_storage.default_key", default_key);
-	if (!queue_secrets(self, wd, key, key_id, &error))
-		goto fail;
 	wd->result = matrix_recovery_key_encode(key, &error);
 	if (wd->result == NULL)
 		goto fail;
 
-	/* Keep the key for this session (new secrets, e.g. a backup key). */
-	g_clear_pointer(&self->ssss_key, g_bytes_unref);
-	self->ssss_key = g_bytes_ref(key);
-	g_free(self->ssss_key_id);
-	self->ssss_key_id = g_strdup(key_id);
+	/* Kept for this session (new secrets, e.g. a backup key), once
+	 * everything is stored. */
+	wd->key = g_bytes_ref(key);
+	wd->key_id = g_strdup(key_id);
 	write_next(task);
 	return;
 
