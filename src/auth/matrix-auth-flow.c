@@ -416,6 +416,10 @@ matrix_auth_note_failure_internal(
 		transient = FALSE;
 	else if (status == 0)   /* no answer: the network, a proxy, TLS */
 		transient = g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) || error->domain == G_IO_ERROR;
+	else if (status < 400)
+		/* cut off while the body came, or answered by something else
+		 * (a captive portal's page): a refusal is a 4xx */
+		transient = TRUE;
 	else
 		transient = status == 408 || status == 429 || status >= 500 ||
 		            g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED);

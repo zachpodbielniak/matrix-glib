@@ -44,8 +44,9 @@ matrix_auth_check_text(
 
 /*
  * Records on @task, whose request failed with @error and HTTP @status,
- * whether that says anything about the credentials: no answer at all,
- * a rate limit or a server failure (408, 429, 5xx) does not.
+ * whether that says anything about the credentials: no answer at all, one
+ * cut off or not the server's (no 4xx), a rate limit or a server failure
+ * (408, 429, 5xx) does not.
  */
 G_GNUC_INTERNAL void
 matrix_auth_note_failure_internal(

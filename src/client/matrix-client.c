@@ -68,6 +68,7 @@ struct _MatrixClient
 	GPtrArray          *load_waiters;   /* GTask*: matrix_client_load_from_store_async() callers */
 	gboolean            refreshing;
 	gboolean            resume_sync;
+	GCancellable       *refresh_cancel;   /* the attempt that is running, or NULL */
 	guint               refresh_timer;    /* the next attempt, after one that got no answer */
 	guint               refresh_failures; /* such attempts in a row */
 	gulong              token_invalid_id;
@@ -157,17 +158,24 @@ matrix_room_preset_get_type(void)
 
 /* ── GObject ─────────────────────────────────────────────────────────── */
 
-/* Ends a refresh that waits for its next attempt: the session it was
- * for is replaced (@refreshed: by one with a token), or we are going. */
+/* Ends a refresh that runs or waits for its next attempt: the session it
+ * was for is replaced (@refreshed: by one with a token), or we are
+ * going.  What a running attempt still brings is dropped: it is not
+ * about the session there is now. */
 static void
 abandon_refresh(
 	MatrixClient *self,
 	gboolean      refreshed
 ){
-	if (self->refresh_timer == 0)
+	g_autoptr(GCancellable) running = g_steal_pointer(&self->refresh_cancel);
+
+	if (self->refresh_timer == 0 && running == NULL)
 		return;
-	matrix_source_remove(self->refresh_timer);
+	if (self->refresh_timer != 0)
+		matrix_source_remove(self->refresh_timer);
 	self->refresh_timer = 0;
+	if (running != NULL)
+		g_cancellable_cancel(running);
 	self->refreshing = FALSE;
 	self->resume_sync = FALSE;
 	matrix_http_end_token_refresh_internal(self->http, refreshed);
@@ -1649,6 +1657,13 @@ refreshed_with(
 	g_autoptr(GError) local_error = error;
 	GTask *task;
 
+	if (g_error_matches(local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+	{
+		/* abandon_refresh(): another refresh may be running already */
+		g_object_unref(self);
+		return;
+	}
+	g_clear_object(&self->refresh_cancel);
 	if (session == NULL && transient && !self->disposed && self->session != NULL)
 	{
 		g_debug("Token refresh got no answer, trying again: %s", local_error->message);
@@ -1725,7 +1740,7 @@ on_oidc_discovered(
 		return;
 	}
 	/* our reference on self passes on */
-	matrix_login_oidc_refresh_async(oidc, self->http, self->session, NULL, on_oidc_refreshed, self);
+	matrix_login_oidc_refresh_async(oidc, self->http, self->session, self->refresh_cancel, on_oidc_refreshed, self);
 	g_object_unref(oidc);
 }
 
@@ -1747,6 +1762,7 @@ static void
 start_refresh(
 	MatrixClient *self
 ){
+	self->refresh_cancel = g_cancellable_new();
 	/* an OAuth 2.0 session refreshes at its issuer's token endpoint */
 	if (matrix_session_get_oidc_issuer(self->session) != NULL)
 	{
@@ -1754,10 +1770,11 @@ start_refresh(
 		 * id comes from the session */
 		MatrixLoginOidc *oidc = matrix_login_oidc_new("http://127.0.0.1/", "matrix-glib", NULL);
 
-		matrix_login_oidc_discover_async(oidc, self->http, NULL, on_oidc_discovered, g_object_ref(self));
+		matrix_login_oidc_discover_async(oidc, self->http, self->refresh_cancel, on_oidc_discovered,
+		                                 g_object_ref(self));
 		return;
 	}
-	matrix_session_refresh_async(self->session, self->http, NULL, on_refreshed, g_object_ref(self));
+	matrix_session_refresh_async(self->session, self->http, self->refresh_cancel, on_refreshed, g_object_ref(self));
 }
 
 static gboolean

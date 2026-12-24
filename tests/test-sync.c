@@ -996,6 +996,101 @@ test_soft_logout_refresh_retried_alone(void)
 	}
 }
 
+/* A refresh answered by something that is not the homeserver (a page with
+ * a 200) refuses nothing either: only a 4xx does. */
+static void
+test_soft_logout_refresh_no_answer(void)
+{
+	SyncFixture f;
+	g_autoptr(MatrixSession) session = NULL;
+
+	fixture_setup(&f, NULL);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	matrix_client_set_session(f.client, session, NULL);
+	matrix_http_set_max_retries(matrix_client_get_http(f.client), 0);
+	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\",\"soft_logout\":true}",
+	                             NULL, NULL);
+	mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 200, "<html>log in to the hotel</html>", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 200, "{\"access_token\":\"fresh\"}", NULL, NULL);
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0 && f.invalidated == 0)
+		g_main_context_iteration(NULL, TRUE);
+	run_until_stopped(&f);
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer fresh");
+	fixture_teardown(&f);
+}
+
+/* holds the request it is given (the test answers it later) */
+static void
+hold_refresh(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	(void)mock;
+	(void)request;
+	soup_server_message_pause(msg);
+	*(SoupServerMessage **)user_data = g_object_ref(msg);
+}
+
+/*
+ * A new session set while the old one's refresh is under way stands: the
+ * old one's answer, good or bad, neither replaces it nor ends it.
+ */
+static void
+test_session_replaced_during_refresh(void)
+{
+	static const guint statuses[] = { 200, 401, 502 };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(statuses); i++)
+	{
+		SyncFixture f;
+		g_autoptr(MatrixSession) old = NULL;
+		g_autoptr(MatrixSession) fresh = NULL;
+		SoupServerMessage *held = NULL;
+		const gchar *body = statuses[i] == 200 ? "{\"access_token\":\"stale\"}"
+		                                       : "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"gone\"}";
+		gint64 until;
+
+		fixture_setup(&f, NULL);
+		old = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+		matrix_session_set_refresh_token(old, "r1");
+		matrix_client_set_session(f.client, old, NULL);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 401,
+		                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\","
+		                             "\"soft_logout\":true}", NULL, NULL);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+		mock_homeserver_add_handler(f.mock, "POST", REFRESH_PATH, hold_refresh, &held);
+		matrix_client_start_sync(f.client);
+		while (held == NULL)
+			g_main_context_iteration(NULL, TRUE);
+
+		fresh = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV2", "new");
+		g_assert_true(matrix_client_set_session(f.client, fresh, NULL));
+		soup_server_message_set_status(held, statuses[i], NULL);
+		soup_server_message_set_response(held, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+		soup_server_message_unpause(held);
+		g_clear_object(&held);
+		until = g_get_monotonic_time() + G_USEC_PER_SEC / 5;
+		while (g_get_monotonic_time() < until)
+			g_main_context_iteration(NULL, FALSE);
+		g_assert_cmpuint(f.invalidated, ==, 0);
+		g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(f.client)), ==, "new");
+		matrix_client_start_sync(f.client);
+		while (f.synced == 0)
+			g_main_context_iteration(NULL, TRUE);
+		run_until_stopped(&f);
+		g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer new");
+		fixture_teardown(&f);
+	}
+}
+
 /* An OAuth 2.0 session: the same when the issuer fails, while its
  * refusal of the refresh token ends the session. */
 static void
@@ -1173,6 +1268,8 @@ main(
 	g_test_add_func("/sync/request-waits-for-refresh", test_request_waits_for_refresh);
 	g_test_add_func("/sync/soft-logout-refresh-retried", test_soft_logout_refresh_retried);
 	g_test_add_func("/sync/soft-logout-refresh-retried-alone", test_soft_logout_refresh_retried_alone);
+	g_test_add_func("/sync/soft-logout-refresh-no-answer", test_soft_logout_refresh_no_answer);
+	g_test_add_func("/sync/session-replaced-during-refresh", test_session_replaced_during_refresh);
 	g_test_add_func("/sync/soft-logout-oidc-retried", test_soft_logout_oidc_retried);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
