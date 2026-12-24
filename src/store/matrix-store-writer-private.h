@@ -58,6 +58,17 @@ matrix_store_writer_free_internal(
 );
 
 G_GNUC_INTERNAL gboolean
+matrix_store_writer_check_internal(
+	MatrixStoreWriter *self,
+	GError           **error
+);
+
+G_GNUC_INTERNAL void
+matrix_store_writer_retry_internal(
+	MatrixStoreWriter *self
+);
+
+G_GNUC_INTERNAL gboolean
 matrix_store_writer_begin_internal(
 	MatrixStoreWriter *self,
 	GError           **error

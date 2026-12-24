@@ -876,7 +876,7 @@ writer_of(
 	return MATRIX_IS_STORE_SQL(self) ? matrix_store_sql_get_writer_internal(MATRIX_STORE_SQL(self)) : NULL;
 }
 
-/* A failed write, as matrix_store_flush() reports it. */
+/* Comes after every write queued before it. */
 static gpointer
 flush_check(
 	MatrixStore  *handle,
@@ -897,7 +897,11 @@ flush_check(
  * blocks, so call it only where waiting is fine (a program about to
  * exit, a test).  Applications use matrix_store_flush_async().
  *
- * Returns: %FALSE if a write failed (nothing after it was written)
+ * A write that failed (a full disk) is held with every write after it;
+ * each flush, and each batch begun, has them tried again.
+ *
+ * Returns: %FALSE if a write failed and still does (nothing after it was
+ *   written)
  */
 gboolean
 matrix_store_flush(
@@ -905,23 +909,14 @@ matrix_store_flush(
 	GError     **error
 ){
 	MatrixStoreWriter *writer;
-	g_autoptr(GError) failed = NULL;
 
 	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
 	writer = writer_of(self);
 	if (writer == NULL)
 		return TRUE;
+	matrix_store_writer_retry_internal(writer);
 	matrix_store_writer_wait_internal(writer, matrix_store_writer_get_seq_internal(writer));
-	/* a batch that was never opened reports an earlier failure */
-	if (matrix_store_writer_in_batch_internal(writer))
-		return TRUE;
-	if (!matrix_store_writer_begin_internal(writer, &failed))
-	{
-		g_propagate_error(error, g_steal_pointer(&failed));
-		return FALSE;
-	}
-	matrix_store_writer_rollback_internal(writer);
-	return TRUE;
+	return matrix_store_writer_check_internal(writer, error);
 }
 
 static void
@@ -934,9 +929,10 @@ on_flushed(
 	GError *error = NULL;
 
 	matrix_store_writer_run_finish_internal(result, &error);
-	/* everything before is written: only a failure is left to report */
+	/* everything before has run: only a failure is left to report (asked
+	 * for, not waited for: this is the main loop) */
 	if (error == NULL)
-		matrix_store_flush(g_task_get_source_object(task), &error);
+		matrix_store_writer_check_internal(writer_of(g_task_get_source_object(task)), &error);
 	if (error != NULL)
 		g_task_return_error(task, error);
 	else
@@ -972,6 +968,7 @@ matrix_store_flush_async(
 		g_object_unref(task);
 		return;
 	}
+	matrix_store_writer_retry_internal(writer);
 	/* the task with the store as its source stays on this thread; the
 	 * store's own has none (its dispose joins that thread) */
 	matrix_store_writer_run_async_internal(writer, flush_check, NULL, NULL, NULL, cancellable, on_flushed, task);

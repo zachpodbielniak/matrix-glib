@@ -1493,13 +1493,16 @@ sql_list_pickle_ids(
 	GPtrArray *out;
 	guint i;
 
+	/* the queue first: a write the thread finishes between the two reads
+	 * is then in both, never in neither */
+	if (self->writer != NULL)
+	{
+		prefix = g_strconcat("p\x1f", kind, "\x1f", NULL);
+		pending = matrix_store_writer_collect_internal(self->writer, prefix);
+	}
 	stored = sql_query_strv(self, "SELECT id FROM pickles WHERE kind = ? ORDER BY id",
 	                        param_str(NULL, kind), "read", error);
-	if (stored == NULL || self->writer == NULL)
-		return g_steal_pointer(&stored);
-	prefix = g_strconcat("p\x1f", kind, "\x1f", NULL);
-	pending = matrix_store_writer_collect_internal(self->writer, prefix);
-	if (g_hash_table_size(pending) == 0)
+	if (stored == NULL || pending == NULL || g_hash_table_size(pending) == 0)
 		return g_steal_pointer(&stored);
 	ids = g_tree_new_full(compare_ids, NULL, g_free, NULL);
 	for (i = 0; stored[i] != NULL; i++)

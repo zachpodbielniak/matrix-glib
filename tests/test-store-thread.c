@@ -13,6 +13,7 @@
 #include "rooms/matrix-room-private.h"
 #include "store/matrix-store-writer-private.h"
 
+#include <orm.h>
 #include <string.h>
 #include <glib/gstdio.h>
 
@@ -302,6 +303,137 @@ test_writes(void)
 	teardown(&f);
 }
 
+/* Runs @sql on the open store's file through a connection of its own. */
+static void
+run_on_file(
+	Fixture     *f,
+	const gchar *sql
+){
+	g_autoptr(GBytes) key = test_key();
+	g_autoptr(OrmEngine) engine = NULL;
+	g_autoptr(OrmConnection) connection = NULL;
+	g_autoptr(GError) error = NULL;
+	gconstpointer data;
+	gsize len;
+
+	engine = orm_engine_new_sqlite(f->path, &error);
+	g_assert_no_error(error);
+	data = g_bytes_get_data(key, &len);
+	g_assert_true(orm_engine_set_encryption_key(engine, data, len, &error));
+	connection = orm_engine_connect(engine, &error);
+	g_assert_no_error(error);
+	g_assert_true(orm_connection_execute(connection, sql, &error));
+	g_assert_no_error(error);
+	orm_connection_close(connection);
+}
+
+static void
+assert_value(
+	MatrixStore *store,
+	const gchar *key,
+	const gchar *expected
+){
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *value = matrix_store_get_value(store, key, &error);
+
+	g_assert_no_error(error);
+	g_assert_cmpstr(value, ==, expected);
+}
+
+/*
+ * A write that fails (here: its table is gone for a while, as on a full
+ * disk) holds the writes after it: nothing lands out of order, a flush
+ * and a batch say so, single writes queue up and reads still answer
+ * with them.  Once the disk takes writes the next try lands everything
+ * in order and the store works again.  The failure used to be kept for
+ * the life of the process: sync repeated the same batch for ever.
+ */
+static void
+test_failed_write_recovers(void)
+{
+	Fixture f;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pickle = NULL;
+	gint64 deadline;
+
+	setup(&f);
+	run_on_file(&f, "ALTER TABLE kv RENAME TO kv_away");
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*A store write failed*");
+	g_assert_true(matrix_store_set_value(f.store, "first", "1", &error));
+	g_assert_true(matrix_store_set_pickle(f.store, "olm", "s1", "ratchet", &error));
+	g_assert_false(matrix_store_flush(f.store, &error));
+	g_test_assert_expected_messages();
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+
+	/* the pickle's own table is fine, but it is behind the failed write */
+	pickle = matrix_store_get_pickle(f.peek, "olm", "s1", &error);
+	g_assert_null(pickle);
+	g_assert_no_error(error);
+
+	/* held: refused as a batch, queued and readable as single writes */
+	g_assert_false(matrix_store_begin_batch(f.store, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_STORE);
+	g_clear_error(&error);
+	g_assert_true(matrix_store_set_pickle(f.store, "olm", "s2", "later", &error));
+	assert_value(f.store, "first", "1");
+	pickle = matrix_store_get_pickle(f.store, "olm", "s2", &error);
+	g_assert_cmpstr(pickle, ==, "later");
+	g_clear_pointer(&pickle, g_free);
+	g_assert_false(matrix_store_flush(f.store, &error));
+	g_clear_error(&error);
+
+	/* the disk is back: a refused batch alone gets the store going */
+	run_on_file(&f, "ALTER TABLE kv_away RENAME TO kv");
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (!matrix_store_begin_batch(f.store, NULL))
+	{
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_usleep(1000);
+	}
+	g_assert_true(matrix_store_set_value(f.store, "first", "2", &error));
+	g_assert_true(matrix_store_commit_batch(f.store, &error));
+	g_assert_true(matrix_store_flush(f.store, &error));
+	g_assert_no_error(error);
+	assert_value(f.peek, "first", "2");
+	pickle = matrix_store_get_pickle(f.peek, "olm", "s1", &error);
+	g_assert_cmpstr(pickle, ==, "ratchet");
+	g_clear_pointer(&pickle, g_free);
+	pickle = matrix_store_get_pickle(f.peek, "olm", "s2", &error);
+	g_assert_cmpstr(pickle, ==, "later");
+	teardown(&f);
+}
+
+/*
+ * A pickle queued before the ids are listed is in the list, also when
+ * the thread writes it while the list is being made.
+ */
+static void
+test_list_during_write(void)
+{
+	Fixture f;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	setup(&f);
+	for (i = 0; i < 3000; i++)
+	{
+		g_autofree gchar *id = g_strdup_printf("s%u", i % 20);
+		g_auto(GStrv) ids = NULL;
+
+		g_assert_true(matrix_store_set_pickle(f.store, "olm", id, "p", &error));
+		if (i % 3 == 0)
+			g_usleep(i % 200);   /* move the write across the reads */
+		ids = matrix_store_list_pickle_ids(f.store, "olm", &error);
+		g_assert_no_error(error);
+		if (!strv_has(ids, id))
+			g_error("round %u: %s is missing", i, id);
+		g_assert_true(matrix_store_set_pickle(f.store, "olm", id, NULL, &error));
+		g_assert_true(matrix_store_flush(f.store, &error));
+	}
+	teardown(&f);
+}
+
 /* ── The client ──────────────────────────────────────────────────────── */
 
 typedef struct
@@ -549,6 +681,8 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/store-thread/writes", test_writes);
+	g_test_add_func("/store-thread/failed-write-recovers", test_failed_write_recovers);
+	g_test_add_func("/store-thread/list-during-write", test_list_during_write);
 	g_test_add_func("/store-thread/restore", test_restore);
 	g_test_add_func("/store-thread/sync-waits-for-disk", test_sync_waits_for_disk);
 	g_test_add_func("/store-thread/cancelled-result-freed", test_cancelled_result_freed);

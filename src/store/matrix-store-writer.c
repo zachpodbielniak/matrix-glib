@@ -25,15 +25,24 @@
  * Reads can also run on the thread (matrix_store_writer_run_async_
  * internal()): they come after every write queued before them.
  *
- * If a job fails, nothing after it is written (a later sync position
- * must never be on disk without the data before it); the first error is
- * kept and every later write and batch reports it.
+ * If a job fails, nothing after it is written before it (a later sync
+ * position must never be on disk without the data before it): the job
+ * and every write queued after it are held, in order.  Batches and
+ * flushes report the failure and ask the thread to try the held jobs
+ * again, so once the disk takes writes everything lands in its order and
+ * the store works on by itself; nothing needs the process to restart.
+ * Until then the overlay keeps answering reads of what is held.
  */
 
 #include "store/matrix-store-writer-private.h"
 #include "util/matrix-util-private.h"
 
 #include <string.h>
+
+/* Jobs queued since the last one that reached the disk, while writes
+ * fail: past it single writes are refused, so a disk that stays full
+ * does not fill the memory instead. */
+#define MAX_HELD (4096)
 
 /* One queued write. */
 typedef struct
@@ -58,6 +67,7 @@ typedef enum
 {
 	JOB_WRITE,
 	JOB_RUN,
+	JOB_RETRY,      /* only the held writes */
 	JOB_STOP
 } JobKind;
 
@@ -92,10 +102,15 @@ struct _MatrixStoreWriter
 	GMutex        lock;
 	GCond         cond;
 	guint64       done_seq;     /* under lock: the last job finished */
-	GError       *failed;       /* under lock: the first write that failed */
+	guint64       written_seq;  /* under lock: every write up to it is on disk */
+	GError       *failed;       /* under lock: why writes are held, or NULL */
+
+	/* the thread only */
+	GQueue        held;         /* Job*: the write that failed and those after it */
 
 	/* main loop only */
 	guint64       enqueued_seq;
+	guint64       retry_seq;    /* the last JOB_RETRY queued */
 	GHashTable   *overlay;      /* key -> Pending* */
 	GHashTable   *rooms;        /* room id -> guint64* (its last queued timeline/state job) */
 	GQueue        written;      /* Written*, oldest first: what to prune */
@@ -220,21 +235,27 @@ op_room(
 	return op->kind == MATRIX_STORE_OP_TIMELINE || op->kind == MATRIX_STORE_OP_STATE ? op->a : NULL;
 }
 
+/* The last job up to which every write is on disk. */
 static guint64
-done_seq(
+written_seq(
 	MatrixStoreWriter *self
 ){
 	guint64 seq;
 
 	g_mutex_lock(&self->lock);
-	seq = self->done_seq;
+	seq = self->written_seq;
 	g_mutex_unlock(&self->lock);
 	return seq;
 }
 
-/* The first failure, as an error for the caller (FALSE), or TRUE. */
-static gboolean
-check_failed(
+/*
+ * matrix_store_writer_check_internal:
+ *
+ * Whether every write the thread has run is on disk; the failure that
+ * holds them up as an error for the caller (FALSE) otherwise.
+ */
+gboolean
+matrix_store_writer_check_internal(
 	MatrixStoreWriter *self,
 	GError           **error
 ){
@@ -281,40 +302,88 @@ apply_op(
 	}
 }
 
-/* A write job: every op in one transaction, or none of them. */
+/* Every op of a write job in one transaction, or none of them. */
+static gboolean
+write_ops(
+	MatrixStoreWriter *self,
+	Job               *job,
+	GError           **error
+){
+	guint i;
+
+	if (!matrix_store_begin_batch(self->handle, error))
+		return FALSE;
+	for (i = 0; i < job->ops->len; i++)
+	{
+		if (!apply_op(self->handle, g_ptr_array_index(job->ops, i), error))
+		{
+			matrix_store_rollback_batch(self->handle);
+			return FALSE;
+		}
+	}
+	return matrix_store_commit_batch(self->handle, error);
+}
+
+/*
+ * run_write:
+ * One write job (taken).  Behind a failed one it is held, unwritten: a
+ * later write never lands before an earlier one.
+ */
 static void
 run_write(
 	MatrixStoreWriter *self,
 	Job               *job
 ){
 	g_autoptr(GError) error = NULL;
-	gboolean failed;
-	guint i;
 
+	if (!g_queue_is_empty(&self->held))
+	{
+		g_queue_push_tail(&self->held, job);
+		return;
+	}
+	if (write_ops(self, job, &error))
+	{
+		job_free(job);
+		return;
+	}
+	g_warning("A store write failed; it and the writes after it are held and tried again: %s", error->message);
+	g_queue_push_tail(&self->held, job);
 	g_mutex_lock(&self->lock);
-	failed = self->failed != NULL;
+	self->failed = g_steal_pointer(&error);
 	g_mutex_unlock(&self->lock);
-	if (failed)
-		return;   /* nothing after a failed write may land */
-	if (!matrix_store_begin_batch(self->handle, &error))
-		goto out;
-	for (i = 0; i < job->ops->len; i++)
+}
+
+/* Tries the held writes again, in order, as far as they go. */
+static void
+run_held(
+	MatrixStoreWriter *self
+){
+	guint written = 0;
+	Job *job;
+
+	while ((job = g_queue_peek_head(&self->held)) != NULL)
 	{
-		if (!apply_op(self->handle, g_ptr_array_index(job->ops, i), &error))
+		g_autoptr(GError) error = NULL;
+
+		if (!write_ops(self, job, &error))
 		{
-			matrix_store_rollback_batch(self->handle);
-			goto out;
+			g_debug("The held store writes still fail: %s", error->message);
+			g_mutex_lock(&self->lock);
+			g_clear_error(&self->failed);
+			self->failed = g_steal_pointer(&error);
+			g_mutex_unlock(&self->lock);
+			return;
 		}
+		g_queue_pop_head(&self->held);
+		job_free(job);
+		written++;
 	}
-	matrix_store_commit_batch(self->handle, &error);
-out:
-	if (error != NULL)
-	{
-		g_warning("A store write failed; nothing after it is written: %s", error->message);
-		g_mutex_lock(&self->lock);
-		self->failed = g_error_copy(error);
-		g_mutex_unlock(&self->lock);
-	}
+	if (written == 0)
+		return;
+	g_message("The store takes writes again; %u held jobs are on disk", written);
+	g_mutex_lock(&self->lock);
+	g_clear_error(&self->failed);
+	g_mutex_unlock(&self->lock);
 }
 
 /* A job of work: run, answered on the caller's main context. */
@@ -362,14 +431,20 @@ writer_thread(
 	{
 		Job *job = g_async_queue_pop(self->jobs);
 		JobKind kind = job->kind;
+		guint64 seq = job->seq;
+		Job *first;
 
 		if (kind == JOB_WRITE)
-			run_write(self, job);
+			run_write(self, g_steal_pointer(&job));
 		else if (kind == JOB_RUN)
 			run_func(self, job);
+		else
+			run_held(self);   /* JOB_STOP: the last chance */
+		first = g_queue_peek_head(&self->held);
 		g_mutex_lock(&self->lock);
-		if (job->seq > self->done_seq)
-			self->done_seq = job->seq;
+		if (seq > self->done_seq)
+			self->done_seq = seq;
+		self->written_seq = first != NULL ? first->seq - 1 : self->done_seq;
 		g_cond_broadcast(&self->cond);
 		g_mutex_unlock(&self->lock);
 		if (kind == JOB_STOP)
@@ -377,7 +452,8 @@ writer_thread(
 			last = job->last;
 			last_data = job->last_data;
 		}
-		job_free(job);
+		if (job != NULL)
+			job_free(job);
 		if (kind == JOB_STOP)
 			break;
 	}
@@ -407,6 +483,7 @@ matrix_store_writer_new_internal(
 	self->overlay = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, pending_free);
 	self->rooms = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_queue_init(&self->written);
+	g_queue_init(&self->held);
 	self->thread = g_thread_new("matrix-store", writer_thread, self);
 	return self;
 }
@@ -417,6 +494,9 @@ writer_destroy(
 	MatrixStoreWriter *self
 ){
 	g_async_queue_unref(self->jobs);
+	if (!g_queue_is_empty(&self->held))
+		g_warning("The store closes with %u writes it could not make", g_queue_get_length(&self->held));
+	g_queue_clear_full(&self->held, (GDestroyNotify)job_free);
 	g_object_unref(self->handle);   /* closes the thread's connection here */
 	g_clear_error(&self->failed);
 	g_hash_table_unref(self->overlay);
@@ -471,7 +551,7 @@ static void
 prune(
 	MatrixStoreWriter *self
 ){
-	guint64 done = done_seq(self);
+	guint64 done = written_seq(self);
 	Written *written;
 
 	while ((written = g_queue_peek_head(&self->written)) != NULL && written->seq <= done)
@@ -544,6 +624,32 @@ push_write(
 	g_async_queue_push(self->jobs, job);
 }
 
+/*
+ * matrix_store_writer_retry_internal:
+ *
+ * When writes are held after a failure, has the thread try them again
+ * (one attempt at a time however often it is called).  Never waits.
+ */
+void
+matrix_store_writer_retry_internal(
+	MatrixStoreWriter *self
+){
+	gboolean wanted;
+	Job *job;
+
+	g_mutex_lock(&self->lock);
+	wanted = self->failed != NULL && self->retry_seq <= self->done_seq;
+	g_mutex_unlock(&self->lock);
+	if (!wanted)
+		return;
+	job = g_new0(Job, 1);
+	job->kind = JOB_RETRY;
+	job->seq = self->retry_seq = ++self->enqueued_seq;
+	g_async_queue_push(self->jobs, job);
+}
+
+/* Opens a batch.  While writes are held it fails, and has them tried
+ * again: the caller's next attempt finds out. */
 gboolean
 matrix_store_writer_begin_internal(
 	MatrixStoreWriter *self,
@@ -555,8 +661,11 @@ matrix_store_writer_begin_internal(
 		                    "A store batch is already open; batches do not nest");
 		return FALSE;
 	}
-	if (!check_failed(self, error))
+	if (!matrix_store_writer_check_internal(self, error))
+	{
+		matrix_store_writer_retry_internal(self);
 		return FALSE;
+	}
 	self->batch = TRUE;
 	self->batch_ops = g_ptr_array_new_with_free_func(store_op_free);
 	self->batch_overlay = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, pending_free);
@@ -574,9 +683,12 @@ matrix_store_writer_in_batch_internal(
 /*
  * matrix_store_writer_record_internal:
  *
- * Queues one write: into the open batch, or as a job of its own.  Only
- * a write after a failed one fails here (the failure itself is on the
- * thread, after this returned).
+ * Queues one write: into the open batch, or as a job of its own.  A
+ * failure is on the thread, after this returned: a flush reports it.  A
+ * single write made while earlier ones are held is queued behind them
+ * (what it says -- a session key, a ratchet -- may exist nowhere else);
+ * only a batch, whose caller starts it over, and a queue grown past
+ * %MAX_HELD are refused here.
  */
 gboolean
 matrix_store_writer_record_internal(
@@ -592,7 +704,8 @@ matrix_store_writer_record_internal(
 	g_autofree gchar *key = NULL;
 	StoreOp *op;
 
-	if (!check_failed(self, error))
+	if ((self->batch || self->enqueued_seq - written_seq(self) > MAX_HELD) &&
+	    !matrix_store_writer_check_internal(self, error))
 		return FALSE;
 	op = g_new0(StoreOp, 1);
 	op->kind = kind;
@@ -646,7 +759,7 @@ matrix_store_writer_commit_internal(
 		return FALSE;
 	}
 	self->batch = FALSE;
-	if (!check_failed(self, error))
+	if (!matrix_store_writer_check_internal(self, error))
 	{
 		matrix_store_writer_rollback_internal(self);
 		return FALSE;
