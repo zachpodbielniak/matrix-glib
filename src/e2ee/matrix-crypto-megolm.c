@@ -945,7 +945,36 @@ check_replay(
 	return REPLAY_OK;
 }
 
-/* Remembers an undecryptable event for a retry when its key arrives. */
+/* Frees a #MatrixUtdEntry that is in no list any more. */
+void
+matrix_utd_entry_free(
+	gpointer data
+){
+	MatrixUtdEntry *entry = data;
+
+	g_weak_ref_clear(&entry->event);
+	g_free(entry->session_id);
+	g_free(entry);
+}
+
+/* Forgets the event remembered longest. */
+static void
+evict_oldest_utd(
+	MatrixCryptoMachine *self
+){
+	MatrixUtdEntry *oldest;
+	GPtrArray *list;
+
+	oldest = g_queue_pop_head_link(&self->utd_order)->data;
+	list = g_hash_table_lookup(self->utd, oldest->session_id);
+	if (list != NULL && g_ptr_array_remove(list, oldest) && list->len == 0)
+		g_hash_table_remove(self->utd, oldest->session_id);
+	matrix_utd_entry_free(oldest);
+}
+
+/* Remembers an undecryptable event for a retry when its key arrives.
+ * At the cap the oldest one makes room: the newest is the likeliest to
+ * get its key, and the one somebody waits for. */
 static void
 remember_utd(
 	MatrixCryptoMachine  *self,
@@ -953,29 +982,34 @@ remember_utd(
 	const gchar          *session_id
 ){
 	GPtrArray *list;
-	GWeakRef *ref;
+	MatrixUtdEntry *entry;
 	guint i;
 
-	if (self->utd_count >= MATRIX_E2EE_MAX_UTD)
-		return;
 	list = g_hash_table_lookup(self->utd, session_id);
-	if (list == NULL)
-	{
-		list = g_ptr_array_new_with_free_func((GDestroyNotify)matrix_e2ee_weak_ref_free);
-		g_hash_table_insert(self->utd, g_strdup(session_id), list);
-	}
-	for (i = 0; i < list->len; i++)
+	for (i = 0; list != NULL && i < list->len; i++)
 	{
 		g_autoptr(GObject) alive = NULL;
 
-		alive = g_weak_ref_get(g_ptr_array_index(list, i));
+		entry = g_ptr_array_index(list, i);
+		alive = g_weak_ref_get(&entry->event);
 		if (alive == G_OBJECT(event))
 			return;
 	}
-	ref = g_new0(GWeakRef, 1);
-	g_weak_ref_init(ref, event);
-	g_ptr_array_add(list, ref);
-	self->utd_count++;
+	while (self->utd_order.length >= MATRIX_E2EE_MAX_UTD)
+		evict_oldest_utd(self);
+	/* again: the eviction may have emptied (and dropped) the list */
+	list = g_hash_table_lookup(self->utd, session_id);
+	if (list == NULL)
+	{
+		list = g_ptr_array_new();
+		g_hash_table_insert(self->utd, g_strdup(session_id), list);
+	}
+	entry = g_new0(MatrixUtdEntry, 1);
+	entry->session_id = g_strdup(session_id);
+	g_weak_ref_init(&entry->event, event);
+	entry->link.data = entry;
+	g_queue_push_tail_link(&self->utd_order, &entry->link);
+	g_ptr_array_add(list, entry);
 }
 
 static void request_room_key(MatrixCryptoMachine *self, const gchar *room_id, const gchar *session_id,
@@ -1307,6 +1341,7 @@ matrix_crypto_machine_retry_utd_internal(
 	const gchar         *session_id
 ){
 	g_autoptr(GPtrArray) list = NULL;
+	g_autoptr(GPtrArray) events = NULL;
 	gpointer stolen_key;
 	gpointer stolen_value;
 	guint i;
@@ -1315,14 +1350,22 @@ matrix_crypto_machine_retry_utd_internal(
 		return;
 	g_free(stolen_key);
 	list = stolen_value;
-	self->utd_count = self->utd_count >= list->len ? self->utd_count - list->len : 0;
+	events = g_ptr_array_new_with_free_func(g_object_unref);
 	for (i = 0; i < list->len; i++)
 	{
-		g_autoptr(GObject) event = NULL;
+		MatrixUtdEntry *entry = g_ptr_array_index(list, i);
+		gpointer event = g_weak_ref_get(&entry->event);
 
-		event = g_weak_ref_get(g_ptr_array_index(list, i));
 		if (event != NULL)
-			matrix_crypto_machine_decrypt_room_event(self, MATRIX_ENCRYPTED_EVENT(event), NULL);
+			g_ptr_array_add(events, event);
+		g_queue_unlink(&self->utd_order, &entry->link);
+		matrix_utd_entry_free(entry);
+	}
+	for (i = 0; i < events->len; i++)
+	{
+		MatrixEvent *event = g_ptr_array_index(events, i);
+
+		matrix_crypto_machine_decrypt_room_event(self, MATRIX_ENCRYPTED_EVENT(event), NULL);
 	}
 }
 
@@ -1395,6 +1438,38 @@ send_plain(
 	matrix_crypto_machine_send_to_device_internal(self, event_type, messages, on_plain_to_device_sent, NULL);
 }
 
+static void key_request_cancel(MatrixCryptoMachine *self, MatrixKeyRequest *request);
+
+/*
+ * Makes room for one more key request; FALSE when all of them are out.
+ * At the cap the oldest one is withdrawn if nobody answered it for
+ * MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS: the age bounds how many requests
+ * events nobody has a key for can make us send.
+ */
+static gboolean
+key_request_make_room(
+	MatrixCryptoMachine *self
+){
+	MatrixKeyRequest *oldest;
+	GHashTableIter iter;
+	gpointer value;
+	gint64 age;
+
+	if (g_hash_table_size(self->key_requests) < MATRIX_E2EE_MAX_KEY_REQUESTS)
+		return TRUE;
+	oldest = NULL;
+	g_hash_table_iter_init(&iter, self->key_requests);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (oldest == NULL || ((MatrixKeyRequest *)value)->sent_ms < oldest->sent_ms)
+			oldest = value;
+	age = g_get_real_time() / 1000 - oldest->sent_ms;
+	/* negative: the clock was set back, so the age says nothing */
+	if (age >= 0 && age < MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS)
+		return FALSE;
+	key_request_cancel(self, oldest);
+	return TRUE;
+}
+
 /* Asks our own verified devices for a missing session (once). */
 static void
 request_room_key(
@@ -1412,11 +1487,10 @@ request_room_key(
 	if (matrix_crypto_policy_get_accept_forwarded(self->policy) == MATRIX_FORWARDED_KEYS_NONE)
 		return;
 	pair = matrix_e2ee_pair_key(session_id, room_id);
-	if (g_hash_table_contains(self->requested, pair) ||
-	    g_hash_table_size(self->key_requests) >= MATRIX_E2EE_MAX_KEY_REQUESTS)
+	if (g_hash_table_contains(self->requested, pair))
 		return;
 	devices = own_verified_devices(self);
-	if (devices->len == 0)
+	if (devices->len == 0 || !key_request_make_room(self))
 		return;
 
 	request = g_new0(MatrixKeyRequest, 1);
@@ -1442,7 +1516,7 @@ request_room_key(
 	send_plain(self, devices, "m.room_key_request", content);
 }
 
-/* Withdraws a fulfilled request and forgets it. */
+/* Withdraws a fulfilled or expired request and forgets it. */
 static void
 key_request_cancel(
 	MatrixCryptoMachine *self,

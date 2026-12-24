@@ -206,6 +206,8 @@ matrix_crypto_machine_finalize(
 	g_clear_pointer(&self->replay_max, g_hash_table_unref);
 	g_clear_pointer(&self->replay_lookups, g_hash_table_unref);
 	g_clear_pointer(&self->utd, g_hash_table_unref);
+	while (!g_queue_is_empty(&self->utd_order))
+		matrix_utd_entry_free(g_queue_pop_head_link(&self->utd_order)->data);
 	g_clear_pointer(&self->withheld_in, g_hash_table_unref);
 	g_queue_clear_full(&self->withheld_order, g_free);
 	g_clear_pointer(&self->room_jobs, g_hash_table_unref);

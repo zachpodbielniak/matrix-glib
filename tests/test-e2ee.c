@@ -1818,6 +1818,94 @@ test_megolm_edit_own_after_remote_echo(void)
 
 /* ── Key requests and forwarding ─────────────────────────────────────── */
 
+/* An event of a Megolm session (@n) nobody has the key of. */
+static MatrixEncryptedEvent *
+keyless_event(
+	MatrixEvent *like,
+	guint        n
+){
+	g_autofree gchar *json = matrix_event_to_json_string(like);
+	g_autofree gchar *event_id = g_strdup_printf("$keyless%u:example.org", n);
+	g_autofree gchar *session_id = g_strdup_printf("KeylessSession%029u", n);
+	g_autoptr(JsonObject) object = e2ee_parse(json);
+	g_autoptr(JsonNode) node = json_node_new(JSON_NODE_OBJECT);
+	MatrixEvent *out;
+
+	json_object_set_string_member(object, "event_id", event_id);
+	json_object_set_string_member(json_object_get_object_member(object, "content"), "session_id", session_id);
+	json_node_set_object(node, object);
+	out = matrix_event_new_from_json(node, E2EE_ROOM, NULL);
+	g_assert_true(MATRIX_IS_ENCRYPTED_EVENT(out));
+	return MATRIX_ENCRYPTED_EVENT(out);
+}
+
+/*
+ * Both tables of messages without a key are bounded, and neither fills
+ * up for good: a new event takes the place of the oldest, a new request
+ * that of one nobody answered for a while.
+ */
+static void
+test_utd_tables_full(void)
+{
+	Pair p;
+	E2eeDevice *alice2;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(MatrixEncryptedEvent) extra = NULL;
+	g_autoptr(GPtrArray) kept = g_ptr_array_new_with_free_func(g_object_unref);
+	GHashTableIter iter;
+	gpointer value;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "first");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	alice2 = e2ee_device_new(p.server, E2EE_USER_A, "ALICE2");
+	event = last_event(p.bob);
+
+	/* 1. full before any other device can be asked: no requests yet */
+	for (i = 0; i < MATRIX_E2EE_MAX_UTD; i++)
+	{
+		MatrixEncryptedEvent *keyless = keyless_event(event, i);
+
+		g_ptr_array_add(kept, keyless);
+		g_assert_false(matrix_crypto_machine_decrypt_room_event(alice2->machine, keyless, NULL));
+	}
+	g_assert_cmpuint(alice2->machine->utd_order.length, ==, MATRIX_E2EE_MAX_UTD);
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, 0);
+
+	/* 2. the requests, full too */
+	e2ee_trust(alice2, p.alice);
+	e2ee_trust(p.alice, alice2);
+	for (i = 0; i <= MATRIX_E2EE_MAX_KEY_REQUESTS; i++)
+		matrix_crypto_machine_decrypt_room_event(alice2->machine, g_ptr_array_index(kept, i), NULL);
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, MATRIX_E2EE_MAX_KEY_REQUESTS);
+	e2ee_settle(p.alice, alice2, NULL);
+	extra = keyless_event(event, MATRIX_E2EE_MAX_UTD);
+	g_assert_false(matrix_crypto_machine_decrypt_room_event(alice2->machine, extra, NULL));
+	g_assert_cmpuint(alice2->machine->utd_order.length, ==, MATRIX_E2EE_MAX_UTD);
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->utd), ==, MATRIX_E2EE_MAX_UTD);
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, MATRIX_E2EE_MAX_KEY_REQUESTS);
+	g_hash_table_iter_init(&iter, alice2->machine->key_requests);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		((MatrixKeyRequest *)value)->sent_ms -= MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS;
+
+	/* 3. a message whose key comes late is still asked for and read */
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	g_clear_object(&event);
+	event = last_event(alice2);
+	g_assert_null(body_of_decrypted(event));
+	g_assert_cmpuint(g_hash_table_size(alice2->machine->key_requests), ==, MATRIX_E2EE_MAX_KEY_REQUESTS);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	e2ee_sync(alice2);
+	e2ee_settle(p.alice, p.bob, alice2, NULL);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "first");
+	e2ee_device_free(alice2);
+	pair_teardown(&p);
+}
+
 static void
 test_key_request_flow(void)
 {
@@ -2328,6 +2416,7 @@ main(
 	g_test_add_func("/e2ee/megolm/encrypted-relations-applied", test_megolm_encrypted_relations_applied);
 	g_test_add_func("/e2ee/megolm/edit-own-after-remote-echo", test_megolm_edit_own_after_remote_echo);
 	g_test_add_func("/e2ee/megolm/voice-message", test_megolm_voice_message);
+	g_test_add_func("/e2ee/megolm/utd-tables-full", test_utd_tables_full);
 	g_test_add_func("/e2ee/keys/request-and-forward", test_key_request_flow);
 	g_test_add_func("/e2ee/megolm/withheld-forged-does-not-block", test_withheld_forged_does_not_block);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);

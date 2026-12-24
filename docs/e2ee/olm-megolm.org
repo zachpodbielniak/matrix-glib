@@ -55,7 +55,7 @@ A key for a known session id with a *different* sender key is refused. An existi
 =matrix_crypto_machine_decrypt_room_event()=, called by the timeline hook:
 
 1. Shape: =m.megolm.v1.aes-sha2=, room, session id, ciphertext, event id, sender.
-2. Session lookup by (room, session id). Missing: the event is remembered (weakly, at most 2000) for a retry, a key request is sent (below), and the failure is =MATRIX_ERROR_KEY=, or =MATRIX_ERROR_UNTRUSTED= naming the withheld code when the event's own sender withheld it; the request and the backup lookup go out either way.
+2. Session lookup by (room, session id). Missing: the event is remembered (weakly, at most 2000, the oldest making room for a new one) for a retry, a key request is sent (below), and the failure is =MATRIX_ERROR_KEY=, or =MATRIX_ERROR_UNTRUSTED= naming the withheld code when the event's own sender withheld it; the request and the backup lookup go out either way.
 3. Megolm decryption (an unknown message index is remembered and requested too).
 4. The plaintext must be an object with a string =type= (not =m.room.encrypted=), an object =content=, and a =room_id= equal to the event's room (=MATRIX_ERROR_PROTOCOL= otherwise). This is checked *before* the replay record, so a copy moved to another room cannot claim the index.
 5. Replay: (session id, message index) → (event id, =origin_server_ts=) is looked up in a bounded cache and, for an index at or below the session's recorded bound that the cache does not hold, read from the store on its own thread while the event waits (=G_IO_ERROR_PENDING=, decrypted again when the record is in); it is recorded on first sight. The same event again is fine; another event id or timestamp at a used index is =MATRIX_ERROR_REPLAY= with a security warning. See [[file:machine.org::*Replay checks without the main loop][machine]].
@@ -66,7 +66,7 @@ The verdict follows trust after decryption. The event keeps the session's Curve2
 
 ** Key requests and forwarding
 
-On a missing session the machine sends one =m.room_key_request= (=action: request=, our =requesting_device_id=, a fresh =request_id=, body with room, session and sender key) to our own *verified* devices only, unencrypted per spec, unless the policy refuses forwarded keys or no verified device exists. At most 500 requests are outstanding. A received forwarded key that matches a request completes it with a =request_cancellation=.
+On a missing session the machine sends one =m.room_key_request= (=action: request=, our =requesting_device_id=, a fresh =request_id=, body with room, session and sender key) to our own *verified* devices only, unencrypted per spec, unless the policy refuses forwarded keys or no verified device exists. At most 500 requests are outstanding; at that number a new one is sent only by withdrawing the oldest (=request_cancellation=) once it went unanswered for 10 minutes (=MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS=). A received forwarded key that matches a request completes it with a =request_cancellation=.
 
 Incoming requests are answered only when they come from our own user, from another of our devices that is verified, and we hold the session: the session is exported at its first known index and sent as =m.forwarded_room_key= over Olm to that device only.
 

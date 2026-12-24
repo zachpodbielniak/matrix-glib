@@ -79,6 +79,8 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
 #define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
 #define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
+/* With that many out, one unanswered this long makes room for another. */
+#define MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS  (G_GINT64_CONSTANT(10) * 60 * 1000)
 /* m.room_key.withheld notices remembered (oldest evicted first). */
 #define MATRIX_E2EE_MAX_WITHHELD           (2000)
 #define MATRIX_E2EE_MAX_PLAINTEXT          (64 * 1024)
@@ -226,6 +228,14 @@ typedef struct
 	gboolean             dedicated;  /* one in-room verification message: never stored or saved */
 } MatrixOutboundEntry;
 
+/* An undecryptable event to try again when its key arrives. */
+typedef struct
+{
+	gchar    *session_id;
+	GWeakRef  event;
+	GList     link;         /* in MatrixCryptoMachine.utd_order */
+} MatrixUtdEntry;
+
 /* An outgoing m.room_key_request we are waiting on. */
 typedef struct
 {
@@ -287,8 +297,8 @@ struct _MatrixCryptoMachine
 	GHashTable           *replay_max;    /* session_id -> GUINT_TO_POINTER(largest recorded index + 1) */
 	GHashTable           *replay_lookups;/* key -> GPtrArray of GWeakRef: events waiting for a store read */
 	guint                 replay_waiting;/* events in replay_lookups */
-	GHashTable           *utd;           /* session_id -> GPtrArray<GWeakRef*> */
-	guint                 utd_count;
+	GHashTable           *utd;           /* session_id -> GPtrArray<MatrixUtdEntry*>, owned by utd_order */
+	GQueue                utd_order;     /* MatrixUtdEntry*, oldest first (eviction) */
 	GHashTable           *withheld_in;   /* "session_id|room_id" -> MatrixWithheldNotice* */
 	GQueue                withheld_order;/* its keys, oldest first (eviction) */
 	GHashTable           *room_jobs;     /* room_id -> GQueue<GTask*> of encrypt jobs */
@@ -857,6 +867,11 @@ G_GNUC_INTERNAL void
 matrix_crypto_machine_invalidate_outbound_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *user_id
+);
+
+G_GNUC_INTERNAL void
+matrix_utd_entry_free(
+	gpointer data
 );
 
 G_GNUC_INTERNAL void
