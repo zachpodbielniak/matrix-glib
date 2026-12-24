@@ -51,6 +51,63 @@ pair_teardown(
 	mock_e2ee_free(p->server);
 }
 
+/*
+ * A server that does not answer a device query says nothing about its
+ * users' devices: they stay outdated, a room key from one of them is
+ * held, and it is read once the server answers.  They used to pass for
+ * users without devices, and the key was dropped for good.
+ */
+static void
+test_query_failures(void)
+{
+	static const gchar *const members[] = { E2EE_USER_A, E2EE_USER_B, NULL };
+	Pair p;
+	MatrixUserDevices *user;
+	g_autoptr(MatrixEvent) event = NULL;
+	gint64 wait;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(p.server, E2EE_ROOM, members);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	e2ee_trust(p.bob, p.alice);
+	p.server->query_failing = E2EE_USER_B;
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
+	g_assert_nonnull(user);
+	g_assert_true(user->outdated);
+	g_assert_cmpuint(user->query_failures, ==, 1);
+	wait = user->query_retry_us;
+	g_assert_cmpint(wait, >, g_get_monotonic_time());
+
+	/* not asked again with every batch */
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, NULL);
+	g_assert_cmpuint(user->query_failures, ==, 1);
+
+	send_text(p.bob, "hello");
+	e2ee_settle(p.alice, p.bob, NULL);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), >=, 1);
+	g_assert_cmpuint(p.alice->warnings, ==, 0);
+
+	/* the server is back and the wait over */
+	p.server->query_failing = NULL;
+	user->query_retry_us = 0;
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_false(user->outdated);
+	g_assert_cmpuint(user->query_failures, ==, 0);
+	g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), ==, 0);
+	event = last_event(p.alice);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "hello");
+	pair_teardown(&p);
+}
+
 /* ── Keys ────────────────────────────────────────────────────────────── */
 
 /*
@@ -2146,6 +2203,7 @@ main(
 	g_test_add_func("/e2ee/keys/upload-stopped", test_keys_upload_stopped);
 	g_test_add_func("/e2ee/keys/restart-no-pileup", test_keys_restart_no_pileup);
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
+	g_test_add_func("/e2ee/devices/query-failures", test_query_failures);
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
 	g_test_add_func("/e2ee/olm/prekey-flood-bounded", test_olm_prekey_flood_bounded);

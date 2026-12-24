@@ -347,6 +347,7 @@ matrix_crypto_machine_mark_outdated_internal(
 		{
 			user->outdated = TRUE;
 			user->serial++;
+			user->query_retry_us = 0;   /* their server is there */
 		}
 	}
 	for (i = 0; left != NULL && left[i] != NULL; i++)
@@ -616,6 +617,42 @@ apply_identity(
 	                         json_object_ref(user_signing) : NULL;
 }
 
+/*
+ * no_answer:
+ * Whether the response says nothing about @user_id because their server
+ * could not be asked: it is under "failures" and lists no device.  That
+ * is not "this user has no devices".
+ */
+static gboolean
+no_answer(
+	JsonObject  *response,
+	const gchar *user_id
+){
+	JsonObject *failures;
+	JsonObject *device_keys;
+	JsonObject *devices;
+	const gchar *server;
+
+	failures = matrix_json_get_object(response, "failures");
+	server = strchr(user_id, ':');
+	if (failures == NULL || server == NULL || !json_object_has_member(failures, server + 1))
+		return FALSE;
+	device_keys = matrix_json_get_object(response, "device_keys");
+	devices = device_keys != NULL ? matrix_json_get_object(device_keys, user_id) : NULL;
+	return devices == NULL || json_object_get_size(devices) == 0;
+}
+
+/* Puts off the next query about a user by what their failures earn. */
+static void
+back_off(
+	MatrixUserDevices *user
+){
+	gint64 wait;
+
+	wait = MATRIX_E2EE_QUERY_RETRY_US << MIN(user->query_failures - 1, 10);
+	user->query_retry_us = g_get_monotonic_time() + MIN(wait, MATRIX_E2EE_QUERY_RETRY_MAX_US);
+}
+
 /* Applies a /keys/query response for the users we asked about. */
 gboolean
 matrix_crypto_machine_process_keys_query_internal(
@@ -646,7 +683,7 @@ matrix_crypto_machine_process_keys_query_internal(
 		if (!user->tracked)
 			continue;
 		devices = device_keys != NULL ? matrix_json_get_object(device_keys, user->user_id) : NULL;
-		if (devices == NULL)
+		if (devices == NULL || no_answer(response, user->user_id))
 			continue;
 		apply_user_devices(self, user, devices);
 		apply_identity(self, user,
@@ -961,7 +998,8 @@ on_keys_queried(
 		return;
 	}
 
-	/* Up to date unless a newer "changed" arrived meanwhile; persist. */
+	/* Up to date unless a newer "changed" arrived meanwhile, or their
+	 * server did not answer (asked again later); persist. */
 	g_hash_table_iter_init(&iter, qd->serials);
 	while (g_hash_table_iter_next(&iter, &key, &value))
 	{
@@ -970,8 +1008,18 @@ on_keys_queried(
 		user = g_hash_table_lookup(self->users, key);
 		if (user == NULL)
 			continue;
-		if (user->serial == GPOINTER_TO_UINT(value))
-			user->outdated = FALSE;
+		if (no_answer(json_node_get_object(root), user->user_id))
+		{
+			user->query_failures++;
+			back_off(user);
+		}
+		else
+		{
+			user->query_failures = 0;
+			user->query_retry_us = 0;
+			if (user->serial == GPOINTER_TO_UINT(value))
+				user->outdated = FALSE;
+		}
 		matrix_crypto_machine_save_user_internal(self, user);
 		matrix_crypto_machine_emit_devices_changed_internal(self, user->user_id);
 	}
@@ -984,7 +1032,8 @@ on_keys_queried(
 }
 
 /* Makes sure @user_ids (tracked from now on) have up-to-date device lists;
- * queries the outdated ones. */
+ * queries the outdated ones.  One whose server just failed to answer is
+ * left for later: every message sent would wait for that server again. */
 void
 matrix_crypto_machine_ensure_devices_async_internal(
 	MatrixCryptoMachine *self,
@@ -998,8 +1047,10 @@ matrix_crypto_machine_ensure_devices_async_internal(
 	g_autoptr(JsonObject) body = NULL;
 	g_autoptr(JsonNode) node = NULL;
 	JsonObject *wanted;
+	gint64 now;
 	guint i;
 
+	now = g_get_monotonic_time();
 	task = g_task_new(self, cancellable, callback, user_data);
 	matrix_crypto_machine_track_users_internal(self, user_ids);
 	qd = g_new0(QueryData, 1);
@@ -1012,10 +1063,13 @@ matrix_crypto_machine_ensure_devices_async_internal(
 		MatrixUserDevices *user;
 
 		user = g_hash_table_lookup(self->users, user_ids[i]);
-		if (user == NULL || !user->outdated || g_hash_table_contains(qd->serials, user->user_id))
+		if (user == NULL || !user->outdated || user->query_retry_us > now ||
+		    g_hash_table_contains(qd->serials, user->user_id))
 			continue;
 		if (g_hash_table_size(qd->serials) >= MATRIX_E2EE_MAX_QUERY_USERS)
 			break;
+		if (user->query_failures > 0)
+			back_off(user);   /* one such query at a time */
 		g_hash_table_insert(qd->serials, g_strdup(user->user_id), GUINT_TO_POINTER(user->serial));
 		json_object_set_array_member(wanted, user->user_id, json_array_new());
 	}
@@ -1073,7 +1127,7 @@ matrix_crypto_machine_query_outdated_internal(
 		MatrixUserDevices *user;
 
 		user = value;
-		if (user->tracked && user->outdated)
+		if (user->tracked && user->outdated && user->query_retry_us <= g_get_monotonic_time())
 			g_ptr_array_add(ids, user->user_id);
 	}
 	if (ids->len == 0)

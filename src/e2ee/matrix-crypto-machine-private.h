@@ -66,6 +66,10 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_ENDED_FLOWS        (1024)
 #define MATRIX_E2EE_MAX_DEVICES_PER_USER   (1000)
 #define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
+/* Wait before users of a server that did not answer a device query are
+ * asked about again: doubled each time up to the maximum. */
+#define MATRIX_E2EE_QUERY_RETRY_US         (10 * G_USEC_PER_SEC)
+#define MATRIX_E2EE_QUERY_RETRY_MAX_US     (600 * G_USEC_PER_SEC)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
 #define MATRIX_E2EE_MAX_PROVISIONAL_OLM    (64)
 #define MATRIX_E2EE_MAX_UTD                (2000)
@@ -140,6 +144,8 @@ typedef struct
 	gboolean            tracked;
 	gboolean            outdated;
 	guint               serial;     /* bumped on every "changed" notice */
+	guint               query_failures; /* queries in a row their server did not answer */
+	gint64              query_retry_us; /* monotonic: not asked again before this */
 } MatrixUserDevices;
 
 G_GNUC_INTERNAL MatrixDevice *

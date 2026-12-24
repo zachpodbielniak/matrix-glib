@@ -957,6 +957,7 @@ hold_payload(
 ){
 	JsonObject *held;
 	const gchar *users[2];
+	MatrixUserDevices *user;
 
 	while (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE)
 	{
@@ -976,6 +977,10 @@ hold_payload(
 	users[0] = sender;
 	users[1] = NULL;
 	matrix_crypto_machine_track_users_internal(self, users);
+	/* they were just heard from: no long wait for their server */
+	user = matrix_crypto_machine_lookup_user_internal(self, sender);
+	if (user != NULL)
+		user->query_retry_us = MIN(user->query_retry_us, g_get_monotonic_time() + MATRIX_E2EE_QUERY_RETRY_US);
 	matrix_crypto_machine_query_outdated_internal(self);
 }
 

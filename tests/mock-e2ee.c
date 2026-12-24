@@ -49,6 +49,7 @@ typedef struct
 	gboolean        require_uia;
 	gboolean        hold_to_device; /* tests that tamper with messages */
 	JsonObject     *dehydrated;    /* user -> {device_id, device_data} (MSC3814) */
+	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
 } MockE2ee;
 
@@ -283,6 +284,12 @@ h_keys_query(
 		guint k;
 
 		user = l->data;
+		if (g_strcmp0(user, server->query_failing) == 0)
+		{
+			json_object_set_object_member(e2ee_child(reply, "failures"), strchr(user, ':') + 1,
+			                              json_object_new());
+			continue;
+		}
 		json_object_set_object_member(devices, user, json_object_has_member(server->device_keys, user) ?
 		                              e2ee_copy(json_object_get_object_member(server->device_keys, user)) :
 		                              json_object_new());
@@ -300,7 +307,7 @@ h_keys_query(
 		}
 	}
 	g_list_free(users);
-	json_object_set_object_member(reply, "failures", json_object_new());
+	e2ee_child(reply, "failures");
 	e2ee_reply(msg, 200, reply);
 }
 

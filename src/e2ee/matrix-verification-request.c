@@ -2273,6 +2273,8 @@ check_request_device(
 		cancel_with(request, "m.user_mismatch", "The device is not one of the sender's devices");
 		return;
 	}
+	if (user != NULL)
+		user->query_retry_us = 0;   /* their server is there: it just sent this */
 	matrix_crypto_machine_ensure_devices_async_internal(self, users, NULL, on_request_devices,
 	                                                    g_object_ref(request));
 }
