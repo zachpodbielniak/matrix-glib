@@ -1471,6 +1471,41 @@ matrix_room_apply_members_internal(
 	return added;
 }
 
+/*
+ * matrix_room_members_left_internal:
+ * Members (@user_ids: gchar*) a full member list newer than what we know
+ * no longer has: they left in a part of the timeline sync skipped.  Not
+ * persisted (there is no event to store): a restart finds out again.
+ */
+void
+matrix_room_members_left_internal(
+	MatrixRoom *self,
+	GPtrArray  *user_ids
+){
+	guint left;
+	guint i;
+
+	left = 0;
+	for (i = 0; i < user_ids->len; i++)
+	{
+		MatrixRoomMember *member;
+
+		member = g_hash_table_lookup(self->members, g_ptr_array_index(user_ids, i));
+		if (member == NULL)
+			continue;
+		matrix_room_member_update_internal(member, MATRIX_MEMBERSHIP_LEAVE,
+		                                   matrix_room_member_get_raw_display_name(member),
+		                                   matrix_room_member_get_avatar_url(member));
+		self->names_dirty = TRUE;
+		left++;
+	}
+	if (left > 0)
+	{
+		recompute_member_names(self);
+		recompute_display_name(self);
+	}
+}
+
 void
 matrix_room_set_membership_internal(
 	MatrixRoom      *self,

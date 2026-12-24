@@ -1552,6 +1552,7 @@ typedef struct
 	GHashTable  *withhold;   /* MatrixDevice* -> code */
 	gchar       *verification_peer;   /* in-room verification: the other user */
 	MatrixOutboundEntry *dedicated;  /* its one-message session (owned) */
+	GHashTable *asked;    /* set of members as of the running /members request, or NULL */
 } EncryptJob;
 
 static void
@@ -1566,6 +1567,7 @@ encrypt_job_free(
 	g_free(job->event_type);
 	g_clear_pointer(&job->content, json_object_unref);
 	g_clear_pointer(&job->users, g_hash_table_unref);
+	g_clear_pointer(&job->asked, g_hash_table_unref);
 	g_clear_pointer(&job->share, g_ptr_array_unref);
 	g_clear_pointer(&job->withhold, g_hash_table_unref);
 	g_free(job->verification_peer);
@@ -2112,6 +2114,63 @@ on_job_devices(
 	share_and_encrypt(self, task);
 }
 
+/* The job at the head of @room_id's queue: the only one that runs. */
+static EncryptJob *
+running_job(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id
+){
+	GQueue *queue;
+
+	queue = room_id != NULL ? g_hash_table_lookup(self->room_jobs, room_id) : NULL;
+	return queue != NULL && !g_queue_is_empty(queue) ? g_task_get_task_data(g_queue_peek_head(queue)) : NULL;
+}
+
+/*
+ * matrix_crypto_machine_room_gap_internal:
+ * Sync skipped part of @room's timeline (a limited batch).  With lazy
+ * loading it names only the members it needs, so somebody may have left
+ * in the part that was skipped: the member list is asked for again
+ * before the next message, and a list on its way may be too old to use.
+ */
+void
+matrix_crypto_machine_room_gap_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room
+){
+	const gchar *room_id = matrix_room_get_room_id(room);
+	EncryptJob *job;
+
+	g_hash_table_remove(self->members_loaded, room_id);
+	job = running_job(self, room_id);
+	if (job != NULL)
+		g_clear_pointer(&job->asked, g_hash_table_unref);
+}
+
+/* The joined and invited members we know of @room. */
+static GHashTable *
+known_members(
+	MatrixRoom *room
+){
+	GHashTable *set;
+	GListModel *members;
+	guint i;
+	guint n;
+
+	set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	members = matrix_room_get_members(room);
+	n = members != NULL ? g_list_model_get_n_items(members) : 0;
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRoomMember) member = g_list_model_get_item(members, i);
+		MatrixMembership membership = matrix_room_member_get_membership(member);
+
+		if (membership == MATRIX_MEMBERSHIP_JOIN || membership == MATRIX_MEMBERSHIP_INVITE)
+			g_hash_table_add(set, g_strdup(matrix_room_member_get_user_id(member)));
+	}
+	return set;
+}
+
 /* Collects the recipients (joined and invited) and refreshes devices. */
 static void
 collect_members(
@@ -2192,6 +2251,12 @@ on_members_fetched(
 		finish_job(self, task, NULL, error);
 		return;
 	}
+	if (job->asked == NULL)
+	{
+		/* a gap since the request: ask again */
+		run_next_job(self, job->room_id);
+		return;
+	}
 	set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	chunk = matrix_json_get_array(json_node_get_object(root), "chunk");
 	for (i = 0; chunk != NULL && i < json_array_get_length(chunk) && i < 100000; i++)
@@ -2213,6 +2278,25 @@ on_members_fetched(
 		if (g_strcmp0(membership, "join") == 0 || g_strcmp0(membership, "invite") == 0)
 			g_hash_table_add(set, g_strdup(state_key));
 	}
+	/*
+	 * Somebody we had as a member before we asked, of whom we heard
+	 * nothing since and who is not in the list, left while we did not
+	 * see it (a gap in sync, or before a restart).  Only a whole list
+	 * that has ourselves in it says so.
+	 */
+	if (i > 0 && i == json_array_get_length(chunk) && g_hash_table_contains(set, self->user_id))
+	{
+		g_autoptr(GPtrArray) left = g_ptr_array_new();
+		GHashTableIter iter;
+		gpointer key;
+
+		g_hash_table_iter_init(&iter, job->asked);
+		while (g_hash_table_iter_next(&iter, &key, NULL))
+			if (!g_hash_table_contains(set, key))
+				g_ptr_array_add(left, key);
+		matrix_room_members_left_internal(job->room, left);
+	}
+	g_clear_pointer(&job->asked, g_hash_table_unref);
 	g_hash_table_replace(self->members_loaded, g_strdup(job->room_id), set);
 	collect_members(self, task);
 }
@@ -2254,7 +2338,8 @@ run_next_job(
 	path = g_strconcat("/_matrix/client/v3/rooms/", escaped, "/members", NULL);
 	query = g_hash_table_new(g_str_hash, g_str_equal);
 	g_hash_table_insert(query, (gpointer)"not_membership", (gpointer)"leave");
-	(void)job;
+	g_clear_pointer(&job->asked, g_hash_table_unref);
+	job->asked = known_members(job->room);
 	matrix_crypto_machine_request_internal(self, "GET", path, query, NULL, on_members_fetched, task);
 }
 
@@ -2422,6 +2507,12 @@ matrix_crypto_machine_process_room_event_internal(
 	{
 		const gchar *membership;
 		const gchar *users[2];
+		EncryptJob *job;
+
+		/* newer than a member list on its way */
+		job = live ? running_job(self, matrix_room_get_room_id(room)) : NULL;
+		if (job != NULL && job->asked != NULL && matrix_event_get_state_key(event) != NULL)
+			g_hash_table_remove(job->asked, matrix_event_get_state_key(event));
 
 		membership = matrix_json_object_get_string(matrix_event_get_content(event), "membership");
 		users[0] = matrix_event_get_state_key(event);

@@ -37,6 +37,7 @@
 #include "rooms/matrix-room-private.h"
 #include "store/matrix-store-writer-private.h"
 #include "events/matrix-event-private.h"
+#include "e2ee/matrix-crypto-machine-private.h"
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
 
@@ -994,6 +995,11 @@ matrix_timeline_append_live_internal(
 	echoes = g_ptr_array_new_with_free_func(g_object_unref);
 	if (limited)
 	{
+		MatrixClient *client = self->room != NULL ? matrix_room_get_client_internal(self->room) : NULL;
+		MatrixEncryptor *encryptor = client != NULL ? matrix_client_get_encryptor(client) : NULL;
+
+		if (encryptor != NULL && MATRIX_IS_CRYPTO_MACHINE(encryptor))
+			matrix_crypto_machine_room_gap_internal(MATRIX_CRYPTO_MACHINE(encryptor), self->room);
 		reset(self, echoes);
 		g_free(self->prev_batch);
 		self->prev_batch = g_strdup(prev_batch);

@@ -49,6 +49,7 @@ typedef struct
 	gboolean        require_uia;
 	gboolean        hold_to_device; /* tests that tamper with messages */
 	JsonObject     *dehydrated;    /* user -> {device_id, device_data} (MSC3814) */
+	gboolean        limited;       /* the next syncs say "limited" (a gap) */
 	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
 } MockE2ee;
@@ -1321,7 +1322,7 @@ e2ee_sync_response(
 		entry = json_object_new();
 		timeline = json_object_new();
 		json_object_set_array_member(timeline, "events", out);
-		json_object_set_boolean_member(timeline, "limited", FALSE);
+		json_object_set_boolean_member(timeline, "limited", server->limited);
 		json_object_set_object_member(entry, "timeline", timeline);
 		json_object_set_object_member(join, l->data, entry);
 	}

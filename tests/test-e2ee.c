@@ -1236,6 +1236,58 @@ test_megolm_rotation(void)
 	pair_teardown(&p);
 }
 
+/*
+ * Somebody who left in a part of the timeline sync skipped (which lazy
+ * loading does not mention) gets no key any more: after a gap, and
+ * after a restart, the member list is asked for again and corrects ours.
+ */
+static void
+test_megolm_member_left_in_gap(void)
+{
+	guint round;
+
+	for (round = 0; round < 2; round++)
+	{
+		Pair p;
+		g_autofree gchar *first = NULL;
+		MatrixOutboundEntry *entry;
+		MatrixRoomMember *member;
+
+		pair_setup(&p, TRUE);
+		send_text(p.alice, "one");
+		entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+		first = g_strdup(entry->session_id);
+		g_assert_true(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+
+		/* bob is gone; no event says so */
+		json_array_remove_element(e2ee_array(json_object_get_object_member(p.server->rooms, E2EE_ROOM), "members"),
+		                          1);
+		if (round == 0)
+		{
+			p.server->limited = TRUE;
+			e2ee_sync(p.alice);
+			p.server->limited = FALSE;
+			e2ee_settle(p.alice, NULL);
+		}
+		else
+		{
+			e2ee_device_stop(p.alice);
+			e2ee_device_start(p.alice);
+			g_assert_true(matrix_client_load_from_store(p.alice->client, NULL));
+		}
+		member = matrix_room_get_member(matrix_client_get_room(p.alice->client, E2EE_ROOM), E2EE_USER_B);
+		g_assert_cmpint(matrix_room_member_get_membership(member), ==, MATRIX_MEMBERSHIP_JOIN);
+
+		send_text(p.alice, "two");
+		entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+		g_assert_cmpstr(entry->session_id, !=, first);
+		g_assert_false(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+		member = matrix_room_get_member(matrix_client_get_room(p.alice->client, E2EE_ROOM), E2EE_USER_B);
+		g_assert_cmpint(matrix_room_member_get_membership(member), ==, MATRIX_MEMBERSHIP_LEAVE);
+		pair_teardown(&p);
+	}
+}
+
 static void
 test_megolm_replay(void)
 {
@@ -2267,6 +2319,7 @@ main(
 	g_test_add_func("/e2ee/megolm/withheld-unverified", test_megolm_withheld_unverified);
 	g_test_add_func("/e2ee/megolm/verdict-follows-trust", test_megolm_verdict_follows_trust);
 	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
+	g_test_add_func("/e2ee/megolm/member-left-in-gap", test_megolm_member_left_in_gap);
 	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
 	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
 	g_test_add_func("/e2ee/megolm/forged-backup-entry", test_megolm_forged_backup_entry);

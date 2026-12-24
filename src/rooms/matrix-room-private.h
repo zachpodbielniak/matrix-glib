@@ -294,6 +294,12 @@ matrix_room_apply_members_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_room_members_left_internal(
+	MatrixRoom *self,
+	GPtrArray  *user_ids
+);
+
+G_GNUC_INTERNAL void
 matrix_room_detach_internal(
 	MatrixRoom *self
 );

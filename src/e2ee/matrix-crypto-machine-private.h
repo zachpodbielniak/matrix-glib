@@ -903,6 +903,12 @@ matrix_crypto_machine_track_room_members_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_crypto_machine_room_gap_internal(
+	MatrixCryptoMachine *self,
+	MatrixRoom          *room
+);
+
+G_GNUC_INTERNAL void
 matrix_crypto_machine_process_room_event_internal(
 	MatrixCryptoMachine *self,
 	MatrixRoom          *room,
