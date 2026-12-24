@@ -643,6 +643,7 @@ h_members(
 		json_object_set_string_member(event, "state_key", json_array_get_string_element(members, i));
 		json_object_set_string_member(event, "sender", json_array_get_string_element(members, i));
 		json_object_set_string_member(event, "event_id", "$member");
+		json_object_set_int_member(event, "origin_server_ts", 4);
 		content = json_object_new();
 		json_object_set_string_member(content, "membership", "join");
 		json_object_set_object_member(event, "content", content);

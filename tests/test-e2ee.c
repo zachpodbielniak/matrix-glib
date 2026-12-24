@@ -1382,6 +1382,124 @@ test_megolm_member_left_in_gap(void)
 	}
 }
 
+/* A member event of bob's in the room, as sync delivers it. */
+static void
+bob_member_event(
+	MockE2ee    *server,
+	const gchar *membership
+){
+	JsonObject *event = json_object_new();
+	JsonObject *content = json_object_new();
+	JsonArray *events = e2ee_array(json_object_get_object_member(server->rooms, E2EE_ROOM), "events");
+	g_autofree gchar *id = g_strdup_printf("$bob-%s%u", membership, json_array_get_length(events));
+
+	json_object_set_string_member(event, "type", "m.room.member");
+	json_object_set_string_member(event, "state_key", E2EE_USER_B);
+	json_object_set_string_member(event, "event_id", id);
+	json_object_set_string_member(event, "sender", E2EE_USER_B);
+	json_object_set_int_member(event, "origin_server_ts", 10);
+	json_object_set_string_member(content, "membership", membership);
+	json_object_set_object_member(event, "content", content);
+	json_array_add_object_element(events, event);
+}
+
+/*
+ * The other way round: somebody we saw leave, who came back in the part
+ * sync skipped, gets the key again.  What we had won over the list, so
+ * they were left out until their next member event.
+ */
+static void
+test_megolm_member_back_in_gap(void)
+{
+	Pair p;
+	MatrixOutboundEntry *entry;
+	MatrixRoomMember *member;
+	JsonArray *members;
+
+	pair_setup(&p, TRUE);
+	members = e2ee_array(json_object_get_object_member(p.server->rooms, E2EE_ROOM), "members");
+	json_array_remove_element(members, 1);
+	bob_member_event(p.server, "leave");
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, NULL);
+	send_text(p.alice, "without bob");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_false(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+
+	/* he is back; no event says so */
+	json_array_add_string_element(members, E2EE_USER_B);
+	p.server->limited = TRUE;
+	e2ee_sync(p.alice);
+	p.server->limited = FALSE;
+	e2ee_settle(p.alice, NULL);
+	send_text(p.alice, "with bob");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_true(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+	member = matrix_room_get_member(matrix_client_get_room(p.alice->client, E2EE_ROOM), E2EE_USER_B);
+	g_assert_cmpint(matrix_room_member_get_membership(member), ==, MATRIX_MEMBERSHIP_JOIN);
+
+	/* one who leaves again and is seen leaving stays out */
+	json_array_remove_element(members, 1);
+	bob_member_event(p.server, "leave");
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, NULL);
+	send_text(p.alice, "gone again");
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	g_assert_false(g_hash_table_contains(entry->shared, E2EE_USER_B "|BOB1"));
+	pair_teardown(&p);
+}
+
+/* finishes an encryption without keeping its task */
+static void
+on_encrypt_refused(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	JsonObject *out;
+
+	out = matrix_crypto_machine_encrypt_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, user_data);
+	g_assert_null(out);
+}
+
+/*
+ * A message cancelled while the member list is on its way, with a gap in
+ * sync meanwhile: the list is not asked for again for it, and it ends as
+ * cancelled, with its room free for the next message.
+ */
+static void
+test_megolm_gap_cancelled(void)
+{
+	Pair p;
+	SoupServerMessage *held = NULL;
+	MatrixRoom *room;
+	g_autoptr(GCancellable) cancellable = g_cancellable_new();
+	g_autoptr(JsonObject) content = json_object_new();
+	g_autoptr(GError) error = NULL;
+
+	pair_setup(&p, TRUE);
+	room = matrix_client_get_room(p.alice->client, E2EE_ROOM);
+	matrix_crypto_machine_room_gap_internal(p.alice->machine, room);
+	mock_homeserver_add_handler(p.server->mock, "GET", "/_matrix/client/v3/rooms/" E2EE_ROOM "/members",
+	                            hold_request, &held);
+	json_object_set_string_member(content, "body", "never sent");
+	matrix_crypto_machine_encrypt_async_internal(p.alice->machine, room, "m.room.message", content, cancellable,
+	                                             on_encrypt_refused, &error);
+	while (held == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_crypto_machine_room_gap_internal(p.alice->machine, room);
+	g_cancellable_cancel(cancellable);
+	soup_server_message_set_status(held, 200, NULL);
+	soup_server_message_set_response(held, "application/json", SOUP_MEMORY_STATIC, "{\"chunk\":[]}", 12);
+	soup_server_message_unpause(held);
+	g_clear_object(&held);
+	while (error == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	g_assert_null(g_hash_table_lookup(p.alice->machine->room_jobs, E2EE_ROOM));
+	pair_teardown(&p);
+}
+
 static void
 test_megolm_replay(void)
 {
@@ -2504,6 +2622,8 @@ main(
 	g_test_add_func("/e2ee/megolm/verdict-follows-trust", test_megolm_verdict_follows_trust);
 	g_test_add_func("/e2ee/megolm/rotation", test_megolm_rotation);
 	g_test_add_func("/e2ee/megolm/member-left-in-gap", test_megolm_member_left_in_gap);
+	g_test_add_func("/e2ee/megolm/member-back-in-gap", test_megolm_member_back_in_gap);
+	g_test_add_func("/e2ee/megolm/gap-cancelled", test_megolm_gap_cancelled);
 	g_test_add_func("/e2ee/megolm/replay", test_megolm_replay);
 	g_test_add_func("/e2ee/megolm/room-mismatch", test_megolm_room_mismatch);
 	g_test_add_func("/e2ee/megolm/forged-backup-entry", test_megolm_forged_backup_entry);

@@ -1472,6 +1472,34 @@ matrix_room_apply_members_internal(
 }
 
 /*
+ * matrix_room_members_changed_internal:
+ * Members a full member list newer than what we know has with another
+ * membership (@events: MatrixEvent*, their m.room.member events).  Not
+ * persisted, like all the list says.
+ */
+void
+matrix_room_members_changed_internal(
+	MatrixRoom *self,
+	GPtrArray  *events
+){
+	guint i;
+
+	for (i = 0; i < events->len; i++)
+	{
+		MatrixEvent *event = g_ptr_array_index(events, i);
+
+		if (g_strcmp0(matrix_event_get_event_type(event), "m.room.member") == 0)
+			apply_state(self, "m.room.member", matrix_event_get_state_key(event), matrix_event_get_sender(event),
+			            matrix_event_get_content(event), event);
+	}
+	if (events->len > 0)
+	{
+		recompute_member_names(self);
+		recompute_display_name(self);
+	}
+}
+
+/*
  * matrix_room_members_left_internal:
  * Members (@user_ids: gchar*) a full member list newer than what we know
  * no longer has: they left in a part of the timeline sync skipped.  Not

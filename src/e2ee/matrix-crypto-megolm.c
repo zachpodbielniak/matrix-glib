@@ -1626,7 +1626,7 @@ typedef struct
 	GHashTable  *withhold;   /* MatrixDevice* -> code */
 	gchar       *verification_peer;   /* in-room verification: the other user */
 	MatrixOutboundEntry *dedicated;  /* its one-message session (owned) */
-	GHashTable *asked;    /* set of members as of the running /members request, or NULL */
+	GHashTable  *asked;      /* members (user id -> MatrixMembership) as of the running /members request, or NULL */
 } EncryptJob;
 
 static void
@@ -2221,7 +2221,7 @@ matrix_crypto_machine_room_gap_internal(
 		g_clear_pointer(&job->asked, g_hash_table_unref);
 }
 
-/* The joined and invited members we know of @room. */
+/* Every member we know of @room: user id -> MatrixMembership. */
 static GHashTable *
 known_members(
 	MatrixRoom *room
@@ -2237,10 +2237,9 @@ known_members(
 	for (i = 0; i < n; i++)
 	{
 		g_autoptr(MatrixRoomMember) member = g_list_model_get_item(members, i);
-		MatrixMembership membership = matrix_room_member_get_membership(member);
 
-		if (membership == MATRIX_MEMBERSHIP_JOIN || membership == MATRIX_MEMBERSHIP_INVITE)
-			g_hash_table_add(set, g_strdup(matrix_room_member_get_user_id(member)));
+		g_hash_table_insert(set, g_strdup(matrix_room_member_get_user_id(member)),
+		                    GINT_TO_POINTER((gint)matrix_room_member_get_membership(member)));
 	}
 	return set;
 }
@@ -2310,6 +2309,7 @@ on_members_fetched(
 	GError *error;
 	EncryptJob *job;
 	GHashTable *set;
+	g_autoptr(GPtrArray) changed = NULL;
 	JsonArray *chunk;
 	guint i;
 
@@ -2332,6 +2332,7 @@ on_members_fetched(
 		return;
 	}
 	set = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	changed = g_ptr_array_new_with_free_func(g_object_unref);
 	chunk = matrix_json_get_array(json_node_get_object(root), "chunk");
 	for (i = 0; chunk != NULL && i < json_array_get_length(chunk) && i < 100000; i++)
 	{
@@ -2339,6 +2340,7 @@ on_members_fetched(
 		JsonObject *event;
 		const gchar *state_key;
 		const gchar *membership;
+		gpointer was;
 
 		element = json_array_get_element(chunk, i);
 		if (!JSON_NODE_HOLDS_OBJECT(element))
@@ -2351,7 +2353,22 @@ on_members_fetched(
 			continue;
 		if (g_strcmp0(membership, "join") == 0 || g_strcmp0(membership, "invite") == 0)
 			g_hash_table_add(set, g_strdup(state_key));
+		/* the list is newer than what we had of somebody we heard
+		 * nothing of since we asked: one who left and came back in a
+		 * gap would be left out for good, as what we have wins below */
+		if (membership != NULL && g_strcmp0(state_key, self->user_id) != 0 &&
+		    g_hash_table_lookup_extended(job->asked, state_key, NULL, &was) &&
+		    matrix_membership_from_string(membership) != (MatrixMembership)GPOINTER_TO_INT(was))
+		{
+			MatrixEvent *member = matrix_event_new_from_json(element, job->room_id, NULL);
+
+			if (member == NULL)
+				continue;   /* malformed: left, if it is a member's */
+			g_ptr_array_add(changed, member);
+		}
+		g_hash_table_remove(job->asked, state_key);   /* listed: left are those who are not */
 	}
+	matrix_room_members_changed_internal(job->room, changed);
 	/*
 	 * Somebody we had as a member before we asked, of whom we heard
 	 * nothing since and who is not in the list, left while we did not
@@ -2363,10 +2380,12 @@ on_members_fetched(
 		g_autoptr(GPtrArray) left = g_ptr_array_new();
 		GHashTableIter iter;
 		gpointer key;
+		gpointer was;
 
 		g_hash_table_iter_init(&iter, job->asked);
-		while (g_hash_table_iter_next(&iter, &key, NULL))
-			if (!g_hash_table_contains(set, key))
+		while (g_hash_table_iter_next(&iter, &key, &was))
+			if (GPOINTER_TO_INT(was) == MATRIX_MEMBERSHIP_JOIN ||
+			    GPOINTER_TO_INT(was) == MATRIX_MEMBERSHIP_INVITE)
 				g_ptr_array_add(left, key);
 		matrix_room_members_left_internal(job->room, left);
 	}
@@ -2398,9 +2417,11 @@ run_next_job(
 	job = g_task_get_task_data(task);
 	if (g_task_return_error_if_cancelled(task))
 	{
+		g_autofree gchar *id = g_strdup(room_id);   /* may be the job's own */
+
 		g_queue_pop_head(queue);
 		g_object_unref(task);
-		run_next_job(self, room_id);
+		run_next_job(self, id);
 		return;
 	}
 	if (g_hash_table_contains(self->members_loaded, room_id))
