@@ -94,6 +94,29 @@ compare_last_used(
 	return 0;
 }
 
+/*
+ * The time of a use that happens now, of a session with @list's sender:
+ * later than every other in it, whatever the clock says.  A clock set
+ * back made the session just used the oldest one, the first to go.
+ */
+static gint64
+use_time(
+	GPtrArray *list
+){
+	gint64 now;
+	guint i;
+
+	now = g_get_real_time() / 1000;
+	for (i = 0; list != NULL && i < list->len; i++)
+	{
+		const MatrixOlmEntry *entry = g_ptr_array_index(list, i);
+
+		if (entry->last_used_ms >= now && entry->last_used_ms < G_MAXINT64)
+			now = entry->last_used_ms + 1;
+	}
+	return now;
+}
+
 /* Adds a session (taking @session); evicts the least recently used one
  * beyond the per-sender cap. */
 static MatrixOlmEntry *
@@ -113,7 +136,7 @@ add_session(
 		list = g_ptr_array_new_with_free_func(matrix_olm_entry_free);
 		g_hash_table_insert(self->olm, g_strdup(sender_key), list);
 	}
-	now = g_get_real_time() / 1000;
+	now = use_time(list);
 	entry = g_new0(MatrixOlmEntry, 1);
 	entry->session = session;
 	entry->session_id = matrix_olm_session_get_session_id(session);
@@ -592,7 +615,7 @@ matrix_crypto_machine_olm_encrypt_internal(
 	body = matrix_olm_session_encrypt(entry->session, plaintext, &message_type, error);
 	if (body == NULL)
 		return NULL;
-	entry->last_used_ms = g_get_real_time() / 1000;
+	entry->last_used_ms = use_time(g_hash_table_lookup(self->olm, entry->sender_key));
 	save_olm(self, entry);
 
 	out = json_object_new();
@@ -837,7 +860,7 @@ olm_decrypt(
 			plaintext = matrix_olm_session_decrypt(entry->session, message_type, body, error);
 			if (plaintext != NULL)
 			{
-				entry->last_used_ms = g_get_real_time() / 1000;
+				entry->last_used_ms = use_time(list);
 				save_olm(self, entry);
 				g_ptr_array_sort(list, compare_last_used);
 			}
@@ -856,7 +879,7 @@ olm_decrypt(
 			plaintext = matrix_olm_session_decrypt(entry->session, message_type, body, NULL);
 			if (plaintext != NULL)
 			{
-				entry->last_used_ms = g_get_real_time() / 1000;
+				entry->last_used_ms = use_time(list);
 				save_olm(self, entry);
 				g_ptr_array_sort(list, compare_last_used);
 				return plaintext;

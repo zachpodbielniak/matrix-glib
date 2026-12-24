@@ -881,6 +881,45 @@ test_olm_prekey_flood_bounded(void)
 	pair_teardown(&p);
 }
 
+/* A clock set back behind the use of every session with a sender: the
+ * new session is still the newest, not the one evicted. */
+static void
+test_olm_clock_set_back(void)
+{
+	Pair p;
+	GPtrArray *list = NULL;
+	g_autoptr(GHashTable) old = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	MatrixOlmEntry *newest;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	for (i = 0; i <= MATRIX_E2EE_MAX_OLM_PER_SENDER; i++)
+	{
+		/* alice forgets hers, so the next message starts another */
+		g_hash_table_remove(p.alice->machine->olm, matrix_crypto_machine_get_curve25519_key(p.bob->machine));
+		establish_olm(p.alice, p.bob);
+		list = g_hash_table_lookup(p.bob->machine->olm, matrix_crypto_machine_get_curve25519_key(p.alice->machine));
+		g_assert_nonnull(list);
+		if (i + 1 == MATRIX_E2EE_MAX_OLM_PER_SENDER)
+		{
+			guint k;
+
+			g_assert_cmpuint(list->len, ==, MATRIX_E2EE_MAX_OLM_PER_SENDER);
+			for (k = 0; k < list->len; k++)
+			{
+				MatrixOlmEntry *entry = g_ptr_array_index(list, k);
+
+				entry->last_used_ms += G_GINT64_CONSTANT(3600) * 1000;
+				g_hash_table_add(old, g_strdup(entry->session_id));
+			}
+		}
+	}
+	g_assert_cmpuint(list->len, ==, MATRIX_E2EE_MAX_OLM_PER_SENDER);
+	newest = g_ptr_array_index(list, 0);
+	g_assert_false(g_hash_table_contains(old, newest->session_id));
+	pair_teardown(&p);
+}
+
 /*
  * The other half of #831 item 4: a genuine new device whose payload is
  * held until its owner's devices are queried keeps its session, and the
@@ -2457,6 +2496,7 @@ main(
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
 	g_test_add_func("/e2ee/olm/prekey-flood-bounded", test_olm_prekey_flood_bounded);
+	g_test_add_func("/e2ee/olm/clock-set-back", test_olm_clock_set_back);
 	g_test_add_func("/e2ee/olm/provisional-promoted", test_olm_provisional_promoted);
 	g_test_add_func("/e2ee/olm/unwedge", test_olm_unwedge);
 	g_test_add_func("/e2ee/olm/application-to-device", test_app_to_device);
