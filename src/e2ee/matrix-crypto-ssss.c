@@ -98,6 +98,7 @@ typedef struct
 {
 	GPtrArray *paths;    /* gchar* */
 	GPtrArray *bodies;   /* JsonNode* */
+	GPtrArray *raws;     /* GBytes*: raws[i] is the secret in bodies[i + 1] */
 	guint      n_secrets;/* paths[1 .. n_secrets] are secrets */
 	guint      next;
 	gboolean   merged;   /* a secret has copies under other keys */
@@ -116,6 +117,7 @@ write_data_free(
 	wd = data;
 	g_ptr_array_unref(wd->paths);
 	g_ptr_array_unref(wd->bodies);
+	g_ptr_array_unref(wd->raws);
 	g_clear_pointer(&wd->key, g_bytes_unref);
 	g_free(wd->key_id);
 	matrix_secure_free_string(wd->result);
@@ -214,8 +216,29 @@ on_secret_read(
 	                                       node != NULL ? node : g_ptr_array_index(wd->bodies, i), on_written, task);
 }
 
+/* Whether the secret written at @i of @wd is still the one we hold: a
+ * new key backup, say, replaces its key while the rest is written. */
+static gboolean
+secret_is_current(
+	MatrixCryptoMachine *self,
+	WriteData           *wd,
+	guint                i
+){
+	g_autoptr(GBytes) now = NULL;
+	guint k;
+
+	for (k = 0; SECRET_NAMES[k] != NULL; k++)
+	{
+		g_autofree gchar *path = account_data_path(self, SECRET_NAMES[k]);
+
+		if (strcmp(path, g_ptr_array_index(wd->paths, i)) == 0)
+			now = matrix_crypto_machine_get_local_secret_internal(self, SECRET_NAMES[k]);
+	}
+	return now != NULL && g_bytes_equal(now, g_ptr_array_index(wd->raws, i - 1));
+}
+
 /* Everything is stored: from now on this session writes under the new
- * key.  Secrets that came while it was being written follow. */
+ * key.  Secrets that came or changed while it was being written follow. */
 static void
 storage_created(
 	MatrixCryptoMachine *self,
@@ -231,7 +254,10 @@ storage_created(
 	{
 		g_autofree gchar *path = account_data_path(self, SECRET_NAMES[i]);
 
-		if (!g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, NULL))
+		guint at;
+
+		if (!g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, &at) ||
+		    !secret_is_current(self, wd, at))
 			matrix_crypto_machine_store_in_ssss_internal(self, SECRET_NAMES[i]);
 	}
 }
@@ -252,6 +278,9 @@ write_next(
 		wd->cleaning = TRUE;
 		wd->next = 1;
 	}
+	/* one that changed was written anew, under the new key only */
+	while (wd->cleaning && wd->merged && wd->next <= wd->n_secrets && !secret_is_current(self, wd, wd->next))
+		wd->next++;
 	if (wd->cleaning && (!wd->merged || wd->next > wd->n_secrets))
 	{
 		gchar *recovery;
@@ -323,6 +352,7 @@ queue_secrets(
 		json_object_set_object_member(encrypted, key_id, per_key);
 		json_object_set_object_member(content, "encrypted", encrypted);
 		queue_write(self, wd, SECRET_NAMES[i], content);
+		g_ptr_array_add(wd->raws, g_steal_pointer(&raw));
 	}
 	return TRUE;
 }
@@ -549,6 +579,7 @@ create_with_key(
 	wd = g_new0(WriteData, 1);
 	wd->paths = g_ptr_array_new_with_free_func(g_free);
 	wd->bodies = g_ptr_array_new_with_free_func((GDestroyNotify)json_node_unref);
+	wd->raws = g_ptr_array_new_with_free_func((GDestroyNotify)g_bytes_unref);
 	g_task_set_task_data(task, wd, write_data_free);
 	type = g_strconcat("m.secret_storage.key.", key_id, NULL);
 	queue_write(self, wd, type, description);

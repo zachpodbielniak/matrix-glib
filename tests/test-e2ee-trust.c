@@ -307,6 +307,83 @@ test_ssss_create_failed(void)
 	mock_e2ee_free(server);
 }
 
+typedef struct
+{
+	MockE2ee   *server;
+	E2eeDevice *device;
+	GBytes     *fresh;    /* the seed that replaces the one being written */
+} ReplaceSecret;
+
+/* account data; the first write of the default key finds the user-
+ * signing key replaced meanwhile */
+static void
+replace_secret(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	ReplaceSecret *replace = user_data;
+
+	if (replace->fresh != NULL)
+	{
+		g_clear_pointer(&replace->device->machine->user_signing_seed, g_bytes_unref);
+		replace->device->machine->user_signing_seed = g_steal_pointer(&replace->fresh);
+	}
+	h_account_data(mock, msg, request, replace->server);
+}
+
+/* A secret replaced while secret storage is being created: the storage
+ * ends with the new one, not with the copy made at the start. */
+static void
+test_ssss_secret_replaced(void)
+{
+	ReplaceSecret replace;
+	guint round;
+
+	for (round = 0; round < 2; round++)
+	{
+		g_autoptr(GBytes) fresh = NULL;
+		g_autoptr(GBytes) stored = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *path = g_strconcat("/_matrix/client/v3/user/" E2EE_USER_A "/account_data/",
+		                                     "m.secret_storage.default_key", NULL);
+		g_autofree gchar *encoded = NULL;
+		JsonObject *data;
+		JsonObject *encrypted;
+		gchar *recovery;
+		guint8 raw[32];
+
+		replace.server = mock_e2ee_new();
+		replace.device = e2ee_device_new(replace.server, E2EE_USER_A, "ALICE1");
+		e2ee_bootstrap(replace.device);
+		/* the second round has copies under an earlier key to drop */
+		if (round == 1)
+			matrix_secure_free_string(create_ssss(replace.device, NULL));
+		memset(raw, 0x5a, sizeof raw);
+		fresh = g_bytes_new(raw, sizeof raw);
+		replace.fresh = g_bytes_ref(fresh);
+		mock_homeserver_add_handler(replace.server->mock, "PUT", path, replace_secret, &replace);
+		recovery = create_ssss(replace.device, NULL);
+		g_assert_null(replace.fresh);
+		data = json_object_get_object_member(replace.server->account_data, E2EE_USER_A);
+		encrypted = json_object_get_object_member(
+			json_object_get_object_member(data, MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING), "encrypted");
+		g_assert_cmpuint(json_object_get_size(encrypted), ==, 1);
+		stored = matrix_secret_storage_decrypt(replace.device->machine->ssss_key,
+		                                       MATRIX_SECRET_CROSS_SIGNING_USER_SIGNING,
+		                                       json_object_get_object_member(encrypted,
+		                                                                     replace.device->machine->ssss_key_id),
+		                                       &error);
+		g_assert_no_error(error);
+		encoded = matrix_unpadded_base64_encode(raw, sizeof raw);
+		g_assert_cmpmem(g_bytes_get_data(stored, NULL), g_bytes_get_size(stored), encoded, strlen(encoded));
+		matrix_secure_free_string(recovery);
+		e2ee_device_free(replace.device);
+		mock_e2ee_free(replace.server);
+	}
+}
+
 static void
 test_ssss_machine(void)
 {
@@ -885,6 +962,7 @@ main(
 	g_test_add_func("/e2ee/cross-signing/trust-matrix", test_cross_signing_trust);
 	g_test_add_func("/e2ee/cross-signing/identity-reset", test_identity_reset);
 	g_test_add_func("/e2ee/ssss/create-failed", test_ssss_create_failed);
+	g_test_add_func("/e2ee/ssss/secret-replaced", test_ssss_secret_replaced);
 	g_test_add_func("/e2ee/ssss/machine", test_ssss_machine);
 	g_test_add_func("/e2ee/own-device-repair", test_own_device_repair);
 	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);
