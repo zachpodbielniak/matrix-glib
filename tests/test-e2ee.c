@@ -108,6 +108,60 @@ test_query_failures(void)
 	pair_teardown(&p);
 }
 
+/*
+ * A store used again by another device (a new login) starts with a new
+ * account and without the old one's Olm and outbound sessions, now and
+ * after a restart: messages sent with those were refused by everyone.
+ * What it could read before it still reads.
+ */
+static void
+test_persistence_other_device(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autofree gchar *old_key = NULL;
+	guint inbound;
+	guint i;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "from the old device");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(g_hash_table_size(p.alice->machine->olm), >, 0);
+	g_assert_cmpuint(g_hash_table_size(p.alice->machine->outbound), >, 0);
+	inbound = g_hash_table_size(p.alice->machine->inbound);
+	g_assert_cmpuint(inbound, >, 0);
+	old_key = g_strdup(matrix_crypto_machine_get_curve25519_key(p.alice->machine));
+	e2ee_device_stop(p.alice);
+
+	g_free(p.alice->device_id);
+	p.alice->device_id = g_strdup("ALICE2");
+	g_free(p.alice->token);
+	p.alice->token = g_strdup("tok-ALICE2");
+	g_hash_table_replace(p.server->tokens, g_strdup(p.alice->token), e2ee_pair(E2EE_USER_A, "ALICE2"));
+	for (i = 0; i < 2; i++)
+	{
+		e2ee_device_start(p.alice);
+		g_assert_cmpstr(matrix_crypto_machine_get_curve25519_key(p.alice->machine), !=, old_key);
+		g_assert_cmpuint(g_hash_table_size(p.alice->machine->olm), ==, 0);
+		g_assert_cmpuint(g_hash_table_size(p.alice->machine->outbound), ==, 0);
+		g_assert_cmpuint(g_hash_table_size(p.alice->machine->inbound), ==, inbound);
+		if (i == 0)
+			e2ee_device_stop(p.alice);
+	}
+
+	e2ee_sync(p.alice);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	e2ee_trust(p.alice, p.bob);
+	send_text(p.alice, "from the new one");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	event = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(event), ==, "from the new one");
+	pair_teardown(&p);
+}
+
 /* ── Keys ────────────────────────────────────────────────────────────── */
 
 /*
@@ -2225,6 +2279,7 @@ main(
 	g_test_add_func("/e2ee/megolm/withheld-forged-does-not-block", test_withheld_forged_does_not_block);
 	g_test_add_func("/e2ee/keys/request-from-unverified-ignored", test_key_request_unverified_ignored);
 	g_test_add_func("/e2ee/persistence/restart", test_persistence);
+	g_test_add_func("/e2ee/persistence/other-device", test_persistence_other_device);
 	g_test_add_func("/e2ee/persistence/store-read-error", test_persistence_store_read_error);
 	return g_test_run();
 }

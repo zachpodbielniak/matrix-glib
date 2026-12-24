@@ -324,6 +324,40 @@ read_account(
 	return TRUE;
 }
 
+/*
+ * drop_sessions_of_another:
+ * The sessions we send with belong to the Olm account that made them: a
+ * peer binds each to that account's Curve25519 key.  When the stored
+ * account is not this device's (a store used again after a new login) a
+ * new one is made, and with the old sessions beside it every message
+ * would leave under keys nobody ties to this device.  They are deleted
+ * before the new account is written, so that no later start finds them
+ * next to an account that matches.  Inbound sessions stay: they read the
+ * history whatever device is reading.
+ */
+static gboolean
+drop_sessions_of_another(
+	MatrixStore *handle,
+	GError     **error
+){
+	static const gchar *const kinds[] = { MATRIX_E2EE_KIND_OLM, MATRIX_E2EE_KIND_OUTBOUND };
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(kinds); i++)
+	{
+		g_auto(GStrv) ids = NULL;
+		guint j;
+
+		ids = matrix_store_list_pickle_ids(handle, kinds[i], error);
+		if (ids == NULL)
+			return FALSE;
+		for (j = 0; ids[j] != NULL; j++)
+			if (!matrix_store_set_pickle(handle, kinds[i], ids[j], NULL, error))
+				return FALSE;
+	}
+	return TRUE;
+}
+
 /* The job, on the store's thread with its handle. */
 static gpointer
 read_stored(
@@ -352,6 +386,11 @@ read_stored(
 	if (request->pickle_key == NULL || stored->account_error != NULL)
 		return stored;
 
+	if (stored->olm_account == NULL && !drop_sessions_of_another(handle, &local_error))
+	{
+		g_prefix_error(&local_error, "Could not delete the sessions of another device: ");
+		goto failed;
+	}
 	stored->full = TRUE;
 	if ((stored->users = read_kind(handle, request, MATRIX_E2EE_KIND_USER, FALSE, FALSE, cancellable,
 	                               &local_error)) == NULL ||

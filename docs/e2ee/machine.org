@@ -118,6 +118,8 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =e2ee.megolm_index_max= | =<session id>= | the session's replay bound: the largest index recorded (=max=) |
 | =e2ee.user= | =<user id>= | tracked flag, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
 
+The Olm and outbound sessions belong to the account that made them. When the stored account is another device's (the store is used again after a new login) or missing, start deletes both kinds before it writes the new account; inbound sessions, devices and trust stay.
+
 (The separator is the ASCII =|=.) The backup state is the store value =e2ee.backup=. Trust is never read back as such: the "trusted" flag of an inbound session is re-derived from its source, stored device keys are re-verified on load. The secret store holds =e2ee-pickle-key=, =e2ee-cross-signing-master=, =e2ee-cross-signing-self-signing=, =e2ee-cross-signing-user-signing= and =e2ee-megolm-backup= (all 32 raw bytes).
 
 * Signals and properties
