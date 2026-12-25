@@ -116,7 +116,7 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =e2ee.outbound= | =<room id>= | outbound session pickle, creation time, message count, rotation limits, devices shared with (and their Curve25519 key), withheld notices sent, invalidated |
 | =e2ee.megolm_index= | =<session id>¦<index>= | replay record: event id and =origin_server_ts= |
 | =e2ee.megolm_index_max= | =<session id>= | the session's replay bound: the largest index recorded (=max=) |
-| =e2ee.held= | =<number>= | a decrypted to-device payload not acted on yet: the payload and the provisional session it came over, sealed with the pickle key; sender and sender key |
+| =e2ee.held= | =<number>= | a decrypted to-device payload not acted on yet: the payload and the provisional session it came over, sealed with the pickle key; sender, sender key and time of arrival |
 | =e2ee.user= | =<user id>= | tracked flag, whether the list was ever fetched, since when the user's server has not answered key claims, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
 
 The Olm and outbound sessions belong to the account that made them. When the stored account is another device's (the store is used again after a new login) or missing, start deletes both kinds, and the held payloads, before it writes the new account; inbound sessions, devices and trust stay.
@@ -132,7 +132,7 @@ The Olm and outbound sessions belong to the account that made them. When the sto
 | =identity-changed(user_id, was_verified)= | a user's master key changed (identity reset) |
 | =room-key-received(room_id, session_id)= | an inbound Megolm session was stored |
 | =security-warning(GError)= | something hostile or suspicious was refused (mismatched Olm payload, bad device signature, replay, untrusted forwarded key or secret) |
-| =to-device-decrypted(sender, MatrixDevice, type, JsonObject)= | an Olm-encrypted to-device message of an application type (anything but room keys, secrets, verification and =m.dummy=), after the payload's sender, recipient and Ed25519 key were checked against the sending device; the content is wiped after emission |
+| =to-device-decrypted(sender, MatrixDevice, type, JsonObject)= | an Olm-encrypted to-device message of an application type (anything but room keys, secrets, verification and =m.dummy=), after the payload's sender, recipient and Ed25519 key were checked against the sending device; the content is wiped after emission. After a crash a message may be emitted a second time: it is stored until it was acted on, because one that is lost never comes again. A handler that must act once compares an id in the content |
 
 Properties: =ready=, =key-backup-state= ([[file:backup.org][backup.org]]), =verification-allow-plaintext= (read-write, default =FALSE=: interactive verification drops messages no Olm or Megolm session ties to a device; see [[file:verification.org][verification.org]]; =matrix_crypto_machine_get_verification_allow_plaintext()= / =_set_=).
 

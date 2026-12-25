@@ -605,6 +605,130 @@ test_session_sticky(void)
 	teardown(&f);
 }
 
+/* An encryptor whose first @failures encryptions fail for a moment. */
+#define FLAKY_TYPE_ENCRYPTOR (flaky_encryptor_get_type())
+G_DECLARE_FINAL_TYPE(FlakyEncryptor, flaky_encryptor, FLAKY, ENCRYPTOR, GObject)
+
+struct _FlakyEncryptor
+{
+	GObject parent_instance;
+	guint   failures;
+	guint   calls;
+};
+
+static void
+flaky_encrypt_async(
+	MatrixEncryptor    *encryptor,
+	MatrixRoom         *room,
+	const gchar        *event_type,
+	JsonObject         *content,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	FlakyEncryptor *self = FLAKY_ENCRYPTOR(encryptor);
+	g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
+
+	self->calls++;
+	if (self->failures > 0)
+	{
+		self->failures--;
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_HTTP, "bad gateway");
+	}
+	else
+		g_task_return_pointer(task, json_object_ref(content), (GDestroyNotify)json_object_unref);
+}
+
+static JsonObject *
+flaky_encrypt_finish(
+	MatrixEncryptor *encryptor,
+	GAsyncResult    *result,
+	GError         **error
+){
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+flaky_encryptor_iface_init(
+	MatrixEncryptorInterface *iface
+){
+	iface->encrypt_async = flaky_encrypt_async;
+	iface->encrypt_finish = flaky_encrypt_finish;
+}
+
+G_DEFINE_TYPE_WITH_CODE(FlakyEncryptor, flaky_encryptor, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(MATRIX_TYPE_ENCRYPTOR, flaky_encryptor_iface_init))
+
+static void
+flaky_encryptor_class_init(
+	FlakyEncryptorClass *klass
+){
+}
+
+static void
+flaky_encryptor_init(
+	FlakyEncryptor *self
+){
+}
+
+/* In an encrypted room no send queue is behind our membership: one key
+ * claim that fails does not fail the call. */
+static void
+test_session_encrypt_retried(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_autoptr(FlakyEncryptor) encryptor = g_object_new(FLAKY_TYPE_ENCRYPTOR, NULL);
+
+	setup(&f);
+	{
+		g_autoptr(JsonObject) sync = NULL;
+		g_autoptr(GError) error = NULL;
+
+		sync = parse("{\"next_batch\":\"enc\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+		             "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$enc\",\"sender\":\"" ALICE "\","
+		             "\"origin_server_ts\":1,\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]}}}}}");
+		g_assert_true(matrix_client_process_sync_internal(f.client, sync, &error));
+		g_assert_no_error(error);
+	}
+	g_assert_true(matrix_room_is_encrypted(room(&f)));
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/unstable/org.matrix.msc4140/rooms/" ROOM "/delayed_event/m.room.encrypted/*",
+		200, "{\"delay_id\":\"d1\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/rooms/" ROOM "/send/m.room.encrypted/*", 200,
+	                             "{\"event_id\":\"$st\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", DELAYED "d1", 200, "{}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	matrix_rtc_session_set_membership_kind(session, MATRIX_RTC_MEMBERSHIP_KIND_STICKY);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_m_livekit("wss://sfu.example.org"));
+	encryptor->failures = 1;
+	join_session(session, transports);
+	g_assert_cmpuint(encryptor->calls, ==, 3);   /* the delayed leave twice, the join */
+	g_assert_cmpstr(matrix_rtc_session_get_delayed_leave_id(session), ==, "d1");
+	leave_session(session);
+
+	/* It ends: the join fails when the failure stays. */
+	{
+		g_autoptr(GAsyncResult) result = NULL;
+		g_autoptr(GCancellable) cancellable = g_cancellable_new();
+		g_autoptr(GError) error = NULL;
+
+		encryptor->failures = 1000;
+		encryptor->calls = 0;
+		matrix_rtc_session_join_async(session, MATRIX_RTC_CALL_INTENT_AUDIO, transports, cancellable,
+		                              mock_store_result, &result);
+		while (encryptor->calls < 2)
+			g_main_context_iteration(NULL, TRUE);
+		g_cancellable_cancel(cancellable);
+		mock_await(&result);
+		g_assert_false(matrix_rtc_session_join_finish(session, result, &error));
+		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
+	}
+	teardown(&f);
+}
+
 static void
 on_changed(
 	MatrixRtcSession *session,
@@ -1097,6 +1221,7 @@ main(
 	g_test_add_func("/rtc/session/legacy-join-restart-leave", test_session_legacy);
 	g_test_add_func("/rtc/session/no-delayed-events", test_session_no_delayed_events);
 	g_test_add_func("/rtc/session/sticky-join-leave", test_session_sticky);
+	g_test_add_func("/rtc/session/encrypt-retried", test_session_encrypt_retried);
 	g_test_add_func("/rtc/session/memberships", test_session_memberships);
 	g_test_add_func("/rtc/sfu/legacy-openid", test_sfu_legacy);
 	g_test_add_func("/rtc/sfu/msc4195", test_sfu_msc4195);

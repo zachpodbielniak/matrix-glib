@@ -388,30 +388,88 @@ session_from_claimed_key(
 	return TRUE;
 }
 
-/* Notes for each user of @cd whether their server answered the claim. */
+/* Notes for each server of @cd's devices whether it answered the claim.
+ * Whether one is silent is kept with its users. */
 static void
-note_claimed_users(
+note_claimed_servers(
 	MatrixCryptoMachine *self,
 	ClaimData           *cd,
 	JsonObject          *response,
 	JsonObject          *otks
 ){
-	g_autoptr(GHashTable) seen = NULL;
+	g_autoptr(GHashTable) failed = g_hash_table_new(NULL, NULL);
+	g_autoptr(GHashTable) seen = g_hash_table_new(g_str_hash, g_str_equal);
+	guint pass;
 	guint i;
 
-	seen = g_hash_table_new(g_str_hash, g_str_equal);
+	/* 1. a server failed when it did for one of them; 2. note it once,
+	 * and save every user whose record says otherwise */
+	for (pass = 0; pass < 2; pass++)
+	{
+		g_autoptr(GHashTable) was = g_hash_table_new(NULL, NULL);
+
+		g_hash_table_remove_all(seen);
+		for (i = 0; i < cd->devices->len; i++)
+		{
+			MatrixDevice *device = g_ptr_array_index(cd->devices, i);
+			MatrixUserDevices *user;
+
+			user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
+			if (user == NULL || !g_hash_table_add(seen, device->user_id))
+				continue;
+			if (pass == 0)
+			{
+				if (matrix_e2ee_server_failed(response, device->user_id) &&
+				    matrix_json_get_object(otks, device->user_id) == NULL)
+					g_hash_table_add(failed, user->server);
+				continue;
+			}
+			if (!g_hash_table_contains(was, user->server))
+			{
+				g_hash_table_insert(was, user->server, GINT_TO_POINTER(user->server->silent));
+				matrix_server_state_claimed_internal(user->server,
+				                                     !g_hash_table_contains(failed, user->server));
+			}
+			if (GPOINTER_TO_INT(g_hash_table_lookup(was, user->server)) != user->server->silent)
+				matrix_crypto_machine_save_user_internal(self, user);
+		}
+	}
+}
+
+/* Notes the devices of @cd that were not given a key although their server
+ * answered: they are known to have none, and claimed from less often. */
+static void
+note_keyless_devices(
+	MatrixCryptoMachine *self,
+	ClaimData           *cd
+){
+	guint i;
+
 	for (i = 0; i < cd->devices->len; i++)
 	{
 		MatrixDevice *device = g_ptr_array_index(cd->devices, i);
 		MatrixUserDevices *user;
+		gint64 wait;
 
-		if (!g_hash_table_add(seen, device->user_id))
-			continue;
 		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
-		if (user != NULL)
-			matrix_user_devices_claimed_internal(self, user,
-			                                     !matrix_e2ee_server_failed(response, device->user_id) ||
-			                                     matrix_json_get_object(otks, device->user_id) != NULL);
+		if (user == NULL)
+			continue;
+		if (matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
+		{
+			device->keyless_retry_us = 0;
+			if (device->keyless > 0)
+			{
+				device->keyless = 0;
+				matrix_crypto_machine_save_user_internal(self, user);
+			}
+			continue;
+		}
+		if (user->server->silent)
+			continue;
+		wait = MATRIX_E2EE_KEYLESS_RETRY_US << MIN(device->keyless, 10);
+		device->keyless_retry_us = matrix_e2ee_monotonic_us() + MIN(wait, MATRIX_E2EE_KEYLESS_RETRY_MAX_US);
+		if (++device->keyless == 1)
+			matrix_crypto_machine_save_user_internal(self, user);
 	}
 }
 
@@ -463,7 +521,7 @@ on_keys_claimed(
 		goto done;
 
 	otks = matrix_json_get_object(json_node_get_object(root), "one_time_keys");
-	note_claimed_users(self, cd, json_node_get_object(root), otks);
+	note_claimed_servers(self, cd, json_node_get_object(root), otks);
 	for (i = 0; otks != NULL && i < cd->devices->len; i++)
 	{
 		MatrixDevice *device;
@@ -491,9 +549,18 @@ on_keys_claimed(
 				                      local_error->message);
 				matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_SIGNATURE, msg);
 			}
+			else
+			{
+				MatrixUserDevices *user;
+
+				user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
+				if (user != NULL)
+					user->server->useful = TRUE;
+			}
 			break;   /* exactly one key per device was asked for */
 		}
 	}
+	note_keyless_devices(self, cd);
 
 done:
 	for (i = 0; i < waiters->len; i++)
@@ -504,8 +571,9 @@ done:
 
 /* Claims keys and creates sessions for @devices (refs taken).  Fails when
  * a request failed: then nobody knows whether a device without a session
- * has keys.  After a success such a device has none to give, or its server
- * did not answer (matrix_user_devices_awaited_internal()). */
+ * has keys.  After a success such a device has none to give
+ * (MatrixDevice.keyless), or its server did not answer
+ * (MatrixServerState).  Neither is asked with every message. */
 static void
 claim_sessions(
 	MatrixCryptoMachine *self,
@@ -541,9 +609,13 @@ claim_sessions(
 		    (g_strcmp0(device->user_id, self->user_id) == 0 && g_strcmp0(device->device_id, self->device_id) == 0))
 			continue;
 		if (!force && matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
+		{
+			device->keyless = 0;   /* it wrote to us: reachable */
 			continue;
+		}
 		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
-		if (!force && user != NULL && !matrix_user_devices_claim_due_internal(user))
+		if (!force && ((user != NULL && !matrix_server_state_claim_due_internal(user->server)) ||
+		               device->keyless_retry_us > matrix_e2ee_monotonic_us()))
 			continue;
 		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
 		if (g_hash_table_contains(self->claiming, pair))
@@ -1067,9 +1139,10 @@ check_and_dispatch(
  *                        yet needs unwedging
  *   asked                self->query_seq when it came: only a later query
  *                        can say that the device does not exist
+ *   received             when it came (ms): it is not held for ever
  *   id                   its MATRIX_E2EE_KIND_HELD record, when it has one
  *
- * The stored record is {sender, sender_key, sealed[, pickle]}: the payload
+ * The stored record is {sender, sender_key, received, sealed[, pickle]}: the payload
  * sealed with the pickle key (AES-CTR and HMAC, bound to the id, sender and
  * sender key) and, for a payload over a provisional session, that session's
  * pickle.  Ids are numbers of one length, so they list oldest first.
@@ -1131,6 +1204,7 @@ held_save(
 	record = json_object_new();
 	json_object_set_string_member(record, "sender", sender);
 	json_object_set_string_member(record, "sender_key", sender_key);
+	json_object_set_int_member(record, "received", json_object_get_int_member(held, "received"));
 	json_object_set_object_member(record, "sealed", sealed);
 	if (entry->provisional)
 	{
@@ -1220,6 +1294,7 @@ matrix_crypto_machine_restore_held_internal(
 		JsonObject *record;
 		GPtrArray *list;
 		gboolean known;
+		gint64 received;
 		guint64 seq;
 		guint j;
 
@@ -1233,6 +1308,9 @@ matrix_crypto_machine_restore_held_internal(
 		                              json_object_ref(matrix_json_get_object(loaded->record, "payload")));
 		json_object_remove_member(loaded->record, "payload");
 		json_object_set_int_member(record, "asked", 0);
+		if (!matrix_json_object_get_int(loaded->record, "received", &received))
+			received = 0;
+		json_object_set_int_member(record, "received", received);
 		json_object_set_string_member(record, "id", loaded->id);
 		g_queue_push_tail(&self->pending_to_device, record);
 
@@ -1263,16 +1341,24 @@ matrix_crypto_machine_restore_held_internal(
 }
 
 /*
- * Asks for @sender's device list although it may pass for up to date: a
- * device of theirs we have never heard of wrote to us.  The server may
- * have told us about it in the same sync, or not yet.  Anybody can send
- * such a message, so one list is asked for this way at most once per
- * MATRIX_E2EE_QUERY_RETRY_US.
+ * Marks @sender's device list, which may pass for up to date, as one to
+ * ask for: a device of theirs we have never heard of wrote to us.  The
+ * server may have told us about it in the same sync, or not yet.  Anybody
+ * can send such messages, any number of them, so nothing is sent here:
+ * after the sync batch one query names everybody who is due.  A list is
+ * due this way at most once per MATRIX_E2EE_QUERY_RETRY_US, and not while
+ * a query about it is on its way; what that one brings is looked at, and
+ * when it may have been sent before the device existed another follows.
+ *
+ * @arrived: a message just came, so their server is there and is not
+ * waited for much longer.  A payload that is only still held says nothing
+ * of the kind.
  */
 static void
 want_fresh_list(
 	MatrixCryptoMachine *self,
-	const gchar         *sender
+	const gchar         *sender,
+	gboolean             arrived
 ){
 	const gchar *users[2];
 	MatrixUserDevices *user;
@@ -1282,9 +1368,9 @@ want_fresh_list(
 	users[1] = NULL;
 	matrix_crypto_machine_track_users_internal(self, users);
 	user = matrix_crypto_machine_lookup_user_internal(self, sender);
-	if (user == NULL)
+	if (user == NULL || user->querying > 0)
 		return;
-	now = g_get_monotonic_time();
+	now = matrix_e2ee_monotonic_us();
 	if (!user->outdated)
 	{
 		user->outdated = TRUE;
@@ -1294,13 +1380,8 @@ want_fresh_list(
 		else
 			user->unlisted_us = now;
 	}
-	else
-		/* they were just heard from: no long wait for their server */
+	else if (arrived)
 		user->query_retry_us = MIN(user->query_retry_us, now + MATRIX_E2EE_QUERY_RETRY_US);
-	/* one on its way is looked at when it comes; it may have been sent
-	 * before the device existed, and is then followed by another */
-	if (user->querying == 0)
-		matrix_crypto_machine_query_outdated_internal(self);
 }
 
 /* A record of @sender and @sender_key, @payload (nullable) with it. */
@@ -1317,9 +1398,85 @@ held_new(
 	json_object_set_string_member(held, "sender", sender);
 	json_object_set_string_member(held, "sender_key", sender_key);
 	json_object_set_int_member(held, "asked", (gint64)self->query_seq);
+	json_object_set_int_member(held, "received", matrix_e2ee_real_ms());
 	if (payload != NULL)
 		json_object_set_object_member(held, "payload", json_object_ref(payload));
 	return held;
+}
+
+/* The number of entries @held (a record of ours) has in @counts by @name. */
+static guint
+count_of(
+	GHashTable  *counts,
+	const gchar *name
+){
+	return GPOINTER_TO_UINT(g_hash_table_lookup(counts, name));
+}
+
+/* The server part of @user_id. */
+static const gchar *
+server_of(
+	const gchar *user_id
+){
+	const gchar *colon = strchr(user_id, ':');
+
+	return colon != NULL ? colon + 1 : "";
+}
+
+/*
+ * Makes room for one more entry of @sender.  Holding costs a sender
+ * nothing, so nobody may push out what somebody else sent by sending more:
+ * a sender has at most half the room, and when all of it is taken the
+ * oldest entry goes of the sender with the most, on the server with the
+ * most (users of a server of one's own cost nothing either).
+ */
+static void
+make_room(
+	MatrixCryptoMachine *self,
+	const gchar         *sender
+){
+	for (;;)
+	{
+		g_autoptr(GHashTable) senders = g_hash_table_new(g_str_hash, g_str_equal);
+		g_autoptr(GHashTable) servers = g_hash_table_new(g_str_hash, g_str_equal);
+		GList *victim = NULL;
+		GList *link;
+		gboolean own;
+
+		for (link = self->pending_to_device.head; link != NULL; link = link->next)
+		{
+			const gchar *user = matrix_json_object_get_string(link->data, "sender");
+			const gchar *server = server_of(user);
+
+			g_hash_table_insert(senders, (gpointer)user, GUINT_TO_POINTER(count_of(senders, user) + 1));
+			g_hash_table_insert(servers, (gpointer)server, GUINT_TO_POINTER(count_of(servers, server) + 1));
+		}
+		own = count_of(senders, sender) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 2;
+		if (!own && g_queue_get_length(&self->pending_to_device) < MATRIX_E2EE_MAX_PENDING_TO_DEVICE)
+			return;
+		for (link = self->pending_to_device.head; link != NULL; link = link->next)
+		{
+			const gchar *user = matrix_json_object_get_string(link->data, "sender");
+			const gchar *most;
+
+			if (own && strcmp(user, sender) != 0)
+				continue;
+			if (victim == NULL)
+			{
+				victim = link;
+				continue;
+			}
+			most = matrix_json_object_get_string(victim->data, "sender");
+			if (count_of(servers, server_of(user)) > count_of(servers, server_of(most)) ||
+			    (strcmp(server_of(user), server_of(most)) == 0 &&
+			     count_of(senders, user) > count_of(senders, most)))
+				victim = link;
+		}
+		if (victim == NULL)
+			return;   /* nothing is held */
+		held_free(self, victim->data);
+		g_queue_delete_link(&self->pending_to_device, victim);
+	}
 }
 
 /* Queues @held (taken) until its sender's devices are known. */
@@ -1328,10 +1485,11 @@ hold(
 	MatrixCryptoMachine *self,
 	JsonObject          *held
 ){
-	while (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE)
-		held_free(self, g_queue_pop_head(&self->pending_to_device));
+	const gchar *sender = matrix_json_object_get_string(held, "sender");
+
+	make_room(self, sender);
 	g_queue_push_tail(&self->pending_to_device, held);
-	want_fresh_list(self, matrix_json_object_get_string(held, "sender"));
+	want_fresh_list(self, sender, TRUE);
 }
 
 /* A message of @sender_key did not decrypt: gives the device a new session,
@@ -1343,24 +1501,110 @@ unwedge_or_hold(
 	const gchar         *sender_key
 ){
 	GList *link;
+	guint n = 0;
 
 	if (matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key) != NULL)
 	{
 		unwedge(self, sender, sender_key);
 		return;
 	}
-	/* These cost their sender nothing: they never push out a payload, and
-	 * one per key does. */
+	/* These cost their sender nothing: they never push out a payload, one
+	 * per key does, and nobody has many. */
 	if (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 2)
 		return;
 	for (link = self->pending_to_device.head; link != NULL; link = link->next)
 	{
-		if (!json_object_has_member(link->data, "payload") &&
-		    g_strcmp0(matrix_json_object_get_string(link->data, "sender_key"), sender_key) == 0 &&
-		    g_strcmp0(matrix_json_object_get_string(link->data, "sender"), sender) == 0)
+		if (json_object_has_member(link->data, "payload") ||
+		    g_strcmp0(matrix_json_object_get_string(link->data, "sender"), sender) != 0)
+			continue;
+		if (++n >= MATRIX_E2EE_MAX_PENDING_WEDGED ||
+		    g_strcmp0(matrix_json_object_get_string(link->data, "sender_key"), sender_key) == 0)
 			return;
 	}
 	hold(self, held_new(self, sender, sender_key, NULL));
+}
+
+/* Whether @held was asked about: a query sent after it came brought its
+ * sender's list. */
+static gboolean
+held_answered(
+	MatrixCryptoMachine *self,
+	JsonObject          *held
+){
+	MatrixUserDevices *user;
+	gint64 asked;
+
+	user = matrix_crypto_machine_lookup_user_internal(self, matrix_json_object_get_string(held, "sender"));
+	if (!matrix_json_object_get_int(held, "asked", &asked))
+		asked = 0;
+	return user != NULL && user->listed_seq > (guint64)asked;
+}
+
+/*
+ * Whether @held was held long enough.  A list without the device is no
+ * proof that there is none: the server may have answered from an old copy
+ * and says "changed" a moment later.  So it is kept a little longer, and
+ * looked at when the next list comes.  One whose sender's server never
+ * answers goes after a day.
+ */
+static gboolean
+held_expired(
+	MatrixCryptoMachine *self,
+	JsonObject          *held
+){
+	gint64 received;
+	gint64 age;
+
+	if (!matrix_json_object_get_int(held, "received", &received))
+		received = 0;
+	age = matrix_e2ee_real_ms() - received;
+	if (age < 0)
+	{
+		/* the clock was set back: counted from now */
+		json_object_set_int_member(held, "received", matrix_e2ee_real_ms());
+		return FALSE;
+	}
+	return age >= (held_answered(self, held) ? MATRIX_E2EE_HELD_UNLISTED_MS : MATRIX_E2EE_HELD_MAX_MS);
+}
+
+/* Gives up on @held (taken). */
+static void
+held_drop(
+	MatrixCryptoMachine *self,
+	JsonObject          *held
+){
+	if (json_object_has_member(held, "payload"))
+	{
+		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
+		                                                held_answered(self, held) ?
+		                                                "Dropped an Olm message from a device its sender "
+		                                                "does not list" :
+		                                                "Dropped an Olm message whose sender's devices could "
+		                                                "not be asked for");
+		olm_drop_provisional(self, matrix_json_object_get_string(held, "sender_key"));
+	}
+	held_free(self, held);
+}
+
+/* Drops what was held long enough (after a sync batch). */
+void
+matrix_crypto_machine_expire_held_internal(
+	MatrixCryptoMachine *self
+){
+	GQueue still;
+	JsonObject *held;
+
+	/* a warning runs the application's code, which may come back here */
+	g_queue_init(&still);
+	while ((held = g_queue_pop_head(&self->pending_to_device)) != NULL)
+	{
+		if (held_expired(self, held))
+			held_drop(self, held);
+		else
+			g_queue_push_tail(&still, held);
+	}
+	while ((held = g_queue_pop_tail(&still)) != NULL)
+		g_queue_push_head(&self->pending_to_device, held);
 }
 
 /* Looks at what is held again, after a device list update. */
@@ -1381,39 +1625,35 @@ matrix_crypto_machine_process_pending_to_device_internal(
 		const gchar *sender_key;
 		JsonObject *payload;
 		MatrixDevice *device;
-		MatrixUserDevices *user;
-		gint64 asked;
 
 		sender = matrix_json_object_get_string(held, "sender");
 		sender_key = matrix_json_object_get_string(held, "sender_key");
 		payload = matrix_json_get_object(held, "payload");
-		if (!matrix_json_object_get_int(held, "asked", &asked))
-			asked = 0;
 		device = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key);
-		user = matrix_crypto_machine_lookup_user_internal(self, sender);
-		if (device != NULL && payload != NULL)
-			check_and_dispatch(self, sender, sender_key, payload, device);
-		else if (device != NULL)
-			unwedge(self, sender, sender_key);
-		else if (user == NULL || user->listed_seq <= (guint64)asked)
+		if (device == NULL && !held_expired(self, held))
 		{
-			/* not asked since it came */
 			g_queue_push_tail(&still, held);
-			g_ptr_array_add(ask, g_strdup(sender));
+			if (!held_answered(self, held))
+				g_ptr_array_add(ask, g_strdup(sender));
 			continue;
 		}
-		else if (payload != NULL)
+		if (device == NULL)
 		{
-			matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
-			                                                "Dropped an Olm message from a device its sender "
-			                                                "does not list");
-			olm_drop_provisional(self, sender_key);
+			held_drop(self, held);
+			continue;
 		}
+		if (payload != NULL)
+			check_and_dispatch(self, sender, sender_key, payload, device);
+		else
+			unwedge(self, sender, sender_key);
 		held_free(self, held);
 	}
-	self->pending_to_device = still;
+	while ((held = g_queue_pop_tail(&still)) != NULL)
+		g_queue_push_head(&self->pending_to_device, held);
 	for (i = 0; i < ask->len; i++)
-		want_fresh_list(self, g_ptr_array_index(ask, i));
+		want_fresh_list(self, g_ptr_array_index(ask, i), FALSE);
+	if (ask->len > 0)
+		matrix_crypto_machine_query_outdated_internal(self);
 }
 
 /*
@@ -1488,8 +1728,6 @@ matrix_crypto_machine_handle_olm_event_internal(
 	MatrixCryptoMachine *self,
 	JsonObject          *event
 ){
-	g_autoptr(GError) error = NULL;
-	MatrixStore *store;
 	JsonObject *content;
 	JsonObject *mine;
 	JsonObject *held;
@@ -1527,12 +1765,11 @@ matrix_crypto_machine_handle_olm_event_internal(
 	 * together or not at all, and then the server still has the message.
 	 * A store without batches, or one in a batch already, writes them in
 	 * this order.  Nothing here runs anybody else's code. */
-	store = matrix_crypto_machine_get_store_internal(self);
-	batched = store != NULL && matrix_store_begin_batch(store, NULL);
+	batched = matrix_crypto_machine_begin_batch_internal(self);
 	warning_code = MATRIX_ERROR_FAILED;
 	held = open_olm_message(self, sender, sender_key, (guint)message_type, body, &wedged, &warning, &warning_code);
-	if (batched && !matrix_store_commit_batch(store, &error))
-		g_warning("E2EE: could not persist a received Olm message: %s", error->message);
+	if (batched)
+		matrix_crypto_machine_commit_batch_internal(self);
 	if (held == NULL)
 	{
 		if (warning != NULL)

@@ -259,6 +259,27 @@ matrix_crypto_machine_lookup_user_internal(
 	return g_hash_table_lookup(self->users, user_id);
 }
 
+/* The state of @user_id's homeserver. */
+static MatrixServerState *
+ensure_server(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+){
+	MatrixServerState *server;
+	const gchar *name;
+
+	name = strchr(user_id, ':');
+	name = name != NULL ? name + 1 : "";
+	server = g_hash_table_lookup(self->servers, name);
+	if (server == NULL)
+	{
+		server = g_new0(MatrixServerState, 1);
+		server->name = g_strdup(name);
+		g_hash_table_insert(self->servers, server->name, server);
+	}
+	return server;
+}
+
 MatrixUserDevices *
 matrix_crypto_machine_ensure_user_internal(
 	MatrixCryptoMachine *self,
@@ -272,6 +293,7 @@ matrix_crypto_machine_ensure_user_internal(
 		user = g_new0(MatrixUserDevices, 1);
 		user->user_id = g_strdup(user_id);
 		user->devices = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_object_unref);
+		user->server = ensure_server(self, user_id);
 		g_hash_table_insert(self->users, user->user_id, user);
 	}
 	return user;
@@ -336,6 +358,8 @@ matrix_crypto_machine_mark_outdated_internal(
 	const gchar * const *changed,
 	const gchar * const *left
 ){
+	GHashTableIter iter;
+	gpointer value;
 	guint i;
 
 	for (i = 0; changed != NULL && changed[i] != NULL; i++)
@@ -348,7 +372,10 @@ matrix_crypto_machine_mark_outdated_internal(
 			user->outdated = TRUE;
 			user->serial++;
 			user->query_retry_us = 0;   /* their server is there */
-			user->claim_retry_us = 0;
+			user->server->claim_retry_us = 0;
+			g_hash_table_iter_init(&iter, user->devices);
+			while (g_hash_table_iter_next(&iter, NULL, &value))
+				((MatrixDevice *)value)->keyless_retry_us = 0;
 		}
 	}
 	for (i = 0; left != NULL && left[i] != NULL; i++)
@@ -654,6 +681,32 @@ no_answer(
 	return devices == NULL || json_object_get_size(devices) == 0;
 }
 
+/* ── Servers that do not answer ──────────────────────────────────────── */
+
+gint64 matrix_e2ee_clock_skew_us;
+
+gint64
+matrix_e2ee_monotonic_us(void)
+{
+	return g_get_monotonic_time() + matrix_e2ee_clock_skew_us;
+}
+
+gint64
+matrix_e2ee_real_ms(void)
+{
+	return (g_get_real_time() + matrix_e2ee_clock_skew_us) / 1000;
+}
+
+void
+matrix_server_state_free_internal(
+	gpointer data
+){
+	MatrixServerState *server = data;
+
+	g_free(server->name);
+	g_free(server);
+}
+
 /* When (monotonic) to ask again a server that failed @failures times. */
 static gint64
 next_try(
@@ -661,8 +714,10 @@ next_try(
 ){
 	gint64 wait;
 
-	wait = MATRIX_E2EE_QUERY_RETRY_US << MIN(failures - 1, 10);
-	return g_get_monotonic_time() + MIN(wait, MATRIX_E2EE_QUERY_RETRY_MAX_US);
+	/* 64 bits wide: G_USEC_PER_SEC is an int, and the ninth failure's wait
+	 * was negative, that is over */
+	wait = (gint64)MATRIX_E2EE_QUERY_RETRY_US << MIN(failures - 1, 10);
+	return matrix_e2ee_monotonic_us() + MIN(wait, MATRIX_E2EE_QUERY_RETRY_MAX_US);
 }
 
 /* Puts off the next query about a user by what their failures earn. */
@@ -674,64 +729,70 @@ back_off(
 }
 
 /*
- * Key claims a server did not answer.  Our homeserver answered, and says
- * that the server of some device's user did not: the device may be there
- * or gone for good, nobody knows.  A message is not sent without it at
- * first (matrix_user_devices_awaited_internal()): whoever sends tries
- * again, and is told when that is of no use.  A server that has been
- * silent for MATRIX_E2EE_CLAIM_GRACE_MS no longer holds up the room:
- * messages go to everybody else, and it is asked now and then.
+ * Our homeserver answered, and says that the server of some user did not:
+ * their devices may be there or gone for good, nobody knows.  A message
+ * waits for such a server for MATRIX_E2EE_GRACE_MS, once
+ * (wait_for_servers() in matrix-crypto-megolm.c); then it goes to
+ * everybody else, and the server is asked now and then.
+ *
+ * The wait is the server's, not a user's or a message's, and an answer
+ * does not earn it another by itself: a server that answers now and then,
+ * with nothing in it, would have every message wait.  It has to have been
+ * of use since (a key, a list with a device), and an hour has to pass.
  */
-
-/* Records whether @user's server @answered a claim. */
-void
-matrix_user_devices_claimed_internal(
-	MatrixCryptoMachine *self,
-	MatrixUserDevices   *user,
-	gboolean             answered
+static void
+server_failed(
+	MatrixServerState *server
 ){
-	gboolean was = user->unreachable_ms != 0;
+	gint64 now = matrix_e2ee_real_ms();
 
-	if (answered)
-	{
-		user->unreachable_ms = 0;
-		user->claim_failures = 0;
-		user->claim_retry_us = 0;
-	}
-	else
-	{
-		if (!was)
-			user->unreachable_ms = g_get_real_time() / 1000;
-		user->claim_failures++;
-		user->claim_retry_us = next_try(user->claim_failures);
-	}
-	/* kept over a restart: it would hold up the room again otherwise */
-	if (was != (user->unreachable_ms != 0))
-		matrix_crypto_machine_save_user_internal(self, user);
+	if (server->grace_ms != 0 &&
+	    (!server->useful || now - server->grace_ms < MATRIX_E2EE_GRACE_INTERVAL_MS))
+		return;
+	server->grace_ms = now;
+	server->useful = FALSE;
 }
 
-/* Whether a message has to wait for @user's server to answer a claim. */
+/* Records whether @server @answered a claim. */
+void
+matrix_server_state_claimed_internal(
+	MatrixServerState *server,
+	gboolean           answered
+){
+	server->silent = !answered;
+	if (answered)
+	{
+		server->claim_failures = 0;
+		server->claim_retry_us = 0;
+		return;
+	}
+	server_failed(server);
+	server->claim_failures++;
+	server->claim_retry_us = next_try(server->claim_failures);
+}
+
+/* Whether messages still wait for @server, which did not answer. */
 gboolean
-matrix_user_devices_awaited_internal(
-	MatrixUserDevices *user
+matrix_server_state_awaited_internal(
+	MatrixServerState *server
 ){
 	gint64 age;
 
-	if (user->unreachable_ms == 0)
+	if (server->grace_ms == 0)
 		return FALSE;
-	age = g_get_real_time() / 1000 - user->unreachable_ms;
+	age = matrix_e2ee_real_ms() - server->grace_ms;
 	/* negative: the clock was set back, so the age says nothing */
-	return age >= 0 && age < MATRIX_E2EE_CLAIM_GRACE_MS;
+	return age >= 0 && age < MATRIX_E2EE_GRACE_MS;
 }
 
-/* Whether to claim from @user's server: one given up on makes every
- * message wait for it to time out, so it is asked only now and then. */
+/* Whether to claim from @server: one given up on makes every message wait
+ * for it to time out, so it is asked only now and then. */
 gboolean
-matrix_user_devices_claim_due_internal(
-	MatrixUserDevices *user
+matrix_server_state_claim_due_internal(
+	MatrixServerState *server
 ){
-	return user->unreachable_ms == 0 || matrix_user_devices_awaited_internal(user) ||
-	       user->claim_retry_us <= g_get_monotonic_time();
+	return !server->silent || matrix_server_state_awaited_internal(server) ||
+	       server->claim_retry_us <= matrix_e2ee_monotonic_us();
 }
 
 /* Applies a /keys/query response for the users we asked about. */
@@ -911,8 +972,9 @@ matrix_crypto_machine_save_user_internal(
 	record = json_object_new();
 	json_object_set_boolean_member(record, "tracked", user->tracked);
 	json_object_set_boolean_member(record, "listed", user->listed);
-	if (user->unreachable_ms != 0)
-		json_object_set_int_member(record, "unreachable", user->unreachable_ms);
+	/* its server's: messages would wait for it again after every restart */
+	if (user->server->grace_ms != 0 && (user->server->silent || user->query_failures > 0))
+		json_object_set_int_member(record, "unreachable", user->server->grace_ms);
 	devices = json_object_new();
 	g_hash_table_iter_init(&iter, user->devices);
 	while (g_hash_table_iter_next(&iter, NULL, &value))
@@ -927,6 +989,9 @@ matrix_crypto_machine_save_user_internal(
 		json_object_set_object_member(entry, "keys", json_object_ref(device->keys));
 		json_object_set_int_member(entry, "local_trust", device->local_trust);
 		json_object_set_boolean_member(entry, "deleted", device->deleted);
+		/* or the next claim that fails would hold up a room for it */
+		if (device->keyless > 0)
+			json_object_set_boolean_member(entry, "keyless", TRUE);
 		json_object_set_object_member(devices, device->device_id, entry);
 	}
 	json_object_set_object_member(record, "devices", devices);
@@ -965,6 +1030,7 @@ load_user(
 	JsonObjectIter iter;
 	const gchar *device_id;
 	JsonNode *value;
+	gint64 unreachable;
 
 	if (record == NULL || !matrix_id_is_valid_user_id(user_id))
 		return;
@@ -972,8 +1038,11 @@ load_user(
 	user->tracked = matrix_json_get_bool(record, "tracked", FALSE);
 	user->outdated = TRUE;   /* re-query after a restart */
 	user->serial++;
-	if (!matrix_json_object_get_int(record, "unreachable", &user->unreachable_ms) || user->unreachable_ms < 0)
-		user->unreachable_ms = 0;
+	if (matrix_json_object_get_int(record, "unreachable", &unreachable) && unreachable > user->server->grace_ms)
+	{
+		user->server->grace_ms = unreachable;
+		user->server->silent = TRUE;
+	}
 
 	devices = matrix_json_get_object(record, "devices");
 	if (devices != NULL)
@@ -998,6 +1067,7 @@ load_user(
 			    trust >= MATRIX_DEVICE_LOCAL_TRUST_UNSET && trust <= MATRIX_DEVICE_LOCAL_TRUST_BLOCKED)
 				device->local_trust = (MatrixDeviceLocalTrust)trust;
 			device->deleted = matrix_json_get_bool(entry, "deleted", FALSE);
+			device->keyless = matrix_json_get_bool(entry, "keyless", FALSE) ? 1 : 0;
 		}
 	}
 	/* records written before the member existed: devices are an answer */
@@ -1109,6 +1179,7 @@ on_keys_queried(
 		{
 			user->query_failures++;
 			back_off(user);
+			server_failed(user->server);
 		}
 		else
 		{
@@ -1116,6 +1187,8 @@ on_keys_queried(
 			user->query_retry_us = 0;
 			user->listed = TRUE;
 			user->listed_seq = MAX(user->listed_seq, qd->seq);
+			if (g_hash_table_size(user->devices) > 0)
+				user->server->useful = TRUE;
 			if (user->serial == GPOINTER_TO_UINT(value))
 				user->outdated = FALSE;
 		}
@@ -1125,6 +1198,9 @@ on_keys_queried(
 
 	/* Held to-device payloads may now be checkable. */
 	matrix_crypto_machine_process_pending_to_device_internal(self);
+	/* those who changed while this query was on its way, and those who did
+	 * not fit in it */
+	matrix_crypto_machine_query_outdated_internal(self);
 	/* an own device left unsigned by an older unlock: signed now */
 	matrix_crypto_machine_repair_own_device_internal(self);
 	g_task_return_boolean(task, TRUE);
@@ -1149,7 +1225,7 @@ matrix_crypto_machine_ensure_devices_async_internal(
 	gint64 now;
 	guint i;
 
-	now = g_get_monotonic_time();
+	now = matrix_e2ee_monotonic_us();
 	task = g_task_new(self, cancellable, callback, user_data);
 	matrix_crypto_machine_track_users_internal(self, user_ids);
 	qd = g_new0(QueryData, 1);
@@ -1212,7 +1288,8 @@ on_outdated_queried(
 		g_debug("E2EE: device list query failed: %s", error->message);
 }
 
-/* Queries every tracked, outdated user (after a sync batch). */
+/* Queries every tracked, outdated user (after a sync batch) that no query
+ * on its way asks about; when it comes, this runs again. */
 void
 matrix_crypto_machine_query_outdated_internal(
 	MatrixCryptoMachine *self
@@ -1228,7 +1305,8 @@ matrix_crypto_machine_query_outdated_internal(
 		MatrixUserDevices *user;
 
 		user = value;
-		if (user->tracked && user->outdated && user->query_retry_us <= g_get_monotonic_time())
+		if (user->tracked && user->outdated && user->querying == 0 &&
+		    user->query_retry_us <= matrix_e2ee_monotonic_us())
 			g_ptr_array_add(ids, user->user_id);
 	}
 	if (ids->len == 0)

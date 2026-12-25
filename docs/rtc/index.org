@@ -186,7 +186,7 @@ Leave: ={}=. On receipt the state key is not parsed (two spellings exist); the s
 
 ** Sticky (MSC4143 + MSC4354, Element Call "matrix_2_0")
 
-Type =org.matrix.msc4143.rtc.member= on the wire (=m.rtc.member= accepted). Sent with =PUT /rooms/{id}/send/{type}/{txn}?org.matrix.msc4354.sticky_duration_ms=3600000= (Megolm-encrypted first in encrypted rooms). Content:
+Type =org.matrix.msc4143.rtc.member= on the wire (=m.rtc.member= accepted). Sent with =PUT /rooms/{id}/send/{type}/{txn}?org.matrix.msc4354.sticky_duration_ms=3600000= (Megolm-encrypted first in encrypted rooms; no send queue is behind it, so an encryption that fails for a moment is tried again after 1, 2, 4 and 8 seconds before the join, refresh or leave fails: =/rtc/session/encrypt-retried=). Content:
 
 #+begin_src json
 {"slot_id":"m.call#room","application":{"type":"m.call","m.call.intent":"video"},

@@ -859,8 +859,10 @@ deliver_prekey_from_stranger(
  * keys grew the session table and the store without bound.  A session
  * from a key no known device has is now provisional: never among the
  * stored sessions, at most MATRIX_E2EE_MAX_PROVISIONAL_OLM sender keys of
- * them, and dropped with everything stored for it once a list fetched
- * after the message shows no such device.  However many there are, one
+ * them, and dropped with everything stored for it when a list fetched
+ * after the message shows no such device and
+ * MATRIX_E2EE_HELD_UNLISTED_MS pass (that list may have been an old
+ * copy).  However many there are, one
  * user's list is not asked for more than once per
  * MATRIX_E2EE_QUERY_RETRY_US.
  */
@@ -882,11 +884,16 @@ test_olm_prekey_flood_bounded(void)
 
 	/* Claiming a user whose device list is known and up to date: it is
 	 * asked for again, once, and the device is not on it, so the session
-	 * goes with the message. */
+	 * goes with the message a few minutes later. */
 	warnings = p.bob->warnings;
 	queries = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query");
 	deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
 	g_assert_cmpuint(stored_held_count(p.bob), ==, 1);
+	matrix_crypto_machine_after_sync_internal(p.bob->machine);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(p.bob->warnings, ==, warnings);
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_HELD_UNLISTED_MS * 1000;
+	matrix_crypto_machine_after_sync_internal(p.bob->machine);
 	e2ee_settle(p.alice, p.bob, NULL);
 	g_assert_cmpuint(p.bob->warnings, ==, warnings + 1);
 	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), ==, sessions);
@@ -895,14 +902,17 @@ test_olm_prekey_flood_bounded(void)
 	for (i = 0; i < 16; i++)
 	{
 		deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
+		matrix_crypto_machine_after_sync_internal(p.bob->machine);
 		e2ee_settle(p.alice, p.bob, NULL);
 	}
-	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 1);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 2);
 	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
-	matrix_crypto_machine_lookup_user_internal(p.bob->machine, E2EE_USER_A)->query_retry_us = 0;
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_QUERY_RETRY_US;
 	matrix_crypto_machine_after_sync_internal(p.bob->machine);
 	e2ee_settle(p.alice, p.bob, NULL);
-	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 2);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 3);
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_HELD_UNLISTED_MS * 1000;
+	matrix_crypto_machine_after_sync_internal(p.bob->machine);
 	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), ==, sessions);
 	g_assert_cmpuint(stored_held_count(p.bob), ==, 0);
 
@@ -917,6 +927,7 @@ test_olm_prekey_flood_bounded(void)
 	g_assert_cmpuint(stored_held_count(p.bob), <=, MATRIX_E2EE_MAX_PENDING_TO_DEVICE);
 	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
 
+	matrix_e2ee_clock_skew_us = 0;
 	pair_teardown(&p);
 }
 

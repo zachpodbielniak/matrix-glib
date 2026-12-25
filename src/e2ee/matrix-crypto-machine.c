@@ -193,6 +193,9 @@ matrix_crypto_machine_finalize(
 	g_free(self->curve25519);
 	g_clear_pointer(&self->pickle_key, g_bytes_unref);
 	g_clear_pointer(&self->users, g_hash_table_unref);
+	g_clear_pointer(&self->servers, g_hash_table_unref);
+	g_clear_pointer(&self->batch, g_ptr_array_unref);
+	g_clear_pointer(&self->unsaved, g_ptr_array_unref);
 	g_clear_pointer(&self->query_waiters, g_ptr_array_unref);
 	g_queue_clear_full(&self->pending_to_device, pending_free);
 	g_queue_clear_full(&self->olm_provisional, g_free);
@@ -302,6 +305,7 @@ matrix_crypto_machine_init(
 	self->users = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_user_devices_free);
 	self->query_waiters = g_ptr_array_new_with_free_func(g_object_unref);
 	g_queue_init(&self->pending_to_device);
+	self->servers = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, matrix_server_state_free_internal);
 	g_queue_init(&self->olm_provisional);
 	self->olm = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 	self->unwedged = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
@@ -469,6 +473,10 @@ matrix_crypto_machine_class_init(
 	 * message delivered through this signal was encrypted; a plaintext
 	 * to-device event of the same type is never trustworthy.  @content is
 	 * wiped after emission: copy what you keep, and wipe your copies.
+	 *
+	 * After a crash a message may be emitted a second time: it is stored
+	 * until it was acted on, because one that is lost never comes again.
+	 * A handler that must act once compares an id in @content.
 	 */
 	signals[SIGNAL_TO_DEVICE_DECRYPTED] =
 		g_signal_new("to-device-decrypted", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
@@ -819,6 +827,124 @@ matrix_crypto_machine_request_finish_passing_internal(
 
 /* ── Persistence ─────────────────────────────────────────────────────── */
 
+/*
+ * A received Olm message uses up a one-time key and moves a session on:
+ * those writes and the message itself are one batch.  When the store does
+ * not take the batch, none of them is written, and nothing would write
+ * the account or an idle session again: after a restart the used key is
+ * back and the session is not.  So what a batch wrote is remembered until
+ * it is committed, and a batch that failed is written again, at once and
+ * after every sync until it is.  (A batch the store took and cannot write
+ * to disk yet is the store's own to repeat.)
+ */
+typedef struct
+{
+	gchar *kind;
+	gchar *id;
+	gchar *json;   /* NULL: removed */
+} SavedRecord;
+
+static void
+saved_record_free(
+	gpointer data
+){
+	SavedRecord *saved = data;
+
+	g_free(saved->kind);
+	g_free(saved->id);
+	if (saved->json != NULL)
+		matrix_secure_free_string(saved->json);
+	g_free(saved);
+}
+
+/* Forgets what @records says of (@kind, @id): something newer is there. */
+static void
+forget_saved(
+	GPtrArray   *records,
+	const gchar *kind,
+	const gchar *id
+){
+	guint i;
+
+	for (i = records != NULL ? records->len : 0; i > 0; i--)
+	{
+		SavedRecord *saved = g_ptr_array_index(records, i - 1);
+
+		if (g_strcmp0(saved->kind, kind) == 0 && g_strcmp0(saved->id, id) == 0)
+			g_ptr_array_remove_index(records, i - 1);
+	}
+}
+
+/* Opens a batch; %FALSE when the store has none, or one is open. */
+gboolean
+matrix_crypto_machine_begin_batch_internal(
+	MatrixCryptoMachine *self
+){
+	MatrixStore *store;
+
+	store = matrix_crypto_machine_get_store_internal(self);
+	if (store == NULL || self->batch != NULL || !matrix_store_begin_batch(store, NULL))
+		return FALSE;
+	self->batch = g_ptr_array_new_with_free_func(saved_record_free);
+	return TRUE;
+}
+
+/* Commits the batch; what it wrote is written again if that fails. */
+void
+matrix_crypto_machine_commit_batch_internal(
+	MatrixCryptoMachine *self
+){
+	g_autoptr(GPtrArray) batch = g_steal_pointer(&self->batch);
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	if (matrix_store_commit_batch(matrix_crypto_machine_get_store_internal(self), &error))
+		return;
+	g_warning("E2EE: could not persist a received Olm message, trying again: %s", error->message);
+	if (self->unsaved == NULL)
+		self->unsaved = g_ptr_array_new_with_free_func(saved_record_free);
+	for (i = 0; i < batch->len; i++)
+	{
+		SavedRecord *saved = g_ptr_array_index(batch, i);
+
+		forget_saved(self->unsaved, saved->kind, saved->id);
+	}
+	g_ptr_array_extend_and_steal(self->unsaved, g_steal_pointer(&batch));
+	matrix_crypto_machine_save_unsaved_internal(self);
+}
+
+/* Writes what a failed batch held, all of it or nothing. */
+void
+matrix_crypto_machine_save_unsaved_internal(
+	MatrixCryptoMachine *self
+){
+	g_autoptr(GError) error = NULL;
+	MatrixStore *store;
+	gboolean batched;
+	gboolean ok;
+	guint i;
+
+	store = matrix_crypto_machine_get_store_internal(self);
+	if (self->unsaved == NULL || self->unsaved->len == 0 || store == NULL)
+		return;
+	batched = matrix_store_begin_batch(store, NULL);
+	ok = TRUE;
+	for (i = 0; ok && i < self->unsaved->len; i++)
+	{
+		SavedRecord *saved = g_ptr_array_index(self->unsaved, i);
+
+		ok = matrix_store_set_pickle(store, saved->kind, saved->id, saved->json, &error);
+	}
+	if (batched && ok)
+		ok = matrix_store_commit_batch(store, &error);
+	else if (batched)
+		matrix_store_rollback_batch(store);
+	if (ok)
+		g_ptr_array_set_size(self->unsaved, 0);
+	else
+		g_debug("E2EE: %u records still not persisted: %s", self->unsaved->len, error->message);
+}
+
 /* Stores @record (serialised) under (@kind, @id), or removes what is there
  * (%NULL).  The record may carry encrypted pickles, never raw keys. */
 gboolean
@@ -838,6 +964,18 @@ matrix_crypto_machine_save_internal(
 		return FALSE;
 	json = record != NULL ? matrix_json_object_to_string(record) : NULL;
 	ok = matrix_store_set_pickle(store, kind, id, json, &error);
+	if (ok)
+		forget_saved(self->unsaved, kind, id);
+	if (ok && self->batch != NULL)
+	{
+		SavedRecord *saved = g_new0(SavedRecord, 1);
+
+		forget_saved(self->batch, kind, id);
+		saved->kind = g_strdup(kind);
+		saved->id = g_strdup(id);
+		saved->json = g_strdup(json);
+		g_ptr_array_add(self->batch, saved);
+	}
 	if (json != NULL)
 		matrix_secure_wipe(json, strlen(json));
 	if (!ok)
@@ -1532,6 +1670,8 @@ matrix_crypto_machine_after_sync_internal(
 ){
 	if (!self->ready)
 		return;
+	matrix_crypto_machine_save_unsaved_internal(self);
+	matrix_crypto_machine_expire_held_internal(self);
 	matrix_crypto_machine_query_outdated_internal(self);
 	if (self->otk_upload_needed || self->fallback_needed)
 		matrix_crypto_machine_upload_keys_internal(self);

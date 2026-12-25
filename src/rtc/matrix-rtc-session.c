@@ -1237,6 +1237,11 @@ build_leave_content(
 
 /* ── Publishing ──────────────────────────────────────────────────────── */
 
+/* An encryption that failed for a moment: tried again after 1, 2, 4 and
+ * 8 seconds, as a send queue would. */
+#define ENCRYPT_RETRIES   (4)
+#define ENCRYPT_RETRY_MS  (1000u)
+
 typedef enum
 {
 	PUBLISH_JOIN,
@@ -1250,6 +1255,7 @@ typedef struct
 	PublishWhat       what;
 	gchar            *type;      /* wire type (m.room.encrypted if encrypted) */
 	JsonObject       *content;   /* wire content */
+	guint             tries;     /* failed encryptions of it */
 } PublishData;
 
 static void
@@ -1358,6 +1364,21 @@ publish_send(
 	                          MATRIX_HTTP_FLAG_NONE, g_task_get_cancellable(task), on_published, task);
 }
 
+static void publish_encrypt(GTask *task);
+
+static gboolean
+on_encrypt_again(
+	gpointer user_data
+){
+	GTask *task = user_data;
+
+	if (g_task_return_error_if_cancelled(task))
+		g_object_unref(task);
+	else
+		publish_encrypt(task);
+	return G_SOURCE_REMOVE;
+}
+
 static void
 on_encrypted(
 	GObject      *source,
@@ -1373,6 +1394,19 @@ on_encrypted(
 	p = g_task_get_task_data(task);
 	error = NULL;
 	encrypted = matrix_encryptor_encrypt_finish(MATRIX_ENCRYPTOR(source), result, &error);
+	/* A failure that passes: no send queue is behind this event to try
+	 * again, and a join that fails is a call that does not start. */
+	if (encrypted == NULL && p->tries < ENCRYPT_RETRIES &&
+	    (g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) ||
+	     g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED)))
+	{
+		g_debug("MatrixRTC: could not encrypt our membership yet: %s", error->message);
+		g_error_free(error);
+		matrix_timeout_add(matrix_context_of(G_OBJECT(p->self)), ENCRYPT_RETRY_MS << p->tries, on_encrypt_again,
+		                   task);
+		p->tries++;
+		return;
+	}
 	if (encrypted == NULL)
 	{
 		g_task_return_error(task, error);
@@ -1384,6 +1418,26 @@ on_encrypted(
 	json_object_unref(p->content);
 	p->content = encrypted;
 	publish_send(task);
+}
+
+/* Encrypts the event of @task, then sends it. */
+static void
+publish_encrypt(
+	GTask *task
+){
+	PublishData *p = g_task_get_task_data(task);
+	MatrixEncryptor *encryptor;
+
+	encryptor = matrix_client_get_encryptor(p->self->client);
+	if (encryptor == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The room is encrypted but the client has no encryptor");
+		g_object_unref(task);
+		return;
+	}
+	matrix_encryptor_encrypt_async(encryptor, p->self->room, p->type, p->content, g_task_get_cancellable(task),
+	                               on_encrypted, task);
 }
 
 /* Publishes @content (taken) as our join/leave/delayed leave.  Sticky
@@ -1411,17 +1465,7 @@ publish(
 	g_task_set_task_data(task, p, publish_data_free);
 	if (self->kind == MATRIX_RTC_MEMBERSHIP_KIND_STICKY && matrix_room_is_encrypted(self->room))
 	{
-		MatrixEncryptor *encryptor;
-
-		encryptor = matrix_client_get_encryptor(self->client);
-		if (encryptor == NULL)
-		{
-			g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
-			                        "The room is encrypted but the client has no encryptor");
-			g_object_unref(task);
-			return;
-		}
-		matrix_encryptor_encrypt_async(encryptor, self->room, p->type, p->content, cancellable, on_encrypted, task);
+		publish_encrypt(task);
 		return;
 	}
 	publish_send(task);

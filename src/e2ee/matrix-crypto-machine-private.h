@@ -69,19 +69,34 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_QUERY_USERS        (1000)
 /* Wait before users of a server that did not answer a device query are
  * asked about again: doubled each time up to the maximum. */
-#define MATRIX_E2EE_QUERY_RETRY_US         (10 * G_USEC_PER_SEC)
-#define MATRIX_E2EE_QUERY_RETRY_MAX_US     (600 * G_USEC_PER_SEC)
-/* A server that did not answer a key claim: this long, a message for its
- * users' devices waits for it (the send fails and is tried again); after
- * that it goes out without them, and they are told (m.no_olm). */
-#define MATRIX_E2EE_CLAIM_GRACE_MS         (G_GINT64_CONSTANT(60) * 1000)
+#define MATRIX_E2EE_QUERY_RETRY_US         (G_GINT64_CONSTANT(10) * G_USEC_PER_SEC)
+#define MATRIX_E2EE_QUERY_RETRY_MAX_US     (G_GINT64_CONSTANT(600) * G_USEC_PER_SEC)
+/* A server that does not answer a key claim, or the first query about a
+ * user: this long, a message for its users waits for it (inside the
+ * encryption job, asking again after 1, 2, 4 ... seconds); after that it
+ * goes out without them, and the devices known are told (m.no_olm).  A
+ * server gets another such wait only after it was of use, and at most one
+ * in MATRIX_E2EE_GRACE_INTERVAL_MS, or it could hold up a room for ever. */
+#define MATRIX_E2EE_GRACE_MS               (G_GINT64_CONSTANT(10) * 1000)
+#define MATRIX_E2EE_GRACE_INTERVAL_MS      (G_GINT64_CONSTANT(60) * 60 * 1000)
+/* A device whose server answered and had no key: the first wait before it
+ * is claimed from again, doubled up to the last. */
+#define MATRIX_E2EE_KEYLESS_RETRY_US       (G_GINT64_CONSTANT(10) * G_USEC_PER_SEC)
+#define MATRIX_E2EE_KEYLESS_RETRY_MAX_US   (G_GINT64_CONSTANT(60) * G_USEC_PER_SEC)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
 #define MATRIX_E2EE_MAX_PROVISIONAL_OLM    (64)
 #define MATRIX_E2EE_MAX_UTD                (2000)
 /* Megolm replay records kept in memory (most recent sightings and
  * lookups); older ones are read from the store when needed. */
 #define MATRIX_E2EE_REPLAY_CACHE           (4096)
+/* Payloads held until their sender's device is known; one sender may have
+ * half of them, and ten entries that are not payloads. */
 #define MATRIX_E2EE_MAX_PENDING_TO_DEVICE  (500)
+#define MATRIX_E2EE_MAX_PENDING_WEDGED     (10)
+/* How long: after the sender's list came without the device (that answer
+ * may have been an old copy), and when it never came. */
+#define MATRIX_E2EE_HELD_UNLISTED_MS       (G_GINT64_CONSTANT(5) * 60 * 1000)
+#define MATRIX_E2EE_HELD_MAX_MS            (G_GINT64_CONSTANT(24) * 60 * 60 * 1000)
 #define MATRIX_E2EE_MAX_FORWARDING_CHAIN   (16)
 /* After a failed automatic key backup: the first wait, doubled up to the last. */
 #define MATRIX_E2EE_BACKUP_RETRY_MIN_S     (60)
@@ -128,6 +143,8 @@ struct _MatrixDevice
 	gboolean                signed_by_owner;        /* computed */
 	gboolean                deleted;
 	gboolean                dehydrated;         /* MSC3814 "dehydrated": true */
+	guint                   keyless;            /* claims in a row answered without a key for it */
+	gint64                  keyless_retry_us;   /* monotonic: not claimed from before this */
 };
 
 struct _MatrixUserIdentity
@@ -147,9 +164,21 @@ struct _MatrixUserIdentity
 	gboolean    changed;               /* persisted: reset not acknowledged */
 };
 
+/* What we know of one homeserver's answers, for all its users. */
+typedef struct
+{
+	gchar    *name;
+	gint64    grace_ms;       /* real: when messages last began to wait for it (persisted), or 0 */
+	gboolean  useful;         /* it gave a key or a list since */
+	gboolean  silent;         /* it did not answer the last claim */
+	guint     claim_failures; /* claims in a row it did not answer */
+	gint64    claim_retry_us; /* monotonic: once given up on, not claimed from before this */
+} MatrixServerState;
+
 /* All we know about one user's devices. */
 typedef struct
 {
+	MatrixServerState  *server;     /* theirs (owned by the machine) */
 	gchar              *user_id;
 	GHashTable         *devices;    /* device_id -> MatrixDevice* */
 	MatrixUserIdentity *identity;   /* nullable */
@@ -162,9 +191,6 @@ typedef struct
 	guint               querying;   /* queries about them on their way */
 	guint64             listed_seq; /* MatrixCryptoMachine.query_seq of the last one answered */
 	gint64              unlisted_us; /* monotonic: last asked about because of a device not listed */
-	gint64              unreachable_ms; /* since when their server does not answer key claims (persisted), or 0 */
-	guint               claim_failures; /* claims in a row it did not answer */
-	gint64              claim_retry_us; /* monotonic: once given up on, not claimed from before this */
 } MatrixUserDevices;
 
 G_GNUC_INTERNAL MatrixDevice *
@@ -296,11 +322,16 @@ struct _MatrixCryptoMachine
 
 	/* Devices. */
 	GHashTable           *users;         /* user_id -> MatrixUserDevices* */
+	GHashTable           *servers;       /* name -> MatrixServerState* */
 	gboolean              querying;
 	GPtrArray            *query_waiters; /* GTask* waiting for up-to-date lists */
 	GQueue                pending_to_device; /* JsonObject*, waiting on a query (matrix-crypto-olm.c) */
 	guint64               query_seq;     /* the last /keys/query sent */
 	guint64               held_seq;      /* the last MATRIX_E2EE_KIND_HELD record */
+
+	/* Writes that have to be on disk together (matrix-crypto-machine.c). */
+	GPtrArray            *batch;         /* SavedRecord* written in the open batch, or NULL */
+	GPtrArray            *unsaved;       /* SavedRecord* of a batch that failed, to be written again */
 
 	/* Olm. */
 	GHashTable           *olm;           /* sender curve25519 -> GPtrArray<MatrixOlmEntry*> */
@@ -407,6 +438,21 @@ matrix_crypto_machine_op_end_internal(
 
 G_GNUC_INTERNAL MatrixStore *
 matrix_crypto_machine_get_store_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_begin_batch_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_commit_batch_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_save_unsaved_internal(
 	MatrixCryptoMachine *self
 );
 
@@ -691,21 +737,34 @@ matrix_e2ee_server_failed(
 	const gchar *user_id
 );
 
+/* The clocks of the waits above; tests move them on. */
+extern G_GNUC_INTERNAL gint64 matrix_e2ee_clock_skew_us;
+
+G_GNUC_INTERNAL gint64
+matrix_e2ee_monotonic_us(void);
+
+G_GNUC_INTERNAL gint64
+matrix_e2ee_real_ms(void);
+
 G_GNUC_INTERNAL void
-matrix_user_devices_claimed_internal(
-	MatrixCryptoMachine *self,
-	MatrixUserDevices   *user,
-	gboolean             answered
+matrix_server_state_free_internal(
+	gpointer data
+);
+
+G_GNUC_INTERNAL void
+matrix_server_state_claimed_internal(
+	MatrixServerState *server,
+	gboolean           answered
 );
 
 G_GNUC_INTERNAL gboolean
-matrix_user_devices_awaited_internal(
-	MatrixUserDevices *user
+matrix_server_state_awaited_internal(
+	MatrixServerState *server
 );
 
 G_GNUC_INTERNAL gboolean
-matrix_user_devices_claim_due_internal(
-	MatrixUserDevices *user
+matrix_server_state_claim_due_internal(
+	MatrixServerState *server
 );
 
 G_GNUC_INTERNAL void
@@ -843,6 +902,11 @@ G_GNUC_INTERNAL void
 matrix_crypto_machine_handle_olm_event_internal(
 	MatrixCryptoMachine *self,
 	JsonObject          *event
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_expire_held_internal(
+	MatrixCryptoMachine *self
 );
 
 G_GNUC_INTERNAL void

@@ -533,57 +533,241 @@ test_claim_waiter_hears(void)
 	pair_teardown(&p);
 }
 
+/* Seconds since @start (monotonic). */
+static gdouble
+seconds_since(
+	gint64 start
+){
+	return (gdouble)(g_get_monotonic_time() - start) / G_USEC_PER_SEC;
+}
+
+/* What bob was told about the room's session, or NULL. */
+static const gchar *
+withheld_from_bob(
+	Pair *p
+){
+	MatrixOutboundEntry *entry = g_hash_table_lookup(p->alice->machine->outbound, E2EE_ROOM);
+
+	return g_hash_table_lookup(entry->withheld, E2EE_USER_B "|BOB1");
+}
+
+static MatrixServerState *
+bobs_server(
+	Pair *p
+){
+	return matrix_crypto_machine_lookup_user_internal(p->alice->machine, E2EE_USER_B)->server;
+}
+
 /*
- * The homeserver answers, and says that bob's own server did not.  The
- * message fails at first; once his server has been silent for a while it
- * no longer holds up the room, now or after a restart, and it is not
- * asked with every message.  When it is back he reads on.
+ * The homeserver answers, and says that bob's own server did not.  With
+ * the send queue as it comes, nobody retrying by hand and no clock moved:
+ * the message waits for his server a few seconds, then goes out without
+ * him, and so does the one behind it.  He is told.  After that his server
+ * holds up nothing, now or after a restart, and is not asked with every
+ * message.  When it is back he reads on.
  */
 static void
 test_claim_remote_silent(void)
 {
 	Pair p;
-	g_autoptr(MatrixEvent) echo = NULL;
-	g_autoptr(GError) error = NULL;
-	MatrixUserDevices *user;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(MatrixEvent) two = NULL;
 	guint claims;
+	gint64 start;
 
 	pair_setup(&p);
+	matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(p.alice->client),
+	                                 MATRIX_SEND_QUEUE_DEFAULT_BACKOFF_MS);
 	p.server->claim_failing = E2EE_USER_B;
-	echo = assert_not_sent(&p, "one", MATRIX_ERROR_HTTP);
-	user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
-	g_assert_cmpint(user->unreachable_ms, !=, 0);
+	start = g_get_monotonic_time();
+	one = queue_text(p.alice, "one");
+	two = queue_text(p.alice, "two");
+	wait_state(one, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpfloat(seconds_since(start), >, 8.0);
+	g_assert_cmpfloat(seconds_since(start), <, 20.0);
+	wait_state(two, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpstr(withheld_from_bob(&p), ==, "m.no_olm");
+	e2ee_settle(p.alice, p.bob, NULL);
 
-	/* a while later */
-	user->unreachable_ms -= MATRIX_E2EE_CLAIM_GRACE_MS;
-	matrix_crypto_machine_save_user_internal(p.alice->machine, user);
 	claims = mock_homeserver_count(p.server->mock, CLAIM_PATH);
-	g_assert_true(matrix_send_queue_retry(matrix_client_get_send_queue(p.alice->client), echo, &error));
-	g_assert_no_error(error);
-	wait_state(echo, MATRIX_SEND_STATE_SENT);
-	send_text(p.alice, "two");
+	g_assert_cmpuint(claims, <=, 6);
+	send_text(p.alice, "three");
 	g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), ==, claims);   /* backing off */
-	/* he was told */
-	g_assert_cmpstr(g_hash_table_lookup(((MatrixOutboundEntry *)g_hash_table_lookup(p.alice->machine->outbound,
-	                                                                                 E2EE_ROOM))->withheld,
-	                                    E2EE_USER_B "|BOB1"), ==, "m.no_olm");
 
 	e2ee_device_stop(p.alice);
 	e2ee_device_start(p.alice);
 	share_with_all(p.alice);
-	user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
-	g_assert_cmpint(user->unreachable_ms, !=, 0);
 	/* the server gives the room again */
 	json_object_remove_member(p.server->cursors, E2EE_USER_A "|ALICE1|" E2EE_ROOM);
 	e2ee_sync(p.alice);
 	e2ee_settle(p.alice, p.bob, NULL);
-	send_text(p.alice, "three");
+	start = g_get_monotonic_time();
+	matrix_crypto_machine_invalidate_outbound_internal(p.alice->machine, E2EE_USER_B);   /* a new session: told anew */
+	send_text(p.alice, "four");
+	g_assert_cmpfloat(seconds_since(start), <, 5.0);
 
 	p.server->claim_failing = NULL;
-	user->claim_retry_us = 0;
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_QUERY_RETRY_MAX_US;
+	send_text(p.alice, "five");
+	g_assert_false(bobs_server(&p)->silent);
+	assert_reads(p.bob, p.alice, "five");
+	matrix_e2ee_clock_skew_us = 0;
+	pair_teardown(&p);
+}
+
+static gboolean
+on_server_back(
+	gpointer user_data
+){
+	((MockE2ee *)user_data)->claim_failing = NULL;
+	return G_SOURCE_REMOVE;
+}
+
+/* His server is back within those seconds: the message was not sent
+ * without his key. */
+static void
+test_claim_remote_back(void)
+{
+	Pair p;
+
+	pair_setup(&p);
+	p.server->claim_failing = E2EE_USER_B;
+	g_timeout_add(1500, on_server_back, p.server);
+	send_text(p.alice, "hello");
+	assert_reads(p.bob, p.alice, "hello");
+	pair_teardown(&p);
+}
+
+/* The client goes away while a message waits for somebody's server: the
+ * wait ends quietly. */
+static void
+test_claim_stop_while_waiting(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) echo = NULL;
+	gint64 end;
+
+	pair_setup(&p);
+	p.server->claim_failing = E2EE_USER_B;
+	echo = queue_text(p.alice, "hello");
+	while (mock_homeserver_count(p.server->mock, CLAIM_PATH) < 2)
+		g_main_context_iteration(NULL, TRUE);
+	e2ee_device_stop(p.alice);
+	end = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (g_get_monotonic_time() < end)
+	{
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(10000);
+	}
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), <=, 3);
+	pair_teardown(&p);
+}
+
+/*
+ * A server that answers now and then, without a key, and is silent again
+ * the next time does not get its few seconds every time: once an hour at
+ * most, and only when it was of use in between.
+ */
+static void
+test_claim_one_grace(void)
+{
+	Pair p;
+	MatrixServerState *server;
+	g_autoptr(JsonObject) otks = NULL;
+	g_autoptr(JsonObject) fallbacks = NULL;
+	guint round;
+
+	pair_setup(&p);
+	otks = e2ee_copy(json_object_get_object_member(p.server->otks, E2EE_USER_B "|BOB1"));
+	fallbacks = e2ee_copy(json_object_get_object_member(p.server->fallbacks, E2EE_USER_B "|BOB1"));
+	json_object_remove_member(p.server->otks, E2EE_USER_B "|BOB1");
+	json_object_remove_member(p.server->fallbacks, E2EE_USER_B "|BOB1");
+	server = bobs_server(&p);
+	for (round = 0; round < 4; round++)
+	{
+		MatrixDevice *device = matrix_crypto_machine_get_device(p.alice->machine, E2EE_USER_B, "BOB1");
+		gint64 start = g_get_monotonic_time();
+
+		/* a device nothing is known of, as another of his would be */
+		device->keyless = 0;
+		device->keyless_retry_us = 0;
+		matrix_crypto_machine_invalidate_outbound_internal(p.alice->machine, E2EE_USER_B);
+		p.server->claim_failing = E2EE_USER_B;
+		send_text(p.alice, "silent");
+		if (round == 0)
+			g_assert_cmpfloat(seconds_since(start), >, 8.0);
+		else
+			g_assert_cmpfloat(seconds_since(start), <, 5.0);
+		matrix_e2ee_clock_skew_us += MATRIX_E2EE_QUERY_RETRY_MAX_US;
+		p.server->claim_failing = NULL;
+		send_text(p.alice, "answered, without a key");
+		g_assert_false(server->silent);
+	}
+	/* hours are not enough either */
+	server->useful = FALSE;
+	matrix_e2ee_clock_skew_us += 2 * MATRIX_E2EE_GRACE_INTERVAL_MS * 1000;
+	matrix_server_state_claimed_internal(server, FALSE);
+	g_assert_false(matrix_server_state_awaited_internal(server));
+
+	/* it gives a key: from an hour after the last wait on, another */
+	json_object_set_object_member(p.server->otks, E2EE_USER_B "|BOB1", g_steal_pointer(&otks));
+	json_object_set_object_member(p.server->fallbacks, E2EE_USER_B "|BOB1", g_steal_pointer(&fallbacks));
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_QUERY_RETRY_MAX_US;
+	send_text(p.alice, "with a key");
+	g_assert_true(server->useful);
+	matrix_server_state_claimed_internal(server, FALSE);
+	g_assert_true(matrix_server_state_awaited_internal(server));
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_GRACE_MS * 1000;
+	g_assert_false(matrix_server_state_awaited_internal(server));
+	server->useful = TRUE;
+	matrix_server_state_claimed_internal(server, FALSE);
+	g_assert_false(matrix_server_state_awaited_internal(server));   /* not within the hour */
+	matrix_e2ee_clock_skew_us = 0;
+	pair_teardown(&p);
+}
+
+/*
+ * A device known to have no key to give does not hold up the room when a
+ * later claim fails altogether, nor is it asked for one with every
+ * message; when it has keys again it gets the session.
+ */
+static void
+test_claim_known_keyless(void)
+{
+	Pair p;
+	g_autoptr(JsonObject) otks = NULL;
+	guint claims;
+
+	pair_setup(&p);
+	otks = e2ee_copy(json_object_get_object_member(p.server->otks, E2EE_USER_B "|BOB1"));
+	json_object_remove_member(p.server->otks, E2EE_USER_B "|BOB1");
+	json_object_remove_member(p.server->fallbacks, E2EE_USER_B "|BOB1");
+	send_text(p.alice, "one");
+	g_assert_cmpstr(withheld_from_bob(&p), ==, "m.no_olm");
+	claims = mock_homeserver_count(p.server->mock, CLAIM_PATH);
+	send_text(p.alice, "two");
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), ==, claims);
+
+	p.server->fail_claims = 1000;
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_KEYLESS_RETRY_US;
+	send_text(p.alice, "three");
+	g_assert_cmpuint(p.server->fail_claims, ==, 999);
+	/* and by what is stored, after a restart */
+	e2ee_device_stop(p.alice);
+	e2ee_device_start(p.alice);
+	share_with_all(p.alice);
+	json_object_remove_member(p.server->cursors, E2EE_USER_A "|ALICE1|" E2EE_ROOM);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpstr(withheld_from_bob(&p), ==, "m.no_olm");
 	send_text(p.alice, "four");
-	g_assert_cmpint(user->unreachable_ms, ==, 0);
-	assert_reads(p.bob, p.alice, "four");
+	g_assert_cmpuint(p.server->fail_claims, ==, 998);
+
+	p.server->fail_claims = 0;
+	json_object_set_object_member(p.server->otks, E2EE_USER_B "|BOB1", g_steal_pointer(&otks));
+	send_text(p.alice, "five");
+	assert_reads(p.bob, p.alice, "five");
+	matrix_e2ee_clock_skew_us = 0;
 	pair_teardown(&p);
 }
 
@@ -706,6 +890,492 @@ test_query_many_members(void)
 	for (i = 0; g_ptr_array_index(members, i) != NULL; i++)
 		g_assert_true(matrix_crypto_machine_lookup_user_internal(p.alice->machine, g_ptr_array_index(members, i))->listed);
 	assert_reads(p.bob, p.alice, "hello");
+	pair_teardown(&p);
+}
+
+static gboolean
+on_query_back(
+	gpointer user_data
+){
+	((MockE2ee *)user_data)->query_failing = NULL;
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * A new member whose server fails the first queries about them gets the same
+ * few seconds as for a claim, and reads the first message; a server that
+ * stays silent holds it up no longer than that.
+ */
+static void
+test_query_remote_fails_once(void)
+{
+	Pair p;
+	gint64 start;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	share_with_all(p.alice);
+	mock_e2ee_create_room(p.server, E2EE_ROOM, pair_members);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	p.server->query_failing = E2EE_USER_B;
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_timeout_add(1500, on_query_back, p.server);
+	start = g_get_monotonic_time();
+	send_text(p.alice, "hello");
+	g_assert_cmpfloat(seconds_since(start), <, 8.0);
+	assert_reads(p.bob, p.alice, "hello");
+	pair_teardown(&p);
+}
+
+static void
+test_query_remote_silent(void)
+{
+	Pair p;
+	gint64 start;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	share_with_all(p.alice);
+	mock_e2ee_create_room(p.server, E2EE_ROOM, pair_members);
+	p.server->query_failing = E2EE_USER_B;
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	start = g_get_monotonic_time();
+	send_text(p.alice, "one");
+	g_assert_cmpfloat(seconds_since(start), <, 20.0);
+	start = g_get_monotonic_time();
+	send_text(p.alice, "two");
+	g_assert_cmpfloat(seconds_since(start), <, 5.0);
+	pair_teardown(&p);
+}
+
+/*
+ * After a restart every list counts as old.  In a room of more members
+ * than one query names, all of them are brought up to date before the key
+ * is shared: whoever signed in on a new device meanwhile reads the next
+ * message, whichever query names them.
+ */
+static void
+test_query_many_outdated(void)
+{
+	Pair p;
+	g_autoptr(GPtrArray) members = g_ptr_array_new_with_free_func(g_free);
+	g_autoptr(GPtrArray) fresh = g_ptr_array_new_with_free_func((GDestroyNotify)e2ee_device_free);
+	GHashTableIter iter;
+	gpointer value;
+	guint queries;
+	guint i;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	share_with_all(p.alice);
+	g_ptr_array_add(members, g_strdup(E2EE_USER_A));
+	for (i = 0; i < 2 * MATRIX_E2EE_MAX_QUERY_USERS + 500; i++)
+		g_ptr_array_add(members, g_strdup_printf("@member%u:example.org", i));
+	g_ptr_array_add(members, g_strdup(E2EE_USER_B));
+	g_ptr_array_add(members, NULL);
+	mock_e2ee_create_room(p.server, E2EE_ROOM, (const gchar * const *)members->pdata);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	send_text(p.alice, "hello");
+	e2ee_device_stop(p.alice);
+	for (i = 0; i < 6; i++)
+		g_ptr_array_add(fresh, e2ee_device_new(p.server, g_ptr_array_index(members, 1 + i * 480), "FRESH"));
+
+	/* she sends before her first sync has the lists asked for */
+	e2ee_device_start(p.alice);
+	share_with_all(p.alice);
+	json_object_remove_member(p.server->cursors, E2EE_USER_A "|ALICE1|" E2EE_ROOM);
+	{
+		g_autoptr(JsonObject) response = e2ee_sync_response(p.server, E2EE_USER_A, "ALICE1");
+		g_autoptr(GError) error = NULL;
+
+		json_object_set_string_member(response, "next_batch", "s1");
+		g_assert_true(matrix_client_process_sync_internal(p.alice->client, response, &error));
+		g_assert_no_error(error);
+	}
+	queries = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query");
+	send_text(p.alice, "after the restart");
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query") - queries, <=, 6);
+	g_hash_table_iter_init(&iter, p.alice->machine->users);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		g_assert_false(((MatrixUserDevices *)value)->outdated);
+	for (i = 0; i < fresh->len; i++)
+		assert_reads(g_ptr_array_index(fresh, i), p.alice, "after the restart");
+	pair_teardown(&p);
+}
+
+/* ── Who may fill what is held ───────────────────────────────────────── */
+
+static void
+on_flood_sent(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	(*(guint *)user_data)++;
+}
+
+/* @n messages from @from to @to; @sessions: each over an Olm session of
+ * its own. */
+static void
+flood(
+	E2eeDevice *from,
+	E2eeDevice *to,
+	guint       n,
+	gboolean    sessions
+){
+	const gchar *users[] = { to->user_id, NULL };
+	g_autoptr(GPtrArray) devices = g_ptr_array_new();
+	guint done = 0;
+	guint i;
+
+	matrix_crypto_machine_ensure_devices_async_internal(from->machine, users, NULL, NULL, NULL);
+	e2ee_settle_one(from);
+	g_ptr_array_add(devices, matrix_crypto_machine_get_device(from->machine, to->user_id, to->device_id));
+	g_assert_nonnull(g_ptr_array_index(devices, 0));
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(JsonObject) content = json_object_new();
+
+		if (sessions)
+			g_hash_table_remove_all(from->machine->olm);
+		matrix_crypto_machine_send_olm_async_internal(from->machine, devices, "org.example.x", content,
+		                                              on_flood_sent, &done);
+		while (done <= i)
+			g_main_context_iteration(NULL, TRUE);
+	}
+	e2ee_settle_one(from);
+}
+
+/* A device of @user the server does not list (any more). */
+static E2eeDevice *
+unlisted_device(
+	MockE2ee    *server,
+	const gchar *user
+){
+	E2eeDevice *device = e2ee_device_new(server, user, "HIDDEN");
+
+	json_object_remove_member(json_object_get_object_member(server->device_keys, user), "HIDDEN");
+	return device;
+}
+
+/* Fills what alice may hold with messages of @hostile devices on one
+ * server while she waits for the list of bob's new device: his key is
+ * still there when the list comes. */
+static void
+flooded(
+	const gchar * const *hostile,
+	guint                each
+){
+	Pair p;
+	E2eeDevice *bob2;
+	guint i;
+
+	pair_setup(&p);
+	bob2 = e2ee_device_new(p.server, E2EE_USER_B, "BOB2");
+	share_with_all(bob2);
+	e2ee_sync(bob2);
+	e2ee_settle(p.alice, bob2, NULL);
+	send_text(bob2, "from the new device");
+	p.server->query_failing = E2EE_USER_B;
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, bob2, NULL);
+	g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), ==, 1);
+	for (i = 0; hostile[i] != NULL; i++)
+	{
+		E2eeDevice *device = unlisted_device(p.server, hostile[i]);
+
+		flood(device, p.alice, each, FALSE);
+		e2ee_sync(p.alice);
+		e2ee_settle(p.alice, device, NULL);
+		e2ee_device_free(device);
+	}
+	g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), <=, MATRIX_E2EE_MAX_PENDING_TO_DEVICE);
+	p.server->query_failing = NULL;
+	e2ee_mark_changed(p.server, E2EE_USER_B);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, bob2, NULL);
+	g_assert_nonnull(matrix_crypto_machine_lookup_inbound_internal(p.alice->machine, E2EE_ROOM, sending_session(bob2)));
+	e2ee_device_free(bob2);
+	pair_teardown(&p);
+}
+
+static void
+test_held_one_sender_floods(void)
+{
+	static const gchar *const hostile[] = { "@mallory:example.net", NULL };
+
+	flooded(hostile, MATRIX_E2EE_MAX_PENDING_TO_DEVICE + 20);
+}
+
+static void
+test_held_one_server_floods(void)
+{
+	static const gchar *const hostile[] = {
+		"@m1:example.net", "@m2:example.net", "@m3:example.net", "@m4:example.net", "@m5:example.net",
+		"@m6:example.net", "@m7:example.net", "@m8:example.net", "@m9:example.net", "@m10:example.net", NULL
+	};
+
+	flooded(hostile, MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 10 + 5);
+}
+
+/* However many such messages a sync brings, one query follows. */
+static void
+test_held_query_storm(void)
+{
+	Pair p;
+	E2eeDevice *mallory;
+	guint queries;
+	guint i;
+
+	pair_setup(&p);
+	mallory = unlisted_device(p.server, "@mallory:example.net");
+	for (i = 0; i < 3; i++)
+	{
+		flood(mallory, p.alice, 60, TRUE);
+		e2ee_mark_changed(p.server, E2EE_USER_B);
+		queries = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query");
+		e2ee_sync(p.alice);
+		e2ee_settle(p.alice, mallory, NULL);
+		g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), <=, queries + 1);
+	}
+	e2ee_device_free(mallory);
+	pair_teardown(&p);
+}
+
+/* ── How long something is held ──────────────────────────────────────── */
+
+/*
+ * The server answers the query about bob from an old copy, without his new
+ * device, and says that his devices changed a little later: the key that
+ * came with the first message is still there.
+ */
+static void
+test_new_device_stale_answer(void)
+{
+	Pair p;
+	E2eeDevice *bob2;
+	JsonObject *mine;
+	JsonObject *keys;
+
+	pair_setup(&p);
+	bob2 = e2ee_device_new(p.server, E2EE_USER_B, "BOB2");
+	share_with_all(bob2);
+	e2ee_sync(bob2);
+	e2ee_settle(p.alice, bob2, NULL);
+	send_text(bob2, "from the new device");
+	mine = json_object_get_object_member(p.server->device_keys, E2EE_USER_B);
+	keys = e2ee_copy(json_object_get_object_member(mine, "BOB2"));
+	json_object_remove_member(mine, "BOB2");
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, bob2, NULL);
+	g_assert_cmpuint(stored_held_count(p.alice), ==, 1);
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_HELD_UNLISTED_MS * 1000 / 2;
+	json_object_set_object_member(mine, "BOB2", keys);
+	e2ee_mark_changed(p.server, E2EE_USER_B);
+	assert_reads(p.alice, bob2, "from the new device");
+	g_assert_cmpuint(p.alice->warnings, ==, 0);
+	g_assert_cmpuint(stored_held_count(p.alice), ==, 0);
+	matrix_e2ee_clock_skew_us = 0;
+	e2ee_device_free(bob2);
+	pair_teardown(&p);
+}
+
+/*
+ * What is held for a user whose server is dead does not have it asked more
+ * often than any other dead server, before or after a restart, and goes
+ * after a day.
+ */
+static void
+test_held_dead_server(void)
+{
+	Pair p;
+	MatrixUserDevices *user;
+	guint restart;
+	guint i;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	share_with_all(p.bob);
+	mock_e2ee_create_room(p.server, E2EE_ROOM, pair_members);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	p.server->query_failing = E2EE_USER_B;
+	send_text(p.bob, "hello");
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	for (restart = 0; restart < 2; restart++)
+	{
+		g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), ==, 1);
+		user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
+		for (i = 0; i < 9; i++)
+		{
+			guint queries;
+
+			matrix_e2ee_clock_skew_us += MAX(user->query_retry_us - matrix_e2ee_monotonic_us(), 0);
+			queries = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query");
+			matrix_crypto_machine_after_sync_internal(p.alice->machine);
+			e2ee_settle(p.alice, p.bob, NULL);
+			g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==,
+			                 queries + 1);
+		}
+		g_assert_cmpint(user->query_retry_us - matrix_e2ee_monotonic_us(), >,
+		                MATRIX_E2EE_QUERY_RETRY_MAX_US - 10 * G_USEC_PER_SEC);
+		if (restart == 0)
+		{
+			e2ee_device_stop(p.alice);
+			e2ee_device_start(p.alice);
+		}
+	}
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_HELD_MAX_MS * 1000;
+	e2ee_device_stop(p.alice);
+	e2ee_device_start(p.alice);
+	matrix_crypto_machine_after_sync_internal(p.alice->machine);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(g_queue_get_length(&p.alice->machine->pending_to_device), ==, 0);
+	g_assert_cmpuint(stored_held_count(p.alice), ==, 0);
+	matrix_e2ee_clock_skew_us = 0;
+	pair_teardown(&p);
+}
+
+/* ── A batch the store does not take ─────────────────────────────────── */
+
+/* The memory store with batches: writes are kept until the commit, and
+ * the next @batch_failures commits fail and drop them. */
+static struct
+{
+	gboolean    open;
+	guint       failures;
+	GPtrArray  *writes;   /* kind, id, json, ... */
+	gboolean  (*set_pickle)(MatrixStore *, const gchar *, const gchar *, const gchar *, GError **);
+} batch;
+
+static gboolean
+batch_begin(
+	MatrixStore  *store,
+	GError      **error
+){
+	if (batch.open)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "a batch is open");
+		return FALSE;
+	}
+	batch.open = TRUE;
+	batch.writes = g_ptr_array_new_with_free_func(g_free);
+	return TRUE;
+}
+
+static gboolean
+batch_set_pickle(
+	MatrixStore  *store,
+	const gchar  *kind,
+	const gchar  *id,
+	const gchar  *json,
+	GError      **error
+){
+	if (!batch.open)
+		return batch.set_pickle(store, kind, id, json, error);
+	g_ptr_array_add(batch.writes, g_strdup(kind));
+	g_ptr_array_add(batch.writes, g_strdup(id));
+	g_ptr_array_add(batch.writes, g_strdup(json));
+	return TRUE;
+}
+
+static void
+batch_rollback(
+	MatrixStore *store
+){
+	batch.open = FALSE;
+	g_clear_pointer(&batch.writes, g_ptr_array_unref);
+}
+
+static gboolean
+batch_commit(
+	MatrixStore  *store,
+	GError      **error
+){
+	guint i;
+
+	batch.open = FALSE;
+	if (batch.failures > 0)
+	{
+		batch.failures--;
+		batch_rollback(store);
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_STORE, "the disk is full");
+		return FALSE;
+	}
+	for (i = 0; i < batch.writes->len; i += 3)
+		if (!batch.set_pickle(store, g_ptr_array_index(batch.writes, i), g_ptr_array_index(batch.writes, i + 1),
+		                      g_ptr_array_index(batch.writes, i + 2), error))
+			return FALSE;
+	batch_rollback(store);
+	return TRUE;
+}
+
+/*
+ * The store does not take the writes of a received message, twice.  They
+ * are written after the next sync, so that a restart finds the session,
+ * the used one-time key gone and the message, which was held.
+ */
+static void
+test_held_batch_fails(void)
+{
+	Pair p;
+	MatrixStoreInterface *iface;
+	MatrixStoreInterface saved;
+	g_autofree gchar *session_id = NULL;
+	g_autofree gchar *before = NULL;
+	g_autofree gchar *after = NULL;
+
+	p.server = mock_e2ee_new();
+	p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+	p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+	share_with_all(p.bob);
+	mock_e2ee_create_room(p.server, E2EE_ROOM, pair_members);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	p.server->query_failing = E2EE_USER_B;
+	send_text(p.bob, "hello");
+	session_id = g_strdup(sending_session(p.bob));
+
+	iface = MATRIX_STORE_GET_IFACE(p.alice->store);
+	saved = *iface;
+	batch.set_pickle = iface->set_pickle;
+	iface->begin_batch = batch_begin;
+	iface->commit_batch = batch_commit;
+	iface->rollback_batch = batch_rollback;
+	iface->set_pickle = batch_set_pickle;
+	batch.failures = 2;
+	before = matrix_store_get_pickle(p.alice->store, MATRIX_E2EE_KIND_ACCOUNT, "account", NULL);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*could not persist a received Olm message*");
+	{
+		g_autoptr(JsonObject) response = e2ee_sync_response(p.server, E2EE_USER_A, "ALICE1");
+
+		matrix_crypto_machine_handle_sync_internal(p.alice->machine, response);
+	}
+	g_test_assert_expected_messages();
+	g_assert_cmpuint(batch.failures, ==, 0);
+	g_assert_cmpuint(stored_held_count(p.alice), ==, 0);
+	matrix_crypto_machine_after_sync_internal(p.alice->machine);
+	g_assert_cmpuint(stored_held_count(p.alice), ==, 1);
+	after = matrix_store_get_pickle(p.alice->store, MATRIX_E2EE_KIND_ACCOUNT, "account", NULL);
+	g_assert_cmpstr(before, !=, after);
+	*iface = saved;
+	e2ee_settle(p.alice, p.bob, NULL);
+
+	e2ee_device_stop(p.alice);
+	p.server->query_failing = NULL;
+	e2ee_device_start(p.alice);
+	e2ee_sync(p.alice);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_nonnull(matrix_crypto_machine_lookup_inbound_internal(p.alice->machine, E2EE_ROOM, session_id));
 	pair_teardown(&p);
 }
 
@@ -900,11 +1570,24 @@ main(
 	g_test_add_func("/e2ee-delivery/claim/keeps-failing", test_claim_keeps_failing);
 	g_test_add_func("/e2ee-delivery/claim/waiter-hears", test_claim_waiter_hears);
 	g_test_add_func("/e2ee-delivery/claim/remote-silent", test_claim_remote_silent);
+	g_test_add_func("/e2ee-delivery/claim/remote-back", test_claim_remote_back);
+	g_test_add_func("/e2ee-delivery/claim/one-grace", test_claim_one_grace);
+	g_test_add_func("/e2ee-delivery/claim/stop-while-waiting", test_claim_stop_while_waiting);
+	g_test_add_func("/e2ee-delivery/claim/known-keyless", test_claim_known_keyless);
 	g_test_add_func("/e2ee-delivery/claim/no-keys", test_claim_no_keys);
 	g_test_add_func("/e2ee-delivery/claim/blocked-device", test_claim_blocked_device);
 	g_test_add_func("/e2ee-delivery/query/fails-twice", test_query_fails_twice);
 	g_test_add_func("/e2ee-delivery/query/keeps-failing", test_query_keeps_failing);
 	g_test_add_func("/e2ee-delivery/query/many-members", test_query_many_members);
+	g_test_add_func("/e2ee-delivery/query/many-outdated", test_query_many_outdated);
+	g_test_add_func("/e2ee-delivery/query/remote-fails-once", test_query_remote_fails_once);
+	g_test_add_func("/e2ee-delivery/query/remote-silent", test_query_remote_silent);
+	g_test_add_func("/e2ee-delivery/new-device/stale-answer", test_new_device_stale_answer);
+	g_test_add_func("/e2ee-delivery/held/one-sender-floods", test_held_one_sender_floods);
+	g_test_add_func("/e2ee-delivery/held/one-server-floods", test_held_one_server_floods);
+	g_test_add_func("/e2ee-delivery/held/query-storm", test_held_query_storm);
+	g_test_add_func("/e2ee-delivery/held/dead-server", test_held_dead_server);
+	g_test_add_func("/e2ee-delivery/held/batch-fails", test_held_batch_fails);
 	g_test_add_func("/e2ee-delivery/size/encrypted", test_encrypted_size);
 	g_test_add_func("/e2ee-delivery/ratchet/stored-first", test_ratchet_stored_first);
 	return g_test_run();
