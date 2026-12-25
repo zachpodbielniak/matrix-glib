@@ -13,6 +13,11 @@
  * room's queue until the application retries or cancels it, so later
  * messages never overtake a failed one.
  *
+ * That holds for encrypting, too: the encryptor asks the server for
+ * members, devices and keys, and a recipient's device that could not be
+ * given the key because one of those requests failed would never read the
+ * message.  Such an entry is encrypted again after the same back-off.
+ *
  * Encryption: if the room is encrypted when an entry is about to be
  * sent, its content goes through the client's MatrixEncryptor; with no
  * encryptor the entry fails with MATRIX_ERROR_UNTRUSTED and no request
@@ -326,17 +331,8 @@ matrix_send_queue_enqueue_internal(
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not logged in");
 		return NULL;
 	}
-	{
-		g_autofree gchar *json = NULL;
-
-		json = matrix_json_object_to_string(content);
-		if (strlen(json) > MATRIX_EVENT_MAX_SIZE)
-		{
-			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
-			            "Event content exceeds the %d-byte limit", MATRIX_EVENT_MAX_SIZE);
-			return NULL;
-		}
-	}
+	if (!matrix_room_check_event_size_internal(room, event_type, content, matrix_room_is_encrypted(room), error))
+		return NULL;
 
 	txn = matrix_http_new_transaction_id();
 	echo = build_echo(self, room, event_type, content, txn, error);
@@ -437,6 +433,32 @@ is_retryable(
 	return status == 429 || status >= 500;
 }
 
+/* An attempt at @entry failed: transient errors back off and retry, others
+ * fail now. */
+static void
+attempt_failed(
+	MatrixSendQueue *self,
+	Entry           *entry,
+	const GError    *error,
+	guint            status
+){
+	guint64 delay;
+
+	entry->attempts++;
+	if (!is_retryable(error, status) || entry->attempts > self->max_retries)
+	{
+		fail_entry(self, entry, error);
+		return;
+	}
+	delay = (guint64)self->backoff_ms << MIN(entry->attempts - 1, 16u);
+	delay = MIN(delay, (guint64)MAX_BACKOFF_MS);
+	matrix_event_set_send_state_internal(entry->echo, MATRIX_SEND_STATE_QUEUED, error);
+	entry->waiting = TRUE;
+	entry->retry_source = g_timeout_source_new((guint)delay);
+	g_source_set_callback(entry->retry_source, on_retry_timeout, entry, NULL);
+	g_source_attach(entry->retry_source, matrix_context_of(G_OBJECT(self)));
+}
+
 typedef struct
 {
 	MatrixSendQueue *self;
@@ -530,22 +552,7 @@ on_sent(
 		return;
 	}
 
-	/* Failure: transient errors back off and retry, others fail now. */
-	entry->attempts++;
-	if (is_retryable(error, status) && entry->attempts <= self->max_retries)
-	{
-		guint64 delay;
-
-		delay = (guint64)self->backoff_ms << MIN(entry->attempts - 1, 16u);
-		delay = MIN(delay, (guint64)MAX_BACKOFF_MS);
-		matrix_event_set_send_state_internal(entry->echo, MATRIX_SEND_STATE_QUEUED, error);
-		entry->waiting = TRUE;
-		entry->retry_source = g_timeout_source_new((guint)delay);
-		g_source_set_callback(entry->retry_source, on_retry_timeout, entry, NULL);
-		g_source_attach(entry->retry_source, matrix_context_of(G_OBJECT(self)));
-		return;
-	}
-	fail_entry(self, entry, error);
+	attempt_failed(self, entry, error, status);
 }
 
 /* PUT /rooms/{roomId}/send/{eventType}/{txnId} */
@@ -610,7 +617,7 @@ on_encrypted(
 	}
 	if (encrypted == NULL)
 	{
-		fail_entry(self, entry, error);
+		attempt_failed(self, entry, error, 0);
 		return;
 	}
 
@@ -620,6 +627,14 @@ on_encrypted(
 	    matrix_json_get_object(entry->content, "m.relates_to") != NULL)
 		json_object_set_object_member(encrypted, "m.relates_to",
 		                              matrix_json_object_copy(matrix_json_get_object(entry->content, "m.relates_to")));
+	/* The room may have been unencrypted when this was queued, and only the
+	 * encryptor knows what it makes. */
+	if (!matrix_room_check_event_size_internal(entry->room, "m.room.encrypted", encrypted, FALSE, &error))
+	{
+		json_object_unref(encrypted);
+		fail_entry(self, entry, error);
+		return;
+	}
 	entry->encrypted = encrypted;
 	put_event(self, entry, "m.room.encrypted", entry->encrypted);
 }

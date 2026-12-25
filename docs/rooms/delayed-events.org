@@ -54,5 +54,5 @@ An event the homeserver no longer holds (it was sent, cancelled, or never existe
 
 * Tests
 
-- =/send/delayed-events= (=tests/test-send.c=): the query parameter and =delay_id=, the three actions, a bare 404 as =NOT_FOUND= and an empty 200 as success, the list (bad ids dropped), the refusals, and that an encrypted room's request carries ciphertext and no plaintext.
+- =/send/delayed-events= (=tests/test-send.c=): the query parameter and =delay_id=, the three actions, a bare 404 as =NOT_FOUND= and an empty 200 as success, the list (bad ids dropped), the refusals, that an encrypted room's request carries ciphertext and no plaintext, and that an event too large once encrypted is refused with =MATRIX_ERROR_TOO_LARGE= and no request.
 - =test-rtc-signalling=: the session's join, restart, 404 republish and leave through the shared call.

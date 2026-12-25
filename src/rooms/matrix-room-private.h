@@ -354,6 +354,15 @@ matrix_client_room_left_internal(
 	MatrixRoom   *room
 );
 
+G_GNUC_INTERNAL gboolean
+matrix_room_check_event_size_internal(
+	MatrixRoom   *self,
+	const gchar  *event_type,
+	JsonObject   *content,
+	gboolean      encrypt,
+	GError      **error
+);
+
 /* ── Send queue ──────────────────────────────────────────────────────── */
 
 G_GNUC_INTERNAL MatrixSendQueue *

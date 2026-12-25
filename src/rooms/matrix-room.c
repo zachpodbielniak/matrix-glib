@@ -3572,6 +3572,122 @@ check_sendable(
 	return TRUE;
 }
 
+/*
+ * What the homeserver adds to an event before it measures it: hashes, a
+ * signature, the auth and previous events (up to 10 and 20 ids), depth,
+ * times and member names.  An estimate from above.
+ */
+#define EVENT_OVERHEAD    (2048)
+/* An encrypted content without ciphertext, device id and relation. */
+#define MEGOLM_ENVELOPE   (256)
+/* A Megolm message around its padded text: version, field tags and
+ * lengths, MAC and signature. */
+#define MEGOLM_FRAMING    (96)
+
+/* The size of @content as a string. */
+static gsize
+json_size(
+	JsonObject *content
+){
+	g_autofree gchar *json = NULL;
+
+	json = matrix_json_object_to_string(content);
+	return strlen(json);
+}
+
+/* The size of an event of @self, as matrix_room_measure_event(), encrypted
+ * by Megolm when @encrypt. */
+static gsize
+event_size(
+	MatrixRoom  *self,
+	const gchar *event_type,
+	JsonObject  *content,
+	gboolean     encrypt
+){
+	const gchar *user_id;
+	gsize size;
+
+	size = json_size(content);
+	if (encrypt)
+	{
+		JsonObject *relates;
+		const gchar *device_id;
+
+		/* {"type":...,"content":...,"room_id":...} in whole AES blocks,
+		 * then base64 */
+		size += strlen(event_type) + strlen(self->room_id) + strlen("{\"type\":\"\",\"content\":,\"room_id\":\"\"}");
+		size = (size / 16 + 1) * 16 + MEGOLM_FRAMING;
+		size = (size * 4 + 2) / 3 + MEGOLM_ENVELOPE;
+		device_id = self->client != NULL ? matrix_client_get_device_id(self->client) : NULL;
+		size += device_id != NULL ? strlen(device_id) : 0;
+		/* a relation is in both */
+		relates = matrix_json_get_object(content, "m.relates_to");
+		size += relates != NULL ? json_size(relates) : 0;
+		event_type = "m.room.encrypted";
+	}
+	user_id = self->client != NULL ? matrix_client_get_user_id(self->client) : NULL;
+	return size + strlen(event_type) + strlen(self->room_id) + (user_id != NULL ? strlen(user_id) : 0) + EVENT_OVERHEAD;
+}
+
+/**
+ * matrix_room_measure_event:
+ * @self: a #MatrixRoom
+ * @event_type: a message event type
+ * @content: the content
+ *
+ * How large an event would be as the homeserver measures it: encrypted if
+ * the room is (which adds about a third), with the members every event
+ * has.  An estimate that is never too low, so matrix_room_send_event()
+ * accepts an event if, and only if, this is at most
+ * %MATRIX_EVENT_MAX_SIZE.
+ *
+ * It is for splitting what may be too long before sending it:
+ *
+ * |[<!-- language="C" -->
+ * if (matrix_room_measure_event (room, "m.room.message", content) > MATRIX_EVENT_MAX_SIZE)
+ *   json_object_remove_member (content, "formatted_body");
+ * ]|
+ *
+ * Returns: the size in bytes
+ */
+gsize
+matrix_room_measure_event(
+	MatrixRoom  *self,
+	const gchar *event_type,
+	JsonObject  *content
+){
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), 0);
+	g_return_val_if_fail(event_type != NULL, 0);
+	g_return_val_if_fail(content != NULL, 0);
+
+	return event_size(self, event_type, content, matrix_room_is_encrypted(self));
+}
+
+/*
+ * matrix_room_check_event_size_internal:
+ *
+ * Whether the homeserver can take the event, which is still to be encrypted
+ * if @encrypt; %MATRIX_ERROR_TOO_LARGE otherwise.
+ */
+gboolean
+matrix_room_check_event_size_internal(
+	MatrixRoom   *self,
+	const gchar  *event_type,
+	JsonObject   *content,
+	gboolean      encrypt,
+	GError      **error
+){
+	gsize size;
+
+	size = event_size(self, event_type, content, encrypt);
+	if (size <= MATRIX_EVENT_MAX_SIZE)
+		return TRUE;
+	g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
+	            "The event is too large: %" G_GSIZE_FORMAT " bytes as sent%s, the limit is %d", size,
+	            encrypt || strcmp(event_type, "m.room.encrypted") == 0 ? " (encrypted)" : "", MATRIX_EVENT_MAX_SIZE);
+	return FALSE;
+}
+
 /**
  * matrix_room_send_event:
  * @self: a #MatrixRoom
@@ -3583,6 +3699,10 @@ check_sendable(
  * In an encrypted room the event is encrypted by the client's
  * #MatrixEncryptor; without one the call fails with
  * %MATRIX_ERROR_UNTRUSTED and nothing is sent.
+ *
+ * An event that would be over %MATRIX_EVENT_MAX_SIZE as sent
+ * (matrix_room_measure_event()) fails with %MATRIX_ERROR_TOO_LARGE, and
+ * nothing is queued: send less, or several events.
  *
  * Returns: (transfer full) (nullable): the local echo, whose
  *   #MatrixEvent:send-state follows the send

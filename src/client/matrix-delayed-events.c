@@ -19,6 +19,7 @@
 
 #include "matrix-glib.h"
 #include "client/matrix-client-private.h"
+#include "rooms/matrix-room-private.h"
 
 #include <string.h>
 
@@ -179,10 +180,19 @@ on_delayed_encrypted(
 	SendData *sd = g_task_get_task_data(task);
 	GError *error = NULL;
 	JsonObject *encrypted;
+	MatrixRoom *room;
 
 	encrypted = matrix_encryptor_encrypt_finish(MATRIX_ENCRYPTOR(source), result, &error);
 	if (encrypted == NULL)
 	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	room = matrix_client_get_room(MATRIX_CLIENT(g_task_get_source_object(task)), sd->room_id);
+	if (room != NULL && !matrix_room_check_event_size_internal(room, "m.room.encrypted", encrypted, FALSE, &error))
+	{
+		json_object_unref(encrypted);
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
@@ -225,7 +235,8 @@ on_delayed_encrypted(
  *
  * The homeserver refuses it when it does not support delayed events, or
  * the delay is longer than it allows (`M_MAX_DELAY_EXCEEDED`, as a
- * #MATRIX_SERVER_ERROR).
+ * #MATRIX_SERVER_ERROR).  An event that would be too large as sent
+ * (matrix_room_measure_event()) fails with %MATRIX_ERROR_TOO_LARGE.
  */
 void
 matrix_client_send_delayed_event_async(
@@ -242,6 +253,7 @@ matrix_client_send_delayed_event_async(
 	SendData *sd;
 	MatrixRoom *room;
 	MatrixEncryptor *encryptor;
+	GError *error = NULL;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	g_return_if_fail(content != NULL);
@@ -256,6 +268,12 @@ matrix_client_send_delayed_event_async(
 	    delay_ms == 0 || delay_ms > MATRIX_DELAYED_EVENTS_MAX_DELAY_MS)
 	{
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid delayed event");
+		g_object_unref(task);
+		return;
+	}
+	if (!matrix_room_check_event_size_internal(room, event_type, content, matrix_room_is_encrypted(room), &error))
+	{
+		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
 	}

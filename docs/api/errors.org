@@ -34,7 +34,7 @@ Both enums are registered as =GEnum= types (with nicks such as ="unknown-message
 | =MATRIX_ERROR_HTTP= | 11 | transport-level failure talking to the homeserver | reserved for the transport (planned) |
 | =MATRIX_ERROR_PROTOCOL= | 12 | the server sent something the spec forbids | reserved for parsers (planned) |
 | =MATRIX_ERROR_STORE= | 13 | the local store failed | reserved for the store (planned) |
-| =MATRIX_ERROR_TOO_LARGE= | 14 | input exceeded a configured size limit | reserved for parsers and media (planned) |
+| =MATRIX_ERROR_TOO_LARGE= | 14 | input exceeded a configured size limit | parsers, media, stores; an outgoing event over 64 KiB as sent, encrypted where the room is: split the content (=matrix_room_measure_event()=) or attach it as a file |
 
 Error messages describe the failing operation and a key-free reason (e.g. ="Ed25519 verify: The signature was invalid: signature error"=). They never contain secrets; do not parse them, match on the code.
 

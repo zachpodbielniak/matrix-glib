@@ -371,6 +371,13 @@ matrix_room_can_user(
 
 /* ── Sending (local echo returned at once) ───────────────────────────── */
 
+gsize
+matrix_room_measure_event(
+	MatrixRoom   *self,
+	const gchar  *event_type,
+	JsonObject   *content
+);
+
 MatrixEvent *
 matrix_room_send_event(
 	MatrixRoom   *self,

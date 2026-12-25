@@ -24,6 +24,9 @@ struct _TestEncryptor
 	GObject parent_instance;
 	guint   calls;
 	gchar  *last_type;
+	GError *fail;        /* what the next calls fail with, or NULL */
+	guint   fail_times;
+	gsize   padding;     /* bytes added to every ciphertext */
 };
 
 static void test_encryptor_iface_init(MatrixEncryptorInterface *iface);
@@ -53,10 +56,25 @@ test_encryptor_encrypt_async(
 	self->calls++;
 	g_free(self->last_type);
 	self->last_type = g_strdup(event_type);
+	if (self->fail_times > 0)
+	{
+		self->fail_times--;
+		task = g_task_new(encryptor, cancellable, callback, user_data);
+		g_task_return_error(task, g_error_copy(self->fail));
+		return;
+	}
 	node = json_node_new(JSON_NODE_OBJECT);
 	json_node_set_object(node, content);
 	plain = json_to_string(node, FALSE);
 	cipher = g_base64_encode((const guchar *)plain, strlen(plain));
+	if (self->padding > 0)
+	{
+		g_autofree gchar *pad = g_strnfill(self->padding, 'A');
+		gchar *longer = g_strconcat(cipher, pad, NULL);
+
+		g_free(cipher);
+		cipher = longer;
+	}
 	out = json_object_new();
 	json_object_set_string_member(out, "algorithm", "m.megolm.v1.aes-sha2");
 	json_object_set_string_member(out, "ciphertext", cipher);
@@ -87,6 +105,7 @@ test_encryptor_finalize(
 	GObject *object
 ){
 	g_free(TEST_ENCRYPTOR(object)->last_type);
+	g_clear_error(&TEST_ENCRYPTOR(object)->fail);
 	G_OBJECT_CLASS(test_encryptor_parent_class)->finalize(object);
 }
 
@@ -190,6 +209,11 @@ wait_state(
 	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
 	while (matrix_event_get_send_state(echo) != state)
 	{
+		/* the other end: nothing would come after it */
+		if (state == MATRIX_SEND_STATE_SENT)
+			g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_FAILED);
+		else if (state == MATRIX_SEND_STATE_FAILED)
+			g_assert_cmpint(matrix_event_get_send_state(echo), !=, MATRIX_SEND_STATE_SENT);
 		g_main_context_iteration(NULL, TRUE);
 		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
 	}
@@ -597,6 +621,117 @@ test_encrypted_with_encryptor(void)
 	g_assert_true(g_str_has_prefix(((MockRequest *)g_ptr_array_index(puts, 1))->path, SEND_ENC));
 	g_assert_null(strstr(((MockRequest *)g_ptr_array_index(puts, 1))->body, "SECRET-BODY"));
 	g_assert_cmpuint(encryptor->calls, ==, 2);
+	teardown(&f);
+}
+
+/*
+ * An encryptor that fails for a moment (a recipient could not be given
+ * the key) does not cost the message: it is encrypted again after the
+ * queue's back-off, under one transaction id, and only for as many
+ * times as a send is tried.  Any other failure is final at once.
+ */
+static void
+test_encryptor_failures(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(TestEncryptor) encryptor = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	MatrixSendQueue *queue;
+	guint retries;
+	guint i;
+
+	setup(&f);
+	make_encrypted(&f);
+	queue = matrix_client_get_send_queue(f.client);
+	retries = matrix_send_queue_get_max_retries(queue);
+	encryptor = g_object_new(TEST_TYPE_ENCRYPTOR, NULL);
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT", SEND_ENC "*", 200, "{\"event_id\":\"$encsent\"}", NULL, NULL);
+	for (i = 0; i < 4; i++)
+	{
+		g_autoptr(MatrixEvent) echo = NULL;
+		gboolean sent = i == 0 || i == 3;
+
+		g_clear_error(&encryptor->fail);
+		if (i == 2)
+			encryptor->fail = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED, "no");
+		else if (i == 3)
+			encryptor->fail = g_error_new_literal(MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED, "slow");
+		else
+			encryptor->fail = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_HTTP, "bad gateway");
+		encryptor->fail_times = sent ? retries : retries + 1;
+		encryptor->calls = 0;
+		echo = matrix_room_send_text(f.room, "hello", NULL, &error);
+		g_assert_no_error(error);
+		wait_state(echo, sent ? MATRIX_SEND_STATE_SENT : MATRIX_SEND_STATE_FAILED);
+		g_assert_cmpuint(encryptor->calls, ==, i == 2 ? 1 : retries + 1);
+		if (sent)
+			continue;
+		g_assert_error(matrix_event_get_send_error(echo), MATRIX_ERROR, encryptor->fail->code);
+		g_assert_true(matrix_send_queue_cancel(queue, echo, &error));
+		g_assert_no_error(error);
+	}
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, ==, 2);
+	teardown(&f);
+}
+
+/*
+ * What the encryptor made is measured before it is sent: an event that is
+ * too large fails here, in words, and never reaches the server.
+ */
+static void
+test_encrypted_too_large(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(TestEncryptor) encryptor = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+
+	setup(&f);
+	make_encrypted(&f);
+	encryptor = g_object_new(TEST_TYPE_ENCRYPTOR, NULL);
+	encryptor->padding = MATRIX_EVENT_MAX_SIZE;
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT", SEND_ENC "*", 200, "{\"event_id\":\"$encsent\"}", NULL, NULL);
+	echo = matrix_room_send_text(f.room, "hello", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(echo, MATRIX_SEND_STATE_FAILED);
+	g_assert_error(matrix_event_get_send_error(echo), MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, ==, 0);
+	teardown(&f);
+}
+
+/* The measure of a room without encryption: a text that fits there. */
+static void
+test_plain_size(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(JsonObject) content = json_object_new();
+	g_autofree gchar *body = NULL;
+	gsize plain;
+
+	setup(&f);
+	body = g_strnfill(50 * 1024, 'x');
+	json_object_set_string_member(content, "body", body);
+	plain = matrix_room_measure_event(f.room, "m.room.message", content);
+	g_assert_cmpuint(plain, >, 50 * 1024);
+	g_assert_cmpuint(plain, <=, MATRIX_EVENT_MAX_SIZE);
+	g_clear_pointer(&body, g_free);
+	body = g_strnfill(MATRIX_EVENT_MAX_SIZE - 64, 'x');
+	json_object_set_string_member(content, "body", body);
+	/* the content alone fits, the event does not */
+	echo = matrix_room_send_event(f.room, "m.room.message", content, &error);
+	g_assert_null(echo);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+	make_encrypted(&f);
+	json_object_set_string_member(content, "body", "x");
+	g_assert_cmpuint(matrix_room_measure_event(f.room, "m.room.message", content), <, 4096);
 	teardown(&f);
 }
 
@@ -2027,7 +2162,24 @@ test_delayed_events(void)
 	g_assert_null(strstr(request->body, "good morning"));
 	g_assert_nonnull(strstr(request->body, "ciphertext"));
 
-	/* 6. an answer without a delay_id is a protocol error */
+	/* 6. too large once encrypted: refused here */
+	{
+		g_autoptr(JsonObject) large = json_object_new();
+		g_autofree gchar *body = g_strnfill(50 * 1024, 'x');
+		guint requests = f.mock->requests->len;
+
+		json_object_set_string_member(large, "body", body);
+		matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", large, 1000, NULL,
+		                                       on_delayed_result, &result);
+		mock_await(&result);
+		g_assert_null(matrix_client_send_delayed_event_finish(f.client, result, &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+		g_assert_cmpuint(f.mock->requests->len, ==, requests);
+		g_clear_error(&error);
+		g_clear_object(&result);
+	}
+
+	/* 7. an answer without a delay_id is a protocol error */
 	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/m.room.encrypted/*", 200, "{\"event_id\":\"$x\"}",
 	                             NULL, NULL);
 	matrix_client_send_delayed_event_async(f.client, ROOM, "m.room.message", content, 1000, NULL, on_delayed_result,
@@ -2123,6 +2275,9 @@ main(
 	g_test_add_func("/send/permanent-failure-and-cancel", test_permanent_failure_and_cancel);
 	g_test_add_func("/send/encrypted-refused-without-encryptor", test_encrypted_refused_without_encryptor);
 	g_test_add_func("/send/encrypted-with-encryptor", test_encrypted_with_encryptor);
+	g_test_add_func("/send/encryptor-failures", test_encryptor_failures);
+	g_test_add_func("/send/encrypted-too-large", test_encrypted_too_large);
+	g_test_add_func("/send/plain-size", test_plain_size);
 	g_test_add_func("/send/message-shapes", test_message_shapes);
 	g_test_add_func("/send/room-actions", test_room_actions);
 	g_test_add_func("/send/client-actions", test_client_actions);

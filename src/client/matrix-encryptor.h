@@ -32,6 +32,12 @@ G_DECLARE_INTERFACE(MatrixEncryptor, matrix_encryptor, MATRIX, ENCRYPTOR, GObjec
  * The E2EE layer (Megolm sessions, key sharing) implements this; the
  * send queue never sends plaintext to an encrypted room, so without an
  * encryptor such sends fail with %MATRIX_ERROR_UNTRUSTED.
+ *
+ * An implementation never returns ciphertext a recipient could have been
+ * given the key for but was not because a request failed: it fails, with
+ * %MATRIX_ERROR_HTTP (or the server's
+ * %MATRIX_SERVER_ERROR_LIMIT_EXCEEDED) if trying again may help.  The send
+ * queue tries those again; every other error fails the event at once.
  */
 struct _MatrixEncryptorInterface
 {

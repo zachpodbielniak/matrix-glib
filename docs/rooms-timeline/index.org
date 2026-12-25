@@ -84,6 +84,7 @@ Synchronous helpers queue an event in the client's =MatrixSendQueue= and return 
 | Function | Content |
 |----------+---------|
 | =send_event(type, content)= | any message event |
+| =measure_event(type, content)= | nothing: the size of that event as sent, encrypted where the room is, to compare with =MATRIX_EVENT_MAX_SIZE= |
 | =send_text= / =send_emote= / =send_notice= | =msgtype=, =body=, optional =org.matrix.custom.html= =formatted_body=, empty =m.mentions= |
 | =send_reply(in_reply_to, ...)= | =m.relates_to.m.in_reply_to=; *no reply fallback* (removed from the spec in v1.13); the original sender is put in =m.mentions= |
 | =send_thread_reply(root, in_reply_to, ...)= | =rel_type= =m.thread=; without a target, =m.in_reply_to= points at the root with =is_falling_back= |
