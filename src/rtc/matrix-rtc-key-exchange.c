@@ -40,6 +40,7 @@
  */
 
 #include "rtc/matrix-rtc-key-exchange.h"
+#include "rtc/matrix-rtc-keyring-private.h"
 #include "rtc/matrix-rtc-private.h"
 #include "util/matrix-source.h"
 
@@ -84,6 +85,7 @@ struct _MatrixRtcKeyExchange
 	guint                 rotation_source;
 	guint                 use_source;
 	GHashTable           *shared_with;   /* participation -> identity */
+	GHashTable           *also_known;    /* participation -> a legacy member's hashed identity */
 	GQueue                pending;
 	gboolean              querying;
 };
@@ -161,6 +163,7 @@ matrix_rtc_key_exchange_finalize(
 	self = MATRIX_RTC_KEY_EXCHANGE(object);
 	matrix_secure_wipe(self->key, sizeof self->key);
 	g_hash_table_unref(self->shared_with);
+	g_hash_table_unref(self->also_known);
 	g_queue_clear_full(&self->pending, pending_free);
 	G_OBJECT_CLASS(matrix_rtc_key_exchange_parent_class)->finalize(object);
 }
@@ -314,6 +317,7 @@ matrix_rtc_key_exchange_init(
 	self->max_lifetime_ms = DEFAULT_MAX_LIFETIME_MS;
 	self->index = -1;
 	self->shared_with = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	self->also_known = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	g_queue_init(&self->pending);
 }
 
@@ -332,6 +336,59 @@ participation(
 ){
 	return g_strdup_printf("%s\x1f%" G_GINT64_FORMAT, matrix_rtc_membership_get_key(membership),
 	                       matrix_rtc_membership_get_joined_ts(membership));
+}
+
+/* Notes that our key went to @membership, and the identities its keys
+ * are kept under (dropped again when it leaves). */
+static void
+remember(
+	MatrixRtcKeyExchange *self,
+	MatrixRtcMembership  *membership
+){
+	const gchar *hashed;
+
+	hashed = matrix_rtc_membership_get_hashed_livekit_identity(membership);
+	g_hash_table_replace(self->shared_with, participation(membership),
+	                     g_strdup(matrix_rtc_membership_get_livekit_identity(membership)));
+	if (hashed != NULL)
+		g_hash_table_replace(self->also_known, participation(membership), g_strdup(hashed));
+	else
+	{
+		g_autofree gchar *p = participation(membership);
+
+		g_hash_table_remove(self->also_known, p);
+	}
+}
+
+/*
+ * follow_names:
+ *
+ * A member we know may update its event during the call, and its transport
+ * then names an SFU `url` that it did not before, or no longer does.  The
+ * keys we hold follow: under the new second name at once (the next key may
+ * be an hour away), and no longer under one the member has given up, which
+ * nothing would drop when it leaves.
+ */
+static void
+follow_names(
+	MatrixRtcKeyExchange *self,
+	MatrixRtcMembership  *membership
+){
+	g_autofree gchar *p = NULL;
+	const gchar *before;
+	const gchar *hashed;
+
+	p = participation(membership);
+	before = g_hash_table_lookup(self->also_known, p);
+	hashed = matrix_rtc_membership_get_hashed_livekit_identity(membership);
+	if (g_strcmp0(before, hashed) == 0)
+		return;
+	if (before != NULL)
+		matrix_rtc_keyring_remove_participant(self->keyring, before);
+	if (hashed != NULL)
+		matrix_rtc_keyring_copy_participant_internal(self->keyring,
+		                                             matrix_rtc_membership_get_livekit_identity(membership), hashed);
+	remember(self, membership);
 }
 
 static gboolean
@@ -666,13 +723,13 @@ rotate_now(
 	self->rotations++;
 	members = remote_memberships(self);
 	g_hash_table_remove_all(self->shared_with);
+	g_hash_table_remove_all(self->also_known);
 	for (i = 0; i < members->len; i++)
 	{
 		MatrixRtcMembership *m;
 
 		m = g_ptr_array_index(members, i);
-		g_hash_table_replace(self->shared_with, participation(m),
-		                     g_strdup(matrix_rtc_membership_get_livekit_identity(m)));
+		remember(self, m);
 	}
 	send_to(self, members);
 	schedule_rotation(self);
@@ -849,6 +906,13 @@ process_key(
 		warn(self, MATRIX_ERROR_KEY, "Refused a media key the keyring would not take");
 		return VERDICT_REJECTED;
 	}
+	/* A legacy member may be on the SFU under its hashed identity; the
+	 * frames are looked up by the name the SFU gives, so the key is kept
+	 * under both (the same checks passed; both names are this member's). */
+	if (matrix_rtc_membership_get_hashed_livekit_identity(membership) != NULL)
+		(void)matrix_rtc_keyring_set_key(self->keyring,
+		                                 matrix_rtc_membership_get_hashed_livekit_identity(membership),
+		                                 (guint)index, key, NULL);
 	g_debug("MatrixRTC: media key %" G_GINT64_FORMAT " from %s's device %s", index, sender, device_id);
 	g_signal_emit(self, signals[SIGNAL_KEY_RECEIVED], 0, matrix_rtc_membership_get_livekit_identity(membership),
 	              (guint)index);
@@ -954,6 +1018,7 @@ on_memberships_changed(
 	GHashTableIter iter;
 	gpointer key;
 	gpointer value;
+	const gchar *hashed;
 	gboolean departed;
 	gboolean fresh;
 	gint64 now;
@@ -976,6 +1041,8 @@ on_memberships_changed(
 		p = participation(m);
 		if (!g_hash_table_contains(self->shared_with, p))
 			g_ptr_array_add(arrivals, g_object_ref(m));
+		else
+			follow_names(self, m);
 		g_hash_table_add(current, p);
 	}
 
@@ -988,6 +1055,10 @@ on_memberships_changed(
 			continue;
 		departed = TRUE;
 		matrix_rtc_keyring_remove_participant(self->keyring, value);
+		hashed = g_hash_table_lookup(self->also_known, key);
+		if (hashed != NULL)
+			matrix_rtc_keyring_remove_participant(self->keyring, hashed);
+		g_hash_table_remove(self->also_known, key);
 		g_hash_table_iter_remove(&iter);
 	}
 	if (departed)
@@ -1010,8 +1081,7 @@ on_memberships_changed(
 			MatrixRtcMembership *m;
 
 			m = g_ptr_array_index(arrivals, i);
-			g_hash_table_replace(self->shared_with, participation(m),
-			                     g_strdup(matrix_rtc_membership_get_livekit_identity(m)));
+			remember(self, m);
 		}
 		send_to(self, arrivals);
 	}
@@ -1171,6 +1241,7 @@ matrix_rtc_key_exchange_stop(
 	matrix_secure_wipe(self->key, sizeof self->key);
 	self->index = -1;
 	g_hash_table_remove_all(self->shared_with);
+	g_hash_table_remove_all(self->also_known);
 	g_queue_clear_full(&self->pending, pending_free);
 	g_queue_init(&self->pending);
 	if (self->keyring != NULL)

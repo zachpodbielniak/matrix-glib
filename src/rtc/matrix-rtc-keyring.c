@@ -325,6 +325,44 @@ matrix_rtc_keyring_clear(
 	g_mutex_unlock(&self->lock);
 }
 
+/*
+ * matrix_rtc_keyring_copy_participant_internal:
+ *
+ * Installs every key of @from under @to as well: a call member whose
+ * second name became known after its keys arrived.  @to's own keys are
+ * replaced where @from has one.  Emits #MatrixRtcKeyring::key-set once,
+ * for the latest index.
+ */
+void
+matrix_rtc_keyring_copy_participant_internal(
+	MatrixRtcKeyring *self,
+	const gchar      *from,
+	const gchar      *to
+){
+	Ring *source;
+	Ring *target;
+	gint latest;
+	guint i;
+
+	latest = -1;
+	g_mutex_lock(&self->lock);
+	source = ring_for(self, from, FALSE);
+	if (source != NULL && source->latest >= 0)
+	{
+		target = ring_for(self, to, TRUE);
+		for (i = 0; i < MATRIX_RTC_KEYRING_SIZE; i++)
+			if (source->present[i])
+			{
+				memcpy(target->keys[i], source->keys[i], sizeof target->keys[i]);
+				target->present[i] = TRUE;
+			}
+		latest = target->latest = source->latest;
+	}
+	g_mutex_unlock(&self->lock);
+	if (latest >= 0)
+		g_signal_emit(self, signals[SIGNAL_KEY_SET], 0, to, (guint)latest);
+}
+
 /* Copies the frame key at (@identity, @index); the caller wipes it. */
 gboolean
 matrix_rtc_keyring_copy_frame_key_internal(

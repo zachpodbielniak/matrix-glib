@@ -466,7 +466,7 @@ bind_membership(
 		g_autoptr(MatrixRtcMembership) m = NULL;
 
 		m = g_list_model_get_item(memberships, i);
-		if (g_strcmp0(matrix_rtc_membership_get_livekit_identity(m), identity) == 0)
+		if (matrix_rtc_membership_has_livekit_identity(m, identity))
 		{
 			matrix_rtc_participant_set_membership_internal(p, matrix_rtc_membership_get_user_id(m),
 			                                               matrix_rtc_membership_get_device_id(m));

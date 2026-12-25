@@ -722,6 +722,113 @@ test_call(void)
 	call_fixture_teardown(&f);
 }
 
+static gboolean
+carol_is_member(
+	gpointer data
+){
+	GListModel *list;
+	guint i;
+
+	list = matrix_rtc_call_get_participants(MATRIX_RTC_CALL(data));
+	for (i = 0; i < g_list_model_get_n_items(list); i++)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+
+		p = g_list_model_get_item(list, i);
+		if (g_strcmp0(matrix_rtc_participant_get_sid(p), "PA_carol") == 0 && matrix_rtc_participant_is_member(p))
+			return TRUE;
+	}
+	return FALSE;
+}
+
+static gboolean
+has_four(
+	gpointer data
+){
+	return g_list_model_get_n_items(matrix_rtc_call_get_participants(MATRIX_RTC_CALL(data))) == 4;
+}
+
+/*
+ * Element Call on a homeserver with the MSC4195 endpoint publishes the
+ * legacy state membership and joins the SFU under the hash of
+ * [sender, membershipID], not user:device.  That participant is the
+ * member; the same member id hashed with another user is nobody.
+ */
+static void
+test_call_legacy_member_hashed(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixRtcLkResponse) update = NULL;
+	g_autofree gchar *state = NULL;
+	g_autofree gchar *carol_id = NULL;
+	g_autofree gchar *mallory_id = NULL;
+	GListModel *participants;
+	guint i;
+	guint seen;
+
+	call_fixture_setup(&f, FALSE);
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	matrix_rtc_call_set_media_enabled(call, FALSE);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_no_error(error);
+
+	feed_state(&f, "{\"type\":\"m.room.member\",\"state_key\":\"@carol:example.org\",\"sender\":"
+	               "\"@carol:example.org\",\"event_id\":\"$carol-join\",\"origin_server_ts\":2,"
+	               "\"content\":{\"membership\":\"join\"}}");
+	state = g_strdup_printf(
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@carol:example.org_CAROL_m.call\","
+		"\"sender\":\"@carol:example.org\",\"event_id\":\"$carol-call\",\"origin_server_ts\":%" G_GINT64_FORMAT ","
+		"\"content\":{\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"CAROL\","
+		"\"membershipID\":\"@carol:example.org:CAROL\",\"expires\":3600000,\"focus_active\":{\"type\":\"livekit\","
+		"\"focus_selection\":\"multi_sfu\"},\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":"
+		"\"https://jwt.example.org\",\"url\":\"wss://sfu.example.org\"}]}}", g_get_real_time() / 1000);
+	feed_state(&f, state);
+
+	carol_id = matrix_rtc_hash_identity("@carol:example.org", "@carol:example.org:CAROL");
+	mallory_id = matrix_rtc_hash_identity("@mallory:example.org", "@carol:example.org:CAROL");
+	update = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_UPDATE);
+	update->participants = g_ptr_array_new_with_free_func(matrix_rtc_lk_participant_free);
+	g_ptr_array_add(update->participants, participant("PA_carol", carol_id, 2));
+	g_ptr_array_add(update->participants, participant("PA_mallory", mallory_id, 2));
+	sfu_send(f.sfu, update);
+	wait_until(has_four, call, 10);
+	wait_until(carol_is_member, call, 10);
+
+	participants = matrix_rtc_call_get_participants(call);
+	seen = 0;
+	for (i = 0; i < g_list_model_get_n_items(participants); i++)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+
+		p = g_list_model_get_item(participants, i);
+		if (g_strcmp0(matrix_rtc_participant_get_sid(p), "PA_carol") == 0)
+		{
+			g_assert_cmpstr(matrix_rtc_participant_get_user_id(p), ==, "@carol:example.org");
+			g_assert_cmpstr(matrix_rtc_participant_get_device_id(p), ==, "CAROL");
+			seen++;
+		}
+		else if (g_strcmp0(matrix_rtc_participant_get_sid(p), "PA_mallory") == 0)
+		{
+			g_assert_false(matrix_rtc_participant_is_member(p));
+			g_assert_null(matrix_rtc_participant_get_user_id(p));
+			g_assert_null(matrix_rtc_participant_get_device_id(p));
+			seen++;
+		}
+	}
+	g_assert_cmpuint(seen, ==, 2);
+
+	g_clear_object(&result);
+	matrix_rtc_call_leave_async(call, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_leave_finish(call, result, NULL));
+	call_fixture_teardown(&f);
+}
+
 /* The SFU never comes back: FAILED after the attempts, membership left. */
 static void
 test_call_reconnect_gives_up(void)
@@ -1194,6 +1301,7 @@ main(
 	g_test_add_func("/rtc/livekit/signal-client", test_signal_client);
 	g_test_add_func("/rtc/livekit/ping-timeout", test_signal_ping_timeout);
 	g_test_add_func("/rtc/call/join-participants-reconnect-leave", test_call);
+	g_test_add_func("/rtc/call/legacy-member-hashed-identity", test_call_legacy_member_hashed);
 	g_test_add_func("/rtc/call/reconnect-gives-up", test_call_reconnect_gives_up);
 	g_test_add_func("/rtc/call/leave-while-connecting", test_call_leave_while_connecting);
 	g_test_add_func("/rtc/call/encryption-required", test_call_encryption_required);

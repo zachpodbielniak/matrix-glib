@@ -125,6 +125,17 @@ matrix_rtc_membership_get_livekit_identity(
 	MatrixRtcMembership *self
 );
 
+const gchar *
+matrix_rtc_membership_get_hashed_livekit_identity(
+	MatrixRtcMembership *self
+);
+
+gboolean
+matrix_rtc_membership_has_livekit_identity(
+	MatrixRtcMembership *self,
+	const gchar         *identity
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_RTC_MEMBERSHIP_H */
