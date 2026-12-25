@@ -148,6 +148,7 @@ The =Authorization: Bearer= header is attached only when the request URL has the
 3. 2xx: the body must be valid UTF-8 JSON and an object, otherwise =MATRIX_ERROR_PROTOCOL=.
 4. 401 with =flows= and =MATRIX_HTTP_FLAG_ACCEPT_UIA=: returned as data.
 5. Anything else is an error:
+   - a 429 that is not retried, whatever its body (a proxy in front of the homeserver has its own) → =MATRIX_SERVER_ERROR_LIMIT_EXCEEDED=;
    - a JSON object with a string =errcode= → =MATRIX_SERVER_ERROR=, code from =matrix_server_error_from_errcode()= (custom errcodes map to =MATRIX_SERVER_ERROR_UNKNOWN=); the message is ="<errcode>: <error> (HTTP <status>)"= with both texts sanitised: invalid UTF-8 repaired, control and format characters (including bidi overrides) removed, capped at 512 characters;
    - an OAuth 2.0 error object (=error=, =error_description=) → =MATRIX_ERROR_HTTP= with the sanitised texts;
    - anything else (HTML error page, empty body, =errcode= that is not a string) → =MATRIX_ERROR_HTTP= without server text.

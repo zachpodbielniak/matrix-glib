@@ -1408,7 +1408,8 @@ parse_retry_after_header(
 
 /*
  * Builds the GError for a non-success response.  Matrix error bodies keep
- * the server's (sanitised) text; anything else becomes MATRIX_ERROR_HTTP.
+ * the server's (sanitised) text; a 429 is a rate limit whatever its body
+ * says; anything else becomes MATRIX_ERROR_HTTP.
  */
 static GError *
 error_from_response(
@@ -1426,7 +1427,7 @@ error_from_response(
 		g_autofree gchar *safe_text = NULL;
 		MatrixServerError code;
 
-		code = matrix_server_error_from_errcode(errcode);
+		code = data->status == 429 ? MATRIX_SERVER_ERROR_LIMIT_EXCEEDED : matrix_server_error_from_errcode(errcode);
 		safe_code = matrix_sanitize_server_text(errcode);
 		safe_text = matrix_sanitize_server_text(matrix_json_object_get_string(object, "error"));
 
@@ -1446,6 +1447,9 @@ error_from_response(
 		return g_error_new(MATRIX_SERVER_ERROR, (gint)code, "%s: %s (HTTP %u)",
 		                   safe_code, safe_text, data->status);
 	}
+	/* a proxy in front of the server may be the one that limits */
+	if (data->status == 429)
+		return g_error_new(MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED, "M_LIMIT_EXCEEDED: (HTTP 429)");
 	/* OAuth 2.0 endpoints report {"error": "...", "error_description": "..."}. */
 	if (matrix_json_object_get_string(object, "error") != NULL)
 	{

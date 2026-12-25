@@ -347,6 +347,7 @@ test_rate_limit(void)
 	g_autoptr(MatrixHttp) http = NULL;
 	g_autoptr(GError) error = NULL;
 	JsonNode *node;
+	guint i;
 
 	mock = mock_homeserver_new();
 	http = mock_http_new(mock);
@@ -386,6 +387,18 @@ test_rate_limit(void)
 	g_assert_null(node);
 	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED);
 	g_assert_cmpuint(mock_homeserver_count(mock, "/c"), ==, 4);
+	g_clear_error(&error);
+
+	/* A proxy's page, or another errcode, limits just as well. */
+	for (i = 0; i < 2; i++)
+	{
+		mock_homeserver_add_response(mock, "GET", "/d", 429, i == 0 ? "slow down" : "{\"errcode\":\"M_UNKNOWN\"}",
+		                             NULL, NULL);
+		node = do_request(http, "GET", "/d", NULL, NULL, MATRIX_HTTP_FLAG_NO_RETRY, NULL, NULL, &error);
+		g_assert_null(node);
+		g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED);
+		g_clear_error(&error);
+	}
 
 	mock_homeserver_free(mock);
 }
