@@ -54,6 +54,7 @@ struct _MatrixRtcMembership
 	gchar                   *event_id;
 	gchar                   *key;
 	gchar                   *identity;
+	gchar                   *hashed_identity;   /* a legacy membership's second name */
 };
 
 G_DEFINE_FINAL_TYPE(MatrixRtcMembership, matrix_rtc_membership, G_TYPE_OBJECT)
@@ -77,6 +78,7 @@ matrix_rtc_membership_finalize(
 	g_free(self->event_id);
 	g_free(self->key);
 	g_free(self->identity);
+	g_free(self->hashed_identity);
 	G_OBJECT_CLASS(matrix_rtc_membership_parent_class)->finalize(object);
 }
 
@@ -157,6 +159,7 @@ parse_legacy(
 	gint64 created;
 	gint64 expires;
 	gint64 origin;
+	guint i;
 
 	self->kind = MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE;
 	self->key = g_strdup(matrix_event_get_state_key(event));
@@ -205,6 +208,21 @@ parse_legacy(
 	self->expires_ts = self->joined_ts + expires;
 	self->joined = TRUE;
 	self->identity = g_strconcat(self->user_id, ":", device_id, NULL);
+	/*
+	 * The event does not say where its device got the SFU token.  Element
+	 * Call publishes this shape with `livekit_service_url` and `url` in one
+	 * transport and, when the homeserver has the MSC4195 endpoint, joins
+	 * the SFU under the hash of [sender, member id] instead of
+	 * user:device.  A transport with a `url` therefore gives the member
+	 * that second name too; the hash covers the (server-authenticated)
+	 * sender, so no one else can be given it.
+	 */
+	for (i = 0; i < self->foci->len; i++)
+		if (matrix_rtc_transport_get_url(g_ptr_array_index(self->foci, i)) != NULL)
+		{
+			self->hashed_identity = matrix_rtc_hash_identity(self->user_id, self->member_id);
+			break;
+		}
 	return TRUE;
 }
 
@@ -639,7 +657,10 @@ matrix_rtc_membership_get_key(
  *
  * The LiveKit participant identity this member appears under: `user:device`
  * for the legacy JWT service, the MSC4195 hash of `[user, member_id]` for
- * an `m.livekit` transport.
+ * an `m.livekit` transport.  A legacy state membership may be in the call
+ * under a second one (matrix_rtc_membership_get_hashed_livekit_identity());
+ * to ask whether an SFU participant is this member, use
+ * matrix_rtc_membership_has_livekit_identity().
  *
  * Returns: (transfer none) (nullable): the identity, %NULL for a leave
  */
@@ -649,4 +670,46 @@ matrix_rtc_membership_get_livekit_identity(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_MEMBERSHIP(self), NULL);
 	return self->identity;
+}
+
+/**
+ * matrix_rtc_membership_get_hashed_livekit_identity:
+ * @self: a #MatrixRtcMembership
+ *
+ * The second LiveKit identity of a legacy state membership whose transport
+ * names an SFU `url`: the MSC4195 hash of `[user, member_id]`, which is the
+ * name its device has when the homeserver minted its token (Element Call
+ * on a homeserver with the MSC4195 endpoint).  The event does not say
+ * which of the two the device uses.
+ *
+ * Returns: (transfer none) (nullable): the identity, %NULL when the
+ *   membership has only matrix_rtc_membership_get_livekit_identity()
+ */
+const gchar *
+matrix_rtc_membership_get_hashed_livekit_identity(
+	MatrixRtcMembership *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_MEMBERSHIP(self), NULL);
+	return self->hashed_identity;
+}
+
+/**
+ * matrix_rtc_membership_has_livekit_identity:
+ * @self: a #MatrixRtcMembership
+ * @identity: (nullable): an SFU participant's identity (untrusted)
+ *
+ * Whether @identity is one this member may be in the call under.
+ *
+ * Returns: %TRUE when it is; %FALSE for %NULL and for a leave
+ */
+gboolean
+matrix_rtc_membership_has_livekit_identity(
+	MatrixRtcMembership *self,
+	const gchar         *identity
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_MEMBERSHIP(self), FALSE);
+	if (identity == NULL)
+		return FALSE;
+	return (self->identity != NULL && strcmp(self->identity, identity) == 0) ||
+	       (self->hashed_identity != NULL && strcmp(self->hashed_identity, identity) == 0);
 }

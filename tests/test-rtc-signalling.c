@@ -264,8 +264,13 @@ test_membership_legacy(void)
 	g_autoptr(MatrixEvent) join = NULL;
 	g_autoptr(MatrixEvent) leave = NULL;
 	g_autoptr(MatrixEvent) bad = NULL;
+	g_autoptr(MatrixEvent) both = NULL;
+	g_autoptr(MatrixEvent) plain = NULL;
 	g_autoptr(MatrixRtcMembership) m = NULL;
 	g_autoptr(GError) error = NULL;
+	g_autofree gchar *hash = NULL;
+	g_autofree gchar *other = NULL;
+	g_autofree gchar *fallback = NULL;
 
 	/* Element Call's state membership (created_ts earlier than the event). */
 	join = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
@@ -293,6 +298,48 @@ test_membership_legacy(void)
 	g_assert_true(matrix_rtc_membership_is_expired(m, 6000));
 	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(m), ==, "@bob:example.org:BOB");
 	g_assert_cmpstr(matrix_rtc_membership_get_key(m), ==, "_@bob:example.org_BOB_m.call");
+	/* A JWT service only: user:device is the one name. */
+	hash = matrix_rtc_hash_identity(BOB, "@bob:example.org:BOB");
+	g_assert_null(matrix_rtc_membership_get_hashed_livekit_identity(m));
+	g_assert_true(matrix_rtc_membership_has_livekit_identity(m, "@bob:example.org:BOB"));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, hash));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, NULL));
+	g_clear_object(&m);
+
+	/* Element Call on a homeserver with the MSC4195 endpoint: the same
+	 * state event, its transport names the SFU too, and the device is on
+	 * the SFU under the hash of [sender, membershipID]. */
+	both = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
+	                  "\"sender\":\"" BOB "\",\"event_id\":\"$h\",\"origin_server_ts\":2000,\"content\":{"
+	                  "\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"BOB\","
+	                  "\"membershipID\":\"@bob:example.org:BOB\",\"expires\":5000,\"focus_active\":{\"type\":"
+	                  "\"livekit\",\"focus_selection\":\"multi_sfu\"},\"foci_preferred\":[{\"type\":\"livekit\","
+	                  "\"livekit_service_url\":\"https://jwt.example.org\",\"livekit_alias\":\"" ROOM "\","
+	                  "\"url\":\"wss://sfu.example.org\"}]}}");
+	m = matrix_rtc_membership_new_from_event(both, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(m), ==, "@bob:example.org:BOB");
+	g_assert_cmpstr(matrix_rtc_membership_get_hashed_livekit_identity(m), ==, hash);
+	g_assert_true(matrix_rtc_membership_has_livekit_identity(m, "@bob:example.org:BOB"));
+	g_assert_true(matrix_rtc_membership_has_livekit_identity(m, hash));
+	/* the hash covers the sender: another user's hash of bob's member id is not bob */
+	other = matrix_rtc_hash_identity("@mallory:example.org", "@bob:example.org:BOB");
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, other));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, ""));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, "@bob:example.org:OTHER"));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, NULL));
+	g_clear_object(&m);
+
+	/* No membershipID: the member id, and so the hash, falls back to user:device. */
+	plain = event_from("{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_B2_m.call\","
+	                   "\"sender\":\"" BOB "\",\"event_id\":\"$p\",\"origin_server_ts\":2000,\"content\":{"
+	                   "\"application\":\"m.call\",\"call_id\":\"\",\"device_id\":\"B2\",\"foci_preferred\":[{"
+	                   "\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\","
+	                   "\"url\":\"wss://sfu.example.org\"}]}}");
+	m = matrix_rtc_membership_new_from_event(plain, NULL, &error);
+	g_assert_no_error(error);
+	fallback = matrix_rtc_hash_identity(BOB, "@bob:example.org:B2");
+	g_assert_cmpstr(matrix_rtc_membership_get_hashed_livekit_identity(m), ==, fallback);
 	g_clear_object(&m);
 
 	/* {} is a leave. */
@@ -302,6 +349,8 @@ test_membership_legacy(void)
 	g_assert_no_error(error);
 	g_assert_false(matrix_rtc_membership_is_joined(m));
 	g_assert_true(matrix_rtc_membership_is_expired(m, 0));
+	g_assert_null(matrix_rtc_membership_get_hashed_livekit_identity(m));
+	g_assert_false(matrix_rtc_membership_has_livekit_identity(m, "@bob:example.org:BOB"));
 	g_clear_object(&m);
 
 	/* No device id: refused. */

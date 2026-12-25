@@ -81,7 +81,8 @@ membership_json(
 	                       "\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"application\":\"m.call\","
 	                       "\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"%s\",\"expires\":3600000,"
 	                       "\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":"
-	                       "\"https://jwt.example.org\"}],\"focus_active\":{\"type\":\"livekit\","
+	                       "\"https://jwt.example.org\",\"url\":\"wss://sfu.example.org\"}],"
+	                       "\"focus_active\":{\"type\":\"livekit\","
 	                       "\"focus_selection\":\"oldest_membership\"}}}",
 	                       m->device->user_id, m->device->device_id, m->device->user_id, m->device->device_id, ts, ts,
 	                       m->device->device_id);
@@ -671,6 +672,7 @@ test_rotate_on_leave(void)
 	Member *three[3];
 	g_autofree gchar *alice_id = NULL;
 	g_autofree gchar *carol_id = NULL;
+	g_autofree gchar *carol_hashed = NULL;
 	g_autofree gchar *leave = NULL;
 
 	call_setup(&c, TRUE, TRUE);
@@ -686,6 +688,10 @@ test_rotate_on_leave(void)
 	carol_id = identity_of(&c.carol);
 	g_assert_true(matrix_rtc_keyring_has_key(c.carol.keyring, alice_id, 0));
 	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	/* carol's transport names the SFU: her device may be there under the
+	 * hash of [user, member id], so her key is kept under that name too */
+	carol_hashed = matrix_rtc_hash_identity(c.carol.device->user_id, carol_id);
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, carol_hashed, 0));
 	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
 
 	/* Let the key settle (older than the grace period), then carol leaves. */
@@ -698,6 +704,7 @@ test_rotate_on_leave(void)
 	g_assert_cmpint(matrix_rtc_key_exchange_get_own_key_index(c.alice.keys), ==, 1);
 	/* ... carol's keys are dropped ... */
 	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, carol_id, 0));
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, carol_hashed, 0));
 	sync_all(&c);
 	/* ... bob gets index 1, carol never does. */
 	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 1));
