@@ -210,9 +210,12 @@ matrix_sync_token_is_valid_internal(
 /*
  * matrix_sync_emit_e2ee_internal:
  * Hands a batch's end-to-end-encryption sections to the provider's
- * signals, in the order the E2EE layer needs them: to-device events
- * (room keys must be in place before the batch's timeline is decrypted),
- * device-list changes, then one-time-key counts.  Every section is
+ * signals, in the order the E2EE layer needs them: device-list changes
+ * (a batch may bring a new device's first message together with the news
+ * of that device: with the message first, the list still passed for up
+ * to date and the message for one from a device that does not exist),
+ * to-device events (room keys must be in place before the batch's
+ * timeline is decrypted), then one-time-key counts.  Every section is
  * optional and untrusted: malformed to-device events are skipped, user
  * ids are validated, counts must be non-negative integers.
  */
@@ -225,6 +228,20 @@ matrix_sync_emit_e2ee_internal(
 	JsonNode           *fallback_types
 ){
 	guint i;
+
+	/* device_lists: changed / left user ids. */
+	if (device_lists != NULL)
+	{
+		g_auto(GStrv) changed = NULL;
+		g_auto(GStrv) left = NULL;
+
+		changed = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "changed"),
+		                                       matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
+		left = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "left"),
+		                                    matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
+		if (changed[0] != NULL || left[0] != NULL)
+			g_signal_emit_by_name(provider, "device-lists-changed", changed, left);
+	}
 
 	/*
 	 * to_device: each event checked for shape, then handed on -- every
@@ -254,20 +271,6 @@ matrix_sync_emit_e2ee_internal(
 			continue;
 		}
 		g_signal_emit_by_name(provider, "to-device-event", event);
-	}
-
-	/* device_lists: changed / left user ids. */
-	if (device_lists != NULL)
-	{
-		g_auto(GStrv) changed = NULL;
-		g_auto(GStrv) left = NULL;
-
-		changed = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "changed"),
-		                                       matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
-		left = matrix_json_array_to_id_strv(matrix_json_get_array(device_lists, "left"),
-		                                    matrix_id_is_valid_user_id, MATRIX_SYNC_MAX_DEVICE_LIST);
-		if (changed[0] != NULL || left[0] != NULL)
-			g_signal_emit_by_name(provider, "device-lists-changed", changed, left);
 	}
 
 	/* One-time key counts (non-negative integers only) and fallback keys. */

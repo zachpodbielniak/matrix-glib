@@ -21,12 +21,18 @@
  *      Ed25519 key in keys.ed25519 that equals the Ed25519 key of the
  *      device whose Curve25519 key established the session.  Any mismatch
  *      drops the message with a security warning;
- *   4. if the sender's device is not known yet, the (already decrypted)
- *      payload is held in memory until the device list is fetched; a
- *      device that still does not appear is never trusted.
- * A normal message no session can decrypt means the session is wedged:
- * we start a new session and send m.dummy, at most once an hour per
- * sender key.
+ *   4. if the sender's device is not known, the (already decrypted)
+ *      payload is held until the sender's device list has been fetched
+ *      anew: a query sent after the message came.  A device that still
+ *      does not appear is never trusted.
+ * Decrypting uses up a key (a one-time key, a ratchet step) and the server
+ * forgets the message once the sync that brought it is acknowledged, so
+ * the payload is stored, sealed, in the same batch as the keys, and
+ * removed once it has been acted on ("Held payloads" below).
+ *
+ * A normal message no session can decrypt, or a pre-key message for a
+ * one-time key we no longer have, means the session is wedged: we start a
+ * new session and send m.dummy, at most once an hour per sender key.
  */
 
 #include "e2ee/matrix-crypto-machine-private.h"
@@ -168,14 +174,15 @@ add_session(
  * persist it, so a flood of pre-key messages under made-up sender keys
  * grew the session table and the store without bound.  A session whose
  * sender key belongs to no device we know is now provisional: kept in
- * memory, never stored, and at most MATRIX_E2EE_MAX_PROVISIONAL_OLM
- * sender keys of them (the oldest goes first).  It becomes an ordinary,
- * stored session the moment a payload over it is bound to a known
- * device (olm_promote()), and is dropped at once when its sender says
- * the device does not exist.
+ * memory, stored only with the payloads held for it (which are bounded
+ * and go when the payload does), and at most
+ * MATRIX_E2EE_MAX_PROVISIONAL_OLM sender keys of them (the oldest goes
+ * first).  It becomes an ordinary, stored session the moment a payload
+ * over it is bound to a known device (olm_promote()), and is dropped at
+ * once when its sender says the device does not exist.
  */
 
-/* Forgets @sender_key's provisional sessions (never stored, so memory only). */
+/* Forgets @sender_key's provisional sessions. */
 static void
 olm_drop_provisional(
 	MatrixCryptoMachine *self,
@@ -301,7 +308,7 @@ typedef struct
 	GPtrArray *devices;   /* MatrixDevice* (refs) this task claims for */
 	gboolean   force;     /* even if a session exists (unwedging) */
 	guint      waiting;   /* own request + claims of others awaited */
-	GError    *error;     /* of the own request */
+	GError    *error;     /* of the first request that failed */
 } ClaimData;
 
 static void
@@ -316,15 +323,20 @@ claim_data_free(
 	g_free(cd);
 }
 
-/* One awaited claim finished; completes @task when nothing is left.
+/* One awaited claim finished, with @error when its request failed: whoever
+ * waited for somebody else's claim has no session either, and must not take
+ * it for a device without keys.  Completes @task when nothing is left.
  * Consumes one reference to @task. */
 static void
 claim_release(
-	GTask *task
+	GTask        *task,
+	const GError *error
 ){
 	ClaimData *cd;
 
 	cd = g_task_get_task_data(task);
+	if (error != NULL && cd->error == NULL)
+		cd->error = g_error_copy(error);
 	if (cd->waiting > 0 && --cd->waiting == 0)
 	{
 		if (cd->error != NULL)
@@ -376,6 +388,33 @@ session_from_claimed_key(
 	return TRUE;
 }
 
+/* Notes for each user of @cd whether their server answered the claim. */
+static void
+note_claimed_users(
+	MatrixCryptoMachine *self,
+	ClaimData           *cd,
+	JsonObject          *response,
+	JsonObject          *otks
+){
+	g_autoptr(GHashTable) seen = NULL;
+	guint i;
+
+	seen = g_hash_table_new(g_str_hash, g_str_equal);
+	for (i = 0; i < cd->devices->len; i++)
+	{
+		MatrixDevice *device = g_ptr_array_index(cd->devices, i);
+		MatrixUserDevices *user;
+
+		if (!g_hash_table_add(seen, device->user_id))
+			continue;
+		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
+		if (user != NULL)
+			matrix_user_devices_claimed_internal(self, user,
+			                                     !matrix_e2ee_server_failed(response, device->user_id) ||
+			                                     matrix_json_get_object(otks, device->user_id) != NULL);
+	}
+}
+
 static void
 on_keys_claimed(
 	GObject      *source,
@@ -419,14 +458,12 @@ on_keys_claimed(
 			g_ptr_array_free(list, TRUE);
 		}
 	}
-	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	root = matrix_crypto_machine_request_finish_passing_internal(self, result, &error);
 	if (root == NULL)
-	{
-		cd->error = error;
 		goto done;
-	}
 
 	otks = matrix_json_get_object(json_node_get_object(root), "one_time_keys");
+	note_claimed_users(self, cd, json_node_get_object(root), otks);
 	for (i = 0; otks != NULL && i < cd->devices->len; i++)
 	{
 		MatrixDevice *device;
@@ -460,12 +497,15 @@ on_keys_claimed(
 
 done:
 	for (i = 0; i < waiters->len; i++)
-		claim_release(g_ptr_array_index(waiters, i));
-	claim_release(task);
+		claim_release(g_ptr_array_index(waiters, i), error);
+	claim_release(task, error);
+	g_clear_error(&error);
 }
 
-/* Claims keys and creates sessions for @devices (refs taken).  Devices
- * that end up without a session are simply skipped by the callers. */
+/* Claims keys and creates sessions for @devices (refs taken).  Fails when
+ * a request failed: then nobody knows whether a device without a session
+ * has keys.  After a success such a device has none to give, or its server
+ * did not answer (matrix_user_devices_awaited_internal()). */
 static void
 claim_sessions(
 	MatrixCryptoMachine *self,
@@ -492,6 +532,7 @@ claim_sessions(
 	for (i = 0; devices != NULL && i < devices->len; i++)
 	{
 		MatrixDevice *device;
+		MatrixUserDevices *user;
 		JsonObject *per_user;
 		g_autofree gchar *pair = NULL;
 
@@ -500,6 +541,9 @@ claim_sessions(
 		    (g_strcmp0(device->user_id, self->user_id) == 0 && g_strcmp0(device->device_id, self->device_id) == 0))
 			continue;
 		if (!force && matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
+			continue;
+		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
+		if (!force && user != NULL && !matrix_user_devices_claim_due_internal(user))
 			continue;
 		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
 		if (g_hash_table_contains(self->claiming, pair))
@@ -542,7 +586,8 @@ claim_sessions(
 	                                       on_keys_claimed, task);
 }
 
-/* Makes sure every device in @devices has an Olm session (best effort). */
+/* Makes sure every device in @devices has an Olm session, where there is a
+ * key to make one from (see claim_sessions()). */
 void
 matrix_crypto_machine_ensure_olm_async_internal(
 	MatrixCryptoMachine *self,
@@ -714,7 +759,8 @@ on_olm_ready_for_send(
 	}
 	if (sent == 0)
 	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY, "No Olm session with any target device");
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY, "No Olm session with any target device%s%s",
+		                        error != NULL ? ": " : "", error != NULL ? error->message : "");
 		g_object_unref(task);
 		return;
 	}
@@ -759,16 +805,35 @@ matrix_crypto_machine_send_olm_finish_internal(
 
 /* ── Unwedging ───────────────────────────────────────────────────────── */
 
+/* The unwedging of @sender_key did not go out: the next message that does
+ * not decrypt may try again soon, not in an hour. */
+static void
+unwedge_failed(
+	MatrixCryptoMachine *self,
+	const gchar         *sender_key
+){
+	gint64 *last;
+
+	last = g_hash_table_lookup(self->unwedged, sender_key);
+	if (last != NULL)
+		*last = g_get_real_time() / 1000 - MATRIX_E2EE_UNWEDGE_INTERVAL_MS + MATRIX_E2EE_UNWEDGE_RETRY_MS;
+}
+
 static void
 on_dummy_sent(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	g_autoptr(MatrixDevice) device = NULL;
 	g_autoptr(GError) error = NULL;
 
+	device = user_data;
 	if (!matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+	{
 		g_debug("E2EE: could not send m.dummy: %s", error->message);
+		unwedge_failed(MATRIX_CRYPTO_MACHINE(source), device->curve25519);
+	}
 }
 
 static void
@@ -786,11 +851,16 @@ on_unwedge_claimed(
 	self = MATRIX_CRYPTO_MACHINE(source);
 	device = user_data;
 	if (!g_task_propagate_boolean(G_TASK(result), &error))
+	{
+		g_debug("E2EE: could not claim a key to unwedge a session: %s", error->message);
+		unwedge_failed(self, device->curve25519);
 		return;
+	}
 	devices = g_ptr_array_new();
 	g_ptr_array_add(devices, device);
 	content = json_object_new();
-	matrix_crypto_machine_send_olm_async_internal(self, devices, "m.dummy", content, on_dummy_sent, NULL);
+	matrix_crypto_machine_send_olm_async_internal(self, devices, "m.dummy", content, on_dummy_sent,
+	                                              g_object_ref(device));
 }
 
 /* A session with @sender/@sender_key is wedged: start a fresh one and
@@ -824,7 +894,9 @@ unwedge(
 /* ── Decrypting ──────────────────────────────────────────────────────── */
 
 /* Tries every session with @sender_key; creates one from a pre-key
- * message that matches none.  Returns the plaintext or NULL. */
+ * message that matches none.  Returns the plaintext or NULL.  @wedged: the
+ * sender uses a session we do not have, so it has to be given another.
+ * @used: the entry it came over (owned by the table). */
 static GBytes *
 olm_decrypt(
 	MatrixCryptoMachine *self,
@@ -833,6 +905,7 @@ olm_decrypt(
 	guint                message_type,
 	const gchar         *body,
 	gboolean            *wedged,
+	MatrixOlmEntry     **used,
 	GError             **error
 ){
 	GPtrArray *list;
@@ -843,6 +916,7 @@ olm_decrypt(
 	guint i;
 
 	*wedged = FALSE;
+	*used = NULL;
 	list = g_hash_table_lookup(self->olm, sender_key);
 
 	/* 1. A pre-key message belongs to the one session it matches. */
@@ -860,6 +934,7 @@ olm_decrypt(
 			plaintext = matrix_olm_session_decrypt(entry->session, message_type, body, error);
 			if (plaintext != NULL)
 			{
+				*used = entry;
 				entry->last_used_ms = use_time(list);
 				save_olm(self, entry);
 				g_ptr_array_sort(list, compare_last_used);
@@ -879,6 +954,7 @@ olm_decrypt(
 			plaintext = matrix_olm_session_decrypt(entry->session, message_type, body, NULL);
 			if (plaintext != NULL)
 			{
+				*used = entry;
 				entry->last_used_ms = use_time(list);
 				save_olm(self, entry);
 				g_ptr_array_sort(list, compare_last_used);
@@ -893,12 +969,20 @@ olm_decrypt(
 	/* 3. A new pre-key message: new inbound session (consumes the OTK). */
 	session = matrix_olm_account_create_inbound_session(self->account, sender_key, body, &plaintext, error);
 	if (session == NULL)
+	{
+		/* The sender goes on with this session, for a one-time key we no
+		 * longer have (a store put back from a copy, a crash before the
+		 * key was used here), and its later messages are pre-key messages
+		 * too until it hears from us: only a new session ends that. */
+		*wedged = TRUE;
 		return NULL;
+	}
 	provisional = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key) == NULL;
 	created = add_session(self, sender_key, session, !provisional);
 	created->provisional = provisional;
 	if (provisional)
 		olm_note_provisional(self, sender_key);
+	*used = created;
 	if (!matrix_crypto_machine_save_account_internal(self, NULL))
 		g_warning("E2EE: could not persist the account after using a one-time key");
 	return plaintext;
@@ -970,78 +1054,432 @@ check_and_dispatch(
 	dispatch_payload(self, sender, device, sender_key, payload);
 }
 
-/* Holds a decrypted payload until the sender's devices are known. */
+/* ── Held payloads ───────────────────────────────────────────────────── */
+
+/*
+ * Every decrypted payload is held from the moment it is decrypted until it
+ * has been acted on: at once when its device is known, after the sender's
+ * list was fetched when it is not.  The record in memory:
+ *
+ *   sender, sender_key   as in the envelope (checked against the payload)
+ *   payload              the decrypted payload; absent when the message did
+ *                        not decrypt and the session with a device not known
+ *                        yet needs unwedging
+ *   asked                self->query_seq when it came: only a later query
+ *                        can say that the device does not exist
+ *   id                   its MATRIX_E2EE_KIND_HELD record, when it has one
+ *
+ * The stored record is {sender, sender_key, sealed[, pickle]}: the payload
+ * sealed with the pickle key (AES-CTR and HMAC, bound to the id, sender and
+ * sender key) and, for a payload over a provisional session, that session's
+ * pickle.  Ids are numbers of one length, so they list oldest first.
+ */
+
+/* What a sealed payload is bound to. */
+static gchar *
+held_name(
+	const gchar *id,
+	const gchar *sender,
+	const gchar *sender_key
+){
+	return g_strjoin("|", MATRIX_E2EE_KIND_HELD, id, sender, sender_key, NULL);
+}
+
+/* Removes @held's stored record, then wipes and frees it. */
 static void
-hold_payload(
+held_free(
+	MatrixCryptoMachine *self,
+	JsonObject          *held
+){
+	const gchar *id;
+
+	id = matrix_json_object_get_string(held, "id");
+	if (id != NULL)
+		matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_HELD, id, NULL);
+	matrix_e2ee_json_wipe_object(held);
+	json_object_unref(held);
+}
+
+/* Stores @held, whose payload is @plaintext and came over @entry. */
+static void
+held_save(
+	MatrixCryptoMachine *self,
+	JsonObject          *held,
+	GBytes              *plaintext,
+	MatrixOlmEntry      *entry
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonObject) record = NULL;
+	g_autofree gchar *id = NULL;
+	g_autofree gchar *name = NULL;
+	const gchar *sender;
+	const gchar *sender_key;
+	JsonObject *sealed;
+
+	if (matrix_crypto_machine_get_store_internal(self) == NULL)
+		return;
+	sender = matrix_json_object_get_string(held, "sender");
+	sender_key = matrix_json_object_get_string(held, "sender_key");
+	id = g_strdup_printf("%020" G_GUINT64_FORMAT, self->held_seq + 1);
+	name = held_name(id, sender, sender_key);
+	sealed = matrix_secret_storage_encrypt(self->pickle_key, name, plaintext, &error);
+	if (sealed == NULL)
+	{
+		g_warning("E2EE: could not seal a held message: %s", error->message);
+		return;
+	}
+	record = json_object_new();
+	json_object_set_string_member(record, "sender", sender);
+	json_object_set_string_member(record, "sender_key", sender_key);
+	json_object_set_object_member(record, "sealed", sealed);
+	if (entry->provisional)
+	{
+		gchar *pickle;
+
+		pickle = matrix_olm_session_pickle(entry->session, self->pickle_key, &error);
+		if (pickle == NULL)
+		{
+			g_warning("E2EE: could not pickle an Olm session: %s", error->message);
+			return;
+		}
+		json_object_set_string_member(record, "pickle", pickle);
+		matrix_secure_free_string(pickle);
+	}
+	if (!matrix_crypto_machine_save_internal(self, MATRIX_E2EE_KIND_HELD, id, record))
+		return;
+	self->held_seq++;
+	json_object_set_string_member(held, "id", id);
+}
+
+/*
+ * matrix_crypto_held_open_internal:
+ *
+ * Opens the payload of the stored held record @id.  Works on nothing but
+ * its arguments: it runs on the store's thread.
+ *
+ * Returns: (transfer full) (nullable): the payload, or %NULL with @error
+ *   set for a record that was changed or does not belong to @pickle_key
+ */
+JsonObject *
+matrix_crypto_held_open_internal(
+	GBytes      *pickle_key,
+	const gchar *id,
+	JsonObject  *record,
+	GError     **error
+){
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *name = NULL;
+	const gchar *sender;
+	const gchar *sender_key;
+	JsonObject *sealed;
+	JsonObject *payload;
+	gconstpointer data;
+	gsize len;
+
+	sender = matrix_json_object_get_string(record, "sender");
+	sender_key = matrix_json_object_get_string(record, "sender_key");
+	sealed = matrix_json_get_object(record, "sealed");
+	if (sender == NULL || sender_key == NULL || sealed == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE, "Malformed held message");
+		return NULL;
+	}
+	name = held_name(id, sender, sender_key);
+	plaintext = matrix_secret_storage_decrypt(pickle_key, name, sealed, error);
+	if (plaintext == NULL)
+		return NULL;
+	data = g_bytes_get_data(plaintext, &len);
+	node = matrix_json_parse_object(data, len, error);
+	if (node == NULL)
+		return NULL;
+	payload = json_node_get_object(node);
+	/* checked before it was stored; dispatching relies on them */
+	if (matrix_json_object_get_string(payload, "type") == NULL || matrix_json_get_object(payload, "content") == NULL)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE, "Malformed held message");
+		return NULL;
+	}
+	return json_object_ref(payload);
+}
+
+/* Installs the payloads (and provisional sessions) that were not acted on
+ * when the process ended; they are looked at once the machine is ready. */
+void
+matrix_crypto_machine_restore_held_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *held
+){
+	guint i;
+
+	for (i = 0; held != NULL && i < held->len; i++)
+	{
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(held, i);
+		g_autofree gchar *session_id = NULL;
+		const gchar *sender_key;
+		JsonObject *record;
+		GPtrArray *list;
+		gboolean known;
+		guint64 seq;
+		guint j;
+
+		sender_key = matrix_json_object_get_string(loaded->record, "sender_key");
+		seq = g_ascii_strtoull(loaded->id, NULL, 10);
+		self->held_seq = MAX(self->held_seq, seq);
+		record = json_object_new();
+		json_object_set_string_member(record, "sender", matrix_json_object_get_string(loaded->record, "sender"));
+		json_object_set_string_member(record, "sender_key", sender_key);
+		json_object_set_object_member(record, "payload",
+		                              json_object_ref(matrix_json_get_object(loaded->record, "payload")));
+		json_object_remove_member(loaded->record, "payload");
+		json_object_set_int_member(record, "asked", 0);
+		json_object_set_string_member(record, "id", loaded->id);
+		g_queue_push_tail(&self->pending_to_device, record);
+
+		if (loaded->session == NULL)
+			continue;
+		/* The session as it was when this payload came: a later record of
+		 * it is newer, and one stored for good is newer than them all. */
+		session_id = matrix_olm_session_get_session_id(MATRIX_OLM_SESSION(loaded->session));
+		list = g_hash_table_lookup(self->olm, sender_key);
+		known = FALSE;
+		for (j = 0; list != NULL && j < list->len; j++)
+		{
+			MatrixOlmEntry *entry = g_ptr_array_index(list, j);
+
+			if (g_strcmp0(entry->session_id, session_id) != 0)
+				continue;
+			known = TRUE;
+			if (entry->provisional)
+				g_set_object(&entry->session, MATRIX_OLM_SESSION(loaded->session));
+			break;
+		}
+		if (known)
+			continue;
+		add_session(self, sender_key, MATRIX_OLM_SESSION(g_steal_pointer(&loaded->session)),
+		            FALSE)->provisional = TRUE;
+		olm_note_provisional(self, sender_key);
+	}
+}
+
+/*
+ * Asks for @sender's device list although it may pass for up to date: a
+ * device of theirs we have never heard of wrote to us.  The server may
+ * have told us about it in the same sync, or not yet.  Anybody can send
+ * such a message, so one list is asked for this way at most once per
+ * MATRIX_E2EE_QUERY_RETRY_US.
+ */
+static void
+want_fresh_list(
+	MatrixCryptoMachine *self,
+	const gchar         *sender
+){
+	const gchar *users[2];
+	MatrixUserDevices *user;
+	gint64 now;
+
+	users[0] = sender;
+	users[1] = NULL;
+	matrix_crypto_machine_track_users_internal(self, users);
+	user = matrix_crypto_machine_lookup_user_internal(self, sender);
+	if (user == NULL)
+		return;
+	now = g_get_monotonic_time();
+	if (!user->outdated)
+	{
+		user->outdated = TRUE;
+		user->serial++;
+		if (user->unlisted_us != 0 && now - user->unlisted_us < MATRIX_E2EE_QUERY_RETRY_US)
+			user->query_retry_us = user->unlisted_us + MATRIX_E2EE_QUERY_RETRY_US;
+		else
+			user->unlisted_us = now;
+	}
+	else
+		/* they were just heard from: no long wait for their server */
+		user->query_retry_us = MIN(user->query_retry_us, now + MATRIX_E2EE_QUERY_RETRY_US);
+	/* one on its way is looked at when it comes; it may have been sent
+	 * before the device existed, and is then followed by another */
+	if (user->querying == 0)
+		matrix_crypto_machine_query_outdated_internal(self);
+}
+
+/* A record of @sender and @sender_key, @payload (nullable) with it. */
+static JsonObject *
+held_new(
 	MatrixCryptoMachine *self,
 	const gchar         *sender,
 	const gchar         *sender_key,
 	JsonObject          *payload
 ){
 	JsonObject *held;
-	const gchar *users[2];
-	MatrixUserDevices *user;
 
-	while (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE)
-	{
-		JsonObject *dropped;
-
-		dropped = g_queue_pop_head(&self->pending_to_device);
-		matrix_e2ee_json_wipe_object(dropped);
-		json_object_unref(dropped);
-	}
 	held = json_object_new();
 	json_object_set_string_member(held, "sender", sender);
 	json_object_set_string_member(held, "sender_key", sender_key);
-	json_object_set_object_member(held, "payload", json_object_ref(payload));
-	g_queue_push_tail(&self->pending_to_device, held);
-
-	/* Make sure the sender is queried. */
-	users[0] = sender;
-	users[1] = NULL;
-	matrix_crypto_machine_track_users_internal(self, users);
-	/* they were just heard from: no long wait for their server */
-	user = matrix_crypto_machine_lookup_user_internal(self, sender);
-	if (user != NULL)
-		user->query_retry_us = MIN(user->query_retry_us, g_get_monotonic_time() + MATRIX_E2EE_QUERY_RETRY_US);
-	matrix_crypto_machine_query_outdated_internal(self);
+	json_object_set_int_member(held, "asked", (gint64)self->query_seq);
+	if (payload != NULL)
+		json_object_set_object_member(held, "payload", json_object_ref(payload));
+	return held;
 }
 
-/* Re-checks held payloads after a device list update. */
+/* Queues @held (taken) until its sender's devices are known. */
+static void
+hold(
+	MatrixCryptoMachine *self,
+	JsonObject          *held
+){
+	while (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE)
+		held_free(self, g_queue_pop_head(&self->pending_to_device));
+	g_queue_push_tail(&self->pending_to_device, held);
+	want_fresh_list(self, matrix_json_object_get_string(held, "sender"));
+}
+
+/* A message of @sender_key did not decrypt: gives the device a new session,
+ * now or once it is known. */
+static void
+unwedge_or_hold(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	const gchar         *sender_key
+){
+	GList *link;
+
+	if (matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key) != NULL)
+	{
+		unwedge(self, sender, sender_key);
+		return;
+	}
+	/* These cost their sender nothing: they never push out a payload, and
+	 * one per key does. */
+	if (g_queue_get_length(&self->pending_to_device) >= MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 2)
+		return;
+	for (link = self->pending_to_device.head; link != NULL; link = link->next)
+	{
+		if (!json_object_has_member(link->data, "payload") &&
+		    g_strcmp0(matrix_json_object_get_string(link->data, "sender_key"), sender_key) == 0 &&
+		    g_strcmp0(matrix_json_object_get_string(link->data, "sender"), sender) == 0)
+			return;
+	}
+	hold(self, held_new(self, sender, sender_key, NULL));
+}
+
+/* Looks at what is held again, after a device list update. */
 void
 matrix_crypto_machine_process_pending_to_device_internal(
 	MatrixCryptoMachine *self
 ){
+	g_autoptr(GPtrArray) ask = NULL;
 	GQueue still;
 	JsonObject *held;
+	guint i;
 
+	ask = g_ptr_array_new_with_free_func(g_free);
 	g_queue_init(&still);
 	while ((held = g_queue_pop_head(&self->pending_to_device)) != NULL)
 	{
 		const gchar *sender;
 		const gchar *sender_key;
+		JsonObject *payload;
 		MatrixDevice *device;
 		MatrixUserDevices *user;
+		gint64 asked;
 
 		sender = matrix_json_object_get_string(held, "sender");
 		sender_key = matrix_json_object_get_string(held, "sender_key");
+		payload = matrix_json_get_object(held, "payload");
+		if (!matrix_json_object_get_int(held, "asked", &asked))
+			asked = 0;
 		device = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key);
 		user = matrix_crypto_machine_lookup_user_internal(self, sender);
-		if (device != NULL)
-			check_and_dispatch(self, sender, sender_key, matrix_json_get_object(held, "payload"), device);
-		else if (user != NULL && user->outdated)
+		if (device != NULL && payload != NULL)
+			check_and_dispatch(self, sender, sender_key, payload, device);
+		else if (device != NULL)
+			unwedge(self, sender, sender_key);
+		else if (user == NULL || user->listed_seq <= (guint64)asked)
 		{
+			/* not asked since it came */
 			g_queue_push_tail(&still, held);
+			g_ptr_array_add(ask, g_strdup(sender));
 			continue;
 		}
-		else
+		else if (payload != NULL)
+		{
 			matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
 			                                                "Dropped an Olm message from a device its sender "
 			                                                "does not list");
-		matrix_e2ee_json_wipe_object(held);
-		json_object_unref(held);
+			olm_drop_provisional(self, sender_key);
+		}
+		held_free(self, held);
 	}
 	self->pending_to_device = still;
+	for (i = 0; i < ask->len; i++)
+		want_fresh_list(self, g_ptr_array_index(ask, i));
+}
+
+/*
+ * Decrypts an Olm message and checks what it says about itself.
+ *
+ * Returns: (transfer full) (nullable): the held record of the payload,
+ *   stored together with the keys that decrypting it used up; or %NULL,
+ *   with @wedged telling whether the sender needs a new session, and
+ *   @warning set to what is wrong with a message that did decrypt
+ */
+static JsonObject *
+open_olm_message(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	const gchar         *sender_key,
+	guint                message_type,
+	const gchar         *body,
+	gboolean            *wedged,
+	const gchar        **warning,
+	MatrixError         *warning_code
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) plaintext = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	JsonObject *payload;
+	JsonObject *held;
+	MatrixOlmEntry *entry;
+	const gchar *recipient_ed25519;
+	gconstpointer data;
+	gsize len;
+
+	*warning = NULL;
+	plaintext = olm_decrypt(self, sender, sender_key, message_type, body, wedged, &entry, &error);
+	if (plaintext == NULL)
+	{
+		g_debug("E2EE: Olm decryption failed: %s", error->message);
+		return NULL;
+	}
+	data = g_bytes_get_data(plaintext, &len);
+	if (len > MATRIX_E2EE_MAX_PLAINTEXT)
+		return NULL;
+	node = matrix_json_parse_object(data, len, &error);
+	if (node == NULL)
+	{
+		*warning = "Dropped an Olm message with a malformed payload";
+		*warning_code = MATRIX_ERROR_PROTOCOL;
+		return NULL;
+	}
+	payload = json_node_get_object(node);
+
+	/* The payload must bind exactly this sender and us. */
+	recipient_ed25519 = matrix_json_object_get_string(matrix_json_get_object(payload, "recipient_keys"), "ed25519");
+	if (g_strcmp0(matrix_json_object_get_string(payload, "sender"), sender) != 0 ||
+	    g_strcmp0(matrix_json_object_get_string(payload, "recipient"), self->user_id) != 0 ||
+	    recipient_ed25519 == NULL || g_strcmp0(recipient_ed25519, self->ed25519) != 0 ||
+	    matrix_json_object_get_string(matrix_json_get_object(payload, "keys"), "ed25519") == NULL ||
+	    matrix_json_object_get_string(payload, "type") == NULL || matrix_json_get_object(payload, "content") == NULL)
+	{
+		*warning = "Dropped an Olm message whose sender, recipient or keys do not match";
+		*warning_code = MATRIX_ERROR_UNTRUSTED;
+		matrix_json_wipe(node);
+		return NULL;
+	}
+	held = held_new(self, sender, sender_key, payload);
+	held_save(self, held, plaintext, entry);
+	return held;
 }
 
 /* Handles an m.room.encrypted to-device event. */
@@ -1051,21 +1489,19 @@ matrix_crypto_machine_handle_olm_event_internal(
 	JsonObject          *event
 ){
 	g_autoptr(GError) error = NULL;
-	g_autoptr(GBytes) plaintext = NULL;
-	g_autoptr(JsonNode) node = NULL;
+	MatrixStore *store;
 	JsonObject *content;
 	JsonObject *mine;
-	JsonObject *payload;
+	JsonObject *held;
 	const gchar *sender;
 	const gchar *sender_key;
 	const gchar *body;
-	const gchar *recipient_ed25519;
-	gconstpointer data;
-	gsize len;
+	const gchar *warning;
+	MatrixError warning_code;
 	gint64 message_type;
+	gboolean batched;
 	gboolean wedged;
 	MatrixDevice *device;
-	MatrixUserDevices *user;
 
 	sender = matrix_json_object_get_string(event, "sender");
 	content = matrix_json_get_object(event, "content");
@@ -1086,60 +1522,33 @@ matrix_crypto_machine_handle_olm_event_internal(
 	if (strcmp(sender_key, self->curve25519) == 0)
 		return;
 
-	/* 2. Decrypt. */
-	plaintext = olm_decrypt(self, sender, sender_key, (guint)message_type, body, &wedged, &error);
-	if (plaintext == NULL)
+	/* 2. and 3. Decrypt and check, everything that writes in one batch:
+	 * the used one-time key, the session and the payload are on disk
+	 * together or not at all, and then the server still has the message.
+	 * A store without batches, or one in a batch already, writes them in
+	 * this order.  Nothing here runs anybody else's code. */
+	store = matrix_crypto_machine_get_store_internal(self);
+	batched = store != NULL && matrix_store_begin_batch(store, NULL);
+	warning_code = MATRIX_ERROR_FAILED;
+	held = open_olm_message(self, sender, sender_key, (guint)message_type, body, &wedged, &warning, &warning_code);
+	if (batched && !matrix_store_commit_batch(store, &error))
+		g_warning("E2EE: could not persist a received Olm message: %s", error->message);
+	if (held == NULL)
 	{
-		g_debug("E2EE: Olm decryption failed: %s", error->message);
+		if (warning != NULL)
+			matrix_crypto_machine_security_warning_internal(self, warning_code, warning);
 		if (wedged)
-			unwedge(self, sender, sender_key);
-		return;
-	}
-	data = g_bytes_get_data(plaintext, &len);
-	if (len > MATRIX_E2EE_MAX_PLAINTEXT)
-		return;
-	node = matrix_json_parse_object(data, len, &error);
-	if (node == NULL)
-	{
-		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_PROTOCOL,
-		                                                "Dropped an Olm message with a malformed payload");
-		return;
-	}
-	payload = json_node_get_object(node);
-
-	/* 3. The payload must bind exactly this sender and us. */
-	recipient_ed25519 = matrix_json_object_get_string(matrix_json_get_object(payload, "recipient_keys"), "ed25519");
-	if (g_strcmp0(matrix_json_object_get_string(payload, "sender"), sender) != 0 ||
-	    g_strcmp0(matrix_json_object_get_string(payload, "recipient"), self->user_id) != 0 ||
-	    recipient_ed25519 == NULL || g_strcmp0(recipient_ed25519, self->ed25519) != 0 ||
-	    matrix_json_object_get_string(matrix_json_get_object(payload, "keys"), "ed25519") == NULL ||
-	    matrix_json_object_get_string(payload, "type") == NULL || matrix_json_get_object(payload, "content") == NULL)
-	{
-		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
-		                                                "Dropped an Olm message whose sender, recipient or keys "
-		                                                "do not match");
-		matrix_json_wipe(node);
+			unwedge_or_hold(self, sender, sender_key);
 		return;
 	}
 
-	/* 4. Bind to the sender's device; hold if it is not known yet. */
+	/* 4. Bind to the sender's device; wait for it if it is not known. */
 	device = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key);
-	user = matrix_crypto_machine_lookup_user_internal(self, sender);
-	if (device != NULL)
-		check_and_dispatch(self, sender, sender_key, payload, device);
-	else if (user == NULL || user->outdated || !user->tracked)
+	if (device == NULL)
 	{
-		/* The held copy keeps the payload alive: no wipe here; it is
-		 * wiped by its last owner (json-glib frees it). */
-		hold_payload(self, sender, sender_key, payload);
+		hold(self, held);
 		return;
 	}
-	else
-	{
-		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED,
-		                                                "Dropped an Olm message from a device its sender does "
-		                                                "not list");
-		olm_drop_provisional(self, sender_key);
-	}
-	matrix_json_wipe(node);
+	check_and_dispatch(self, sender, sender_key, matrix_json_get_object(held, "payload"), device);
+	held_free(self, held);
 }

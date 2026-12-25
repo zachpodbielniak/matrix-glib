@@ -45,7 +45,7 @@ Accessors: =get_user_id()=, =get_device_id()=, =get_ed25519_key()=, =get_curve25
 
 * Sync integration
 
-The machine handles the E2EE sections of every batch in this order: to-device events (Olm decryption, room keys, key requests, withheld notices, secret requests, verification), then =device_lists= (=changed= marks tracked users outdated, =left= stops tracking but keeps what is known), then key counts. After the batch (=synced=) outdated users are queried and keys topped up.
+The machine handles the E2EE sections of every batch in this order: =device_lists= (=changed= marks tracked users outdated, =left= stops tracking but keeps what is known), then to-device events (Olm decryption, room keys, key requests, withheld notices, secret requests, verification), then key counts. The lists come first because one batch often brings both the news of a device and its first message: judged by the old list, that message came from a device that does not exist. After the batch (=synced=) outdated users are queried and keys topped up.
 
 =MatrixSyncV2= emits its E2EE signals *before* it applies the rooms of the same batch, so room keys that arrive with a batch are in place when that batch's timeline is decrypted. If the batch then fails to persist it is retried; to-device handling tolerates seeing an event twice (a duplicate room key is ignored, a replayed Olm message fails to decrypt).
 
@@ -116,9 +116,10 @@ All records are JSON in the =MatrixStore= pickles table (kind, id); everything s
 | =e2ee.outbound= | =<room id>= | outbound session pickle, creation time, message count, rotation limits, devices shared with (and their Curve25519 key), withheld notices sent, invalidated |
 | =e2ee.megolm_index= | =<session id>¦<index>= | replay record: event id and =origin_server_ts= |
 | =e2ee.megolm_index_max= | =<session id>= | the session's replay bound: the largest index recorded (=max=) |
-| =e2ee.user= | =<user id>= | tracked flag, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
+| =e2ee.held= | =<number>= | a decrypted to-device payload not acted on yet: the payload and the provisional session it came over, sealed with the pickle key; sender and sender key |
+| =e2ee.user= | =<user id>= | tracked flag, whether the list was ever fetched, since when the user's server has not answered key claims, verified device key objects with local trust and deleted flag, cross-signing key objects, verified master key, previously verified, changed |
 
-The Olm and outbound sessions belong to the account that made them. When the stored account is another device's (the store is used again after a new login) or missing, start deletes both kinds before it writes the new account; inbound sessions, devices and trust stay.
+The Olm and outbound sessions belong to the account that made them. When the stored account is another device's (the store is used again after a new login) or missing, start deletes both kinds, and the held payloads, before it writes the new account; inbound sessions, devices and trust stay.
 
 (The separator is the ASCII =|=.) The backup state is the store value =e2ee.backup=. Trust is never read back as such: the "trusted" flag of an inbound session is re-derived from its source, stored device keys are re-verified on load. The secret store holds =e2ee-pickle-key=, =e2ee-cross-signing-master=, =e2ee-cross-signing-self-signing=, =e2ee-cross-signing-user-signing= and =e2ee-megolm-backup= (all 32 raw bytes).
 

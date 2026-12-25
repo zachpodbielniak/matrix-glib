@@ -6,8 +6,8 @@
  * Not installed; everything here is G_GNUC_INTERNAL.  Sync v2 and
  * simplified sliding sync feed the same machinery: both hand the
  * end-to-end-encryption sections to MatrixSyncProvider's signals through
- * matrix_sync_emit_e2ee_internal() (to-device first, before any room is
- * processed), then the rooms through matrix_client_process_sync_async_internal(),
+ * matrix_sync_emit_e2ee_internal() (device lists, then to-device, before any
+ * room is processed), then the rooms through matrix_client_process_sync_async_internal(),
  * and both keep the client's MatrixSyncProgress current.
  */
 

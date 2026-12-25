@@ -1626,6 +1626,7 @@ typedef struct
 	GHashTable  *withhold;   /* MatrixDevice* -> code */
 	gchar       *verification_peer;   /* in-room verification: the other user */
 	MatrixOutboundEntry *dedicated;  /* its one-message session (owned) */
+	JsonObject  *encrypted;  /* the result, while the ratchet is being stored */
 	GHashTable  *asked;      /* members (user id -> MatrixMembership) as of the running /members request, or NULL */
 } EncryptJob;
 
@@ -1646,6 +1647,7 @@ encrypt_job_free(
 	g_clear_pointer(&job->withhold, g_hash_table_unref);
 	g_free(job->verification_peer);
 	g_clear_pointer(&job->dedicated, matrix_outbound_entry_free);
+	g_clear_pointer(&job->encrypted, json_object_unref);
 	g_free(job);
 }
 
@@ -1913,7 +1915,37 @@ send_withheld(
 	matrix_crypto_machine_send_to_device_internal(self, "m.room_key.withheld", messages, on_withheld_sent, NULL);
 }
 
-/* Megolm-encrypts the job's event and finishes the job. */
+/* The advanced ratchet is on disk (or is not): the event may be sent. */
+static void
+on_ratchet_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	EncryptJob *job;
+	GError *error;
+
+	task = user_data;
+	self = g_object_ref(g_task_get_source_object(task));
+	job = g_task_get_task_data(task);
+	error = NULL;
+	if (matrix_store_flush_finish(MATRIX_STORE(source), result, &error))
+		finish_job(self, task, g_steal_pointer(&job->encrypted), NULL);
+	else
+	{
+		g_warning("E2EE: not sending an event whose session could not be stored: %s", error->message);
+		finish_job(self, task, NULL, error);
+	}
+	matrix_crypto_machine_op_end_internal(self);
+	g_object_unref(self);
+}
+
+/* Megolm-encrypts the job's event and finishes the job once the session
+ * that did is stored: were the event sent first, a crash in between would
+ * bring back the session as it was, and the next message would use the
+ * same message key again. */
 static void
 encrypt_and_finish(
 	MatrixCryptoMachine *self,
@@ -1921,6 +1953,7 @@ encrypt_and_finish(
 	MatrixOutboundEntry *entry
 ){
 	EncryptJob *job;
+	MatrixStore *store;
 	g_autoptr(JsonObject) payload = NULL;
 	g_autoptr(GBytes) plaintext = NULL;
 	g_autofree gchar *json = NULL;
@@ -1957,7 +1990,16 @@ encrypt_and_finish(
 	relates = matrix_json_get_object(job->content, "m.relates_to");
 	if (relates != NULL)
 		json_object_set_object_member(result, "m.relates_to", matrix_e2ee_json_deep_copy(relates));
-	finish_job(self, task, result, NULL);
+	store = matrix_crypto_machine_get_store_internal(self);
+	if (entry->dedicated || store == NULL)
+	{
+		/* a dedicated session is never used again */
+		finish_job(self, task, result, NULL);
+		return;
+	}
+	job->encrypted = result;
+	matrix_crypto_machine_op_begin_internal(self);
+	matrix_store_flush_async(store, NULL, on_ratchet_stored, task);
 }
 
 static void
@@ -2008,6 +2050,55 @@ on_room_keys_sent(
 	encrypt_and_finish(self, task, entry);
 }
 
+/*
+ * keyless_error:
+ *
+ * After the claim: whether a device that has to get the key has no Olm
+ * session because of a failure that may pass, a claim that failed
+ * (@claim_error) or one its server did not answer.  Sent now, the message
+ * would be unreadable there for good, although it counts as sent; the job
+ * fails instead, for the sender to try again.  A device whose server
+ * answered and had no key for it does not count: it is told (m.no_olm),
+ * and does not hold up the room.
+ *
+ * Returns: (transfer full) (nullable): the error, or %NULL to go on
+ */
+static GError *
+keyless_error(
+	MatrixCryptoMachine *self,
+	EncryptJob          *job,
+	MatrixOutboundEntry *entry,
+	const GError        *claim_error
+){
+	guint i;
+
+	for (i = 0; i < job->share->len; i++)
+	{
+		g_autofree gchar *pair = NULL;
+		MatrixDevice *device;
+		MatrixUserDevices *user;
+
+		device = g_ptr_array_index(job->share, i);
+		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
+		if (g_hash_table_contains(entry->shared, pair) || device->curve25519 == NULL ||
+		    matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
+			continue;
+		if (claim_error != NULL)
+		{
+			GError *error = g_error_copy(claim_error);
+
+			g_prefix_error(&error, "Could not give device %s of %s the key: ", device->device_id, device->user_id);
+			return error;
+		}
+		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
+		if (user != NULL && matrix_user_devices_awaited_internal(user))
+			return g_error_new(MATRIX_ERROR, MATRIX_ERROR_HTTP,
+			                   "Could not give device %s of %s the key: their server does not answer",
+			                   device->device_id, device->user_id);
+	}
+	return NULL;
+}
+
 static void
 on_job_olm_ready(
 	GObject      *source,
@@ -2030,13 +2121,18 @@ on_job_olm_ready(
 	task = user_data;
 	job = g_task_get_task_data(task);
 	error = NULL;
-	if (!matrix_crypto_machine_ensure_olm_finish_internal(self, result, &olm_error))
-		g_debug("E2EE: claiming one-time keys failed: %s", olm_error->message);
+	matrix_crypto_machine_ensure_olm_finish_internal(self, result, &olm_error);
 	entry = job_entry(self, job);
 	if (entry == NULL)
 	{
 		finish_job(self, task, NULL, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED,
 		                                                 "The outbound session disappeared"));
+		return;
+	}
+	error = keyless_error(self, job, entry, olm_error);
+	if (error != NULL)
+	{
+		finish_job(self, task, NULL, error);
 		return;
 	}
 
@@ -2170,6 +2266,31 @@ share_and_encrypt(
 	matrix_crypto_machine_ensure_olm_async_internal(self, job->share, NULL, on_job_olm_ready, task);
 }
 
+static void query_job_devices(MatrixCryptoMachine *self, GTask *task);
+
+/* Whether nobody ever told us the devices of some recipient, not counting
+ * those whose own server does not answer (#1001: it cannot hold up the
+ * room; they are asked for again on its back-off). */
+static gboolean
+unlisted_recipient(
+	MatrixCryptoMachine *self,
+	EncryptJob          *job
+){
+	GHashTableIter iter;
+	gpointer key;
+
+	g_hash_table_iter_init(&iter, job->users);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+	{
+		MatrixUserDevices *user;
+
+		user = matrix_crypto_machine_lookup_user_internal(self, key);
+		if (user != NULL && !user->listed && user->query_failures == 0)
+			return TRUE;
+	}
+	return FALSE;
+}
+
 static void
 on_job_devices(
 	GObject      *source,
@@ -2178,14 +2299,57 @@ on_job_devices(
 ){
 	MatrixCryptoMachine *self;
 	GTask *task;
-	g_autoptr(GError) error = NULL;
+	GError *error;
+	gboolean unlisted;
 
 	self = MATRIX_CRYPTO_MACHINE(source);
 	task = user_data;
-	if (!matrix_crypto_machine_ensure_devices_finish_internal(self, result, &error))
+	error = NULL;
+	unlisted = unlisted_recipient(self, g_task_get_task_data(task));
+	if (matrix_crypto_machine_ensure_devices_finish_internal(self, result, &error))
+	{
+		/* one query names MATRIX_E2EE_MAX_QUERY_USERS users at most */
+		if (unlisted)
+		{
+			query_job_devices(self, task);
+			return;
+		}
+	}
+	else if (unlisted)
+	{
+		/* Their devices would neither get the key nor be told. */
+		g_prefix_error(&error, "Could not ask for the devices of a recipient: ");
+		finish_job(self, task, NULL, error);
+		return;
+	}
+	else
+	{
 		/* Stale lists only mean fewer recipients; never more. */
 		g_debug("E2EE: device query before sending failed: %s", error->message);
+		g_error_free(error);
+	}
 	share_and_encrypt(self, task);
+}
+
+/* Refreshes the device lists of the job's recipients. */
+static void
+query_job_devices(
+	MatrixCryptoMachine *self,
+	GTask               *task
+){
+	EncryptJob *job;
+	g_autoptr(GPtrArray) ids = NULL;
+	GHashTableIter iter;
+	gpointer key;
+
+	job = g_task_get_task_data(task);
+	ids = g_ptr_array_new();
+	g_hash_table_iter_init(&iter, job->users);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		g_ptr_array_add(ids, key);
+	g_ptr_array_add(ids, NULL);
+	matrix_crypto_machine_ensure_devices_async_internal(self, (const gchar * const *)ids->pdata, NULL,
+	                                                    on_job_devices, task);
 }
 
 /* The job at the head of @room_id's queue: the only one that runs. */
@@ -2253,7 +2417,6 @@ collect_members(
 	EncryptJob *job;
 	GHashTable *fetched;
 	GListModel *members;
-	g_autoptr(GPtrArray) ids = NULL;
 	GHashTableIter iter;
 	gpointer key;
 	guint i;
@@ -2287,14 +2450,7 @@ collect_members(
 			g_hash_table_remove(job->users, user_id);
 	}
 	g_hash_table_add(job->users, g_strdup(self->user_id));
-
-	ids = g_ptr_array_new();
-	g_hash_table_iter_init(&iter, job->users);
-	while (g_hash_table_iter_next(&iter, &key, NULL))
-		g_ptr_array_add(ids, key);
-	g_ptr_array_add(ids, NULL);
-	matrix_crypto_machine_ensure_devices_async_internal(self, (const gchar * const *)ids->pdata, NULL,
-	                                                    on_job_devices, task);
+	query_job_devices(self, task);
 }
 
 static void
@@ -2317,7 +2473,7 @@ on_members_fetched(
 	task = user_data;
 	job = g_task_get_task_data(task);
 	error = NULL;
-	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
+	root = matrix_crypto_machine_request_finish_passing_internal(self, result, &error);
 	if (root == NULL)
 	{
 		/* Without the full member list members could silently miss the

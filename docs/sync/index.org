@@ -39,7 +39,7 @@ Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must
 | =one-time-keys-count= (=JsonObject= counts, nullable =GStrv=) | =device_one_time_keys_count= (non-negative integers only) and =device_unused_fallback_key_types= (=NULL= when the server did not send it) |
 | =synced= (=gboolean= initial) | a batch was processed and its token committed |
 
-The E2EE signals are emitted *before* the batch's rooms are processed (since v0.3.0), so room keys arriving in a batch are in place when its timeline is decrypted, and before its token is committed. If processing fails or the process dies, the batch (and its to-device messages) is delivered again; the E2EE machine tolerates that (a duplicate room key is ignored, a replayed Olm message fails to decrypt, Megolm replay detection allows the same event again). See [[file:../e2ee/machine.org][machine.org]].
+The E2EE signals come in the order =device-lists-changed=, =to-device-event= (each), =one-time-keys-count=: a batch that brings a new device and its first message says so first. They are emitted *before* the batch's rooms are processed (since v0.3.0), so room keys arriving in a batch are in place when its timeline is decrypted, and before its token is committed. If processing fails or the process dies, the batch (and its to-device messages) is delivered again; the E2EE machine tolerates that (a duplicate room key is ignored, a replayed Olm message fails to decrypt, Megolm replay detection allows the same event again). See [[file:../e2ee/machine.org][machine.org]].
 
 * MatrixSyncV2
 

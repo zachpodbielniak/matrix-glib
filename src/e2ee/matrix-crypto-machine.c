@@ -772,10 +772,55 @@ matrix_crypto_machine_request_finish_internal(
 	return matrix_http_request_finish(self->http, result, NULL, error);
 }
 
+/*
+ * matrix_crypto_machine_request_finish_passing_internal:
+ *
+ * As matrix_crypto_machine_request_finish_internal(), for the requests a
+ * message waits for before it can be encrypted.  A failure that may pass
+ * (no answer, HTTP 429 or 5xx, whatever errcode came with it) is
+ * reported as %MATRIX_ERROR_HTTP, or kept when it is the server's
+ * %MATRIX_SERVER_ERROR_LIMIT_EXCEEDED: what the send queue tries again,
+ * as it only sees the error and not the status.  Any other status without
+ * an errcode is %MATRIX_ERROR_FAILED.
+ */
+JsonNode *
+matrix_crypto_machine_request_finish_passing_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	GError *local_error;
+	JsonNode *root;
+	guint status;
+
+	if (g_async_result_is_tagged(result, matrix_crypto_machine_request_internal))
+		return g_task_propagate_pointer(G_TASK(result), error);
+	local_error = NULL;
+	status = 0;
+	root = matrix_http_request_finish(self->http, result, &status, &local_error);
+	if (root != NULL)
+		return root;
+	if (local_error->domain == MATRIX_SERVER_ERROR && (status == 429 || status >= 500) &&
+	    local_error->code != MATRIX_SERVER_ERROR_LIMIT_EXCEEDED)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_HTTP, local_error->message);
+		g_error_free(local_error);
+	}
+	else if (g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_HTTP) && status != 0 && status != 429 &&
+	         status < 500)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, local_error->message);
+		g_error_free(local_error);
+	}
+	else
+		g_propagate_error(error, local_error);
+	return NULL;
+}
+
 /* ── Persistence ─────────────────────────────────────────────────────── */
 
-/* Stores @record (serialised) under (@kind, @id).  The record may carry
- * encrypted pickles, never raw keys. */
+/* Stores @record (serialised) under (@kind, @id), or removes what is there
+ * (%NULL).  The record may carry encrypted pickles, never raw keys. */
 gboolean
 matrix_crypto_machine_save_internal(
 	MatrixCryptoMachine *self,
@@ -791,9 +836,10 @@ matrix_crypto_machine_save_internal(
 	store = matrix_crypto_machine_get_store_internal(self);
 	if (store == NULL)
 		return FALSE;
-	json = record != NULL ? matrix_json_object_to_string(record) : g_strdup("");
+	json = record != NULL ? matrix_json_object_to_string(record) : NULL;
 	ok = matrix_store_set_pickle(store, kind, id, json, &error);
-	matrix_secure_wipe(json, strlen(json));
+	if (json != NULL)
+		matrix_secure_wipe(json, strlen(json));
 	if (!ok)
 		g_warning("E2EE: could not persist a %s record: %s", kind, error->message);
 	return ok;
@@ -1139,7 +1185,7 @@ on_to_device_sent(
 
 	task = user_data;
 	error = NULL;
-	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
+	root = matrix_crypto_machine_request_finish_passing_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
 	if (root == NULL)
 		g_task_return_error(task, error);
 	else
@@ -1425,10 +1471,10 @@ handle_key_counts(
 		self->fallback_needed = TRUE;
 }
 
-/* Handles the E2EE sections of a sync response: to-device events first
- * (room keys must be in place before the batch's timeline is
- * decrypted), then device list changes and key counts.  Used by the sync
- * signal handlers and by tests. */
+/* Handles the E2EE sections of a sync response in the order the sync
+ * providers do (matrix_sync_emit_e2ee_internal()): device list changes,
+ * to-device events, key counts, all before the batch's timeline.  Used by
+ * tests. */
 void
 matrix_crypto_machine_handle_sync_internal(
 	MatrixCryptoMachine *self,
@@ -1442,16 +1488,6 @@ matrix_crypto_machine_handle_sync_internal(
 
 	if (!self->ready)
 		return;
-	events = matrix_json_get_array(matrix_json_get_object(response, "to_device"), "events");
-	for (i = 0; events != NULL && i < json_array_get_length(events); i++)
-	{
-		JsonNode *element;
-
-		element = json_array_get_element(events, i);
-		if (JSON_NODE_HOLDS_OBJECT(element))
-			matrix_crypto_machine_handle_to_device_internal(self, json_node_get_object(element));
-	}
-
 	lists = matrix_json_get_object(response, "device_lists");
 	if (lists != NULL)
 	{
@@ -1464,6 +1500,16 @@ matrix_crypto_machine_handle_sync_internal(
 		                                    matrix_id_is_valid_user_id, MATRIX_E2EE_MAX_QUERY_USERS);
 		matrix_crypto_machine_mark_outdated_internal(self, (const gchar * const *)changed,
 		                                             (const gchar * const *)left);
+	}
+
+	events = matrix_json_get_array(matrix_json_get_object(response, "to_device"), "events");
+	for (i = 0; events != NULL && i < json_array_get_length(events); i++)
+	{
+		JsonNode *element;
+
+		element = json_array_get_element(events, i);
+		if (JSON_NODE_HOLDS_OBJECT(element))
+			matrix_crypto_machine_handle_to_device_internal(self, json_node_get_object(element));
 	}
 
 	counts = matrix_json_get_object(response, "device_one_time_keys_count");
@@ -1678,6 +1724,10 @@ on_cross_signing_loaded(
 	matrix_crypto_machine_recompute_trust_internal(self);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_READY]);
 
+	/* Payloads received before the restart and not acted on yet: those
+	 * whose device is known now, the others once it is. */
+	matrix_crypto_machine_process_pending_to_device_internal(self);
+
 	/* Publish keys; start completes once they are on the server. */
 	upload_keys(self, task);
 }
@@ -1764,6 +1814,7 @@ on_stored_read(
 	matrix_crypto_machine_restore_users_internal(self, stored->users);
 	matrix_crypto_machine_restore_olm_internal(self, stored->olm);
 	matrix_crypto_machine_restore_megolm_internal(self, stored->inbound, stored->outbound, stored->replay_max);
+	matrix_crypto_machine_restore_held_internal(self, stored->held);
 	matrix_crypto_machine_restore_backup_internal(self, stored->backup);
 	matrix_crypto_stored_free_internal(stored);
 

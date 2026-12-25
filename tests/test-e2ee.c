@@ -765,6 +765,17 @@ stored_olm_count(
 	return ids != NULL ? g_strv_length(ids) : 0;
 }
 
+/* Payloads @device has stored until they are acted on. */
+static guint
+stored_held_count(
+	E2eeDevice *device
+){
+	g_auto(GStrv) ids = NULL;
+
+	ids = matrix_store_list_pickle_ids(device->store, MATRIX_E2EE_KIND_HELD, NULL);
+	return ids != NULL ? g_strv_length(ids) : 0;
+}
+
 /*
  * Sends @to one pre-key Olm message from a brand new account (a device
  * nobody has ever listed) whose payload claims @claimed_sender, using a
@@ -846,9 +857,12 @@ deliver_prekey_from_stranger(
  * session before anything said who sent it, and the sender key in the
  * envelope is the sender's word -- so pre-key messages under made-up
  * keys grew the session table and the store without bound.  A session
- * from a key no known device has is now provisional: never stored, at
- * most MATRIX_E2EE_MAX_PROVISIONAL_OLM sender keys of them, and dropped
- * at once when the claimed sender lists no such device.
+ * from a key no known device has is now provisional: never among the
+ * stored sessions, at most MATRIX_E2EE_MAX_PROVISIONAL_OLM sender keys of
+ * them, and dropped with everything stored for it once a list fetched
+ * after the message shows no such device.  However many there are, one
+ * user's list is not asked for more than once per
+ * MATRIX_E2EE_QUERY_RETRY_US.
  */
 static void
 test_olm_prekey_flood_bounded(void)
@@ -856,6 +870,8 @@ test_olm_prekey_flood_bounded(void)
 	Pair p;
 	guint sessions;
 	guint stored;
+	guint warnings;
+	guint queries;
 	guint i;
 
 	pair_setup(&p, TRUE);
@@ -864,18 +880,41 @@ test_olm_prekey_flood_bounded(void)
 	stored = stored_olm_count(p.bob);
 	g_assert_cmpuint(stored, >=, 1);
 
-	/* Claiming a user whose device list is known and up to date: the
-	 * device is not on it, so the session goes with the message. */
-	for (i = 0; i < 16; i++)
-		deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
+	/* Claiming a user whose device list is known and up to date: it is
+	 * asked for again, once, and the device is not on it, so the session
+	 * goes with the message. */
+	warnings = p.bob->warnings;
+	queries = mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query");
+	deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
+	g_assert_cmpuint(stored_held_count(p.bob), ==, 1);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(p.bob->warnings, ==, warnings + 1);
 	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), ==, sessions);
 	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
+	g_assert_cmpuint(stored_held_count(p.bob), ==, 0);
+	for (i = 0; i < 16; i++)
+	{
+		deliver_prekey_from_stranger(p.bob, E2EE_USER_A);
+		e2ee_settle(p.alice, p.bob, NULL);
+	}
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 1);
+	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
+	matrix_crypto_machine_lookup_user_internal(p.bob->machine, E2EE_USER_A)->query_retry_us = 0;
+	matrix_crypto_machine_after_sync_internal(p.bob->machine);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, "/_matrix/client/v3/keys/query"), ==, queries + 2);
+	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), ==, sessions);
+	g_assert_cmpuint(stored_held_count(p.bob), ==, 0);
 
-	/* Claiming a user nobody knows yet (the payload is held): kept in
-	 * memory, bounded, and never stored. */
+	/* Claiming a user nobody knows yet (the payload is held): bounded,
+	 * and never among the stored sessions. */
 	for (i = 0; i < MATRIX_E2EE_MAX_PROVISIONAL_OLM + 16; i++)
 		deliver_prekey_from_stranger(p.bob, "@mallory:example.org");
 	g_assert_cmpuint(g_hash_table_size(p.bob->machine->olm), <=, sessions + MATRIX_E2EE_MAX_PROVISIONAL_OLM);
+	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
+	for (i = 0; i < MATRIX_E2EE_MAX_PENDING_TO_DEVICE; i++)
+		deliver_prekey_from_stranger(p.bob, "@mallory:example.org");
+	g_assert_cmpuint(stored_held_count(p.bob), <=, MATRIX_E2EE_MAX_PENDING_TO_DEVICE);
 	g_assert_cmpuint(stored_olm_count(p.bob), ==, stored);
 
 	pair_teardown(&p);

@@ -209,7 +209,7 @@ Contract tests for =MatrixCryptoProvider= written against the *abstract* API onl
 
 ** test-send.c
 
-12 tests under =/send/=: local and remote echo, retries and failures with ordering, cancel, the encrypted-room refusal without an encryptor (including entries queued before encryption), sending through an encryptor, message shapes (reply without fallback, threads, edits, polls, stickers, location), the request shape of every room and client action, login/restore/logout, homeserver mismatch, the media cache key. See [[file:../client/index.org][client]].
+Tests under =/send/=: local and remote echo, retries and failures with ordering, cancel, the encrypted-room refusal without an encryptor (including entries queued before encryption), sending through an encryptor, an encryptor that fails for a moment or for good, events too large in the clear and once encrypted, message shapes (reply without fallback, threads, edits, polls, stickers, location), the request shape of every room and client action, login/restore/logout, homeserver mismatch, the media cache key. See [[file:../client/index.org][client]].
 
 ** test-e2ee-primitives.c
 
@@ -222,6 +222,10 @@ The client's main context never waits for the store: a test hook stalls every SQ
 ** test-e2ee.c
 
 The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to end (verified sender), withheld to unverified devices and the policy opt-ins, rotation, replay, room mismatch, unknown-device attribution, relations in the clear and encrypted attachments, device signature checks, every Olm payload binding broken in turn, unwedging (rate-limited), key request and forwarding between own devices (and refusal of unrequested or foreign forwarded keys), persistence across restarts (no session key in the store in clear; a wrong pickle key refused; a store read that fails refused, the identity kept). See [[file:../e2ee/olm-megolm.org][olm-megolm.org]].
+
+** test-e2ee-delivery.c
+
+No encrypted message is lost or left unreadable by a failure that passes, against =mock-e2ee.c= with failing queries (=fail_queries=), failing claims (=fail_claims=) and a silent remote server (=claim_failing=): a new device's first message, a pre-key message for a lost key, held payloads across a restart, the size of an encrypted event, and the ratchet stored before its message is sent. See [[file:../e2ee/olm-megolm.org][olm-megolm]].
 
 ** test-e2ee-trust.c
 

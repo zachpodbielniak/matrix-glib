@@ -51,6 +51,9 @@ typedef struct
 	JsonObject     *dehydrated;    /* user -> {device_id, device_data} (MSC3814) */
 	gboolean        limited;       /* the next syncs say "limited" (a gap) */
 	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
+	guint           fail_queries;  /* this many /keys/query get a 502 */
+	guint           fail_claims;   /* this many /keys/claim get a 502 */
+	const gchar    *claim_failing; /* /keys/claim: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
 } MockE2ee;
 
@@ -273,6 +276,12 @@ h_keys_query(
 	static const gchar *const outs[] = { "master_keys", "self_signing_keys", "user_signing_keys" };
 
 	server = user_data;
+	if (server->fail_queries > 0)
+	{
+		server->fail_queries--;
+		e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad gateway\"}");
+		return;
+	}
 	caller = e2ee_caller_user(server, request);
 	body = e2ee_parse(request->body);
 	wanted = json_object_get_object_member(body, "device_keys");
@@ -328,16 +337,28 @@ h_keys_claim(
 	GList *l;
 
 	server = user_data;
+	if (server->fail_claims > 0)
+	{
+		server->fail_claims--;
+		e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad gateway\"}");
+		return;
+	}
 	body = e2ee_parse(request->body);
 	wanted = json_object_get_object_member(body, "one_time_keys");
 	reply = json_object_new();
 	out = e2ee_child(reply, "one_time_keys");
+	e2ee_child(reply, "failures");
 	users = json_object_get_members(wanted);
 	for (l = users; l != NULL; l = l->next)
 	{
 		GList *devices;
 		GList *d;
 
+		if (g_strcmp0(l->data, server->claim_failing) == 0)
+		{
+			e2ee_child(e2ee_child(reply, "failures"), strchr(l->data, ':') + 1);
+			continue;
+		}
 		devices = json_object_get_members(json_object_get_object_member(wanted, l->data));
 		for (d = devices; d != NULL; d = d->next)
 		{
@@ -367,7 +388,6 @@ h_keys_claim(
 		g_list_free(devices);
 	}
 	g_list_free(users);
-	json_object_set_object_member(reply, "failures", json_object_new());
 	e2ee_reply(msg, 200, reply);
 }
 

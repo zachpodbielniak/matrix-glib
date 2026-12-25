@@ -131,6 +131,7 @@ typedef struct
 	guint           stop_after;
 	guint           to_device;
 	gchar         **changed;
+	gboolean        lists_first; /* the last to-device event came after them */
 	gchar         **left;
 	gint64          otk;
 	gchar         **fallback;
@@ -165,6 +166,8 @@ on_to_device(
 
 	f = user_data;
 	g_assert_cmpstr(json_object_get_string_member(event, "sender"), ==, "@bob:example.org");
+	/* the batch's news of devices came first: the event may be from one */
+	f->lists_first = f->changed != NULL;
 	f->to_device++;
 }
 
@@ -425,6 +428,7 @@ assert_initial_state(
 	/* E2EE signals. */
 	g_assert_cmpuint(f->to_device, ==, 1);
 	g_assert_cmpstr(f->changed[0], ==, "@bob:example.org");
+	g_assert_true(f->lists_first);
 	g_assert_null(f->changed[1]);
 	g_assert_cmpstr(f->left[0], ==, "@carol:example.org");
 	g_assert_cmpint(f->otk, ==, 42);

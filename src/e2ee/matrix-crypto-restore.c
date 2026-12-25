@@ -82,6 +82,7 @@ matrix_crypto_stored_free_internal(
 	g_clear_pointer(&stored->olm, g_ptr_array_unref);
 	g_clear_pointer(&stored->inbound, g_ptr_array_unref);
 	g_clear_pointer(&stored->outbound, g_ptr_array_unref);
+	g_clear_pointer(&stored->held, g_ptr_array_unref);
 	g_clear_pointer(&stored->backup, json_object_unref);
 	g_clear_pointer(&stored->replay_max, g_hash_table_unref);
 	g_free(stored);
@@ -205,6 +206,45 @@ read_kind(
 		g_ptr_array_add(out, loaded);
 	}
 	return out;
+}
+
+/*
+ * read_held:
+ * The payloads received but not acted on when the process ended
+ * (matrix-crypto-olm.c), oldest first (their ids are numbers of one
+ * length): each record's "payload" is the opened payload, its session the
+ * provisional Olm session it came over, if it came over one.
+ */
+static GPtrArray *
+read_held(
+	MatrixStore  *handle,
+	ReadRequest  *request,
+	GCancellable *cancellable,
+	GError      **error
+){
+	GPtrArray *held;
+	guint i;
+
+	held = read_kind(handle, request, MATRIX_E2EE_KIND_HELD, FALSE, FALSE, cancellable, error);
+	for (i = 0; held != NULL && i < held->len; )
+	{
+		MatrixCryptoLoaded *loaded = g_ptr_array_index(held, i);
+		g_autoptr(GError) open_error = NULL;
+		JsonObject *payload;
+
+		payload = matrix_crypto_held_open_internal(request->pickle_key, loaded->id, loaded->record, &open_error);
+		if (payload == NULL)
+		{
+			g_warning("E2EE: dropping an unreadable held message: %s", open_error->message);
+			g_ptr_array_remove_index(held, i);
+			continue;
+		}
+		json_object_set_object_member(loaded->record, "payload", payload);
+		if (json_object_has_member(loaded->record, "pickle"))
+			loaded->session = unpickle(request, MATRIX_E2EE_KIND_OLM, loaded->record);
+		i++;
+	}
+	return held;
 }
 
 /*
@@ -340,7 +380,7 @@ drop_sessions_of_another(
 	MatrixStore *handle,
 	GError     **error
 ){
-	static const gchar *const kinds[] = { MATRIX_E2EE_KIND_OLM, MATRIX_E2EE_KIND_OUTBOUND };
+	static const gchar *const kinds[] = { MATRIX_E2EE_KIND_OLM, MATRIX_E2EE_KIND_OUTBOUND, MATRIX_E2EE_KIND_HELD };
 	guint i;
 
 	for (i = 0; i < G_N_ELEMENTS(kinds); i++)
@@ -400,6 +440,7 @@ read_stored(
 	                                 &local_error)) == NULL ||
 	    (stored->outbound = read_kind(handle, request, MATRIX_E2EE_KIND_OUTBOUND, FALSE, TRUE, cancellable,
 	                                  &local_error)) == NULL ||
+	    (stored->held = read_held(handle, request, cancellable, &local_error)) == NULL ||
 	    (stored->replay_max = read_replay_max(handle, cancellable, &local_error)) == NULL)
 		goto failed;
 	{

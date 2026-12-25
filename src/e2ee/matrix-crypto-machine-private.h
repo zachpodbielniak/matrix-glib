@@ -51,6 +51,7 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_KIND_INDEX      "e2ee.megolm_index"
 #define MATRIX_E2EE_KIND_INDEX_MAX  "e2ee.megolm_index_max"
 #define MATRIX_E2EE_KIND_USER       "e2ee.user"
+#define MATRIX_E2EE_KIND_HELD       "e2ee.held"
 #define MATRIX_E2EE_KEY_BACKUP      "e2ee.backup"
 
 /* Secret store names (besides the pickle key). */
@@ -70,6 +71,10 @@ G_BEGIN_DECLS
  * asked about again: doubled each time up to the maximum. */
 #define MATRIX_E2EE_QUERY_RETRY_US         (10 * G_USEC_PER_SEC)
 #define MATRIX_E2EE_QUERY_RETRY_MAX_US     (600 * G_USEC_PER_SEC)
+/* A server that did not answer a key claim: this long, a message for its
+ * users' devices waits for it (the send fails and is tried again); after
+ * that it goes out without them, and they are told (m.no_olm). */
+#define MATRIX_E2EE_CLAIM_GRACE_MS         (G_GINT64_CONSTANT(60) * 1000)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
 #define MATRIX_E2EE_MAX_PROVISIONAL_OLM    (64)
 #define MATRIX_E2EE_MAX_UTD                (2000)
@@ -88,6 +93,8 @@ G_BEGIN_DECLS
 #define MATRIX_E2EE_MAX_WITHHELD           (2000)
 #define MATRIX_E2EE_MAX_PLAINTEXT          (64 * 1024)
 #define MATRIX_E2EE_UNWEDGE_INTERVAL_MS    (G_GINT64_CONSTANT(60) * 60 * 1000)
+/* After an unwedging that could not be sent. */
+#define MATRIX_E2EE_UNWEDGE_RETRY_MS       (G_GINT64_CONSTANT(60) * 1000)
 #define MATRIX_E2EE_OTK_TARGET_DIVISOR     (2)
 #define MATRIX_E2EE_TO_DEVICE_BATCH        (100)
 
@@ -151,6 +158,13 @@ typedef struct
 	guint               serial;     /* bumped on every "changed" notice */
 	guint               query_failures; /* queries in a row their server did not answer */
 	gint64              query_retry_us; /* monotonic: not asked again before this */
+	gboolean            listed;     /* their server ever answered a query (persisted) */
+	guint               querying;   /* queries about them on their way */
+	guint64             listed_seq; /* MatrixCryptoMachine.query_seq of the last one answered */
+	gint64              unlisted_us; /* monotonic: last asked about because of a device not listed */
+	gint64              unreachable_ms; /* since when their server does not answer key claims (persisted), or 0 */
+	guint               claim_failures; /* claims in a row it did not answer */
+	gint64              claim_retry_us; /* monotonic: once given up on, not claimed from before this */
 } MatrixUserDevices;
 
 G_GNUC_INTERNAL MatrixDevice *
@@ -284,7 +298,9 @@ struct _MatrixCryptoMachine
 	GHashTable           *users;         /* user_id -> MatrixUserDevices* */
 	gboolean              querying;
 	GPtrArray            *query_waiters; /* GTask* waiting for up-to-date lists */
-	GQueue                pending_to_device; /* PendingToDevice*, waiting on a query */
+	GQueue                pending_to_device; /* JsonObject*, waiting on a query (matrix-crypto-olm.c) */
+	guint64               query_seq;     /* the last /keys/query sent */
+	guint64               held_seq;      /* the last MATRIX_E2EE_KIND_HELD record */
 
 	/* Olm. */
 	GHashTable           *olm;           /* sender curve25519 -> GPtrArray<MatrixOlmEntry*> */
@@ -372,6 +388,13 @@ matrix_crypto_machine_request_finish_internal(
 	GError             **error
 );
 
+G_GNUC_INTERNAL JsonNode *
+matrix_crypto_machine_request_finish_passing_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
 G_GNUC_INTERNAL void
 matrix_crypto_machine_op_begin_internal(
 	MatrixCryptoMachine *self
@@ -424,6 +447,8 @@ typedef struct
 	GPtrArray        *olm;            /* MatrixCryptoLoaded*, id "sender_key|session_id" */
 	GPtrArray        *inbound;        /* MatrixCryptoLoaded*, id "session_id|room_id" */
 	GPtrArray        *outbound;       /* MatrixCryptoLoaded*, id room_id */
+	GPtrArray        *held;           /* MatrixCryptoLoaded*, payloads not acted on yet, oldest first;
+	                                   * session: the provisional one it came over, or NULL */
 	JsonObject       *backup;         /* the key backup state, or NULL */
 	GHashTable       *replay_max;     /* session_id -> GUINT_TO_POINTER(largest recorded index + 1) */
 } MatrixCryptoStored;
@@ -660,6 +685,29 @@ matrix_crypto_machine_mark_outdated_internal(
 	const gchar * const *left
 );
 
+G_GNUC_INTERNAL gboolean
+matrix_e2ee_server_failed(
+	JsonObject  *response,
+	const gchar *user_id
+);
+
+G_GNUC_INTERNAL void
+matrix_user_devices_claimed_internal(
+	MatrixCryptoMachine *self,
+	MatrixUserDevices   *user,
+	gboolean             answered
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_user_devices_awaited_internal(
+	MatrixUserDevices *user
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_user_devices_claim_due_internal(
+	MatrixUserDevices *user
+);
+
 G_GNUC_INTERNAL void
 matrix_crypto_machine_ensure_devices_async_internal(
 	MatrixCryptoMachine *self,
@@ -727,6 +775,20 @@ G_GNUC_INTERNAL void
 matrix_crypto_machine_restore_olm_internal(
 	MatrixCryptoMachine *self,
 	GPtrArray           *olm
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_restore_held_internal(
+	MatrixCryptoMachine *self,
+	GPtrArray           *held
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_crypto_held_open_internal(
+	GBytes      *pickle_key,
+	const gchar *id,
+	JsonObject  *record,
+	GError     **error
 );
 
 G_GNUC_INTERNAL gboolean
