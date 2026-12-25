@@ -22,6 +22,13 @@ matrix_rtc_keyring_copy_frame_key_internal(
 	guint8            out[MATRIX_RTC_FRAME_KEY_LEN]
 );
 
+G_GNUC_INTERNAL void
+matrix_rtc_keyring_copy_participant_internal(
+	MatrixRtcKeyring *self,
+	const gchar      *from,
+	const gchar      *to
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_rtc_keyring_next_send_internal(
 	MatrixRtcKeyring *self,
