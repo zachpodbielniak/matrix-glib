@@ -358,8 +358,6 @@ matrix_crypto_machine_mark_outdated_internal(
 	const gchar * const *changed,
 	const gchar * const *left
 ){
-	GHashTableIter iter;
-	gpointer value;
 	guint i;
 
 	for (i = 0; changed != NULL && changed[i] != NULL; i++)
@@ -373,9 +371,6 @@ matrix_crypto_machine_mark_outdated_internal(
 			user->serial++;
 			user->query_retry_us = 0;   /* their server is there */
 			user->server->claim_retry_us = 0;
-			g_hash_table_iter_init(&iter, user->devices);
-			while (g_hash_table_iter_next(&iter, NULL, &value))
-				((MatrixDevice *)value)->keyless_retry_us = 0;
 		}
 	}
 	for (i = 0; left != NULL && left[i] != NULL; i++)
@@ -726,6 +721,7 @@ back_off(
 	MatrixUserDevices *user
 ){
 	user->query_retry_us = next_try(user->query_failures);
+	user->server->query_paused = TRUE;
 }
 
 /*
@@ -753,6 +749,20 @@ server_failed(
 	server->useful = FALSE;
 }
 
+/* Whether a failure of @server is one of those of the wait for it. */
+static gboolean
+let_pass(
+	MatrixServerState *server,
+	guint             *leeway
+){
+	if (matrix_server_state_awaited_internal(server))
+		*leeway = MATRIX_E2EE_LEEWAY;
+	if (*leeway == 0)
+		return FALSE;
+	(*leeway)--;
+	return TRUE;
+}
+
 /* Records whether @server @answered a claim. */
 void
 matrix_server_state_claimed_internal(
@@ -763,12 +773,75 @@ matrix_server_state_claimed_internal(
 	if (answered)
 	{
 		server->claim_failures = 0;
+		server->claim_leeway = 0;
 		server->claim_retry_us = 0;
 		return;
 	}
 	server_failed(server);
+	/* The wait asks every few seconds: counted, those failures alone made
+	 * the first pause longer than a minute, and a server back after a
+	 * short outage was left out of every message until then. */
+	if (let_pass(server, &server->claim_leeway))
+		return;
 	server->claim_failures++;
 	server->claim_retry_us = next_try(server->claim_failures);
+}
+
+/* Counts a query about @user that their server did not answer, and puts
+ * off the next one; like a claim, once for all those of the wait. */
+static void
+query_failed(
+	MatrixUserDevices *user
+){
+	gboolean passed;
+
+	server_failed(user->server);
+	/* Those of the wait together count as one, and so does the first after
+	 * them: not as none, or unlisted_recipient() takes the user for one
+	 * whose server was not asked. */
+	passed = let_pass(user->server, &user->query_leeway);
+	if (user->query_failures == 0 || (!passed && !user->query_passed))
+		user->query_failures++;
+	user->query_passed = passed;
+	back_off(user);
+}
+
+/*
+ * The server of @user_id sent something or answered: it is asked again
+ * with the next message, not when the pause its silence earned is over.
+ * How often it failed stays counted, for the next pause.
+ */
+void
+matrix_crypto_machine_server_alive_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
+){
+	MatrixUserDevices *user;
+	MatrixServerState *server;
+	GHashTableIter iter;
+	gpointer value;
+	gint64 now;
+
+	user = user_id != NULL ? matrix_crypto_machine_lookup_user_internal(self, user_id) : NULL;
+	if (user == NULL || g_strcmp0(user_id, self->user_id) == 0)
+		return;
+	server = user->server;
+	now = matrix_e2ee_monotonic_us();
+	if ((server->claim_retry_us <= now && !server->query_paused) ||
+	    (server->alive_us != 0 && now - server->alive_us < MATRIX_E2EE_ALIVE_INTERVAL_US))
+		return;
+	server->alive_us = now;
+	server->claim_retry_us = 0;
+	if (!server->query_paused)
+		return;
+	server->query_paused = FALSE;
+	g_hash_table_iter_init(&iter, self->users);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		user = value;
+		if (user->server == server)
+			user->query_retry_us = 0;
+	}
 }
 
 /* Whether messages still wait for @server, which did not answer. */
@@ -990,7 +1063,7 @@ matrix_crypto_machine_save_user_internal(
 		json_object_set_int_member(entry, "local_trust", device->local_trust);
 		json_object_set_boolean_member(entry, "deleted", device->deleted);
 		/* or the next claim that fails would hold up a room for it */
-		if (device->keyless > 0)
+		if (device->keyless)
 			json_object_set_boolean_member(entry, "keyless", TRUE);
 		json_object_set_object_member(devices, device->device_id, entry);
 	}
@@ -1067,7 +1140,7 @@ load_user(
 			    trust >= MATRIX_DEVICE_LOCAL_TRUST_UNSET && trust <= MATRIX_DEVICE_LOCAL_TRUST_BLOCKED)
 				device->local_trust = (MatrixDeviceLocalTrust)trust;
 			device->deleted = matrix_json_get_bool(entry, "deleted", FALSE);
-			device->keyless = matrix_json_get_bool(entry, "keyless", FALSE) ? 1 : 0;
+			device->keyless = matrix_json_get_bool(entry, "keyless", FALSE);
 		}
 	}
 	/* records written before the member existed: devices are an answer */
@@ -1177,13 +1250,13 @@ on_keys_queried(
 			continue;
 		if (no_answer(json_node_get_object(root), user->user_id))
 		{
-			user->query_failures++;
-			back_off(user);
-			server_failed(user->server);
+			query_failed(user);
 		}
 		else
 		{
 			user->query_failures = 0;
+			user->query_leeway = 0;
+			user->query_passed = FALSE;
 			user->query_retry_us = 0;
 			user->listed = TRUE;
 			user->listed_seq = MAX(user->listed_seq, qd->seq);

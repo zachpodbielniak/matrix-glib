@@ -225,7 +225,7 @@ The machine against =mock-e2ee.c=: key upload and replenishment, Megolm end to e
 
 ** test-e2ee-delivery.c
 
-No encrypted message is lost or left unreadable by a failure that passes, against =mock-e2ee.c= with failing queries (=fail_queries=), failing claims (=fail_claims=) and silent remote servers (=claim_failing=, =query_failing=): a new device's first message, a pre-key message for a lost key, held payloads across a restart, who may fill what is held, a store that refuses a transaction, a room of more members than one query names after a restart, the size of an encrypted event, and the ratchet stored before its message is sent. Minutes and hours pass by moving =matrix_e2ee_clock_skew_us=, which every wait of the machine adds to its clock; =claim/remote-silent=, =claim/one-grace= and =query/remote-silent= wait out the real ten seconds. See [[file:../e2ee/olm-megolm.org][olm-megolm]].
+No encrypted message is lost or left unreadable by a failure that passes, against =mock-e2ee.c= with failing queries (=fail_queries=), failing claims (=fail_claims=) and silent remote servers (=claim_failing=, =query_failing=): a new device's first message, a pre-key message for a lost key, held payloads across a restart, who may fill what is held, a store that refuses a transaction, a room of more members than one query names after a restart, the size of an encrypted event, and the ratchet stored before its message is sent. Minutes and hours pass by moving =matrix_e2ee_clock_skew_us=, which every wait of the machine adds to its clock; =claim/remote-silent=, =claim/one-grace=, =claim/after-outage=, =query/after-outage= and =query/remote-silent= wait out the real ten seconds. See [[file:../e2ee/olm-megolm.org][olm-megolm]].
 
 ** test-e2ee-trust.c
 

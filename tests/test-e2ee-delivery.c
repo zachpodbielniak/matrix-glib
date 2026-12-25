@@ -689,8 +689,7 @@ test_claim_one_grace(void)
 		gint64 start = g_get_monotonic_time();
 
 		/* a device nothing is known of, as another of his would be */
-		device->keyless = 0;
-		device->keyless_retry_us = 0;
+		device->keyless = FALSE;
 		matrix_crypto_machine_invalidate_outbound_internal(p.alice->machine, E2EE_USER_B);
 		p.server->claim_failing = E2EE_USER_B;
 		send_text(p.alice, "silent");
@@ -728,8 +727,8 @@ test_claim_one_grace(void)
 
 /*
  * A device known to have no key to give does not hold up the room when a
- * later claim fails altogether, nor is it asked for one with every
- * message; when it has keys again it gets the session.
+ * later claim fails altogether.  Every message asks for one: the first
+ * after it uploaded some is read, whatever came before.
  */
 static void
 test_claim_known_keyless(void)
@@ -746,10 +745,9 @@ test_claim_known_keyless(void)
 	g_assert_cmpstr(withheld_from_bob(&p), ==, "m.no_olm");
 	claims = mock_homeserver_count(p.server->mock, CLAIM_PATH);
 	send_text(p.alice, "two");
-	g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), ==, claims);
+	g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), ==, claims + 1);
 
 	p.server->fail_claims = 1000;
-	matrix_e2ee_clock_skew_us += MATRIX_E2EE_KEYLESS_RETRY_US;
 	send_text(p.alice, "three");
 	g_assert_cmpuint(p.server->fail_claims, ==, 999);
 	/* and by what is stored, after a restart */
@@ -767,6 +765,101 @@ test_claim_known_keyless(void)
 	json_object_set_object_member(p.server->otks, E2EE_USER_B "|BOB1", g_steal_pointer(&otks));
 	send_text(p.alice, "five");
 	assert_reads(p.bob, p.alice, "five");
+	pair_teardown(&p);
+}
+
+/*
+ * A short outage of bob's server, at the timings as they are.  Back right
+ * after the wait for it, the next message asks it again.  Back later, the
+ * pause is ten seconds and no more; or none, when it shows that it is
+ * there: bob writes.
+ */
+static void
+test_claim_after_outage(void)
+{
+	guint round;
+
+	for (round = 0; round < 3; round++)
+	{
+		Pair p;
+		MatrixServerState *server;
+		guint claims;
+
+		pair_setup(&p);
+		server = bobs_server(&p);
+		p.server->claim_failing = E2EE_USER_B;
+		send_text(p.alice, "during");
+		g_assert_cmpuint(server->claim_failures, ==, 0);
+		if (round > 0)
+		{
+			send_text(p.alice, "still during");   /* asks once more, then pauses */
+			g_assert_cmpuint(server->claim_failures, ==, 1);
+			g_assert_cmpint(server->claim_retry_us - g_get_monotonic_time(), <=, 10 * G_USEC_PER_SEC);
+			claims = mock_homeserver_count(p.server->mock, CLAIM_PATH);
+			send_text(p.alice, "and still");
+			g_assert_cmpuint(mock_homeserver_count(p.server->mock, CLAIM_PATH), ==, claims);
+		}
+		p.server->claim_failing = NULL;
+		if (round == 1)
+		{
+			send_text(p.bob, "I am here");
+			e2ee_sync(p.alice);
+			e2ee_settle(p.alice, p.bob, NULL);
+		}
+		else if (round == 2)
+			matrix_e2ee_clock_skew_us += 10 * G_USEC_PER_SEC;
+		send_text(p.alice, "after");
+		assert_reads(p.bob, p.alice, "after");
+		matrix_e2ee_clock_skew_us = 0;
+		pair_teardown(&p);
+	}
+}
+
+/* A server that sends events but answers nothing cuts its pause short now
+ * and then, not with every event. */
+static void
+test_claim_alive_but_silent(void)
+{
+	Pair p;
+	MatrixServerState *server;
+	guint i;
+
+	pair_setup(&p);
+	server = bobs_server(&p);
+	matrix_server_state_claimed_internal(server, FALSE);
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_GRACE_MS * 1000;
+	matrix_server_state_claimed_internal(server, FALSE);   /* the last of the wait */
+	g_assert_true(matrix_server_state_claim_due_internal(server));
+	for (i = 0; i < 4; i++)
+	{
+		matrix_server_state_claimed_internal(server, FALSE);
+		g_assert_false(matrix_server_state_claim_due_internal(server));
+		matrix_crypto_machine_server_alive_internal(p.alice->machine, E2EE_USER_B);
+		g_assert_true(matrix_server_state_claim_due_internal(server));
+		matrix_server_state_claimed_internal(server, FALSE);
+		matrix_crypto_machine_server_alive_internal(p.alice->machine, E2EE_USER_B);
+		g_assert_false(matrix_server_state_claim_due_internal(server));
+		matrix_e2ee_clock_skew_us += MATRIX_E2EE_ALIVE_INTERVAL_US;
+	}
+	g_assert_cmpuint(server->claim_failures, ==, 8);   /* still counted */
+	matrix_e2ee_clock_skew_us = 0;
+	pair_teardown(&p);
+
+	/* a message is enough of an event, one that brings no key too */
+	pair_setup(&p);
+	send_text(p.bob, "with a key");
+	assert_reads(p.alice, p.bob, "with a key");
+	server = bobs_server(&p);
+	for (i = 0; i < 3; i++)
+		matrix_server_state_claimed_internal(server, FALSE);
+	matrix_e2ee_clock_skew_us += MATRIX_E2EE_GRACE_MS * 1000;
+	for (i = 0; i < 3; i++)
+		matrix_server_state_claimed_internal(server, FALSE);
+	g_assert_false(matrix_server_state_claim_due_internal(server));
+	send_text(p.bob, "without");
+	g_assert_false(matrix_server_state_claim_due_internal(server));
+	assert_reads(p.alice, p.bob, "without");
+	g_assert_true(matrix_server_state_claim_due_internal(server));
 	matrix_e2ee_clock_skew_us = 0;
 	pair_teardown(&p);
 }
@@ -891,6 +984,53 @@ test_query_many_members(void)
 		g_assert_true(matrix_crypto_machine_lookup_user_internal(p.alice->machine, g_ptr_array_index(members, i))->listed);
 	assert_reads(p.bob, p.alice, "hello");
 	pair_teardown(&p);
+}
+
+/* The same outage while bob's devices are not known yet: his server
+ * fails the queries.  Counted with those of the wait, the first pause
+ * would be minutes long. */
+static void
+test_query_after_outage(void)
+{
+	guint round;
+
+	for (round = 0; round < 3; round++)
+	{
+		Pair p;
+		MatrixUserDevices *user;
+
+		p.server = mock_e2ee_new();
+		p.server->query_failing = E2EE_USER_B;
+		p.alice = e2ee_device_new(p.server, E2EE_USER_A, "ALICE1");
+		p.bob = e2ee_device_new(p.server, E2EE_USER_B, "BOB1");
+		share_with_all(p.alice);
+		mock_e2ee_create_room(p.server, E2EE_ROOM, pair_members);
+		e2ee_sync(p.bob);
+		e2ee_sync(p.alice);
+		e2ee_settle(p.alice, p.bob, NULL);
+		send_text(p.alice, "during");
+		user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
+		g_assert_cmpuint(user->query_failures, ==, 1);
+		if (round > 0)
+		{
+			send_text(p.alice, "still during");
+			g_assert_cmpuint(user->query_failures, ==, 1);
+			g_assert_cmpint(user->query_retry_us - g_get_monotonic_time(), <=, 10 * G_USEC_PER_SEC);
+		}
+		p.server->query_failing = NULL;
+		if (round == 1)
+		{
+			send_text(p.bob, "I am here");
+			e2ee_sync(p.alice);
+			e2ee_settle(p.alice, p.bob, NULL);
+		}
+		else if (round == 2)
+			matrix_e2ee_clock_skew_us += 10 * G_USEC_PER_SEC;
+		send_text(p.alice, "after");
+		assert_reads(p.bob, p.alice, "after");
+		matrix_e2ee_clock_skew_us = 0;
+		pair_teardown(&p);
+	}
 }
 
 static gboolean
@@ -1574,6 +1714,9 @@ main(
 	g_test_add_func("/e2ee-delivery/claim/one-grace", test_claim_one_grace);
 	g_test_add_func("/e2ee-delivery/claim/stop-while-waiting", test_claim_stop_while_waiting);
 	g_test_add_func("/e2ee-delivery/claim/known-keyless", test_claim_known_keyless);
+	g_test_add_func("/e2ee-delivery/claim/after-outage", test_claim_after_outage);
+	g_test_add_func("/e2ee-delivery/claim/alive-but-silent", test_claim_alive_but_silent);
+	g_test_add_func("/e2ee-delivery/query/after-outage", test_query_after_outage);
 	g_test_add_func("/e2ee-delivery/claim/no-keys", test_claim_no_keys);
 	g_test_add_func("/e2ee-delivery/claim/blocked-device", test_claim_blocked_device);
 	g_test_add_func("/e2ee-delivery/query/fails-twice", test_query_fails_twice);

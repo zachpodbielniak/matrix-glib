@@ -2144,7 +2144,7 @@ keyless_error(
 
 		device = g_ptr_array_index(job->share, i);
 		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
-		if (g_hash_table_contains(entry->shared, pair) || device->curve25519 == NULL || device->keyless > 0 ||
+		if (g_hash_table_contains(entry->shared, pair) || device->curve25519 == NULL || device->keyless ||
 		    g_strcmp0(g_hash_table_lookup(entry->withheld, pair), "m.no_olm") == 0 ||
 		    matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
 			continue;
@@ -2437,7 +2437,8 @@ query_job_devices(
 
 		if (user == NULL || !user->outdated || g_hash_table_contains(job->lists_asked, key))
 			continue;
-		if (!user->listed && matrix_server_state_awaited_internal(user->server))
+		/* asked once more right after the wait, as a claim is */
+		if (!user->listed && (user->query_passed || matrix_server_state_awaited_internal(user->server)))
 			user->query_retry_us = 0;
 		if (user->query_retry_us > now && (user->listed || user->query_failures > 0))
 			continue;
@@ -2856,6 +2857,8 @@ matrix_crypto_machine_process_room_event_internal(
 
 	if (!self->ready)
 		return;
+	if (live)
+		matrix_crypto_machine_server_alive_internal(self, matrix_event_get_sender(event));
 
 	/* New members of an encrypted room (and the encryption event
 	 * itself) bring device lists to track. */

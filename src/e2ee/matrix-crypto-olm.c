@@ -429,6 +429,8 @@ note_claimed_servers(
 				g_hash_table_insert(was, user->server, GINT_TO_POINTER(user->server->silent));
 				matrix_server_state_claimed_internal(user->server,
 				                                     !g_hash_table_contains(failed, user->server));
+				if (!user->server->silent)
+					matrix_crypto_machine_server_alive_internal(self, device->user_id);
 			}
 			if (GPOINTER_TO_INT(g_hash_table_lookup(was, user->server)) != user->server->silent)
 				matrix_crypto_machine_save_user_internal(self, user);
@@ -436,8 +438,10 @@ note_claimed_servers(
 	}
 }
 
-/* Notes the devices of @cd that were not given a key although their server
- * answered: they are known to have none, and claimed from less often. */
+/* Notes which devices of @cd were not given a key although their server
+ * answered: they are known to have none to give.  They are claimed from
+ * with every message all the same (they may have uploaded some since),
+ * but a claim that fails does not hold up the room for them. */
 static void
 note_keyless_devices(
 	MatrixCryptoMachine *self,
@@ -449,27 +453,16 @@ note_keyless_devices(
 	{
 		MatrixDevice *device = g_ptr_array_index(cd->devices, i);
 		MatrixUserDevices *user;
-		gint64 wait;
+		gboolean keyless;
 
 		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
 		if (user == NULL)
 			continue;
-		if (matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
-		{
-			device->keyless_retry_us = 0;
-			if (device->keyless > 0)
-			{
-				device->keyless = 0;
-				matrix_crypto_machine_save_user_internal(self, user);
-			}
+		keyless = !matrix_crypto_machine_has_olm_session_internal(self, device->curve25519);
+		if (keyless == device->keyless || (keyless && user->server->silent))
 			continue;
-		}
-		if (user->server->silent)
-			continue;
-		wait = MATRIX_E2EE_KEYLESS_RETRY_US << MIN(device->keyless, 10);
-		device->keyless_retry_us = matrix_e2ee_monotonic_us() + MIN(wait, MATRIX_E2EE_KEYLESS_RETRY_MAX_US);
-		if (++device->keyless == 1)
-			matrix_crypto_machine_save_user_internal(self, user);
+		device->keyless = keyless;
+		matrix_crypto_machine_save_user_internal(self, user);
 	}
 }
 
@@ -573,7 +566,7 @@ done:
  * a request failed: then nobody knows whether a device without a session
  * has keys.  After a success such a device has none to give
  * (MatrixDevice.keyless), or its server did not answer
- * (MatrixServerState).  Neither is asked with every message. */
+ * (MatrixServerState), and is left out until it is due again. */
 static void
 claim_sessions(
 	MatrixCryptoMachine *self,
@@ -610,12 +603,11 @@ claim_sessions(
 			continue;
 		if (!force && matrix_crypto_machine_has_olm_session_internal(self, device->curve25519))
 		{
-			device->keyless = 0;   /* it wrote to us: reachable */
+			device->keyless = FALSE;   /* it wrote to us: reachable */
 			continue;
 		}
 		user = matrix_crypto_machine_lookup_user_internal(self, device->user_id);
-		if (!force && ((user != NULL && !matrix_server_state_claim_due_internal(user->server)) ||
-		               device->keyless_retry_us > matrix_e2ee_monotonic_us()))
+		if (!force && user != NULL && !matrix_server_state_claim_due_internal(user->server))
 			continue;
 		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
 		if (g_hash_table_contains(self->claiming, pair))
@@ -1759,6 +1751,7 @@ matrix_crypto_machine_handle_olm_event_internal(
 	}
 	if (strcmp(sender_key, self->curve25519) == 0)
 		return;
+	matrix_crypto_machine_server_alive_internal(self, sender);
 
 	/* 2. and 3. Decrypt and check, everything that writes in one batch:
 	 * the used one-time key, the session and the payload are on disk

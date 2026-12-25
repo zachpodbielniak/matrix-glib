@@ -445,6 +445,7 @@ attempt_failed(
 	guint64 delay;
 
 	entry->attempts++;
+	matrix_event_set_send_error_transient_internal(entry->echo, is_retryable(error, status));
 	if (!is_retryable(error, status) || entry->attempts > self->max_retries)
 	{
 		fail_entry(self, entry, error);
@@ -656,6 +657,7 @@ process_room(
 	if (state != MATRIX_SEND_STATE_QUEUED)
 		return;   /* sending, or failed (blocks the room until retry/cancel) */
 
+	matrix_event_set_send_error_transient_internal(entry->echo, FALSE);
 	matrix_event_set_send_state_internal(entry->echo, MATRIX_SEND_STATE_SENDING, NULL);
 
 	/* Encrypted rooms: never plaintext. */

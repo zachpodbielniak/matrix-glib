@@ -79,10 +79,14 @@ G_BEGIN_DECLS
  * in MATRIX_E2EE_GRACE_INTERVAL_MS, or it could hold up a room for ever. */
 #define MATRIX_E2EE_GRACE_MS               (G_GINT64_CONSTANT(10) * 1000)
 #define MATRIX_E2EE_GRACE_INTERVAL_MS      (G_GINT64_CONSTANT(60) * 60 * 1000)
-/* A device whose server answered and had no key: the first wait before it
- * is claimed from again, doubled up to the last. */
-#define MATRIX_E2EE_KEYLESS_RETRY_US       (G_GINT64_CONSTANT(10) * G_USEC_PER_SEC)
-#define MATRIX_E2EE_KEYLESS_RETRY_MAX_US   (G_GINT64_CONSTANT(60) * G_USEC_PER_SEC)
+/* What fails during that wait earns no pause, nor does the last try of the
+ * message that waited, which fails when the wait is over.  So this many
+ * failures are let pass, counted from the last one during the wait. */
+#define MATRIX_E2EE_LEEWAY                 (2)
+/* A server that shows it is alive is asked again at once, not when its
+ * pause is over; at most this often, or one that sends events but answers
+ * nothing would have every message wait for it. */
+#define MATRIX_E2EE_ALIVE_INTERVAL_US      (G_GINT64_CONSTANT(30) * G_USEC_PER_SEC)
 #define MATRIX_E2EE_MAX_OLM_PER_SENDER     (10)
 #define MATRIX_E2EE_MAX_PROVISIONAL_OLM    (64)
 #define MATRIX_E2EE_MAX_UTD                (2000)
@@ -143,8 +147,7 @@ struct _MatrixDevice
 	gboolean                signed_by_owner;        /* computed */
 	gboolean                deleted;
 	gboolean                dehydrated;         /* MSC3814 "dehydrated": true */
-	guint                   keyless;            /* claims in a row answered without a key for it */
-	gint64                  keyless_retry_us;   /* monotonic: not claimed from before this */
+	gboolean                keyless;            /* its server answered the last claim without a key for it */
 };
 
 struct _MatrixUserIdentity
@@ -171,8 +174,11 @@ typedef struct
 	gint64    grace_ms;       /* real: when messages last began to wait for it (persisted), or 0 */
 	gboolean  useful;         /* it gave a key or a list since */
 	gboolean  silent;         /* it did not answer the last claim */
-	guint     claim_failures; /* claims in a row it did not answer */
+	guint     claim_failures; /* claims in a row it did not answer, but for those of a wait */
+	guint     claim_leeway;   /* failures still to be let pass, see MATRIX_E2EE_LEEWAY */
 	gint64    claim_retry_us; /* monotonic: once given up on, not claimed from before this */
+	gboolean  query_paused;   /* a query about one of its users was put off */
+	gint64    alive_us;       /* monotonic: when its pauses were last cut short, or 0 */
 } MatrixServerState;
 
 /* All we know about one user's devices. */
@@ -186,6 +192,8 @@ typedef struct
 	gboolean            outdated;
 	guint               serial;     /* bumped on every "changed" notice */
 	guint               query_failures; /* queries in a row their server did not answer */
+	guint               query_leeway;   /* failures still to be let pass, see MATRIX_E2EE_LEEWAY */
+	gboolean            query_passed;   /* the last was: a message asks again at once */
 	gint64              query_retry_us; /* monotonic: not asked again before this */
 	gboolean            listed;     /* their server ever answered a query (persisted) */
 	guint               querying;   /* queries about them on their way */
@@ -760,6 +768,12 @@ matrix_server_state_claimed_internal(
 G_GNUC_INTERNAL gboolean
 matrix_server_state_awaited_internal(
 	MatrixServerState *server
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_server_alive_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *user_id
 );
 
 G_GNUC_INTERNAL gboolean

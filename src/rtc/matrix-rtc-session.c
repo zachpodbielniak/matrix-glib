@@ -17,7 +17,8 @@
  *                membership refreshed before it expires.  If a restart
  *                finds the delayed event gone (it fired), the membership
  *                is published again.
- *   leaving      the delayed leave is cancelled and the leave published
+ *   leaving      a refresh on its way is waited for, then
+ *                the delayed leave is cancelled and the leave published
  *                (`{}` for state, member.membership "leave" for sticky).
  *   ringing      MSC4075 notifications and MSC4310 declines are sent as
  *                ordinary (encrypted when the room is) room events and
@@ -76,6 +77,12 @@ struct _MatrixRtcSession
 	guint                    restart_source;
 	guint                    refresh_source;
 	gboolean                 republishing;
+	gint64                   refresh_again_us;  /* monotonic: when to repeat a refresh that failed, or 0 */
+	GCancellable            *upkeep;            /* of this join's upkeep: cancelled when we leave */
+	gboolean                 upkeep_sending;    /* a request of a republish is on the wire */
+	GTask                   *leave_waiting;     /* a leave that goes after that request */
+	gboolean                 leaving;           /* until the leave is published */
+	GQueue                   joins;             /* GTask*: joins that go after it */
 };
 
 enum
@@ -146,6 +153,8 @@ matrix_rtc_session_dispose(
 	g_hash_table_remove_all(self->awaiting);
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	if (self->upkeep != NULL)
+		g_cancellable_cancel(self->upkeep);
 	if (self->room != NULL)
 	{
 		g_clear_signal_handler(&self->state_handler, self->room);
@@ -154,6 +163,7 @@ matrix_rtc_session_dispose(
 			g_clear_signal_handler(&self->timeline_handler, matrix_room_get_timeline(self->room));
 	}
 	g_clear_object(&self->cancellable);
+	g_clear_object(&self->upkeep);
 	g_clear_object(&self->room);
 	g_clear_object(&self->machine);
 	g_clear_object(&self->client);
@@ -1237,10 +1247,10 @@ build_leave_content(
 
 /* ── Publishing ──────────────────────────────────────────────────────── */
 
-/* An encryption that failed for a moment: tried again after 1, 2, 4 and
- * 8 seconds, as a send queue would. */
-#define ENCRYPT_RETRIES   (4)
-#define ENCRYPT_RETRY_MS  (1000u)
+/* A publish that failed for a moment: tried again after 1, 2, 4 and 8
+ * seconds, as a send queue would. */
+#define PUBLISH_RETRIES   (4)
+#define PUBLISH_RETRY_MS  (1000u)
 
 typedef enum
 {
@@ -1255,7 +1265,10 @@ typedef struct
 	PublishWhat       what;
 	gchar            *type;      /* wire type (m.room.encrypted if encrypted) */
 	JsonObject       *content;   /* wire content */
-	guint             tries;     /* failed encryptions of it */
+	gchar            *txn;       /* the same for every try */
+	guint             tries;     /* failed ones */
+	gboolean          encrypt;   /* still to be encrypted */
+	gboolean          upkeep;    /* of a republish: not sent once we leave */
 } PublishData;
 
 static void
@@ -1266,8 +1279,24 @@ publish_data_free(
 
 	p = data;
 	g_free(p->type);
+	g_free(p->txn);
 	g_clear_pointer(&p->content, json_object_unref);
 	g_free(p);
+}
+
+static void publish_again(GTask *task);
+
+/* Whether a publish that failed with @error is tried again: nothing else
+ * would (no send queue is behind it), and a join that fails is a call
+ * that does not start. */
+static gboolean
+may_try_again(
+	PublishData  *p,
+	const GError *error
+){
+	return p->tries < PUBLISH_RETRIES &&
+	       (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED) ||
+	        (p->encrypt && g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP)));
 }
 
 static void
@@ -1288,6 +1317,15 @@ on_published(
 	root = matrix_http_request_finish(MATRIX_HTTP(source), result, NULL, &error);
 	if (root == NULL)
 	{
+		/* Behind a rate limit the transport would try again by itself,
+		 * whether we left meanwhile or not. */
+		if (p->upkeep && g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED) &&
+		    may_try_again(p, error) && !g_cancellable_is_cancelled(g_task_get_cancellable(task)))
+		{
+			g_error_free(error);
+			publish_again(g_steal_pointer(&task));
+			return;
+		}
 		g_task_return_error(task, error);
 		return;
 	}
@@ -1320,12 +1358,18 @@ publish_send(
 	g_autofree gchar *room = NULL;
 	g_autofree gchar *type = NULL;
 	g_autofree gchar *path = NULL;
-	g_autofree gchar *txn = NULL;
 	PublishData *p;
 	MatrixRtcSession *self;
 
 	p = g_task_get_task_data(task);
 	self = p->self;
+	if (p->upkeep && g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (p->txn == NULL)
+		p->txn = matrix_http_new_transaction_id();
 	query = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, g_free);
 	room = matrix_http_escape_path_segment(matrix_room_get_room_id(self->room));
 	type = matrix_http_escape_path_segment(p->type);
@@ -1344,8 +1388,7 @@ publish_send(
 		/* A delayed sticky event needs the body-based MSC4140 endpoint. */
 		JsonObject *wrapper;
 
-		txn = matrix_http_new_transaction_id();
-		path = g_strconcat(DELAYED_PREFIX "/rooms/", room, "/delayed_event/", type, "/", txn, NULL);
+		path = g_strconcat(DELAYED_PREFIX "/rooms/", room, "/delayed_event/", type, "/", p->txn, NULL);
 		wrapper = json_object_new();
 		json_object_set_int_member(wrapper, "delay_ms", self->delay_ms);
 		json_object_set_object_member(wrapper, "content", json_object_ref(p->content));
@@ -1355,28 +1398,47 @@ publish_send(
 	}
 	else
 	{
-		txn = matrix_http_new_transaction_id();
-		path = g_strconcat("/_matrix/client/v3/rooms/", room, "/send/", type, "/", txn, NULL);
+		path = g_strconcat("/_matrix/client/v3/rooms/", room, "/send/", type, "/", p->txn, NULL);
 		g_hash_table_insert(query, (gpointer)STICKY_PARAM, g_strdup_printf("%" G_GINT64_FORMAT, self->sticky_ms));
 		body = matrix_rtc_json_node(p->content);
 	}
+	/* A request of the upkeep is not cancelled: the server may have it
+	 * already, and act on it after the leave.  The leave waits for it. */
+	self->upkeep_sending = self->upkeep_sending || p->upkeep;
 	matrix_http_request_async(matrix_client_get_http(self->client), "PUT", path, query, body,
-	                          MATRIX_HTTP_FLAG_NONE, g_task_get_cancellable(task), on_published, task);
+	                          p->upkeep ? MATRIX_HTTP_FLAG_NO_RETRY : MATRIX_HTTP_FLAG_NONE,
+	                          p->upkeep ? NULL : g_task_get_cancellable(task), on_published, task);
 }
 
 static void publish_encrypt(GTask *task);
 
 static gboolean
-on_encrypt_again(
+on_publish_again(
 	gpointer user_data
 ){
 	GTask *task = user_data;
+	PublishData *p = g_task_get_task_data(task);
 
 	if (g_task_return_error_if_cancelled(task))
 		g_object_unref(task);
-	else
+	else if (p->encrypt)
 		publish_encrypt(task);
+	else
+		publish_send(task);
 	return G_SOURCE_REMOVE;
+}
+
+/* Tries @task (taken) again: after a second, then two, four and eight. */
+static void
+publish_again(
+	GTask *task
+){
+	PublishData *p = g_task_get_task_data(task);
+
+	if (p->upkeep)
+		p->self->upkeep_sending = FALSE;
+	matrix_timeout_add(matrix_context_of(G_OBJECT(p->self)), PUBLISH_RETRY_MS << p->tries, on_publish_again, task);
+	p->tries++;
 }
 
 static void
@@ -1394,17 +1456,11 @@ on_encrypted(
 	p = g_task_get_task_data(task);
 	error = NULL;
 	encrypted = matrix_encryptor_encrypt_finish(MATRIX_ENCRYPTOR(source), result, &error);
-	/* A failure that passes: no send queue is behind this event to try
-	 * again, and a join that fails is a call that does not start. */
-	if (encrypted == NULL && p->tries < ENCRYPT_RETRIES &&
-	    (g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) ||
-	     g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED)))
+	if (encrypted == NULL && may_try_again(p, error))
 	{
 		g_debug("MatrixRTC: could not encrypt our membership yet: %s", error->message);
 		g_error_free(error);
-		matrix_timeout_add(matrix_context_of(G_OBJECT(p->self)), ENCRYPT_RETRY_MS << p->tries, on_encrypt_again,
-		                   task);
-		p->tries++;
+		publish_again(task);
 		return;
 	}
 	if (encrypted == NULL)
@@ -1417,6 +1473,7 @@ on_encrypted(
 	p->type = g_strdup("m.room.encrypted");
 	json_object_unref(p->content);
 	p->content = encrypted;
+	p->encrypt = FALSE;
 	publish_send(task);
 }
 
@@ -1442,7 +1499,7 @@ publish_encrypt(
 
 /* Publishes @content (taken) as our join/leave/delayed leave.  Sticky
  * events in an encrypted room are Megolm-encrypted first; state events
- * cannot be encrypted. */
+ * cannot be encrypted.  A publish on self->upkeep is a republish. */
 static void
 publish(
 	MatrixRtcSession    *self,
@@ -1462,13 +1519,15 @@ publish(
 	p->type = g_strdup(self->kind == MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE ? MATRIX_RTC_LEGACY_MEMBER_TYPE
 	                                                                          : MATRIX_RTC_MEMBER_TYPE);
 	p->content = content;
+	p->upkeep = cancellable != NULL && cancellable == self->upkeep;
+	p->encrypt = self->kind == MATRIX_RTC_MEMBERSHIP_KIND_STICKY && matrix_room_is_encrypted(self->room);
 	g_task_set_task_data(task, p, publish_data_free);
-	if (self->kind == MATRIX_RTC_MEMBERSHIP_KIND_STICKY && matrix_room_is_encrypted(self->room))
-	{
+	/* a delay_id that came although we left is needed, to cancel it */
+	g_task_set_check_cancellable(task, !p->upkeep);
+	if (p->encrypt)
 		publish_encrypt(task);
-		return;
-	}
-	publish_send(task);
+	else
+		publish_send(task);
 }
 
 static gchar *
@@ -1482,8 +1541,31 @@ publish_finish(
 
 /* ── Delayed leave upkeep ────────────────────────────────────────────── */
 
+/* A refresh that failed for good is repeated after this. */
+#define REFRESH_AGAIN_US (G_GINT64_CONSTANT(30) * G_USEC_PER_SEC)
+
 static void schedule_upkeep(MatrixRtcSession *self);
 static void republish(MatrixRtcSession *self);
+static void leave_now(MatrixRtcSession *self, GTask *task);
+
+/* A step of a republish ended with @result.  Returns whether the
+ * republish goes on; else we left, and the leave that waited for this
+ * step goes out now. */
+static gboolean
+upkeep_goes_on(
+	MatrixRtcSession *self,
+	GAsyncResult     *result
+){
+	/* of an earlier join, given up when we left it */
+	if (g_task_get_cancellable(G_TASK(result)) != self->upkeep)
+		return FALSE;
+	self->upkeep_sending = FALSE;
+	if (!g_cancellable_is_cancelled(self->upkeep))
+		return TRUE;
+	if (self->leave_waiting != NULL)
+		leave_now(self, g_steal_pointer(&self->leave_waiting));
+	return FALSE;
+}
 
 static void
 on_republished(
@@ -1496,11 +1578,17 @@ on_republished(
 	gchar *event_id;
 
 	self = MATRIX_RTC_SESSION(source);
-	self->republishing = FALSE;
 	event_id = publish_finish(self, result, &error);
+	if (!upkeep_goes_on(self, result))
+	{
+		g_free(event_id);
+		return;
+	}
+	self->republishing = FALSE;
 	if (error != NULL)
 	{
 		g_debug("MatrixRTC: could not refresh our membership: %s", error->message);
+		self->refresh_again_us = g_get_monotonic_time() + REFRESH_AGAIN_US;
 		g_free(event_id);
 		return;
 	}
@@ -1521,22 +1609,18 @@ on_republish_delay(
 ){
 	MatrixRtcSession *self;
 	g_autoptr(GError) error = NULL;
-	gchar *delay_id;
+	g_autofree gchar *delay_id = NULL;
 
 	self = MATRIX_RTC_SESSION(source);
 	delay_id = publish_finish(self, result, &error);
-	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+	/* also when we left: the leave cancels it */
+	if (g_task_get_cancellable(G_TASK(result)) == self->upkeep && self->delay_id == NULL)
+		self->delay_id = g_steal_pointer(&delay_id);
+	if (!upkeep_goes_on(self, result))
 		return;
-	if (delay_id == NULL)
+	if (error != NULL)
 		g_debug("MatrixRTC: could not schedule the delayed leave: %s", error->message);
-	g_free(self->delay_id);
-	self->delay_id = delay_id;
-	if (!self->joined)
-	{
-		self->republishing = FALSE;
-		return;
-	}
-	publish(self, PUBLISH_JOIN, build_join_content(self), self->cancellable, on_republished, NULL);
+	publish(self, PUBLISH_JOIN, build_join_content(self), self->upkeep, on_republished, NULL);
 }
 
 /* Publishes our join again (refresh, or after the delayed leave fired),
@@ -1548,11 +1632,12 @@ republish(
 	if (!self->joined || self->republishing)
 		return;
 	self->republishing = TRUE;
+	self->refresh_again_us = 0;
 	if (self->delay_id == NULL)
-		publish(self, PUBLISH_DELAYED_LEAVE, build_leave_content(self, "delayed_leave"), self->cancellable,
+		publish(self, PUBLISH_DELAYED_LEAVE, build_leave_content(self, "delayed_leave"), self->upkeep,
 		        on_republish_delay, NULL);
 	else
-		publish(self, PUBLISH_JOIN, build_join_content(self), self->cancellable, on_republished, NULL);
+		publish(self, PUBLISH_JOIN, build_join_content(self), self->upkeep, on_republished, NULL);
 }
 
 static void
@@ -1573,6 +1658,7 @@ on_restarted(
 		/* The delayed leave already fired: we look gone to everyone.
 		 * Publish again with a fresh delayed leave. */
 		g_clear_pointer(&self->delay_id, g_free);
+		self->refresh_again_us = 1;   /* if one is under way, after it */
 		republish(self);
 	}
 	else
@@ -1603,7 +1689,9 @@ on_restart_timer(
 	self = user_data;
 	/* Without a delayed leave (unsupported) only the refresh runs. */
 	if (self->delay_id != NULL && !self->republishing)
-		delayed_action(self, MATRIX_DELAYED_ACTION_RESTART, self->cancellable, on_restarted, self);
+		delayed_action(self, MATRIX_DELAYED_ACTION_RESTART, self->upkeep, on_restarted, self);
+	if (self->refresh_again_us != 0 && g_get_monotonic_time() >= self->refresh_again_us)
+		republish(self);
 	return G_SOURCE_CONTINUE;
 }
 
@@ -1634,7 +1722,7 @@ schedule_upkeep(
 typedef struct
 {
 	MatrixRtcCallIntent  intent;
-	GPtrArray           *transports;
+	GPtrArray           *transports;   /* nullable: to be discovered */
 } JoinData;
 
 static void
@@ -1676,6 +1764,13 @@ on_join_published(
 	g_free(self->own_event_id);
 	self->own_event_id = event_id;
 	self->joined = TRUE;
+	/* its own: what an earlier join left behind stays cancelled */
+	if (self->upkeep != NULL)
+		g_cancellable_cancel(self->upkeep);
+	g_clear_object(&self->upkeep);
+	self->upkeep = g_cancellable_new();
+	self->republishing = FALSE;
+	self->refresh_again_us = 0;
 	schedule_upkeep(self);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_JOINED]);
 	matrix_rtc_session_refresh(self);
@@ -1796,6 +1891,37 @@ on_join_discovered(
 	join_with_transports(task, transports);
 }
 
+/* Starts the join @task (taken). */
+static void
+start_join(
+	GTask *task
+){
+	MatrixRtcSession *self = g_task_get_source_object(task);
+	JoinData *j = g_task_get_task_data(task);
+
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (self->joined)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Already joined");
+		g_object_unref(task);
+		return;
+	}
+	if (matrix_client_get_user_id(self->client) == NULL || matrix_client_get_device_id(self->client) == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The client is not logged in");
+		g_object_unref(task);
+		return;
+	}
+	if (j->transports != NULL)
+		join_with_transports(task, j->transports);
+	else
+		matrix_rtc_discover_transports_async(self->client, g_task_get_cancellable(task), on_join_discovered, task);
+}
+
 /**
  * matrix_rtc_session_join_async:
  * @self: a #MatrixRtcSession
@@ -1809,7 +1935,8 @@ on_join_discovered(
  * Publishes our membership: schedules an MSC4140 delayed leave (if the
  * server supports it), then sends the join in the session's
  * #MatrixRtcSession:membership-kind.  While joined the delayed leave is
- * restarted and the membership refreshed automatically.
+ * restarted and the membership refreshed automatically.  A join while an
+ * earlier leave is still being published starts after it.
  */
 void
 matrix_rtc_session_join_async(
@@ -1826,25 +1953,16 @@ matrix_rtc_session_join_async(
 	g_return_if_fail(MATRIX_RTC_IS_SESSION(self));
 	task = g_task_new(self, cancellable, callback, user_data);
 	g_task_set_source_tag(task, matrix_rtc_session_join_async);
-	if (self->joined)
-	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Already joined");
-		g_object_unref(task);
-		return;
-	}
-	if (matrix_client_get_user_id(self->client) == NULL || matrix_client_get_device_id(self->client) == NULL)
-	{
-		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The client is not logged in");
-		g_object_unref(task);
-		return;
-	}
 	j = g_new0(JoinData, 1);
 	j->intent = intent;
+	j->transports = transports != NULL ? g_ptr_array_ref(transports) : NULL;
 	g_task_set_task_data(task, j, join_data_free);
-	if (transports != NULL)
-		join_with_transports(task, transports);
+	/* Our leave names the membership it ends, and for a state event that
+	 * is the one we are about to publish: first the one, then the other. */
+	if (self->leaving)
+		g_queue_push_tail(&self->joins, task);
 	else
-		matrix_rtc_discover_transports_async(self->client, cancellable, on_join_discovered, task);
+		start_join(task);
 }
 
 /**
@@ -1874,17 +1992,23 @@ on_leave_published(
 	gpointer      user_data
 ){
 	g_autoptr(GTask) task = NULL;
+	MatrixRtcSession *self;
 	GError *error;
 	gchar *event_id;
 
 	task = user_data;
 	error = NULL;
-	event_id = publish_finish(MATRIX_RTC_SESSION(source), result, &error);
+	self = MATRIX_RTC_SESSION(source);
+	event_id = publish_finish(self, result, &error);
 	g_free(event_id);
+	self->leaving = FALSE;
 	if (error != NULL)
 		g_task_return_error(task, error);
 	else
 		g_task_return_boolean(task, TRUE);
+	/* the joins that came meanwhile; the callback may have left again */
+	while (!self->leaving && !g_queue_is_empty(&self->joins))
+		start_join(g_queue_pop_head(&self->joins));
 }
 
 static void
@@ -1905,6 +2029,22 @@ on_delay_cancelled(
 	        on_leave_published, task);
 }
 
+/* Publishes the leave of @task (taken): nothing of ours is on its way. */
+static void
+leave_now(
+	MatrixRtcSession *self,
+	GTask            *task
+){
+	if (self->delay_id != NULL)
+	{
+		delayed_action(self, MATRIX_DELAYED_ACTION_CANCEL, g_task_get_cancellable(task), on_delay_cancelled, task);
+		g_clear_pointer(&self->delay_id, g_free);
+		return;
+	}
+	publish(self, PUBLISH_LEAVE, build_leave_content(self, "leave"), g_task_get_cancellable(task),
+	        on_leave_published, task);
+}
+
 /**
  * matrix_rtc_session_leave_async:
  * @self: a #MatrixRtcSession
@@ -1913,7 +2053,9 @@ on_delay_cancelled(
  * @user_data: data for @callback
  *
  * Leaves cleanly: stops the upkeep, cancels the delayed leave and
- * publishes our leave.  A no-op success when not joined.
+ * publishes our leave.  A refresh of our membership that is on its way to
+ * the server is waited for first, so that the leave is the last word; one
+ * that has not been sent yet is dropped.  A no-op success when not joined.
  */
 void
 matrix_rtc_session_leave_async(
@@ -1934,15 +2076,14 @@ matrix_rtc_session_leave_async(
 		return;
 	}
 	stop_timers(self);
+	self->leaving = TRUE;
+	g_cancellable_cancel(self->upkeep);
 	self->joined = FALSE;
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_JOINED]);
-	if (self->delay_id != NULL)
-	{
-		delayed_action(self, MATRIX_DELAYED_ACTION_CANCEL, cancellable, on_delay_cancelled, task);
-		g_clear_pointer(&self->delay_id, g_free);
-		return;
-	}
-	publish(self, PUBLISH_LEAVE, build_leave_content(self, "leave"), cancellable, on_leave_published, task);
+	if (self->upkeep_sending)
+		self->leave_waiting = task;
+	else
+		leave_now(self, task);
 }
 
 /**

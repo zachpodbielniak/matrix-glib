@@ -168,6 +168,11 @@ matrix_event_get_send_error(
 	MatrixEvent *self
 );
 
+gboolean
+matrix_event_is_send_error_transient(
+	MatrixEvent *self
+);
+
 JsonObject *
 matrix_event_strip_for_redaction(
 	JsonObject  *event,

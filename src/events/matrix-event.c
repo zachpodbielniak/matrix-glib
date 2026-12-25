@@ -37,6 +37,7 @@ typedef struct
 	gboolean               local_echo;
 	MatrixSendState        send_state;
 	GError                *send_error;
+	gboolean               send_error_transient;
 } MatrixEventPrivate;
 
 enum
@@ -840,7 +841,44 @@ matrix_event_get_send_error(
 	return priv->send_error;
 }
 
+/**
+ * matrix_event_is_send_error_transient:
+ * @self: a #MatrixEvent
+ *
+ * Whether the error of matrix_event_get_send_error() is one that may pass
+ * when the event is sent again: no answer came, or the homeserver
+ * answered 429 or 5xx.  The HTTP status decides, not the error code: an
+ * `errcode` this library does not know is %MATRIX_SERVER_ERROR_UNKNOWN
+ * under any status.  A refusal (any other 4xx) is final for the event as
+ * it is.
+ *
+ * Returns: %TRUE if sending @self failed for a reason that may pass
+ */
+gboolean
+matrix_event_is_send_error_transient(
+	MatrixEvent *self
+){
+	MatrixEventPrivate *priv;
+
+	g_return_val_if_fail(MATRIX_IS_EVENT(self), FALSE);
+	priv = matrix_event_get_instance_private(self);
+	return priv->send_error != NULL && priv->send_error_transient;
+}
+
 /* ── Internal mutators ───────────────────────────────────────────────── */
+
+/* Says of the error the next matrix_event_set_send_state_internal() sets
+ * whether it may pass; before it, which notifies. */
+void
+matrix_event_set_send_error_transient_internal(
+	MatrixEvent *self,
+	gboolean     transient
+){
+	MatrixEventPrivate *priv;
+
+	priv = matrix_event_get_instance_private(self);
+	priv->send_error_transient = transient;
+}
 
 void
 matrix_event_set_send_state_internal(

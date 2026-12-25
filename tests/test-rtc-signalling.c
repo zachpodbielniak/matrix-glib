@@ -614,6 +614,8 @@ struct _FlakyEncryptor
 	GObject parent_instance;
 	guint   failures;
 	guint   calls;
+	gboolean hold;      /* the next one stays in @held */
+	GTask  *held;
 };
 
 static void
@@ -630,6 +632,15 @@ flaky_encrypt_async(
 	g_autoptr(GTask) task = g_task_new(self, cancellable, callback, user_data);
 
 	self->calls++;
+	if (self->hold)
+	{
+		self->hold = FALSE;
+		g_task_set_task_data(task, json_object_ref(content), (GDestroyNotify)json_object_unref);
+		/* it is encrypted already when the cancellation comes */
+		g_task_set_check_cancellable(task, FALSE);
+		self->held = g_steal_pointer(&task);
+		return;
+	}
 	if (self->failures > 0)
 	{
 		self->failures--;
@@ -727,6 +738,309 @@ test_session_encrypt_retried(void)
 		g_assert_error(error, G_IO_ERROR, G_IO_ERROR_CANCELLED);
 	}
 	teardown(&f);
+}
+
+/* ── Leaving while the membership is refreshed ───────────────────────── */
+
+/* A joined session in an encrypted room, refreshed every second.  The
+ * sent memberships are in @sent, in the order the server got them. */
+typedef struct
+{
+	Fixture            f;
+	MatrixRtcSession  *session;
+	FlakyEncryptor    *encryptor;
+	GPtrArray         *transports;
+	GString           *sent;       /* J(oin), L(eave), d(elayed leave), c(ancelled) */
+	gboolean           hold_join;  /* do not answer the next one yet */
+	gboolean           hold_delay;
+	guint              limited;    /* joins to be answered 429 */
+	guint              restarts;
+	gboolean           fired;      /* the delayed leave: a restart finds none */
+	guint              delays;
+	SoupServerMessage *held;
+} Refresh;
+
+static void
+refresh_answer(
+	SoupServerMessage *msg,
+	guint              status,
+	const gchar       *body
+){
+	soup_server_message_set_status(msg, status, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+static void
+refresh_hold(
+	Refresh           *r,
+	SoupServerMessage *msg,
+	gboolean          *hold
+){
+	if (!*hold)
+		return;
+	*hold = FALSE;
+	g_assert_null(r->held);
+	r->held = g_object_ref(msg);
+	soup_server_message_pause(msg);
+}
+
+static void
+refresh_release(
+	Refresh *r
+){
+	g_autoptr(SoupServerMessage) held = g_steal_pointer(&r->held);
+
+	soup_server_message_unpause(held);
+}
+
+static void
+on_refresh_send(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	Refresh *r = user_data;
+	gboolean leave = strstr(request->body, "\"leave\"") != NULL;
+
+	if (!leave && r->limited > 0)
+	{
+		r->limited--;
+		refresh_answer(msg, 429, "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"retry_after_ms\":100}");
+		return;
+	}
+	g_string_append_c(r->sent, leave ? 'L' : 'J');
+	refresh_answer(msg, 200, "{\"event_id\":\"$st\"}");
+	if (!leave)
+		refresh_hold(r, msg, &r->hold_join);
+}
+
+static void
+on_refresh_delay(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	Refresh *r = user_data;
+	g_autofree gchar *body = NULL;
+
+	g_string_append_c(r->sent, 'd');
+	body = g_strdup_printf("{\"delay_id\":\"d%u\"}", ++r->delays);
+	refresh_answer(msg, 200, body);
+	refresh_hold(r, msg, &r->hold_delay);
+}
+
+static void
+on_refresh_action(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	Refresh *r = user_data;
+
+	if (strstr(request->body, "cancel") != NULL)
+	{
+		g_string_append_c(r->sent, 'c');
+		g_string_append_c(r->sent, request->path[strlen(request->path) - 1]);
+	}
+	else
+	{
+		r->restarts++;
+		if (r->fired)
+		{
+			r->fired = FALSE;
+			refresh_answer(msg, 404, "{\"errcode\":\"M_NOT_FOUND\"}");
+			return;
+		}
+	}
+	refresh_answer(msg, 200, "{}");
+}
+
+static void
+refresh_setup(
+	Refresh *r
+){
+	g_autoptr(JsonObject) sync = NULL;
+	g_autoptr(GError) error = NULL;
+
+	memset(r, 0, sizeof *r);
+	setup(&r->f);
+	r->sent = g_string_new(NULL);
+	sync = parse("{\"next_batch\":\"enc\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	             "{\"type\":\"m.room.encryption\",\"state_key\":\"\",\"event_id\":\"$enc\",\"sender\":\"" ALICE "\","
+	             "\"origin_server_ts\":1,\"content\":{\"algorithm\":\"m.megolm.v1.aes-sha2\"}}]}}}}}");
+	g_assert_true(matrix_client_process_sync_internal(r->f.client, sync, &error));
+	g_assert_no_error(error);
+	matrix_http_set_max_retries(matrix_client_get_http(r->f.client), 3);
+	r->encryptor = g_object_new(FLAKY_TYPE_ENCRYPTOR, NULL);
+	matrix_client_set_encryptor(r->f.client, MATRIX_ENCRYPTOR(r->encryptor));
+	mock_homeserver_add_handler(r->f.mock, "PUT",
+		"/_matrix/client/unstable/org.matrix.msc4140/rooms/" ROOM "/delayed_event/m.room.encrypted/*",
+		on_refresh_delay, r);
+	mock_homeserver_add_handler(r->f.mock, "PUT", "/_matrix/client/v3/rooms/" ROOM "/send/m.room.encrypted/*",
+	                            on_refresh_send, r);
+	mock_homeserver_add_handler(r->f.mock, "POST", DELAYED "*", on_refresh_action, r);
+	r->session = matrix_rtc_session_new(r->f.client, room(&r->f), NULL);
+	matrix_rtc_session_set_membership_kind(r->session, MATRIX_RTC_MEMBERSHIP_KIND_STICKY);
+	g_object_set(r->session, "membership-lifetime-ms", (gint64)3000, "delayed-leave-restart-ms", 200, NULL);
+	r->transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(r->transports, matrix_rtc_transport_new_m_livekit("wss://sfu.example.org"));
+	join_session(r->session, r->transports);
+	g_assert_cmpstr(r->sent->str, ==, "dJ");
+}
+
+static void
+refresh_teardown(
+	Refresh *r
+){
+	g_clear_object(&r->session);
+	g_clear_object(&r->encryptor);
+	g_ptr_array_unref(r->transports);
+	g_string_free(r->sent, TRUE);
+	teardown(&r->f);
+}
+
+static void
+refresh_run(
+	guint ms
+){
+	gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < end)
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(1000);
+}
+
+/* A refresh whose encryption failed is not tried again once we left: it
+ * told everybody we were still in the call. */
+static void
+test_leave_during_retry(void)
+{
+	Refresh r;
+	guint calls;
+
+	refresh_setup(&r);
+	calls = r.encryptor->calls;
+	r.encryptor->failures = 1;
+	while (r.encryptor->calls == calls)
+		g_main_context_iteration(NULL, TRUE);
+	leave_session(r.session);
+	g_assert_cmpstr(r.sent->str, ==, "dJc1L");
+	refresh_run(2500);
+	g_assert_cmpstr(r.sent->str, ==, "dJc1L");
+	refresh_teardown(&r);
+}
+
+/* Nor is one sent whose encryption was under way when we left, and the
+ * leave does not wait for it. */
+static void
+test_leave_during_encryption(void)
+{
+	Refresh r;
+	g_autoptr(GTask) held = NULL;
+
+	refresh_setup(&r);
+	r.encryptor->hold = TRUE;
+	while (r.encryptor->held == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	leave_session(r.session);
+	g_assert_cmpstr(r.sent->str, ==, "dJc1L");
+	held = g_steal_pointer(&r.encryptor->held);
+	g_task_return_pointer(held, json_object_ref(g_task_get_task_data(held)), (GDestroyNotify)json_object_unref);
+	refresh_run(500);
+	g_assert_cmpstr(r.sent->str, ==, "dJc1L");
+	refresh_teardown(&r);
+}
+
+/* Nor behind a rate limit; without a leave it is. */
+static void
+test_leave_during_rate_limit(void)
+{
+	Refresh r;
+
+	refresh_setup(&r);
+	r.limited = 1;
+	while (strcmp(r.sent->str, "dJJ") != 0)
+		g_main_context_iteration(NULL, TRUE);
+	r.limited = 1;
+	while (r.limited > 0)
+		g_main_context_iteration(NULL, TRUE);
+	refresh_run(100);
+	leave_session(r.session);
+	g_assert_cmpstr(r.sent->str, ==, "dJJc1L");
+	refresh_run(2500);
+	g_assert_cmpstr(r.sent->str, ==, "dJJc1L");
+	refresh_teardown(&r);
+}
+
+/* One the server may have already is waited for, and the leave comes after
+ * it.  A join called meanwhile comes after the leave, as another member. */
+static void
+test_leave_during_refresh(void)
+{
+	Refresh r;
+	g_autoptr(GAsyncResult) left = NULL;
+	g_autoptr(GAsyncResult) joined = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *member = NULL;
+
+	refresh_setup(&r);
+	member = g_strdup(matrix_rtc_session_get_own_member_id(r.session));
+	r.hold_join = TRUE;
+	while (r.held == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_rtc_session_leave_async(r.session, NULL, mock_store_result, &left);
+	g_assert_false(matrix_rtc_session_is_joined(r.session));
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &joined);
+	refresh_run(500);
+	g_assert_null(left);
+	g_assert_null(joined);
+	g_assert_cmpstr(r.sent->str, ==, "dJJ");
+	refresh_release(&r);
+	mock_await(&left);
+	g_assert_true(matrix_rtc_session_leave_finish(r.session, left, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(r.sent->str, ==, "dJJc1L");
+	mock_await(&joined);
+	g_assert_true(matrix_rtc_session_join_finish(r.session, joined, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(r.sent->str, ==, "dJJc1LdJ");
+	g_assert_cmpstr(matrix_rtc_session_get_own_member_id(r.session), !=, member);
+	/* and is kept up like the first */
+	while (strcmp(r.sent->str, "dJJc1LdJJ") != 0)
+		g_main_context_iteration(NULL, TRUE);
+	leave_session(r.session);
+	g_assert_cmpstr(r.sent->str, ==, "dJJc1LdJJc2L");
+	refresh_teardown(&r);
+}
+
+/* A delayed leave that is scheduled while we leave is cancelled, or it
+ * would end the next call we join. */
+static void
+test_leave_during_new_delay(void)
+{
+	Refresh r;
+	g_autoptr(GAsyncResult) left = NULL;
+	g_autoptr(GError) error = NULL;
+
+	refresh_setup(&r);
+	r.hold_delay = TRUE;
+	r.fired = TRUE;
+	while (r.held == NULL)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_rtc_session_leave_async(r.session, NULL, mock_store_result, &left);
+	refresh_run(200);
+	g_assert_null(left);
+	refresh_release(&r);
+	mock_await(&left);
+	g_assert_true(matrix_rtc_session_leave_finish(r.session, left, &error));
+	g_assert_no_error(error);
+	refresh_run(1500);
+	g_assert_true(g_str_has_suffix(r.sent->str, "dc2L"));
+	refresh_teardown(&r);
 }
 
 static void
@@ -1222,6 +1536,11 @@ main(
 	g_test_add_func("/rtc/session/no-delayed-events", test_session_no_delayed_events);
 	g_test_add_func("/rtc/session/sticky-join-leave", test_session_sticky);
 	g_test_add_func("/rtc/session/encrypt-retried", test_session_encrypt_retried);
+	g_test_add_func("/rtc/session/leave/during-retry", test_leave_during_retry);
+	g_test_add_func("/rtc/session/leave/during-encryption", test_leave_during_encryption);
+	g_test_add_func("/rtc/session/leave/during-rate-limit", test_leave_during_rate_limit);
+	g_test_add_func("/rtc/session/leave/during-refresh", test_leave_during_refresh);
+	g_test_add_func("/rtc/session/leave/during-new-delay", test_leave_during_new_delay);
 	g_test_add_func("/rtc/session/memberships", test_session_memberships);
 	g_test_add_func("/rtc/sfu/legacy-openid", test_sfu_legacy);
 	g_test_add_func("/rtc/sfu/msc4195", test_sfu_msc4195);

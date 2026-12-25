@@ -464,6 +464,56 @@ test_retry_and_failure(void)
 	teardown(&f);
 }
 
+/* Whether a failure may pass is told by the HTTP status: an errcode
+ * nobody knows says nothing, and a proxy answers without one. */
+static void
+test_error_transient(void)
+{
+	static const struct
+	{
+		guint        status;
+		const gchar *body;
+		gboolean     transient;
+	} cases[] = {
+		{ 400, "{\"errcode\":\"M_WEIRD\",\"error\":\"no\"}", FALSE },
+		{ 404, NULL, FALSE },
+		{ 413, "{\"errcode\":\"M_TOO_LARGE\"}", FALSE },
+		{ 429, "{\"errcode\":\"M_LIMIT_EXCEEDED\"}", TRUE },
+		{ 500, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"oops\"}", TRUE },
+		{ 502, "<html>bad gateway</html>", TRUE }
+	};
+	SendFixture f;
+	MatrixSendQueue *queue;
+	guint i;
+
+	setup(&f);
+	queue = matrix_client_get_send_queue(f.client);
+	matrix_http_set_max_retries(matrix_client_get_http(f.client), 0);
+	matrix_send_queue_set_max_retries(queue, 1);
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autoptr(MatrixEvent) echo = NULL;
+		g_autoptr(GPtrArray) before = requests_with_prefix(&f, SEND_MSG);
+		g_autoptr(GPtrArray) after = NULL;
+		g_autoptr(GError) error = NULL;
+
+		mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", cases[i].status, cases[i].body, NULL, NULL);
+		echo = matrix_room_send_text(f.room, "hello", NULL, &error);
+		g_assert_no_error(error);
+		g_assert_false(matrix_event_is_send_error_transient(echo));
+		wait_state(echo, MATRIX_SEND_STATE_FAILED);
+		g_assert_nonnull(matrix_event_get_send_error(echo));
+		g_assert_cmpint(matrix_event_is_send_error_transient(echo), ==, cases[i].transient);
+		after = requests_with_prefix(&f, SEND_MSG);
+		g_assert_cmpuint(after->len - before->len, ==, cases[i].transient ? 2 : 1);
+		mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$ok\"}", NULL, NULL);
+		g_assert_true(matrix_send_queue_retry(queue, echo, &error));
+		g_assert_false(matrix_event_is_send_error_transient(echo));
+		wait_state(echo, MATRIX_SEND_STATE_SENT);
+	}
+	teardown(&f);
+}
+
 static void
 test_permanent_failure_and_cancel(void)
 {
@@ -2277,6 +2327,7 @@ main(
 	g_test_add_func("/send/encrypted-with-encryptor", test_encrypted_with_encryptor);
 	g_test_add_func("/send/encryptor-failures", test_encryptor_failures);
 	g_test_add_func("/send/encrypted-too-large", test_encrypted_too_large);
+	g_test_add_func("/send/error-transient", test_error_transient);
 	g_test_add_func("/send/plain-size", test_plain_size);
 	g_test_add_func("/send/message-shapes", test_message_shapes);
 	g_test_add_func("/send/room-actions", test_room_actions);

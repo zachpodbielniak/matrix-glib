@@ -105,6 +105,12 @@ matrix_event_new_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_event_set_send_error_transient_internal(
+	MatrixEvent *self,
+	gboolean     transient
+);
+
+G_GNUC_INTERNAL void
 matrix_event_set_send_state_internal(
 	MatrixEvent    *self,
 	MatrixSendState state,
