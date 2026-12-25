@@ -40,6 +40,7 @@
  */
 
 #include "rtc/matrix-rtc-key-exchange.h"
+#include "rtc/matrix-rtc-keyring-private.h"
 #include "rtc/matrix-rtc-private.h"
 #include "util/matrix-source.h"
 
@@ -357,6 +358,37 @@ remember(
 
 		g_hash_table_remove(self->also_known, p);
 	}
+}
+
+/*
+ * follow_names:
+ *
+ * A member we know may update its event during the call, and its transport
+ * then names an SFU `url` that it did not before, or no longer does.  The
+ * keys we hold follow: under the new second name at once (the next key may
+ * be an hour away), and no longer under one the member has given up, which
+ * nothing would drop when it leaves.
+ */
+static void
+follow_names(
+	MatrixRtcKeyExchange *self,
+	MatrixRtcMembership  *membership
+){
+	g_autofree gchar *p = NULL;
+	const gchar *before;
+	const gchar *hashed;
+
+	p = participation(membership);
+	before = g_hash_table_lookup(self->also_known, p);
+	hashed = matrix_rtc_membership_get_hashed_livekit_identity(membership);
+	if (g_strcmp0(before, hashed) == 0)
+		return;
+	if (before != NULL)
+		matrix_rtc_keyring_remove_participant(self->keyring, before);
+	if (hashed != NULL)
+		matrix_rtc_keyring_copy_participant_internal(self->keyring,
+		                                             matrix_rtc_membership_get_livekit_identity(membership), hashed);
+	remember(self, membership);
 }
 
 static gboolean
@@ -986,6 +1018,7 @@ on_memberships_changed(
 	GHashTableIter iter;
 	gpointer key;
 	gpointer value;
+	const gchar *hashed;
 	gboolean departed;
 	gboolean fresh;
 	gint64 now;
@@ -1008,6 +1041,8 @@ on_memberships_changed(
 		p = participation(m);
 		if (!g_hash_table_contains(self->shared_with, p))
 			g_ptr_array_add(arrivals, g_object_ref(m));
+		else
+			follow_names(self, m);
 		g_hash_table_add(current, p);
 	}
 
@@ -1020,8 +1055,9 @@ on_memberships_changed(
 			continue;
 		departed = TRUE;
 		matrix_rtc_keyring_remove_participant(self->keyring, value);
-		if (g_hash_table_lookup(self->also_known, key) != NULL)
-			matrix_rtc_keyring_remove_participant(self->keyring, g_hash_table_lookup(self->also_known, key));
+		hashed = g_hash_table_lookup(self->also_known, key);
+		if (hashed != NULL)
+			matrix_rtc_keyring_remove_participant(self->keyring, hashed);
 		g_hash_table_remove(self->also_known, key);
 		g_hash_table_iter_remove(&iter);
 	}

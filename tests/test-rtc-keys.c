@@ -719,6 +719,73 @@ test_rotate_on_leave(void)
 }
 
 /*
+ * A membership event updated during the call (same created_ts, so the same
+ * participation: nobody joined, nothing rotates) may only now name the SFU,
+ * or no longer.  The member's keys follow the names it has, and none is
+ * left behind when it goes.
+ */
+static void
+test_transport_changes(void)
+{
+	Call c;
+	Member *two[2];
+	g_autofree gchar *bob_id = NULL;
+	g_autofree gchar *bob_hashed = NULL;
+	g_autofree gchar *leave = NULL;
+	gint64 joined;
+	guint rotations = 0;
+	guint i;
+
+	call_setup(&c, TRUE, TRUE);
+	two[0] = &c.alice;
+	two[1] = &c.bob;
+	share_memberships(&c, two, 2);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	sync_all(&c);
+	bob_id = identity_of(&c.bob);
+	bob_hashed = matrix_rtc_hash_identity(c.bob.device->user_id, bob_id);
+	joined = g_get_real_time() / 1000;
+
+	/* a new participation without an SFU url, then with one, without, and with again */
+	for (i = 0; i < 4; i++)
+	{
+		g_autofree gchar *event = NULL;
+
+		event = g_strdup_printf(
+			"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_%s_%s_m.call\",\"sender\":\"%s\","
+			"\"event_id\":\"$update-%u\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+			"\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\",\"device_id\":\"%s\","
+			"\"created_ts\":%" G_GINT64_FORMAT ",\"expires\":3600000,\"foci_preferred\":[{\"type\":\"livekit\","
+			"\"livekit_service_url\":\"https://jwt.example.org\"%s}],\"focus_active\":{\"type\":\"livekit\","
+			"\"focus_selection\":\"oldest_membership\"}}}",
+			c.bob.device->user_id, c.bob.device->device_id, c.bob.device->user_id, i,
+			joined + 1 + (gint64)i, c.bob.device->device_id, joined,
+			i % 2 == 1 ? ",\"url\":\"wss://sfu.example.org\"" : "");
+		deliver_state(&c.alice, event);
+		if (i == 0)
+		{
+			g_autoptr(GBytes) key = NULL;
+
+			/* the new participation's key, as bob would send it */
+			key = g_bytes_new_static("0123456789abcdef", 16);
+			g_assert_true(matrix_rtc_keyring_set_key(c.alice.keyring, bob_id, 3, key, NULL));
+			rotations = matrix_rtc_key_exchange_get_rotation_count(c.alice.keys);
+		}
+		g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, bob_id, 3));
+		g_assert_cmpint(matrix_rtc_keyring_has_key(c.alice.keyring, bob_hashed, 3), ==, i % 2 == 1);
+		g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, rotations);
+	}
+	g_assert_cmpint(matrix_rtc_keyring_get_latest_index(c.alice.keyring, bob_hashed), ==, 3);
+
+	leave = membership_json(&c.bob, TRUE, joined + 10);
+	deliver_state(&c.alice, leave);
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, bob_id, 3));
+	g_assert_false(matrix_rtc_keyring_has_key(c.alice.keyring, bob_hashed, 3));
+	call_teardown(&c);
+}
+
+/*
  * A kicked (or banned, or departed) user keeps a live-looking call.member
  * state event, which can say it expires days later.  Once their room
  * membership is no longer "join" they are out of the call: our key
@@ -1014,6 +1081,7 @@ main(
 	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
 	g_test_add_func("/rtc/keys/listen-before-token", test_listen_before_token);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
+	g_test_add_func("/rtc/keys/transport-changes", test_transport_changes);
 	g_test_add_func("/rtc/keys/rotate-on-kick", test_rotate_on_kick);
 	g_test_add_func("/rtc/keys/rotate-on-join", test_rotate_on_join);
 	g_test_add_func("/rtc/keys/fresh-key-shared", test_fresh_key_shared);
