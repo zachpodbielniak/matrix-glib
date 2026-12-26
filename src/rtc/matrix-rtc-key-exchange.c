@@ -1195,12 +1195,13 @@ process_excluded(
 ){
 	g_autoptr(GPtrArray) admitted = NULL;
 	GHashTableIter iter;
+	gpointer key;
 	gpointer value;
 	guint i;
 
 	admitted = g_ptr_array_new_with_free_func(pending_free);
 	g_hash_table_iter_init(&iter, self->excluded);
-	while (g_hash_table_iter_next(&iter, NULL, &value))
+	while (g_hash_table_iter_next(&iter, &key, &value))
 	{
 		Pending *p;
 
@@ -1214,7 +1215,9 @@ process_excluded(
 		                                                            p->sender, p->device_id)))
 			continue;
 		g_ptr_array_add(admitted, p);
+		/* stealing frees neither half; the value is @admitted's now */
 		g_hash_table_iter_steal(&iter);
+		g_free(key);
 	}
 	/* (outside the walk: ::key-received may come back in here) */
 	for (i = 0; self->running && i < admitted->len; i++)
