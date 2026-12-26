@@ -481,6 +481,38 @@ sticky_plaintext(
 
 static gboolean on_expiry(gpointer user_data);
 
+/*
+ * limit_active:
+ * @active: the active memberships, oldest first
+ *
+ * Keeps the list in bounds: of one user the newest
+ * MATRIX_RTC_MAX_USER_MEMBERSHIPS, so that nobody fills it alone, and the
+ * oldest MATRIX_RTC_MAX_MEMBERSHIPS of what is left.
+ */
+static void
+limit_active(
+	GPtrArray *active
+){
+	g_autoptr(GHashTable) per_user = NULL;
+	guint i;
+
+	per_user = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	for (i = active->len; i-- > 0;)
+	{
+		const gchar *user;
+		guint count;
+
+		user = matrix_rtc_membership_get_user_id(g_ptr_array_index(active, i));
+		count = GPOINTER_TO_UINT(g_hash_table_lookup(per_user, user));
+		if (count >= MATRIX_RTC_MAX_USER_MEMBERSHIPS)
+			g_ptr_array_remove_index(active, i);
+		else
+			g_hash_table_replace(per_user, g_strdup(user), GUINT_TO_POINTER(count + 1));
+	}
+	if (active->len > MATRIX_RTC_MAX_MEMBERSHIPS)
+		g_ptr_array_set_size(active, MATRIX_RTC_MAX_MEMBERSHIPS);
+}
+
 /* The full member list arrived (members it added emitted state-changed,
  * which refreshed the session already). */
 static void
@@ -529,10 +561,13 @@ matrix_rtc_session_refresh(
 	latest = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	latest_ts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 
-	/* Legacy state memberships. */
+	/* Legacy state memberships.  All of them are looked at: ended ones
+	 * stay in the room's state for ever, and a limit on how many events
+	 * are read would let those hide the people who are in the call.  What
+	 * is limited is the list of active ones, limit_active(). */
 	events = matrix_room_get_state_events(self->room, MATRIX_RTC_LEGACY_MEMBER_TYPE);
 	n = g_list_model_get_n_items(events);
-	for (i = 0; i < n && i < MATRIX_RTC_MAX_MEMBERSHIPS; i++)
+	for (i = 0; i < n; i++)
 	{
 		g_autoptr(MatrixRtcMembership) membership = NULL;
 		g_autoptr(MatrixEvent) event = NULL;
@@ -566,7 +601,7 @@ matrix_rtc_session_refresh(
 			if (!g_hash_table_contains(present, key))
 				g_hash_table_iter_remove(&await_iter);
 	}
-	for (i = 0; i < n && i < MATRIX_RTC_MAX_MEMBERSHIPS; i++)
+	for (i = 0; i < n; i++)
 	{
 		g_autoptr(MatrixRtcMembership) membership = NULL;
 		g_autoptr(MatrixEvent) event = NULL;
@@ -607,12 +642,13 @@ matrix_rtc_session_refresh(
 
 		membership = value;
 		user = matrix_rtc_membership_get_user_id(membership);
-		if (user != NULL)
-			g_hash_table_add(self->candidates, g_strdup(user));
 		if (matrix_rtc_membership_is_expired(membership, now) ||
 		    g_strcmp0(matrix_rtc_membership_get_application(membership), MATRIX_RTC_APPLICATION_CALL) != 0 ||
 		    g_strcmp0(matrix_rtc_membership_get_slot_id(membership), SLOT_ROOM) != 0)
 			continue;
+		/* an ended one says nothing whoever its sender is */
+		if (user != NULL)
+			g_hash_table_add(self->candidates, g_strdup(user));
 		if (!matrix_rtc_room_user_is_joined(self->room, user))
 		{
 			unknown |= !matrix_rtc_room_user_is_known(self->room, user);
@@ -622,6 +658,7 @@ matrix_rtc_session_refresh(
 		g_ptr_array_add(active, g_object_ref(membership));
 	}
 	g_ptr_array_sort(active, compare_memberships);
+	limit_active(active);
 
 	/* Some sender's room membership is unknown: ask for the member list
 	 * once; what it adds refreshes us through state-changed. */
