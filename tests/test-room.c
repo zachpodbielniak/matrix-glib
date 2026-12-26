@@ -802,6 +802,57 @@ test_own_receipts_restored(void)
 	teardown(&f);
 }
 
+/*
+ * A room with more state event types than one store value could list:
+ * the sync still commits (it was refused, and came back for ever, for
+ * every room), and a restart reads all of the state back.
+ */
+static void
+test_state_types_unbounded(void)
+{
+	RoomFixture f;
+	g_autoptr(GString) sync = NULL;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autofree gchar *summary = NULL;
+	g_autofree gchar *last_type = NULL;
+	g_autofree gchar *filler = NULL;
+	MatrixRoom *r;
+	guint n;
+	guint i;
+
+	/* each type costs six bytes per control character once serialised */
+	n = MATRIX_STORE_MAX_VALUE / (200 * 6) + 10;
+	filler = g_malloc(200 * 6 + 1);
+	for (i = 0; i < 200; i++)
+		memcpy(filler + i * 6, "\\u0001", 6);
+	filler[200 * 6] = '\0';
+	sync = g_string_new("{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	                    STATE("m.room.name", "", "$n", "@alice:example.org", "{\"name\":\"Big\"}"));
+	for (i = 0; i < n; i++)
+		g_string_append_printf(sync, ",{\"type\":\"t%u.%s\",\"state_key\":\"\",\"event_id\":\"$s%u\","
+		                       "\"sender\":\"@bob:example.org\",\"origin_server_ts\":1,\"content\":{}}", i, filler, i);
+	g_string_append(sync, "]}}}}}");
+
+	setup(&f, NULL);
+	feed(&f, sync->str);   /* asserts success */
+	r = room(&f);
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "Big");
+	summary = matrix_store_get_value(f.store, MATRIX_STORE_KEY_ROOM_PREFIX ROOM, NULL);
+	g_assert_nonnull(summary);
+	g_assert_cmpuint(strlen(summary), <, 4096);
+
+	restored = restore_client(&f);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "Big");
+	{
+		g_autofree gchar *raw = g_strnfill(200, '\x01');
+
+		last_type = g_strdup_printf("t%u.%s", n - 1, raw);
+	}
+	g_assert_nonnull(matrix_room_get_state_event(r, last_type, ""));
+	teardown(&f);
+}
+
 /* An invite's stripped state, as rooms.invite.ROOM gives it. */
 #define INVITE_SYNC(batch, events) \
 	"{\"next_batch\":\"" batch "\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":[" \
@@ -1441,6 +1492,7 @@ main(
 	g_test_add_func("/room/pagination-across-gap", test_pagination_across_gap);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
+	g_test_add_func("/room/state-types-unbounded", test_state_types_unbounded);
 	g_test_add_func("/room/invite-sender", test_invite_sender);
 	g_test_add_func("/room/tombstone-full-state", test_tombstone_full_state);
 	g_test_add_func("/room/rederive-after-invite", test_rederive_after_invite);

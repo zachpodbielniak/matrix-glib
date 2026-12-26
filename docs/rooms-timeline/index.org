@@ -208,7 +208,7 @@ Besides the =MatrixStore= interface's own tables (see [[file:../storage/index.or
 | Key (=matrix_store_set_value=) | Content |
 |--------------------------------+---------|
 | =matrix.rooms= | ={room id: membership}= for every listed room |
-| =matrix.room.<room id>= | the room summary: membership, sticky =encrypted= + =algorithm=, unread counts, heroes and member counts, the state and account-data types to reload, stripped state |
+| =matrix.room.<room id>= | the room summary: membership, sticky =encrypted= + =algorithm=, unread counts, heroes and member counts, the account-data types to reload (the state events are read by room: a list of their types grew with what members sent, and past the store's value limit it stopped every sync; test =/room/state-types-unbounded=), stripped state |
 | =matrix.account_data_types= | the global account-data types to reload |
 
 State events, room and global account data, timelines (with gap markers) and pagination tokens use the dedicated store calls.
