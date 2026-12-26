@@ -855,6 +855,8 @@ replace_echo(
 	if (matrix_event_get_transaction_id(echo) != NULL)
 		g_hash_table_remove(self->by_txn, matrix_event_get_transaction_id(echo));
 	g_hash_table_remove(self->by_id, matrix_event_get_event_id(echo));
+	/* whoever holds the echo (MatrixSendQueue::sent) learns the real id */
+	matrix_event_set_event_id_internal(echo, matrix_event_get_event_id(remote));
 	matrix_event_set_send_state_internal(echo, MATRIX_SEND_STATE_SENT, NULL);
 
 	index_event(self, remote);
@@ -876,6 +878,41 @@ replace_echo(
 			g_ptr_array_remove(value, echo);
 	}
 	g_object_unref(echo);
+}
+
+/* Drops the local echo @event, which came as history, is the copy of: a
+ * message that was sent although its answer was lost. */
+static void
+drop_arrived_echo(
+	MatrixTimeline *self,
+	MatrixEvent    *event
+){
+	MatrixEvent *echo;
+
+	echo = find_echo(self, event);
+	if (echo == NULL)
+		return;
+	g_object_ref(echo);
+	matrix_timeline_remove_local_echo_internal(self, echo);
+	matrix_event_set_event_id_internal(echo, matrix_event_get_event_id(event));
+	matrix_event_set_send_state_internal(echo, MATRIX_SEND_STATE_SENT, NULL);
+	g_object_unref(echo);
+}
+
+/* Whether a loaded event of the server's carries transaction id @txn. */
+gboolean
+matrix_timeline_has_transaction_internal(
+	MatrixTimeline *self,
+	const gchar    *txn
+){
+	GHashTableIter iter;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, self->by_id);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+		if (!matrix_event_is_local_echo(value) && g_strcmp0(matrix_event_get_transaction_id(value), txn) == 0)
+			return TRUE;
+	return FALSE;
 }
 
 /* Persists one event (append), keeping its store JSON current. */
@@ -1238,6 +1275,7 @@ matrix_timeline_apply_stored_internal(
 			g_object_unref(event);
 			continue;
 		}
+		drop_arrived_echo(self, event);
 		process_crypto(self, event, FALSE);
 		index_event(self, event);
 		g_ptr_array_insert(batch, 0, event);
@@ -1532,6 +1570,7 @@ on_messages(
 		if (self->store_state == STORE_CONTIGUOUS &&
 		    !persist_event(self, store, event, TRUE, &local_error))
 			g_debug("Could not persist a paginated event: %s", local_error->message);
+		drop_arrived_echo(self, event);
 		process_crypto(self, event, FALSE);
 		index_event(self, event);
 		g_ptr_array_insert(batch, 0, event);

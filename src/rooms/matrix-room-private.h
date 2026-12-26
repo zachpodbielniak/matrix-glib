@@ -139,6 +139,18 @@ matrix_timeline_local_echo_sent_internal(
 	const gchar    *event_id
 );
 
+G_GNUC_INTERNAL gboolean
+matrix_timeline_has_transaction_internal(
+	MatrixTimeline *self,
+	const gchar    *txn
+);
+
+G_GNUC_INTERNAL void
+matrix_room_redact_state_internal(
+	MatrixRoom  *self,
+	MatrixEvent *redaction
+);
+
 G_GNUC_INTERNAL void
 matrix_timeline_detach_internal(
 	MatrixTimeline *self
@@ -377,6 +389,15 @@ matrix_send_queue_enqueue_internal(
 	const gchar     *event_type,
 	JsonObject      *content,
 	GError         **error
+);
+
+/* The records of unsent messages: pickles of this kind. */
+#define MATRIX_SEND_QUEUE_STORE_KIND "client.outbox"
+
+G_GNUC_INTERNAL void
+matrix_send_queue_restore_internal(
+	MatrixSendQueue *self,
+	GPtrArray       *rows
 );
 
 G_GNUC_INTERNAL void

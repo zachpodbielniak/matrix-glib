@@ -133,7 +133,31 @@ A room event the homeserver holds and sends by itself after a delay (=matrix_cli
 - *Retries.* Transport errors, HTTP 5xx and 429 / =M_LIMIT_EXCEEDED= are retried with exponential back-off (=backoff-ms=, default 1 s, doubled, capped at 60 s) up to =max-retries= (default 4: 1, 2, 4 and 8 s; 3 before 0.10.12). Test: =/send/retry-dropped-connection= (a connection closed without an answer). The same goes for encrypting: when a recipient's device could not be given the key because a query, a claim or the to-device request failed, the encryptor reports a transient error and the event is encrypted again after the back-off, never sent without it. (That is about our own homeserver. A recipient's server that does not answer is waited for inside the encryption, ten seconds at most, and never fails the event: [[file:../e2ee/olm-megolm.org][olm-megolm]].) When the tries are used up the event is =FAILED= with that error, and =matrix_send_queue_retry()= starts again. Tests: =/send/encryptor-failures=, =/e2ee-delivery/claim/*=, =/e2ee-delivery/query/*=. Other errors (=M_FORBIDDEN=, =M_TOO_LARGE=, ...) fail at once.
 - *States.* =MatrixEvent:send-state=: =QUEUED= → =SENDING= → =SENT= (the echo's id becomes the real event id), or =FAILED= (=matrix_event_get_send_error()=; =matrix_event_is_send_error_transient()= says whether the same event may go through later: no answer, 429 or 5xx, decided by the HTTP status and not by the =errcode=, which a server may make up; test =/send/error-transient=), or =CANCELLED=. Signals =sent= and =failed=.
 - *Manual control.* =matrix_send_queue_retry()= (fresh retry budget, same txn id) and =matrix_send_queue_cancel()= (queued or failed events only; the echo leaves the timeline).
+- *A lost answer.* The server may take a message while its answer is lost. When sync then brings the message (matched by transaction id) the entry is finished, whether it waits for its next try or has failed: =sent= is emitted, it is not sent again, and the room's queue goes on. Before 0.25.0 such an entry was tried again, or blocked its room for good. Tests: =/send/answer-lost/waiting=, =/send/answer-lost/failed=.
 - *Bounds.* An event over =MATRIX_EVENT_MAX_SIZE= (64 KiB) as the homeserver will store it is refused with =MATRIX_ERROR_TOO_LARGE= before anything is queued. That is the *whole* event, with the fields the server adds, and in an encrypted room the ciphertext: Megolm and base64 make it a third larger, so about 45 KiB of content fit there. =matrix_room_measure_event(room, type, content)= gives the size that is compared, for a caller that wants to split a long text beforehand; a text with a =formatted_body= counts twice. What the encryptor returned is measured once more before it is sent. Delayed events follow the same rule. Before this only the plaintext content was measured, and the server refused the event later. Tests: =/send/encrypted-too-large=, =/send/plain-size=, =/e2ee-delivery/size/encrypted=, =/send/delayed-events=.
+
+** Unsent messages survive a restart (0.25.0)
+
+What a person wrote (=m.room.message=, stickers, polls) has a record in the client's encrypted store from the moment it is queued until the server has it, it is cancelled, or it is discarded. Reactions, beacons, verification, call and game events are not kept: they mean nothing hours later. The record (kind =client.outbox=, see [[file:../storage/index.org][storage]]) holds the content, room, type, transaction id, time, the user and device, whether the room was encrypted, and whether a request may have left. That last mark is on disk before the first request leaves. The ciphertext is not kept.
+
+=matrix_client_load_from_store_async()= restores them after the rooms. *Set the session first*: without one nobody knows whose messages they are, and nothing is restored. They come back *held*:
+
+- the echo is at the end of the room's timeline, =FAILED= with =MATRIX_ERROR_FAILED=;
+- nothing sends it by itself, and new messages of the room are not held up by it;
+- the application asks the user and then calls one of these:
+
+| Function | Effect |
+|----------+--------|
+| =matrix_send_queue_get_held()= | their echoes, in the order they were written |
+| =matrix_send_queue_is_held(queue, echo, &maybe_sent)= | whether this echo is one; =maybe_sent=: the server may have it already |
+| =matrix_send_queue_resume_held()= / =retry(echo)= | send all, or one, behind what the room is sending |
+| =matrix_send_queue_discard_held()= / =cancel(echo)= | drop all, or one, from the timeline and the store |
+
+- *Never twice.* From the same device a resumed message goes out under its old transaction id, which the server recognizes for as long as it remembers it. If its copy is in the timeline already, or sync or history brings it, it is dropped. On another device a transaction id means nothing, so the message gets a new one; ask the user when =maybe_sent= is set.
+- *Never in another name.* A record of another user is left in the store and not shown. So is one for a room we are not in.
+- *Never in the clear.* A message written for an encrypted room is encrypted anew when it is resumed, for whoever may read the room then; without an encryptor it fails with =MATRIX_ERROR_UNTRUSTED=.
+
+Tests: =/send/restart/*=, =/off-loop/unsent=. See invariant 72 in [[file:../security/stricter-than-spec.org][stricter-than-spec.org]].
 
 * MatrixEncryptor
 

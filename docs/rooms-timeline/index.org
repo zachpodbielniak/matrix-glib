@@ -136,7 +136,7 @@ Live events are written to the store *before* the model changes; a store failure
 
 ** Local echo
 
-The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place*; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it. A reaction echo is aggregated on its target under the placeholder id =$local.<txn>=; when the send response (or the remote echo) brings the real event id, the =MatrixReactionSummary= entry is renamed, so =matrix_reaction_summary_get_reaction_event_id()= — and an un-react that redacts it — uses the id the server knows (test =/send/reaction-real-id=).
+The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place* (the echo object, which the send queue and the application may hold, gets the real event id and =SENT=); a copy that comes with history or from the store drops the echo; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it. A reaction echo is aggregated on its target under the placeholder id =$local.<txn>=; when the send response (or the remote echo) brings the real event id, the =MatrixReactionSummary= entry is renamed, so =matrix_reaction_summary_get_reaction_event_id()= — and an un-react that redacts it — uses the id the server knows (test =/send/reaction-real-id=).
 
 * Threads, relations and context (=matrix-thread.h=)
 

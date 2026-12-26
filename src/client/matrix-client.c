@@ -2753,6 +2753,7 @@ typedef struct
 	GPtrArray *account_types;      /* gchar* */
 	GPtrArray *account_contents;   /* gchar* (NULL: none), parallel */
 	GPtrArray *rooms;              /* MatrixStoredRoom*, in the index's order */
+	GPtrArray *unsent;             /* MatrixStorePickleRow*: the send queue's records (NULL: unreadable) */
 	guint      next;               /* the next room to apply */
 } StoredClient;
 
@@ -2767,6 +2768,7 @@ stored_client_free(
 	g_ptr_array_unref(stored->account_types);
 	g_ptr_array_unref(stored->account_contents);
 	g_ptr_array_unref(stored->rooms);
+	g_clear_pointer(&stored->unsent, g_ptr_array_unref);
 	g_free(stored);
 }
 
@@ -2860,6 +2862,9 @@ read_stored_client(
 			g_ptr_array_add(stored->rooms, room != NULL ? room : stored_room_stub(room_id, local_error));
 		}
 	}
+
+	/* What was not sent. */
+	stored->unsent = matrix_store_list_pickles_internal(store, MATRIX_SEND_QUEUE_STORE_KIND, NULL);
 	return stored;
 }
 
@@ -2936,6 +2941,8 @@ matrix_client_load_from_store(
 	for (i = 0; i < stored->rooms->len; i++)
 		apply_stored_room(self, g_ptr_array_index(stored->rooms, i));
 	apply_direct(self);
+	if (stored->unsent != NULL)
+		matrix_send_queue_restore_internal(self->send_queue, stored->unsent);
 	stored_client_free(stored);
 	return TRUE;
 }
@@ -2988,6 +2995,8 @@ apply_some_rooms(
 	}
 	apply_direct(self);
 	self->loaded = TRUE;
+	if (stored->unsent != NULL && self->send_queue != NULL)
+		matrix_send_queue_restore_internal(self->send_queue, stored->unsent);
 	load_finished(self, NULL);
 	return G_SOURCE_REMOVE;
 }

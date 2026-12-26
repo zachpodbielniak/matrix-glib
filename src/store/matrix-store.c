@@ -549,7 +549,10 @@ matrix_store_get_pickle(
  * @error: return location for a #GError
  *
  * Writes (or deletes) a crypto pickle.  Pickles must already be
- * encrypted with a pickle key (%MATRIX_PICKLE_KEY_LEN bytes).
+ * encrypted with a pickle key (%MATRIX_PICKLE_KEY_LEN bytes).  (The send
+ * queue keeps unsent messages under the kind `client.outbox`: the user's
+ * own text, no key material, protected by the store's encryption like the
+ * event index.)
  *
  * Returns: %TRUE on success
  */
