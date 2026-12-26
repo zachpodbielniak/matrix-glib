@@ -862,6 +862,14 @@ matrix_crypto_machine_restore_held_internal(
 	GPtrArray           *held
 );
 
+G_GNUC_INTERNAL void
+matrix_crypto_machine_hold_payload_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	const gchar         *sender_key,
+	JsonObject          *payload
+);
+
 G_GNUC_INTERNAL JsonObject *
 matrix_crypto_held_open_internal(
 	GBytes      *pickle_key,

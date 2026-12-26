@@ -1165,7 +1165,8 @@ held_free(
 	json_object_unref(held);
 }
 
-/* Stores @held, whose payload is @plaintext and came over @entry. */
+/* Stores @held, whose payload is @plaintext and came over @entry (NULL: over
+ * a session that is not ours, see matrix_crypto_machine_hold_payload_internal()). */
 static void
 held_save(
 	MatrixCryptoMachine *self,
@@ -1198,7 +1199,7 @@ held_save(
 	json_object_set_string_member(record, "sender_key", sender_key);
 	json_object_set_int_member(record, "received", json_object_get_int_member(held, "received"));
 	json_object_set_object_member(record, "sealed", sealed);
-	if (entry->provisional)
+	if (entry != NULL && entry->provisional)
 	{
 		gchar *pickle;
 
@@ -1482,6 +1483,36 @@ hold(
 	make_room(self, sender);
 	g_queue_push_tail(&self->pending_to_device, held);
 	want_fresh_list(self, sender, TRUE);
+}
+
+/*
+ * matrix_crypto_machine_hold_payload_internal:
+ *
+ * Holds the checked @payload of a message to our dehydrated device, which
+ * @sender_key of @sender sent, until that device is known, and stores it:
+ * it is treated as one that came over sync from then on.
+ */
+void
+matrix_crypto_machine_hold_payload_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *sender,
+	const gchar         *sender_key,
+	JsonObject          *payload
+){
+	g_autoptr(GBytes) plaintext = NULL;
+	JsonObject *copy;
+	JsonObject *held;
+	gchar *json;
+
+	json = matrix_json_object_to_string(payload);
+	plaintext = matrix_secure_bytes_new(json, strlen(json));
+	matrix_secure_free_string(json);
+	/* the caller wipes its own */
+	copy = matrix_e2ee_json_deep_copy(payload);
+	held = held_new(self, sender, sender_key, copy);
+	json_object_unref(copy);
+	held_save(self, held, plaintext, NULL);
+	hold(self, held);
 }
 
 /* A message of @sender_key did not decrypt: gives the device a new session,

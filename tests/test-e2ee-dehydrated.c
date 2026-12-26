@@ -217,6 +217,113 @@ test_rehydrate_reads_offline_message(void)
 	mock_e2ee_free(server);
 }
 
+/*
+ * Bob writes @messages messages, each with a key of its own, while alice
+ * has no device online; then his server does not answer.  Returns her new
+ * login, ready to rehydrate, and the server's dehydrated device in @id.
+ */
+static E2eeDevice *
+offline_setup(
+	MockE2ee    *server,
+	E2eeDevice **bob,
+	guint        messages,
+	gchar      **id
+){
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	guint i;
+
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	*bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(server, E2EE_ROOM, MEMBERS);
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	*id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	e2ee_device_free(alice);
+	e2ee_sync(*bob);
+	e2ee_settle_one(*bob);
+	bob_trusts(*bob, *id);
+	for (i = 0; i < messages; i++)
+	{
+		g_hash_table_remove_all((*bob)->machine->outbound);
+		send_text(*bob, "sent while you were away");
+	}
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	unlock_ssss(alice, recovery);
+	server->query_failing = E2EE_USER_B;
+	return alice;
+}
+
+/*
+ * Nobody says which devices bob has while alice rehydrates: the key he sent
+ * goes with the dehydrated device, so it is kept, over a restart too, and
+ * used when his list comes.
+ */
+static void
+test_rehydrate_sender_unanswered(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+
+	server = mock_e2ee_new();
+	alice = offline_setup(server, &bob, 1, &id);
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_no_error(error);
+	g_assert_cmpuint(alice->warnings, ==, 0);
+	g_assert_cmpstr(matrix_crypto_machine_get_dehydrated_device_id(alice->machine), !=, id);
+
+	e2ee_device_stop(alice);
+	e2ee_device_start(alice);
+	g_assert_cmpuint(g_queue_get_length(&alice->machine->pending_to_device), ==, 1);
+	server->query_failing = NULL;
+	e2ee_mark_changed(server, E2EE_USER_B);
+	e2ee_sync(alice);
+	e2ee_settle(alice, bob, NULL);
+	g_assert_cmpstr(last_body(alice), ==, "sent while you were away");
+	g_assert_cmpuint(g_queue_get_length(&alice->machine->pending_to_device), ==, 0);
+	g_assert_cmpuint(alice->warnings, ==, 0);
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+/* More such keys than are held: the dehydrated device stays as it was, and
+ * rehydrating it again later finds them all. */
+static void
+test_rehydrate_too_many_unanswered(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *bob;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *id = NULL;
+	const guint messages = MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 2 + 1;
+
+	server = mock_e2ee_new();
+	alice = offline_setup(server, &bob, messages, &id);
+	g_assert_cmpuint(rehydrate(alice, &error), ==, 0);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_clear_error(&error);
+	g_assert_cmpuint(g_queue_get_length(&alice->machine->pending_to_device), ==, 0);
+	g_assert_true(json_object_has_member(json_object_get_object_member(server->device_keys, E2EE_USER_A), id));
+
+	server->query_failing = NULL;
+	e2ee_mark_changed(server, E2EE_USER_B);
+	e2ee_sync(alice);
+	e2ee_settle(alice, bob, NULL);
+	g_assert_cmpuint(rehydrate(alice, &error), ==, messages);
+	g_assert_no_error(error);
+	g_assert_false(json_object_has_member(json_object_get_object_member(server->device_keys, E2EE_USER_A), id));
+	e2ee_device_free(alice);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
 /* No dehydrated device on the server: NONE, zero keys, no error. */
 static void
 test_rehydrate_none(void)
@@ -591,6 +698,8 @@ main(
 	g_test_init(&argc, &argv, NULL);
 
 	g_test_add_func("/e2ee/dehydrated/rehydrate-reads-offline-message", test_rehydrate_reads_offline_message);
+	g_test_add_func("/e2ee/dehydrated/sender-unanswered", test_rehydrate_sender_unanswered);
+	g_test_add_func("/e2ee/dehydrated/too-many-unanswered", test_rehydrate_too_many_unanswered);
 	g_test_add_func("/e2ee/dehydrated/rehydrate-none", test_rehydrate_none);
 	g_test_add_func("/e2ee/dehydrated/create-preconditions", test_create_preconditions);
 	g_test_add_func("/e2ee/dehydrated/rehydrate-tampered", test_rehydrate_tampered);
