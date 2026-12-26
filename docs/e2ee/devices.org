@@ -9,7 +9,7 @@ The machine tracks our own user (always), every joined or invited member of ever
 
 * What a /keys/query response must prove
 
-Only users we track are taken from a response. For each device object:
+Only users we track are taken from a response, and only if that query asked about them. Queries overlap and may be answered in any order; for each user the answer to the latest query counts, and an older one that comes after it is ignored (it would bring back a removed device, or drop a new one). For each device object:
 
 1. its =user_id= and =device_id= must equal the user and device id it is listed under (=MATRIX_ERROR_UNTRUSTED= otherwise);
 2. it must carry well-formed =ed25519:<device_id>= and =curve25519:<device_id>= keys (43-character unpadded base64);
