@@ -152,6 +152,71 @@ test_room_names(void)
 
 /* ── Power levels ────────────────────────────────────────────────────── */
 
+#define REDACT(id, sender, target) \
+	"{\"type\":\"m.room.redaction\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":9," \
+	"\"redacts\":\"" target "\",\"content\":{\"redacts\":\"" target "\"}}"
+
+/*
+ * Redacted state is not shown any more: the room's name, a member's
+ * display name.  Not when the sender may not redact it, encryption never
+ * goes away, and a restart does not bring the text back.
+ */
+static void
+test_state_redacted(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL,
+	          STATE("m.room.create", "", "$c", "@alice:example.org", "{\"room_version\":\"10\"}") ","
+	          STATE("m.room.power_levels", "", "$pl", "@alice:example.org",
+	                "{\"users\":{\"@alice:example.org\":100},\"redact\":50}") ","
+	          STATE("m.room.encryption", "", "$enc", "@alice:example.org", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}") ","
+	          STATE("m.room.name", "", "$n", "@alice:example.org", "{\"name\":\"Rude name\"}") ","
+	          MEMBER("@alice:example.org", "", "join", "$a") ","
+	          MEMBER("@bob:example.org", NAMED("Rude Bob"), "join", "$b"), NULL);
+	r = room(&f);
+	(void)matrix_room_get_timeline(r);
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Rude name");
+
+	feed_room(&f, NULL, NULL, REDACT("$r0", "@bob:example.org", "$n"));
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Rude name");
+
+	feed_room(&f, NULL, NULL, REDACT("$r1", "@alice:example.org", "$n") ","
+	                          REDACT("$r2", "@alice:example.org", "$b") ","
+	                          REDACT("$r3", "@alice:example.org", "$enc"));
+	g_assert_null(matrix_room_get_name(r));
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "@bob:example.org");
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                "@bob:example.org");
+	g_assert_cmpint(matrix_room_member_get_membership(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                MATRIX_MEMBERSHIP_JOIN);
+	g_assert_true(matrix_room_is_encrypted(r));
+
+	/* a name that came in the timeline, so both hold the same event */
+	feed_room(&f, NULL, NULL, STATE("m.room.name", "", "$n2", "@alice:example.org", "{\"name\":\"Again\"}"));
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Again");
+	feed_room(&f, NULL, NULL, REDACT("$r4", "@alice:example.org", "$n2"));
+	g_assert_null(matrix_room_get_name(r));
+
+	http = mock_http_new(f.mock);
+	restored = matrix_client_new(http, NULL, f.store);
+	g_assert_true(matrix_client_load_from_store(restored, &error));
+	g_assert_no_error(error);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_nonnull(r);
+	g_assert_null(matrix_room_get_name(r));
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                "@bob:example.org");
+	g_assert_true(matrix_room_is_encrypted(r));
+	g_clear_object(&restored);
+	teardown(&f);
+}
+
 static void
 test_power_levels(void)
 {
@@ -1481,6 +1546,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/room/names", test_room_names);
+	g_test_add_func("/room/state-redacted", test_state_redacted);
 	g_test_add_func("/room/power-levels", test_power_levels);
 	g_test_add_func("/room/encryption-sticky", test_encryption_sticky);
 	g_test_add_func("/room/relations", test_relations);

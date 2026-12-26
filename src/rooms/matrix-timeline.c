@@ -36,6 +36,7 @@
 #include "matrix-glib.h"
 #include "rooms/matrix-room-private.h"
 #include "store/matrix-store-writer-private.h"
+#include "client/matrix-client-private.h"
 #include "events/matrix-event-private.h"
 #include "e2ee/matrix-crypto-machine-private.h"
 #include "http/matrix-http-private.h"
@@ -625,6 +626,142 @@ apply_redaction(
 	}
 }
 
+/* ── A redacted event that is not loaded ─────────────────────────────── */
+
+typedef struct
+{
+	gchar       *room_id;
+	gchar       *event_id;    /* what to look up */
+	MatrixEvent *redaction;   /* NULL: only bring its index row up to date */
+} FindStored;
+
+static void
+find_stored_free(
+	gpointer data
+){
+	FindStored *find = data;
+
+	g_free(find->room_id);
+	g_free(find->event_id);
+	g_clear_object(&find->redaction);
+	g_free(find);
+}
+
+/* On the store's thread. */
+static gpointer
+find_stored(
+	MatrixStore  *store,
+	gpointer      data,
+	GCancellable *cancellable,
+	GError      **error
+){
+	FindStored *find = data;
+
+	(void)cancellable;
+	return matrix_store_find_timeline_event_internal(store, find->room_id, find->event_id, error);
+}
+
+static void look_up_stored(MatrixTimeline *self, const gchar *event_id, MatrixEvent *redaction);
+
+typedef struct
+{
+	MatrixTimeline *self;
+	MatrixEvent    *redaction;
+} StoredWait;
+
+/*
+ * on_stored_found:
+ *
+ * The target of a redaction came from the store: what apply_redaction()
+ * does for a loaded one, so that its text is gone from the store and the
+ * search index now and not when somebody scrolls back to it.
+ */
+static void
+on_stored_found(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	StoredWait *wait = user_data;
+	g_autoptr(MatrixTimeline) self = wait->self;
+	g_autoptr(MatrixEvent) redaction = wait->redaction;
+	g_autoptr(MatrixEvent) event = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *json = NULL;
+	g_autofree gchar *edited = NULL;
+	g_autofree gchar *stripped = NULL;
+	MatrixEncryptor *encryptor;
+	MatrixClient *client;
+	const gchar *sender;
+
+	g_free(wait);
+	json = matrix_store_run_finish_internal(MATRIX_STORE(source), result, &error);
+	if (error != NULL)
+		g_debug("Could not look up a redacted event: %s", error->message);
+	client = self->room != NULL ? matrix_room_get_client_internal(self->room) : NULL;
+	if (json == NULL || client == NULL)
+		return;
+	node = matrix_json_parse_object(json, strlen(json), NULL);
+	event = node != NULL ? matrix_event_new_from_json(node, self->room_id, NULL) : NULL;
+	if (event == NULL || g_hash_table_contains(self->by_id, matrix_event_get_event_id(event)))
+		return;   /* loaded meanwhile: the parked redaction was applied to it */
+
+	/* An edit's text is in the row of the event it edits, and only the
+	 * plaintext says that it is one. */
+	encryptor = matrix_client_get_encryptor(client);
+	if (MATRIX_IS_ENCRYPTED_EVENT(event) && encryptor != NULL && !matrix_event_is_redacted(event))
+		matrix_encryptor_process_event(encryptor, self->room, event, FALSE);
+	if (redaction == NULL)
+	{
+		matrix_client_index_event(client, event, NULL);
+		return;
+	}
+	sender = matrix_event_get_sender(redaction);
+	if (g_strcmp0(sender, matrix_event_get_sender(event)) != 0 &&
+	    !matrix_room_can_user(self->room, sender, MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL))
+		return;
+	edited = is_edit(event) ? g_strdup(relation_target(event)) : NULL;
+	if (matrix_event_redact(event, redaction, matrix_room_get_room_version(self->room)))
+	{
+		stripped = matrix_event_to_json_string(event);
+		if (!matrix_store_add_timeline_event(MATRIX_STORE(source), self->room_id, matrix_event_get_event_id(event),
+		                                     stripped, FALSE, NULL, &error))
+			g_debug("Could not persist a redaction: %s", error->message);
+	}
+	matrix_client_index_event(client, event, NULL);
+	if (edited != NULL)
+	{
+		/* back to the original text (an earlier edit counts again once
+		 * the timeline or an index walk sees both) */
+		matrix_client_unindex_event_internal(client, self->room_id, edited);
+		look_up_stored(self, edited, NULL);
+	}
+}
+
+/* Looks @event_id up in the store, off the main loop, to redact it. */
+static void
+look_up_stored(
+	MatrixTimeline *self,
+	const gchar    *event_id,
+	MatrixEvent    *redaction
+){
+	MatrixStore *store;
+	FindStored *find;
+	StoredWait *wait;
+
+	store = timeline_store(self);
+	if (store == NULL)
+		return;
+	find = g_new0(FindStored, 1);
+	find->room_id = g_strdup(self->room_id);
+	find->event_id = g_strdup(event_id);
+	wait = g_new0(StoredWait, 1);
+	wait->self = g_object_ref(self);
+	wait->redaction = redaction != NULL ? g_object_ref(redaction) : NULL;
+	matrix_store_run_async_internal(store, find_stored, find, find_stored_free, g_free, NULL, on_stored_found, wait);
+}
+
 /* Applies one relation event to its target (or parks it). */
 static void
 apply_relation(
@@ -643,11 +780,21 @@ apply_relation(
 	if (target == NULL)
 	{
 		park_relation(self, target_id, event);
+		if (MATRIX_IS_REDACTION_EVENT(effective(event)))
+		{
+			look_up_stored(self, target_id, effective(event));
+			if (self->room != NULL)
+				matrix_room_redact_state_internal(self->room, effective(event));
+		}
 		return;
 	}
 
 	if (MATRIX_IS_REDACTION_EVENT(effective(event)))
+	{
 		apply_redaction(self, effective(event), target);
+		if (self->room != NULL)
+			matrix_room_redact_state_internal(self->room, effective(event));
+	}
 	else if (MATRIX_IS_REACTION_EVENT(effective(event)))
 	{
 		const gchar *key;

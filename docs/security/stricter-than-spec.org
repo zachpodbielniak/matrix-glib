@@ -101,7 +101,7 @@ Sending to an encrypted room requires the client's =MatrixEncryptor=. Without on
 
 ** 23. Redactions checked client-side — enforced
 
-From room version 3 on, servers deliver redactions without checking the target, so the timeline applies a redaction only when its sender is the target's sender or holds the power to redact others; anything else is ignored. Edits are applied only when valid (same sender and type, not state, the original not an edit, usable =m.new_content=), so an impostor cannot rewrite another user's message. Test: =/room/relations=.
+From room version 3 on, servers deliver redactions without checking the target, so the timeline applies a redaction only when its sender is the target's sender or holds the power to redact others; anything else is ignored. Edits are applied only when valid (same sender and type, not state, the original not an edit, usable =m.new_content=), so an impostor cannot rewrite another user's message. The same rule holds for a target that is only in the store, for the walk that indexes stored history, and for current room state. Tests: =/room/relations=, =/room/state-redacted=, =/event-index/redacted-unloaded=, =/event-index/history-redacted=.
 
 ** 24. Untrusted display text is sanitised — enforced
 

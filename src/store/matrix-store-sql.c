@@ -1568,6 +1568,19 @@ matrix_store_sql_list_pickles_internal(
 	return out;
 }
 
+/* One timeline event by its id.  Only for a store without queued writes,
+ * see matrix_store_find_timeline_event_internal(). */
+gchar *
+matrix_store_sql_find_timeline_event_internal(
+	MatrixStoreSql *self,
+	const gchar    *room_id,
+	const gchar    *event_id,
+	GError        **error
+){
+	return sql_query_string(self, "SELECT event FROM timeline WHERE room_id = ? AND event_id = ?",
+	                        param_str(param_str(NULL, room_id), event_id), "read", error);
+}
+
 /*
  * matrix_store_sql_max_index_by_group_internal:
  * For pickle ids of the form "group|number": the largest number of each

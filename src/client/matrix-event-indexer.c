@@ -234,6 +234,17 @@ matrix_client_index_event(
 	return TRUE;
 }
 
+/* Removes one event's row. */
+void
+matrix_client_unindex_event_internal(
+	MatrixClient *self,
+	const gchar  *room_id,
+	const gchar  *event_id
+){
+	if (matrix_client_get_index_events(self) && matrix_client_get_store(self) != NULL)
+		enqueue(self, matrix_index_op_new_internal(NULL, room_id, event_id));
+}
+
 /* ── Queries ─────────────────────────────────────────────────────────── */
 
 /**
@@ -363,6 +374,7 @@ typedef struct
 	gint64      before;     /* store cursor in the current room */
 	gboolean    force;      /* walk even rooms marked done */
 	GHashTable *edits;      /* "target id\x1fsender" -> newest edit MatrixEvent (current room) */
+	GHashTable *redactions; /* target id -> GPtrArray of its redactions (current room) */
 	gint64      indexed;    /* rows queued */
 } HistoryWalk;
 
@@ -372,6 +384,7 @@ history_walk_free(
 ){
 	g_ptr_array_unref(walk->room_ids);
 	g_hash_table_unref(walk->edits);
+	g_hash_table_unref(walk->redactions);
 	g_free(walk);
 }
 
@@ -409,6 +422,67 @@ edit_is_newer(
 	if (ta != tb)
 		return ta > tb;
 	return g_strcmp0(matrix_event_get_event_id(a), matrix_event_get_event_id(b)) > 0;
+}
+
+/* Remembers a redaction: the walk goes newest first, so it comes before
+ * what it redacts. */
+static void
+note_redaction(
+	HistoryWalk *walk,
+	MatrixEvent *redaction
+){
+	const gchar *target;
+	GPtrArray *list;
+
+	target = matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(redaction));
+	if (target == NULL)
+		return;
+	list = g_hash_table_lookup(walk->redactions, target);
+	if (list == NULL)
+	{
+		list = g_ptr_array_new_with_free_func(g_object_unref);
+		g_hash_table_insert(walk->redactions, g_strdup(target), list);
+	}
+	g_ptr_array_add(list, g_object_ref(redaction));
+}
+
+/*
+ * Redacts @event if the walk passed a redaction of it by someone who may
+ * (its sender, or who may redact others): its row goes, and the store
+ * keeps the stripped form.  A timeline that never loaded the event could
+ * not do it.
+ */
+static gboolean
+redact_stored(
+	MatrixClient *self,
+	HistoryWalk  *walk,
+	MatrixRoom   *room,
+	MatrixEvent  *event
+){
+	GPtrArray *list;
+	guint i;
+
+	list = g_hash_table_lookup(walk->redactions, matrix_event_get_event_id(event));
+	for (i = 0; list != NULL && i < list->len; i++)
+	{
+		MatrixEvent *redaction = g_ptr_array_index(list, i);
+		const gchar *sender = matrix_event_get_sender(redaction);
+		g_autoptr(GError) error = NULL;
+		g_autofree gchar *json = NULL;
+
+		if (g_strcmp0(sender, matrix_event_get_sender(event)) != 0 &&
+		    !matrix_room_can_user(room, sender, MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL))
+			continue;
+		if (!matrix_event_redact(event, redaction, matrix_room_get_room_version(room)))
+			return TRUE;
+		json = matrix_event_to_json_string(event);
+		if (!matrix_store_add_timeline_event(matrix_client_get_store(self), matrix_room_get_room_id(room),
+		                                     matrix_event_get_event_id(event), json, FALSE, NULL, &error))
+			g_debug("Could not persist a redaction: %s", error->message);
+		matrix_client_index_event(self, event, NULL);
+		return TRUE;
+	}
+	return FALSE;
 }
 
 /*
@@ -502,6 +576,7 @@ room_finished(
 	walk->room++;
 	walk->before = G_MAXINT64;
 	g_hash_table_remove_all(walk->edits);
+	g_hash_table_remove_all(walk->redactions);
 }
 
 /*
@@ -545,6 +620,7 @@ on_chunk_read(
 		walk->room++;
 		walk->before = G_MAXINT64;
 		g_hash_table_remove_all(walk->edits);
+		g_hash_table_remove_all(walk->redactions);
 		history_next(g_steal_pointer(&task));
 		return;
 	}
@@ -561,6 +637,13 @@ on_chunk_read(
 			continue;
 		event = matrix_event_new_from_json(node, room_id, NULL);
 		if (event == NULL)
+			continue;
+		if (MATRIX_IS_REDACTION_EVENT(event))
+		{
+			note_redaction(walk, event);
+			continue;
+		}
+		if (redact_stored(self, walk, room, event))
 			continue;
 		if (MATRIX_IS_ENCRYPTED_EVENT(event))
 		{
@@ -658,6 +741,7 @@ matrix_client_index_history_async(
 	walk->room_ids = g_ptr_array_new_with_free_func(g_free);
 	walk->before = G_MAXINT64;
 	walk->edits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	walk->redactions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 	g_task_set_task_data(task, walk, (GDestroyNotify)history_walk_free);
 
 	if (room_id != NULL)
@@ -768,6 +852,7 @@ matrix_client_reindex_encrypted_history_async(
 	walk->before = G_MAXINT64;
 	walk->force = TRUE;
 	walk->edits = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
+	walk->redactions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_ptr_array_unref);
 	g_task_set_task_data(task, walk, (GDestroyNotify)history_walk_free);
 	if (matrix_client_get_index_encrypted(self))
 	{

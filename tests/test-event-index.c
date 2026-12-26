@@ -778,6 +778,127 @@ test_reindex_encrypted(void)
 	client_teardown(&f);
 }
 
+#define REDACT(id, sender, target) \
+	"{\"type\":\"m.room.redaction\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":900," \
+	"\"content\":{\"redacts\":\"" target "\"}}"
+
+/* A gap in sync: the timeline starts anew, and what came before is only in
+ * the store. */
+static void
+unload(
+	ClientFixture *f
+){
+	feed(f, "{\"next_batch\":\"g\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,"
+	        "\"prev_batch\":\"p\",\"events\":[]}}}}}");
+	g_assert_null(matrix_timeline_lookup_event(matrix_room_get_timeline(matrix_client_get_room(f->client, ROOM)), "$m1"));
+}
+
+/* Whether some stored event of ROOM has @text in it. */
+static gboolean
+stored_text(
+	ClientFixture *f,
+	const gchar   *text
+){
+	g_auto(GStrv) rows = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 oldest;
+	guint i;
+
+	rows = matrix_store_get_timeline(f->store, ROOM, G_MAXINT64, 1000, &oldest, &error);
+	g_assert_no_error(error);
+	for (i = 0; rows[i] != NULL; i++)
+		if (strstr(rows[i], text) != NULL)
+			return TRUE;
+	return FALSE;
+}
+
+/* Runs the main loop until search() for @text gives @expected. */
+static void
+wait_search(
+	ClientFixture *f,
+	const gchar   *text,
+	const gchar   *expected
+){
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	for (;;)
+	{
+		g_autofree gchar *got = search(f, text);
+
+		if (strcmp(got, expected) == 0)
+			return;
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, TRUE);
+	}
+}
+
+/*
+ * A redaction of a message no timeline has loaded: its text leaves the
+ * index and the store now, not when somebody scrolls back to it.  Not for
+ * a sender who may not redact it.
+ */
+static void
+test_redacted_unloaded(void)
+{
+	ClientFixture f;
+
+	client_setup(&f);
+	matrix_client_set_index_events(f.client, TRUE);
+	feed_timeline(&f, ROOM,
+	              MSG("$m1", "@bob:example.org", "100", TEXT("bacon")) ","
+	              MSG("$m2", "@carol:example.org", "101", TEXT("eggs")) ","
+	              MSG("$m3", "@bob:example.org", "102", TEXT("plain")) ","
+	              MSG("$ed", "@bob:example.org", "103", EDIT("$m3", "secretly edited")));
+	SEARCH(&f, NULL, "$m3=secretly edited $m2=eggs $m1=bacon");
+	unload(&f);
+
+	/* mallory's comes first: once the last one has worked, it was read */
+	feed_timeline(&f, ROOM, REDACT("$x0", "@mallory:example.org", "$m2"));
+	feed_timeline(&f, ROOM, REDACT("$x1", "@bob:example.org", "$m1"));
+	wait_search(&f, NULL, "$m3=secretly edited $m2=eggs");
+	g_assert_false(stored_text(&f, "bacon"));
+	g_assert_true(stored_text(&f, "eggs"));
+
+	/* a redacted edit: the original's text again */
+	feed_timeline(&f, ROOM, REDACT("$x2", "@bob:example.org", "$ed"));
+	wait_search(&f, NULL, "$m3=plain $m2=eggs");
+	g_assert_false(stored_text(&f, "secretly"));
+	client_teardown(&f);
+}
+
+/* The walk through stored history honours the redactions it passes, for
+ * stores where they were not applied when they came. */
+static void
+test_history_redacted(void)
+{
+	static const struct
+	{
+		const gchar *id;
+		const gchar *json;
+	} rows[] = {
+		{ "$m1", MSG("$m1", "@bob:example.org", "100", TEXT("bacon")) },
+		{ "$m2", MSG("$m2", "@carol:example.org", "101", TEXT("eggs")) },
+		{ "$m3", MSG("$m3", "@bob:example.org", "102", TEXT("plain")) },
+		{ "$ed", MSG("$ed", "@bob:example.org", "103", EDIT("$m3", "secretly edited")) },
+		{ "$x1", REDACT("$x1", "@bob:example.org", "$m1") },
+		{ "$x0", REDACT("$x0", "@mallory:example.org", "$m2") },
+		{ "$x2", REDACT("$x2", "@bob:example.org", "$ed") }
+	};
+	ClientFixture f;
+	guint i;
+
+	client_setup(&f);
+	feed(&f, "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":[]}}}}}");
+	for (i = 0; i < G_N_ELEMENTS(rows); i++)
+		g_assert_true(matrix_store_add_timeline_event(f.store, ROOM, rows[i].id, rows[i].json, FALSE, NULL, NULL));
+	matrix_client_set_index_events(f.client, TRUE);
+	run_history(&f, NULL);
+	SEARCH(&f, NULL, "$m3=plain $m2=eggs");
+	g_assert_false(stored_text(&f, "bacon"));
+	g_assert_false(stored_text(&f, "secretly"));
+	client_teardown(&f);
+}
+
 #define MESSAGES_PATH "/_matrix/client/v3/rooms/" ROOM "/messages"
 
 /* Backfill pages history in until the cutoff, and the index follows. */
@@ -930,6 +1051,8 @@ main(
 	g_test_add_func("/event-index/from-event", test_from_event);
 	g_test_add_func("/event-index/timeline-policy", test_timeline_policy);
 	g_test_add_func("/event-index/history", test_history);
+	g_test_add_func("/event-index/history-redacted", test_history_redacted);
+	g_test_add_func("/event-index/redacted-unloaded", test_redacted_unloaded);
 	g_test_add_func("/event-index/reindex-encrypted", test_reindex_encrypted);
 	g_test_add_func("/event-index/backfill", test_backfill);
 	g_test_add_func("/event-index/threaded", test_threaded);

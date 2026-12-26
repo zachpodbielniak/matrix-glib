@@ -26,6 +26,11 @@
  *   /off-loop/new-room       a sync batch that brings a room the client
  *                            did not have (restored from the store,
  *                            here a rejoined room with its old name);
+ *   /off-loop/unsent         queueing and sending a message (its record
+ *                            is on disk before the request), and what a
+ *                            restart finds of one that was not sent;
+ *   /off-loop/redact-unloaded
+ *                            redacting a message only the store has;
  *   /off-loop/drop           dropping the client and its store while
  *                            the store's thread is busy.
  */
@@ -609,7 +614,7 @@ test_new_room(void)
 	store_dir_free(&sd);
 }
 
-/* ── Dropping the client and the store ───────────────────────────────── */
+/* ── Unsent messages, and a redaction of what is not loaded ─────────── */
 
 /* Runs the main loop for @ms. */
 static gboolean
@@ -630,6 +635,116 @@ spin(
 	while (!done)
 		g_main_context_iteration(NULL, TRUE);
 }
+
+#define SEND_PATH "/_matrix/client/v3/rooms/" ROOM "/send/m.room.message/"
+
+/* Runs the loop until @echo is in @state. */
+static void
+await_state(
+	MatrixEvent     *echo,
+	MatrixSendState  state
+){
+	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+
+	while (matrix_event_get_send_state(echo) != state)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/*
+ * A message's record is written on the store's thread, and its request
+ * waits for that without the main loop doing so; the next start reads what
+ * was left there, too.
+ */
+static void
+test_unsent(void)
+{
+	StoreDir sd = { 0 };
+	MatrixStore *store;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	Client c;
+
+	store = store_open(&sd);
+	client_new(&c, store);
+	g_object_unref(store);
+	matrix_send_queue_set_max_retries(matrix_client_get_send_queue(c.client), 0);
+	mock_homeserver_add_response(c.mock, "PUT", SEND_PATH "*", 502, NULL, NULL, NULL);
+	process_async(&c, "{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":[]}}}}}");
+	(void)matrix_room_get_timeline(matrix_client_get_room(c.client, ROOM));
+	probe_begin();
+	echo = matrix_room_send_text(matrix_client_get_room(c.client, ROOM), "hello", NULL, &error);
+	g_assert_no_error(error);
+	await_state(echo, MATRIX_SEND_STATE_FAILED);
+	probe_end("sending");
+	client_free(&c);
+
+	store = store_open(&sd);
+	client_new(&c, store);
+	g_object_unref(store);
+	probe_begin();
+	matrix_client_load_from_store_async(c.client, NULL, mock_store_result, &result);
+	mock_await(&result);
+	probe_end("restoring the unsent");
+	g_assert_true(matrix_client_load_from_store_finish(c.client, result, &error));
+	g_assert_no_error(error);
+	held = matrix_send_queue_get_held(matrix_client_get_send_queue(c.client));
+	g_assert_cmpuint(held->len, ==, 1);
+	client_free(&c);
+	store_dir_free(&sd);
+}
+
+/* The target of a redaction is looked up, and its stripped form written, on
+ * the store's thread. */
+static void
+test_redact_unloaded(void)
+{
+	StoreDir sd = { 0 };
+	g_autoptr(MatrixStore) store = NULL;
+	g_autoptr(GError) error = NULL;
+	gint64 deadline;
+	Client c;
+
+	store = store_open(&sd);
+	client_new(&c, store);
+	process_async(&c, "{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                  "{\"type\":\"m.room.message\",\"sender\":\"@bob:example.org\",\"event_id\":\"$old\","
+	                  "\"origin_server_ts\":5,\"content\":{\"msgtype\":\"m.text\",\"body\":\"bacon\"}}]}}}}}");
+	(void)matrix_room_get_timeline(matrix_client_get_room(c.client, ROOM));
+	process_async(&c, "{\"next_batch\":\"s2\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,"
+	                  "\"prev_batch\":\"p\",\"events\":[]}}}}}");
+	g_assert_true(matrix_store_flush(store, &error));
+	probe_begin();
+	process_async(&c, "{\"next_batch\":\"s3\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                  "{\"type\":\"m.room.redaction\",\"sender\":\"@bob:example.org\",\"event_id\":\"$r\","
+	                  "\"origin_server_ts\":6,\"redacts\":\"$old\",\"content\":{\"redacts\":\"$old\"}}]}}}}}");
+	spin(4 * STALL_MS);
+	probe_end("redacting what is not loaded");
+
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	for (;;)
+	{
+		g_autofree gchar *json = NULL;
+
+		g_assert_true(matrix_store_flush(store, &error));
+		json = matrix_store_find_timeline_event_internal(store, ROOM, "$old", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(json);
+		if (strstr(json, "bacon") == NULL)
+			break;
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		g_main_context_iteration(NULL, FALSE);
+	}
+	client_free(&c);
+	g_clear_object(&store);
+	store_dir_free(&sd);
+}
+
+/* ── Dropping the client and the store ───────────────────────────────── */
 
 /*
  * Dropping a client and its store while the store's thread is busy
@@ -687,6 +802,8 @@ main(
 	g_test_add_func("/off-loop/replay-across-restart", test_replay_across_restart);
 	g_test_add_func("/off-loop/sync-start", test_sync_start);
 	g_test_add_func("/off-loop/new-room", test_new_room);
+	g_test_add_func("/off-loop/unsent", test_unsent);
+	g_test_add_func("/off-loop/redact-unloaded", test_redact_unloaded);
 	g_test_add_func("/off-loop/drop", test_drop);
 	return g_test_run();
 }

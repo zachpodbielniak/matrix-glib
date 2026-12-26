@@ -119,6 +119,13 @@ void matrix_client_update_delayed_event_internal(MatrixClient *self, const gchar
                                                  GCancellable *cancellable, GAsyncReadyCallback callback,
                                                  gpointer user_data);
 
+G_GNUC_INTERNAL void
+matrix_client_unindex_event_internal(
+	MatrixClient *self,
+	const gchar  *room_id,
+	const gchar  *event_id
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_CLIENT_PRIVATE_H */

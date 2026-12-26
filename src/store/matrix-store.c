@@ -12,6 +12,7 @@
 #include "matrix-glib.h"
 #include "util/matrix-source.h"
 #include "store/matrix-store-writer-private.h"
+#include "util/matrix-util-private.h"
 
 #include <string.h>
 
@@ -1306,4 +1307,52 @@ matrix_store_max_index_by_group_internal(
 			g_hash_table_replace(out, g_steal_pointer(&group), GUINT_TO_POINTER((guint)n + 1));
 	}
 	return out;
+}
+
+/*
+ * matrix_store_find_timeline_event_internal:
+ * One stored timeline event of @room_id by its id (on the store's thread).
+ *
+ * Returns: (transfer full) (nullable): its JSON; NULL without @error: the
+ *   store does not have it
+ */
+gchar *
+matrix_store_find_timeline_event_internal(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	gint64 before;
+
+	g_return_val_if_fail(MATRIX_IS_STORE(self), NULL);
+	if (MATRIX_IS_STORE_SQL(self) && writer_of(self) == NULL)
+		return matrix_store_sql_find_timeline_event_internal(MATRIX_STORE_SQL(self), room_id, event_id, error);
+
+	/* another store: page through what it has */
+	before = G_MAXINT64;
+	for (;;)
+	{
+		g_auto(GStrv) rows = NULL;
+		gint64 oldest;
+		guint n;
+		guint i;
+
+		rows = matrix_store_get_timeline(self, room_id, before, 500, &oldest, error);
+		if (rows == NULL)
+			return NULL;
+		n = g_strv_length(rows);
+		for (i = 0; i < n; i++)
+		{
+			g_autoptr(JsonNode) node = NULL;
+
+			node = matrix_json_parse_object(rows[i], strlen(rows[i]), NULL);
+			if (node != NULL && g_strcmp0(matrix_json_object_get_string(json_node_get_object(node), "event_id"),
+			                              event_id) == 0)
+				return g_strdup(rows[i]);
+		}
+		if (n < 500 || oldest >= before)
+			return NULL;
+		before = oldest;
+	}
 }

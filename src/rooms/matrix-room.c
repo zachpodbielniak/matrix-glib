@@ -1377,6 +1377,49 @@ apply_state_event(
 	                                    matrix_event_get_state_key(event), json, error);
 }
 
+/*
+ * matrix_room_redact_state_internal:
+ *
+ * Applies @redaction to the current state: when its target is the current
+ * event of some type and state key, the room goes by what is left of it (a
+ * redacted name, topic, avatar or display name is not shown any more), and
+ * that is what is stored.  The sender must be allowed to, as for messages.
+ * m.room.encryption is left alone: encryption never goes away, and its
+ * parameters stay those we saw.
+ */
+void
+matrix_room_redact_state_internal(
+	MatrixRoom  *self,
+	MatrixEvent *redaction
+){
+	g_autoptr(MatrixEvent) target = NULL;
+	g_autoptr(GError) error = NULL;
+	GHashTableIter iter;
+	gpointer value;
+	const gchar *target_id;
+	const gchar *sender;
+
+	target_id = matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(redaction));
+	sender = matrix_event_get_sender(redaction);
+	if (target_id == NULL)
+		return;
+	g_hash_table_iter_init(&iter, self->state);
+	while (target == NULL && g_hash_table_iter_next(&iter, NULL, &value))
+		if (g_strcmp0(matrix_event_get_event_id(value), target_id) == 0)
+			target = g_object_ref(value);
+	if (target == NULL || g_strcmp0(matrix_event_get_event_type(target), "m.room.encryption") == 0 ||
+	    (g_strcmp0(sender, matrix_event_get_sender(target)) != 0 &&
+	     !matrix_room_can_user(self, sender, MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL)))
+		return;
+	/* (redacted already if it is the timeline's own object) */
+	matrix_event_redact(target, redaction, self->room_version);
+	if (!apply_state_event(self, target, &error))
+		g_debug("Could not store a redacted state event: %s", error->message);
+	if (g_strcmp0(matrix_event_get_event_type(target), "m.room.member") == 0)
+		recompute_member_names(self);
+	recompute_display_name(self);
+}
+
 /* Stripped state (invite/knock): applied without event objects. */
 static void
 apply_stripped_state(
