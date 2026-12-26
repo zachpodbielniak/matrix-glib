@@ -278,6 +278,7 @@ typedef struct
 	gint64               rotation_ms;
 	guint32              rotation_msgs;
 	GHashTable          *shared;     /* "user|device" -> curve25519 at share time */
+	GHashTable          *addressed;  /* the same, for a share nobody confirmed: may hold the key or not */
 	GHashTable          *withheld;   /* "user|device" -> withheld code sent */
 	gboolean             invalidated;
 	gboolean             dedicated;  /* one in-room verification message: never stored or saved */
