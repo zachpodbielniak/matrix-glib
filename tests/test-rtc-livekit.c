@@ -356,7 +356,7 @@ test_signal_client(void)
 	memset(&seen, 0, sizeof seen);
 	seen.kinds = g_ptr_array_new();
 	sfu = mock_sfu_new();
-	signal = matrix_rtc_livekit_signal_new();
+	signal = matrix_rtc_livekit_signal_new(NULL);
 	g_signal_connect(signal, "response", G_CALLBACK(on_response), &seen);
 	g_signal_connect(signal, "disconnected", G_CALLBACK(on_disconnected), &seen);
 	matrix_rtc_livekit_signal_connect_async(signal, sfu->url, "jwt-token", NULL, mock_store_result, &result);
@@ -430,7 +430,7 @@ test_signal_ping_timeout(void)
 	seen.kinds = g_ptr_array_new();
 	sfu = mock_sfu_new();
 	sfu->answer_pings = TRUE;
-	signal = matrix_rtc_livekit_signal_new();
+	signal = matrix_rtc_livekit_signal_new(NULL);
 	g_signal_connect(signal, "response", G_CALLBACK(on_response), &seen);
 	g_signal_connect(signal, "disconnected", G_CALLBACK(on_disconnected), &seen);
 	matrix_rtc_livekit_signal_connect_async(signal, sfu->url, "t", NULL, mock_store_result, &result);
@@ -1300,7 +1300,7 @@ test_call_screen_share_publish(void)
 	call_fixture_teardown(&f);
 }
 
-/* ── Reconnecting, moderation ───────────────────────────────── */
+/* ── Reconnecting, moderation, a proxy ───────────────────────────────── */
 
 /*
  * A reconnection asks for a new token (the one of the join has expired in
@@ -1500,6 +1500,96 @@ test_call_sfu_mutes_only(void)
 	call_fixture_teardown(&f);
 }
 
+static gboolean
+on_proxied(
+	GSocketService    *service,
+	GSocketConnection *connection,
+	GObject           *source,
+	gpointer           user_data
+){
+	(*(guint *)user_data)++;
+	return FALSE;   /* and it closes */
+}
+
+/* The signalling goes to the proxy, and to nothing else when that fails. */
+static void
+test_signal_proxy(void)
+{
+	MockSfu *sfu;
+	g_autoptr(MatrixRtcLivekitSignal) signal = NULL;
+	g_autoptr(GSocketService) proxy = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *uri = NULL;
+	guint16 port;
+	guint seen;
+
+	sfu = mock_sfu_new();
+	proxy = g_socket_service_new();
+	port = g_socket_listener_add_any_inet_port(G_SOCKET_LISTENER(proxy), NULL, &error);
+	g_assert_no_error(error);
+	seen = 0;
+	g_signal_connect(proxy, "incoming", G_CALLBACK(on_proxied), &seen);
+	uri = g_strdup_printf("http://127.0.0.1:%u", port);
+	signal = matrix_rtc_livekit_signal_new(uri);
+	matrix_rtc_livekit_signal_connect_async(signal, sfu->url, "jwt", NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_rtc_livekit_signal_connect_finish(signal, result, &error));
+	g_assert_nonnull(error);
+	g_assert_cmpuint(seen, >=, 1);
+	g_assert_cmpuint(sfu->connections, ==, 0);
+	g_socket_service_stop(proxy);
+	mock_sfu_free(sfu);
+}
+
+/* Media goes around a proxy, so a call with media is refused, before
+ * anything is sent, until that is allowed. */
+static void
+test_call_proxy_refused(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	call_fixture_setup(&f, FALSE);
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	g_assert_false(matrix_rtc_call_needs_direct_media(call));
+	/* nobody listens on port 1: what is sent at all, fails */
+	g_assert_true(matrix_http_set_proxy(matrix_client_get_http(f.client), "http://127.0.0.1:1", &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_rtc_call_needs_direct_media(call));
+	g_assert_false(matrix_rtc_call_get_allow_direct_media(call));
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+	g_assert_cmpint(matrix_rtc_call_get_state(call), ==, MATRIX_RTC_CALL_STATE_FAILED);
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	/* allowed: it gets as far as the proxy that is not there */
+	matrix_rtc_call_set_allow_direct_media(call, TRUE);
+	g_assert_true(matrix_rtc_call_get_allow_direct_media(call));
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_false(g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED));
+	g_clear_error(&error);
+	g_clear_object(&result);
+
+	/* without media there is nothing to go around it */
+	matrix_rtc_call_set_allow_direct_media(call, FALSE);
+	matrix_rtc_call_set_media_enabled(call, FALSE);
+	g_assert_false(matrix_rtc_call_needs_direct_media(call));
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_false(g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED));
+	g_assert_cmpuint(f.sfu->connections, ==, 0);
+	call_fixture_teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1510,9 +1600,11 @@ main(
 	g_test_add_func("/rtc/livekit/ping-timeout", test_signal_ping_timeout);
 	g_test_add_func("/rtc/call/join-participants-reconnect-leave", test_call);
 	g_test_add_func("/rtc/call/legacy-member-hashed-identity", test_call_legacy_member_hashed);
+	g_test_add_func("/rtc/livekit/proxy", test_signal_proxy);
 	g_test_add_func("/rtc/call/reconnect-gives-up", test_call_reconnect_gives_up);
 	g_test_add_func("/rtc/call/reconnect-afresh", test_call_reconnect_afresh);
 	g_test_add_func("/rtc/call/sfu-mutes-only", test_call_sfu_mutes_only);
+	g_test_add_func("/rtc/call/proxy-refused", test_call_proxy_refused);
 	g_test_add_func("/rtc/call/leave-while-connecting", test_call_leave_while_connecting);
 	g_test_add_func("/rtc/call/encryption-required", test_call_encryption_required);
 	g_test_add_func("/rtc/call/media-requirements", test_call_media_requirements);

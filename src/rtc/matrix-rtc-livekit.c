@@ -96,13 +96,28 @@ matrix_rtc_livekit_signal_init(
 	MatrixRtcLivekitSignal *self
 ){
 	matrix_context_capture(G_OBJECT(self));
-	self->soup = matrix_soup_session_new_internal(NULL, NULL);
 }
 
+/*
+ * matrix_rtc_livekit_signal_new:
+ * @proxy: (nullable): the client's proxy (matrix_http_get_proxy()), or %NULL
+ *   for the system's settings
+ *
+ * As the client's own transport, a configured @proxy is used for every
+ * host and never falls back to a direct connection.
+ */
 MatrixRtcLivekitSignal *
-matrix_rtc_livekit_signal_new(void)
-{
-	return g_object_new(MATRIX_RTC_TYPE_LIVEKIT_SIGNAL, NULL);
+matrix_rtc_livekit_signal_new(
+	const gchar *proxy
+){
+	MatrixRtcLivekitSignal *self;
+	g_autoptr(GProxyResolver) resolver = NULL;
+
+	self = g_object_new(MATRIX_RTC_TYPE_LIVEKIT_SIGNAL, NULL);
+	if (proxy != NULL)
+		resolver = g_simple_proxy_resolver_new(proxy, NULL);
+	self->soup = matrix_soup_session_new_internal(NULL, resolver);
+	return self;
 }
 
 /* The signalling URL (contains the token: never log it). */

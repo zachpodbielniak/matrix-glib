@@ -79,6 +79,7 @@ struct _MatrixRtcCall
 	GListStore              *participants;
 	MatrixRtcParticipant    *local;
 	gboolean                 allow_unencrypted;
+	gboolean                 allow_direct_media;
 	gboolean                 encrypted;
 	gboolean                 media_enabled;
 	gboolean                 mic_muted;
@@ -1287,12 +1288,42 @@ on_signal_connected(
 	self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S, on_join_timeout, self);
 }
 
+/*
+ * check_direct_media:
+ *
+ * Media is UDP (or TCP) to the SFU and the servers it names, found by ICE:
+ * nothing an HTTP or SOCKS proxy could carry.  With a proxy configured it
+ * would show the user's address, which is what the proxy is there to
+ * prevent, so somebody has to have said yes
+ * (matrix_rtc_call_set_allow_direct_media()).
+ */
+static gboolean
+check_direct_media(
+	MatrixRtcCall *self,
+	GError       **error
+){
+	if (self->allow_direct_media || !matrix_rtc_call_needs_direct_media(self))
+		return TRUE;
+	g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+	                    "Call media cannot go through the configured proxy, and connecting directly was not allowed");
+	return FALSE;
+}
+
 /* Connects to the SFU with self->credentials. */
 static void
 connect_signal(
 	MatrixRtcCall *self
 ){
+	GError *error;
+
 	teardown_connection(self);
+	/* a proxy may have been configured since the last connection */
+	error = NULL;
+	if (!check_direct_media(self, &error))
+	{
+		fail(self, error);
+		return;
+	}
 	if (self->media_stopping > 0)
 	{
 		/* the devices are still in use by the last connection */
@@ -1301,7 +1332,7 @@ connect_signal(
 		                                                on_join_timeout, self);
 		return;
 	}
-	self->signal = matrix_rtc_livekit_signal_new();
+	self->signal = matrix_rtc_livekit_signal_new(matrix_http_get_proxy(matrix_client_get_http(self->client)));
 	g_signal_connect(self->signal, "response", G_CALLBACK(on_signal_response), self);
 	g_signal_connect(self->signal, "disconnected", G_CALLBACK(on_signal_disconnected), self);
 	matrix_rtc_livekit_signal_connect_async(self->signal, matrix_rtc_sfu_credentials_get_url(self->credentials),
@@ -1485,6 +1516,11 @@ matrix_rtc_call_new(
  * Without libnice's GStreamer plugin the media engine is unavailable and
  * the join fails with %MATRIX_ERROR_NOT_SUPPORTED (unless media was
  * disabled with matrix_rtc_call_set_media_enabled()).
+ *
+ * The client's proxy (matrix_http_set_proxy()) carries the token request
+ * and the signalling, but cannot carry media.  With a proxy configured the
+ * join fails with %MATRIX_ERROR_UNTRUSTED, before anything is sent, unless
+ * matrix_rtc_call_set_allow_direct_media() was called or media is disabled.
  */
 void
 matrix_rtc_call_join_async(
@@ -1509,7 +1545,8 @@ matrix_rtc_call_join_async(
 	}
 	g_clear_error(&self->error);
 	error = NULL;
-	if (!matrix_rtc_init(&error) || (self->media_enabled && !matrix_rtc_media_is_available(&error)))
+	if (!check_direct_media(self, &error) || !matrix_rtc_init(&error) ||
+	    (self->media_enabled && !matrix_rtc_media_is_available(&error)))
 	{
 		g_task_return_error(task, g_error_copy(error));
 		g_object_unref(task);
@@ -1786,6 +1823,64 @@ matrix_rtc_call_get_allow_unencrypted(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
 	return self->allow_unencrypted;
+}
+
+/**
+ * matrix_rtc_call_set_allow_direct_media:
+ * @self: a #MatrixRtcCall
+ * @allow: whether media may connect around the configured proxy
+ *
+ * Call media is UDP or TCP to the SFU, which no HTTP or SOCKS proxy
+ * carries: the SFU, and the STUN and TURN servers it names, see the user's
+ * own address.  A client with a proxy (matrix_http_set_proxy()) therefore
+ * refuses calls with media until this explicit, user-visible opt-in.  Off
+ * by default; without a proxy it changes nothing.  Signalling goes through
+ * the proxy either way.  Takes effect on the next connection.
+ *
+ * Since: 0.25
+ */
+void
+matrix_rtc_call_set_allow_direct_media(
+	MatrixRtcCall *self,
+	gboolean       allow
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	self->allow_direct_media = !!allow;
+}
+
+/**
+ * matrix_rtc_call_get_allow_direct_media:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether media may connect around the configured proxy
+ *
+ * Since: 0.25
+ */
+gboolean
+matrix_rtc_call_get_allow_direct_media(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->allow_direct_media;
+}
+
+/**
+ * matrix_rtc_call_needs_direct_media:
+ * @self: a #MatrixRtcCall
+ *
+ * Whether the user has to be asked before joining: the client has a proxy
+ * and the call has media, which would go around it.
+ *
+ * Returns: %TRUE if a join needs matrix_rtc_call_set_allow_direct_media()
+ *
+ * Since: 0.25
+ */
+gboolean
+matrix_rtc_call_needs_direct_media(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->media_enabled && matrix_http_get_proxy(matrix_client_get_http(self->client)) != NULL;
 }
 
 /**

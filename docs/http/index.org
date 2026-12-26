@@ -97,6 +97,8 @@ Tests: =tests/test-http-context.c= (=/http/context/*=).
 
 =matrix_http_set_proxy(http, uri, &error)= (or the =proxy= property, or =matrix_client_set_proxy()= on a client) routes every request of the transport through one proxy: the homeserver, media, OAuth endpoints, the E2EE machine and anything else that shares the =MatrixHttp=. Accepted URIs are =http://host[:port]=, =https://host[:port]= and =socks5://host[:port]=; credentials (userinfo), paths, queries and fragments are refused with =MATRIX_ERROR_INVALID_ARGUMENT= and leave the setting unchanged (=matrix_http_get_proxy()=). =NULL= or an empty string restores the system default resolver (=g_proxy_resolver_get_default()=).
 
+MatrixRTC calls use the proxy for their token and signalling; call media cannot use it and is refused unless allowed, see [[file:../rtc/index.org][rtc]].
+
 A configured proxy uses a =GSimpleProxyResolver= with no ignore list and no =direct://= entry: every host, loopback included, goes through it, and *a proxy that fails never turns into a direct connection* — the request fails with =MATRIX_ERROR_HTTP=. Changing the proxy replaces the =SoupSession= (the next request creates it) so pooled connections of the old setting are not reused; requests already in flight finish on the old one. Server discovery creates its own transports: use =matrix_discovery_resolve_with_http_async(server, allow_insecure_loopback, settings, ...)= to give them the proxy, timeout and user agent of =settings= (e.g. the client's =MatrixHttp=).
 
 ** Timeout

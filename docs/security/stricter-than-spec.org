@@ -311,6 +311,10 @@ A queued message is written nowhere but to the client's store (SQLCipher), as it
 
 An SFU's =MuteTrackRequest= for our own track is honoured only when it mutes. One that unmutes the microphone or enables the camera changes nothing and is answered with the true state. Test: =/rtc/call/sfu-mutes-only=.
 
+** 74. Call media never goes around a configured proxy unasked — enforced
+
+With a proxy configured, signalling uses it without a direct fallback, and a call with media, which cannot use it, is refused with =MATRIX_ERROR_UNTRUSTED= before anything is sent, unless =matrix_rtc_call_set_allow_direct_media()= was called. A reconnection checks again. Tests: =/rtc/call/proxy-refused=, =/rtc/livekit/proxy=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].
