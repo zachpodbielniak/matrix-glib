@@ -1278,7 +1278,12 @@ test_call_screen_share_publish(void)
 		g_assert_nonnull(parent);
 		gst_object_unref(parent);
 		g_assert_null(GST_OBJECT_PARENT(mic));
-		g_assert_cmpint(gst_element_get_state(mic2, &state, NULL, 5 * GST_SECOND), !=, GST_STATE_CHANGE_FAILURE);
+		/* it is started on another thread */
+		for (i = 0; i < 5000 && state != GST_STATE_PLAYING; i++)
+		{
+			g_assert_cmpint(gst_element_get_state(mic2, &state, NULL, 0), !=, GST_STATE_CHANGE_FAILURE);
+			g_usleep(1000);
+		}
 		g_assert_cmpint(state, ==, GST_STATE_PLAYING);
 		g_assert_cmpuint(f.sfu->requests->len, ==, before);
 		gst_object_unref(mic2);

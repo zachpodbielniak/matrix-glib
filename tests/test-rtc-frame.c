@@ -674,7 +674,8 @@ test_swap_source(void)
 	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
 
 	g_assert_true(wait_for_colour(sink, 0));
-	g_assert_true(matrix_rtc_media_swap_source(send, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("blue"), &error));
+	g_assert_true(matrix_rtc_media_swap_source(NULL, send, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("blue"),
+	                                           &error));
 	g_assert_no_error(error);
 	g_assert_true(wait_for_colour(sink, 2));
 
@@ -683,7 +684,7 @@ test_swap_source(void)
 		GstElement *bin = gst_bin_new(NULL);
 
 		gst_object_ref_sink(bin);
-		g_assert_false(matrix_rtc_media_swap_source(bin, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("red"),
+		g_assert_false(matrix_rtc_media_swap_source(NULL, bin, MATRIX_RTC_MEDIA_KIND_VIDEO, camera_pattern("red"),
 		                                            &error));
 		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
 		g_clear_error(&error);
@@ -1150,6 +1151,58 @@ wait_for_sdp(
 	}
 }
 
+static void
+on_media_started(
+	MatrixRtcMedia *media,
+	const GError   *error,
+	gpointer        user_data
+){
+	g_assert_no_error(error);
+	*(gboolean *)user_data = TRUE;
+}
+
+/* Starts @media and waits until its pipeline plays. */
+static void
+start_media(
+	GMainContext   *context,
+	MatrixRtcMedia *media
+){
+	gboolean started = FALSE;
+	gint64 deadline;
+
+	g_signal_connect(media, "started", G_CALLBACK(on_media_started), &started);
+	matrix_rtc_media_start(media);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (!started)
+	{
+		g_main_context_iteration(context, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/* Stops @media and waits until it is gone: the last reference is the
+ * stop's own, on another thread. */
+static void
+drop_media(
+	GMainContext    *context,
+	MatrixRtcMedia **media
+){
+	gpointer alive;
+	gint64 deadline;
+
+	alive = *media;
+	g_object_add_weak_pointer(alive, &alive);
+	matrix_rtc_media_stop(*media);
+	g_clear_object(media);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (alive != NULL)
+	{
+		g_main_context_iteration(context, FALSE);
+		g_usleep(200);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
 /*
  * The publisher offer and the subscriber answer are webrtcbin promises
  * answered on its own thread.  With that thread held BLOCK_MS by an
@@ -1198,7 +1251,7 @@ test_offer_answer_off_loop(void)
 	g_clear_object(&trans);
 	g_signal_connect(media, "publisher-offer", G_CALLBACK(on_sdp), &offer);
 	g_signal_connect(media, "subscriber-answer", G_CALLBACK(on_sdp), &answer);
-	g_assert_true(matrix_rtc_media_start(media, &error));
+	start_media(context, media);
 
 	nb_last = g_get_monotonic_time();
 	nb_max_gap = 0;
@@ -1228,12 +1281,241 @@ test_offer_answer_off_loop(void)
 	g_assert_cmpint(nb_max_gap / 1000, <, BEAT_GAP_MS);
 
 	g_source_destroy(beat);
-	matrix_rtc_media_stop(media);
-	g_clear_object(&media);
+	drop_media(context, &media);
 	/* sources the media attached (idles, timeouts) go with the context */
 	while (g_main_context_iteration(context, FALSE))
 		;
 	g_main_context_pop_thread_default(context);
+}
+
+/* ── State changes happen off the loop ───────────────────────────────── */
+
+/* A live source that takes BLOCK_MS to start and to stop, as a device
+ * that is opened, or a streaming thread that is waited for. */
+#define TEST_TYPE_SLOW_SRC (test_slow_src_get_type())
+G_DECLARE_FINAL_TYPE(TestSlowSrc, test_slow_src, TEST, SLOW_SRC, GstBin)
+
+struct _TestSlowSrc
+{
+	GstBin parent_instance;
+};
+
+G_DEFINE_FINAL_TYPE(TestSlowSrc, test_slow_src, GST_TYPE_BIN)
+
+static gint slow_changes;
+
+static GstStateChangeReturn
+test_slow_src_change_state(
+	GstElement     *element,
+	GstStateChange  transition
+){
+	if (transition == GST_STATE_CHANGE_READY_TO_PAUSED || transition == GST_STATE_CHANGE_PAUSED_TO_READY)
+	{
+		g_usleep(BLOCK_MS * 1000);
+		g_atomic_int_inc(&slow_changes);
+	}
+	return GST_ELEMENT_CLASS(test_slow_src_parent_class)->change_state(element, transition);
+}
+
+static void
+test_slow_src_class_init(
+	TestSlowSrcClass *klass
+){
+	GST_ELEMENT_CLASS(klass)->change_state = test_slow_src_change_state;
+}
+
+static void
+test_slow_src_init(
+	TestSlowSrc *self
+){
+	GstElement *source;
+	GstPad *pad;
+
+	source = gst_element_factory_make("audiotestsrc", NULL);
+	g_object_set(source, "is-live", TRUE, "volume", 0.0, NULL);
+	gst_bin_add(GST_BIN(self), source);
+	pad = gst_element_get_static_pad(source, "src");
+	gst_element_add_pad(GST_ELEMENT(self), gst_ghost_pad_new("src", pad));
+	gst_object_unref(pad);
+}
+
+/* Iterates @context until the slow source changed its state @n times. */
+static void
+wait_for_changes(
+	GMainContext *context,
+	gint          n
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (g_atomic_int_get(&slow_changes) < n)
+	{
+		g_main_context_iteration(context, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/*
+ * Starting the media, swapping its microphone and stopping it, each with
+ * a source that takes BLOCK_MS to change its state: the heartbeat of the
+ * media's context goes on.  A swap to something that produces no audio is
+ * refused, and the source in use stays.
+ */
+static void
+test_states_off_loop(void)
+{
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GSource) beat = NULL;
+	GstElement *first;
+	GstElement *second;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	first = gst_object_ref_sink(g_object_new(TEST_TYPE_SLOW_SRC, NULL));
+	second = gst_object_ref_sink(g_object_new(TEST_TYPE_SLOW_SRC, NULL));
+	g_assert_true(matrix_rtc_media_add_local_track(media, MATRIX_RTC_MEDIA_KIND_AUDIO, MATRIX_RTC_TRACK_SOURCE_MICROPHONE,
+	                                               "mic", first, &error));
+	g_assert_no_error(error);
+	g_atomic_int_set(&slow_changes, 0);
+	nb_last = g_get_monotonic_time();
+	nb_max_gap = 0;
+	beat = g_timeout_source_new(2);
+	g_source_set_callback(beat, on_nb_beat, NULL, NULL);
+	g_source_attach(beat, context);
+
+	start_media(context, media);
+	g_assert_cmpint(g_atomic_int_get(&slow_changes), ==, 1);
+
+	/* not audio: refused, nothing changes */
+	g_assert_false(matrix_rtc_media_replace_source(media, MATRIX_RTC_MEDIA_KIND_AUDIO, MATRIX_RTC_TRACK_SOURCE_MICROPHONE,
+	                                               gst_object_ref_sink(camera_pattern("red")), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+	g_clear_error(&error);
+	g_assert_nonnull(GST_OBJECT_PARENT(first));
+
+	/* the old one stops, the new one starts */
+	g_assert_true(matrix_rtc_media_replace_source(media, MATRIX_RTC_MEDIA_KIND_AUDIO, MATRIX_RTC_TRACK_SOURCE_MICROPHONE,
+	                                              gst_object_ref(second), &error));
+	g_assert_no_error(error);
+	g_assert_null(GST_OBJECT_PARENT(first));
+	wait_for_changes(context, 3);
+
+	drop_media(context, &media);
+	g_assert_cmpint(g_atomic_int_get(&slow_changes), ==, 4);
+	on_nb_beat(NULL);
+	g_test_message("longest main-context gap %" G_GINT64_FORMAT " ms", nb_max_gap / 1000);
+	g_assert_cmpint(nb_max_gap / 1000, <, BEAT_GAP_MS);
+	/* the source is free for the next connection */
+	g_assert_null(GST_OBJECT_PARENT(second));
+	g_assert_cmpint(GST_STATE(second), ==, GST_STATE_NULL);
+
+	g_source_destroy(beat);
+	g_main_context_pop_thread_default(context);
+	gst_object_unref(first);
+	gst_object_unref(second);
+}
+
+static GstPadProbeReturn
+block_pad(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	return GST_PAD_PROBE_OK;   /* of a blocking probe: stay blocked */
+}
+
+/*
+ * A send bin whose data nobody takes (ICE that never completes): its queue
+ * is full and the source's thread waits in it.  Taking the source to NULL
+ * waits for that thread, so a swap that did it here never came back.
+ */
+static void
+test_swap_stalled(void)
+{
+	static const gchar * const elements[] = { "audiotestsrc", "opusenc", "rtpopuspay", "fakesink", NULL };
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GstPad) src = NULL;
+	g_autoptr(GstPad) sinkpad = NULL;
+	g_autoptr(GstElement) queue = NULL;
+	GstElement *old;
+	GstElement *fresh;
+	GstElement *send;
+	GstElement *sink;
+	GstElement *pipeline;
+	GstIterator *it;
+	GValue item = G_VALUE_INIT;
+	gulong block;
+	gint64 deadline;
+	gint64 before;
+	guint level;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(elements))
+	{
+		g_test_skip("the opus GStreamer plugins are not installed");
+		return;
+	}
+	old = gst_object_ref_sink(gst_element_factory_make("audiotestsrc", NULL));
+	fresh = gst_object_ref_sink(gst_element_factory_make("audiotestsrc", NULL));
+	g_object_set(old, "is-live", TRUE, NULL);
+	g_object_set(fresh, "is-live", TRUE, NULL);
+	send = matrix_rtc_media_make_send_bin(NULL, ME, FALSE, MATRIX_RTC_MEDIA_KIND_AUDIO, MATRIX_RTC_TRACK_SOURCE_MICROPHONE,
+	                                      old, &error);
+	g_assert_no_error(error);
+	/* a small queue fills at once */
+	it = gst_bin_iterate_all_by_element_factory_name(GST_BIN(send), "queue");
+	g_assert_cmpint(gst_iterator_next(it, &item), ==, GST_ITERATOR_OK);
+	queue = g_value_dup_object(&item);
+	g_value_unset(&item);
+	gst_iterator_free(it);
+	g_object_set(queue, "max-size-buffers", 2, NULL);
+	sink = gst_element_factory_make("fakesink", NULL);
+	g_object_set(sink, "sync", FALSE, NULL);
+	pipeline = gst_object_ref_sink(gst_pipeline_new(NULL));
+	gst_bin_add_many(GST_BIN(pipeline), send, sink, NULL);
+	src = gst_element_get_static_pad(send, "src");
+	sinkpad = gst_element_get_static_pad(sink, "sink");
+	block = gst_pad_add_probe(src, GST_PAD_PROBE_TYPE_BLOCK_DOWNSTREAM, block_pad, NULL, NULL);
+	g_assert_cmpint(gst_pad_link(src, sinkpad), ==, GST_PAD_LINK_OK);
+	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	level = 0;
+	while (level < 2)
+	{
+		g_usleep(1000);
+		g_object_get(queue, "current-level-buffers", &level, NULL);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_usleep(50000);   /* the next packet finds it full */
+
+	before = g_get_monotonic_time();
+	g_assert_true(matrix_rtc_media_swap_source(NULL, send, MATRIX_RTC_MEDIA_KIND_AUDIO, gst_object_ref(fresh), &error));
+	g_assert_no_error(error);
+	g_assert_cmpint((g_get_monotonic_time() - before) / 1000, <, BEAT_GAP_MS);
+	g_assert_null(GST_OBJECT_PARENT(old));
+
+	/* data is taken again: the old source ends, the new one plays */
+	gst_pad_remove_probe(src, block);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (GST_STATE(old) != GST_STATE_NULL || GST_STATE(fresh) != GST_STATE_PLAYING)
+	{
+		g_usleep(1000);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(pipeline);
+	gst_object_unref(old);
+	gst_object_unref(fresh);
 }
 
 /* ── Remote tracks are resolved on the media's context (#724) ────────── */
@@ -1484,7 +1766,7 @@ test_remote_pad_on_context(void)
 	seen.owner = g_thread_self();
 	matrix_rtc_media_set_identity_func(media, race_identity, &seen);
 	g_signal_connect(media, "error", G_CALLBACK(race_error), &seen);
-	g_assert_true(matrix_rtc_media_start(media, &error));
+	start_media(context, media);
 	offer_a = race_offer('a');
 	offer_b = race_offer('b');
 	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_a, &error));
@@ -1527,12 +1809,199 @@ test_remote_pad_on_context(void)
 	g_assert_cmpint(g_atomic_int_get(&seen.torn), ==, 0);
 	g_assert_cmpint(g_atomic_int_get(&seen.errors_off_thread), ==, 0);
 
-	matrix_rtc_media_stop(media);
-	g_clear_object(&media);
+	drop_media(context, &media);
 	/* sources the media attached (idles, timeouts) go with the context */
 	while (g_main_context_iteration(context, FALSE))
 		;
 	g_main_context_pop_thread_default(context);
+	gst_object_unref(pad);
+}
+
+/* ── The branch of a remote track ends with it ───────────────────────── */
+
+typedef struct
+{
+	gchar   *identity;    /* of the last sink */
+	guint    sinks;
+} BranchSeen;
+
+/* The sender is the first character after "P" of the stream. */
+static gchar *
+branch_identity(
+	const gchar *track,
+	const gchar *stream,
+	guint       *source,
+	gpointer     user_data
+){
+	*source = MATRIX_RTC_TRACK_SOURCE_MICROPHONE;
+	return *stream == 'P' ? g_strndup(stream + 1, 1) : NULL;
+}
+
+static GstElement *
+branch_sink(
+	const gchar        *identity,
+	MatrixRtcMediaKind  kind,
+	guint               source,
+	gpointer            user_data
+){
+	GstElement *sink;
+
+	sink = gst_element_factory_make("fakesink", NULL);
+	g_object_set(sink, "async", FALSE, "sync", FALSE, NULL);
+	return sink;
+}
+
+static void
+on_branch_sink(
+	MatrixRtcMedia     *media,
+	const gchar        *identity,
+	MatrixRtcMediaKind  kind,
+	guint               source,
+	GstElement         *sink,
+	gpointer            user_data
+){
+	BranchSeen *seen;
+
+	seen = user_data;
+	g_free(seen->identity);
+	seen->identity = g_strdup(identity);
+	seen->sinks++;
+}
+
+/* Waits until @media's pipeline has @children, and @seen @sinks. */
+static void
+wait_for_branches(
+	GMainContext   *context,
+	MatrixRtcMedia *media,
+	gint            children,
+	BranchSeen     *seen,
+	guint           sinks
+){
+	gint64 deadline;
+	gint now;
+
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	do
+	{
+		g_main_context_iteration(context, FALSE);
+		g_usleep(500);
+		GST_OBJECT_LOCK(matrix_rtc_media_get_pipeline(media));
+		now = GST_BIN_NUMCHILDREN(matrix_rtc_media_get_pipeline(media));
+		GST_OBJECT_UNLOCK(matrix_rtc_media_get_pipeline(media));
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	while (now != children || seen->sinks != sinks);
+}
+
+/* An RTP packet on @pad: OK whether the pad has a branch or not. */
+static void
+push_packet(
+	GstPad *pad,
+	guint8  seq
+){
+	guint8 packet[] = { 0x80, 111, 0, seq, 0, 0, 0, 1, 0, 0, 0, 1, 0xf8, 0xff, 0xfe };
+
+	g_assert_cmpint(gst_pad_push(pad, gst_buffer_new_memdup(packet, sizeof packet)), ==, GST_FLOW_OK);
+}
+
+/*
+ * A track that the SFU's offer no longer has loses its decoding branch,
+ * and the pad (webrtcbin keeps it) swallows what still comes.  When the
+ * m-line goes to somebody else, the first packet gets a branch for that
+ * one: with the new sender's keys, not the old one's.
+ */
+static void
+test_remote_branch_ends(void)
+{
+	g_autoptr(MatrixRtcMedia) media = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GMainContext) context = NULL;
+	g_autoptr(GstCaps) caps = NULL;
+	g_autoptr(GstPadTemplate) templ = NULL;
+	g_autofree gchar *offer_a = NULL;
+	g_autofree gchar *offer_b = NULL;
+	g_autofree gchar *offer_none = NULL;
+	g_auto(GStrv) parts = NULL;
+	GstElement *subscriber;
+	GstSegment segment;
+	GstPad *pad;
+	TestTrans *trans;
+	BranchSeen seen = { NULL, 0 };
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("needs webrtcbin");
+		return;
+	}
+	context = g_main_context_new();
+	g_main_context_push_thread_default(context);
+	media = matrix_rtc_media_new(NULL, ME, FALSE, &error);
+	g_assert_no_error(error);
+	matrix_rtc_media_set_identity_func(media, branch_identity, NULL);
+	matrix_rtc_media_set_sink_func(media, branch_sink, NULL);
+	g_signal_connect(media, "remote-sink", G_CALLBACK(on_branch_sink), &seen);
+	start_media(context, media);
+	offer_a = race_offer('a');
+	offer_b = race_offer('b');
+	parts = g_strsplit(offer_a, "a=msid:PA|TR_a TR_a\r\na=recvonly", 2);
+	offer_none = g_strjoinv("a=inactive", parts);
+	g_assert_nonnull(strstr(offer_none, "a=inactive"));
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_a, &error));
+	g_assert_no_error(error);
+
+	/* the bin lists its children newest first: subscriber, publisher */
+	subscriber = GST_BIN_CHILDREN(GST_BIN(matrix_rtc_media_get_pipeline(media)))->data;
+	caps = gst_caps_from_string("application/x-rtp,media=audio,encoding-name=OPUS,payload=111,clock-rate=48000");
+	templ = gst_pad_template_new("src", GST_PAD_SRC, GST_PAD_ALWAYS, caps);
+	pad = gst_object_ref_sink(g_object_new(TEST_TYPE_RTP_PAD, "name", "src", "direction", GST_PAD_SRC,
+	                                       "template", templ, NULL));
+	trans = g_object_new(TEST_TYPE_TRANS, NULL);
+	trans->mid = g_strdup("0");
+	TEST_RTP_PAD(pad)->trans = gst_object_ref_sink(trans);
+	g_assert_true(gst_pad_set_active(pad, TRUE));
+	gst_pad_push_event(pad, gst_event_new_stream_start("remote"));
+	gst_pad_push_event(pad, gst_event_new_caps(caps));
+	gst_segment_init(&segment, GST_FORMAT_TIME);
+	gst_pad_push_event(pad, gst_event_new_segment(&segment));
+
+	g_signal_emit_by_name(subscriber, "pad-added", pad);
+	push_packet(pad, 1);
+	wait_for_branches(context, media, 3, &seen, 1);
+	g_assert_cmpstr(seen.identity, ==, "A");
+	push_packet(pad, 2);
+
+	/* it ends: nothing of it is left, and a late packet asks for nothing */
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_none, &error));
+	g_assert_no_error(error);
+	wait_for_branches(context, media, 2, &seen, 1);
+	g_assert_null(GST_PAD_PEER(pad));
+	push_packet(pad, 3);
+	while (g_main_context_iteration(context, FALSE))
+		;
+	g_assert_cmpuint(seen.sinks, ==, 1);
+
+	/* somebody else's now, and handed over once more without a pause */
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_b, &error));
+	g_assert_no_error(error);
+	push_packet(pad, 4);
+	wait_for_branches(context, media, 3, &seen, 2);
+	g_assert_cmpstr(seen.identity, ==, "B");
+	push_packet(pad, 5);
+	g_assert_true(matrix_rtc_media_set_subscriber_offer(media, offer_a, &error));
+	g_assert_no_error(error);
+	wait_for_branches(context, media, 2, &seen, 2);
+	push_packet(pad, 6);
+	wait_for_branches(context, media, 3, &seen, 3);
+	g_assert_cmpstr(seen.identity, ==, "A");
+
+	/* the pad itself goes */
+	g_signal_emit_by_name(subscriber, "pad-removed", pad);
+	wait_for_branches(context, media, 2, &seen, 3);
+
+	drop_media(context, &media);
+	g_main_context_pop_thread_default(context);
+	g_free(seen.identity);
 	gst_object_unref(pad);
 }
 
@@ -1785,7 +2254,10 @@ main(
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
 	g_test_add_func("/rtc/media/offer-answer-off-loop", test_offer_answer_off_loop);
+	g_test_add_func("/rtc/media/states-off-loop", test_states_off_loop);
+	g_test_add_func("/rtc/pipeline/swap-source-stalled", test_swap_stalled);
 	g_test_add_func("/rtc/media/remote-pad-on-context", test_remote_pad_on_context);
+	g_test_add_func("/rtc/media/remote-branch-ends", test_remote_branch_ends);
 	g_test_add_func("/rtc/media/promise-hop-outlives-idle", test_promise_hop_outlives_idle);
 	g_test_add_func("/rtc/media/stop-drops-queued-tracks", test_stop_drops_queued_tracks);
 	return g_test_run();

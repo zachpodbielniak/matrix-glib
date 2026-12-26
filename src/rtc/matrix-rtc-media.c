@@ -51,22 +51,56 @@
 /* At most this many publisher transceivers: a screen share that is
  * stopped leaves an inactive one behind until the next reconnection. */
 #define MAX_LOCAL_TRACKS (32)
+/* ICE candidates kept while webrtcbin starts. */
+#define MAX_EARLY_CANDIDATES (256)
 
 typedef struct
 {
 	MatrixRtcMediaKind  kind;
 	guint               source;      /* LiveKit TrackSource */
 	gchar              *cid;
-	GstElement         *bin;         /* the send bin while active, else NULL */
+	GstElement         *bin;         /* (ref) the send bin while active, else NULL */
 	GstElement         *valve;       /* inside @bin (no reference) */
 	GstPad             *webrtc_pad;
 	gboolean            active;
 } LocalTrack;
 
+/*
+ * A remote track: webrtcbin's source pad for one m-line, and the decoding
+ * branch it feeds.  An SFU gives the m-line of an ended track to the next
+ * one, and webrtcbin then uses the same pad again, without a word.
+ * Reference counted (g_atomic_rc_box): the media, the jobs and the pad's
+ * probe hold it.
+ */
+typedef struct
+{
+	MatrixRtcMedia *self;     /* borrowed: outlives the pipeline's threads */
+	GstPad         *pad;
+	/* the media's context only */
+	gchar          *mid;
+	gchar          *msid;     /* of the track the branch is for */
+	GstElement     *branch;   /* (ref) while it has one */
+	/* the serial worker only */
+	gulong          hold;
+	gulong          pli;
+	/* atomic: another track has the m-line, its first packet asks for a
+	 * branch */
+	gint            wanted;
+} RemoteTrack;
+
+/* An ICE candidate that came before webrtcbin runs. */
+typedef struct
+{
+	guint  target;
+	guint  mline;
+	gchar *candidate;
+} EarlyCandidate;
+
 struct _MatrixRtcMedia
 {
 	GObject                     parent_instance;
 
+	GThreadPool                *states;      /* one thread: state changes, in order */
 	GstElement                 *pipeline;
 	GstElement                 *publisher;
 	GstElement                 *subscriber;
@@ -74,6 +108,7 @@ struct _MatrixRtcMedia
 	gchar                      *identity;
 	gboolean                    encrypted;
 	GPtrArray                  *local;       /* LocalTrack */
+	GPtrArray                  *remote;      /* RemoteTrack */
 	GHashTable                 *remote_msid; /* mid -> "stream track" */
 	MatrixRtcMediaIdentityFunc  identity_func;
 	gpointer                    identity_data;
@@ -83,7 +118,11 @@ struct _MatrixRtcMedia
 	MatrixRtcBwe               *bwe;         /* our REMB, on the subscriber */
 	GQueue                      subscriber_offers; /* GstWebRTCSessionDescription*, waiting */
 	gboolean                    subscriber_busy;   /* one negotiation in flight */
+	GPtrArray                  *early;             /* EarlyCandidate, until running */
+	gboolean                    start_requested;   /* matrix_rtc_media_start() ran */
+	gboolean                    running;           /* ... and the pipeline plays */
 	gboolean                    stopped;           /* matrix_rtc_media_stop() ran */
+	gboolean                    down;              /* ... and the pipeline is at NULL */
 };
 
 enum
@@ -93,12 +132,182 @@ enum
 	SIGNAL_ICE_CANDIDATE,
 	SIGNAL_REMOTE_SINK,
 	SIGNAL_ERROR,
+	SIGNAL_STARTED,
+	SIGNAL_STOPPED,
 	N_SIGNALS
 };
 
 static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(MatrixRtcMedia, matrix_rtc_media, G_TYPE_OBJECT)
+
+/* ── State changes, off the loop ─────────────────────────────────────── */
+
+/*
+ * A GStreamer state change can take long: a device is opened, a sound
+ * server is asked, a streaming thread is waited for -- and a thread that
+ * webrtcbin holds (a stream not negotiated, ICE that never completes) is
+ * waited for without end.  So no state change happens on the media's
+ * context.  They are jobs:
+ *
+ *   self->states   one thread: starts, links of what was started, and the
+ *                  stop of the whole pipeline, in the order asked for;
+ *   retire_pool()  as many threads as needed: elements that left.  Such a
+ *                  stop may be held up until the pipeline itself stops, so
+ *                  it must not keep the first queue waiting; it is handed
+ *                  over from there, after any start of the same element.
+ */
+typedef struct _StateJob StateJob;
+typedef void (*StateFunc)(StateJob *job);
+
+struct _StateJob
+{
+	StateFunc       func;
+	MatrixRtcMedia *self;       /* (ref) (nullable) */
+	GstElement     *element;    /* (ref) */
+	GstElement     *parent;     /* (ref) (nullable): the bin @element leaves after it stopped */
+	GstPad         *pad;        /* (ref) (nullable) */
+	gulong          hold;       /* on @pad */
+	RemoteTrack    *track;      /* (ref) (nullable) */
+	GstElement     *sink;       /* (ref) (nullable) */
+	gchar          *identity;
+	MatrixRtcMediaKind kind;
+	guint           source;
+	gboolean        ok;
+};
+
+static void
+remote_track_clear(
+	gpointer data
+){
+	RemoteTrack *t;
+
+	t = data;
+	gst_clear_object(&t->pad);
+	gst_clear_object(&t->branch);
+	g_free(t->mid);
+	g_free(t->msid);
+}
+
+static void
+remote_track_unref(
+	gpointer data
+){
+	g_atomic_rc_box_release_full(data, remote_track_clear);
+}
+
+static void
+state_job_free(
+	gpointer data
+){
+	StateJob *job;
+
+	job = data;
+	gst_clear_object(&job->element);
+	gst_clear_object(&job->parent);
+	gst_clear_object(&job->pad);
+	gst_clear_object(&job->sink);
+	g_clear_pointer(&job->track, remote_track_unref);
+	g_free(job->identity);
+	g_clear_object(&job->self);
+	g_free(job);
+}
+
+static StateJob *
+state_job_new(
+	StateFunc       func,
+	MatrixRtcMedia *self,
+	GstElement     *element
+){
+	StateJob *job;
+
+	job = g_new0(StateJob, 1);
+	job->func = func;
+	job->self = self != NULL ? g_object_ref(self) : NULL;
+	job->element = element != NULL ? gst_object_ref(element) : NULL;
+	return job;
+}
+
+/* A worker: the job's function takes the job. */
+static void
+run_state_job(
+	gpointer data,
+	gpointer user_data
+){
+	StateJob *job;
+
+	(void)user_data;
+	job = data;
+	job->func(job);
+}
+
+/* The threads that stop what left; never freed. */
+static GThreadPool *
+retire_pool(void)
+{
+	static gsize pool = 0;
+
+	if (g_once_init_enter(&pool))
+		g_once_init_leave(&pool, (gsize)g_thread_pool_new(run_state_job, NULL, -1, FALSE, NULL));
+	return (GThreadPool *)pool;
+}
+
+/* One ordered queue for send bins that belong to no media (tests). */
+static GThreadPool *
+default_states(void)
+{
+	static gsize pool = 0;
+
+	if (g_once_init_enter(&pool))
+		g_once_init_leave(&pool, (gsize)g_thread_pool_new(run_state_job, NULL, 1, FALSE, NULL));
+	return (GThreadPool *)pool;
+}
+
+/* Hands @job from a worker back to the media's context. */
+static void
+finish_on_context(
+	StateJob    *job,
+	GSourceFunc  func
+){
+	matrix_idle_add_full(matrix_context_of(G_OBJECT(job->self)), G_PRIORITY_DEFAULT, func, job, state_job_free);
+}
+
+/* Worker: @job's element follows the bin it was added to. */
+static void
+start_element(
+	StateJob *job
+){
+	if (GST_OBJECT_PARENT(job->element) != NULL && !gst_element_sync_state_with_parent(job->element))
+		g_message("MatrixRTC: %s did not start", GST_OBJECT_NAME(job->element));
+	state_job_free(job);
+}
+
+/* Worker: stops an element that left, however long that takes. */
+static void
+retire_element(
+	StateJob *job
+){
+	gst_element_set_locked_state(job->element, TRUE);
+	gst_element_set_state(job->element, GST_STATE_NULL);
+	gst_element_set_locked_state(job->element, FALSE);
+	if (job->hold != 0)
+		gst_pad_remove_probe(job->pad, job->hold);
+	if (job->parent != NULL)
+		gst_bin_remove(GST_BIN(job->parent), job->element);
+	else if (GST_OBJECT_PARENT(job->element) != NULL)
+		/* a source that was put back meanwhile: it plays again */
+		gst_element_sync_state_with_parent(job->element);
+	state_job_free(job);
+}
+
+/* Serial worker: what was asked for before is done, the stop may go. */
+static void
+hand_over_retire(
+	StateJob *job
+){
+	job->func = retire_element;
+	g_thread_pool_push(retire_pool(), job, NULL);
+}
 
 static void
 local_track_free(
@@ -113,6 +322,8 @@ local_track_free(
 	g_free(t);
 }
 
+static void release_sources(MatrixRtcMedia *self);
+
 static void
 matrix_rtc_media_dispose(
 	GObject *object
@@ -121,6 +332,11 @@ matrix_rtc_media_dispose(
 
 	self = MATRIX_RTC_MEDIA(object);
 	matrix_rtc_media_stop(self);
+	/* the stop is under way and holds a reference: until it is over, the
+	 * pipeline's threads use us; the last reference comes back here */
+	if (!self->down && g_atomic_int_get(&object->ref_count) > 1)
+		return;
+	release_sources(self);
 	matrix_context_release(object);
 	g_clear_pointer(&self->bwe, matrix_rtc_bwe_free);
 	g_clear_object(&self->pipeline);
@@ -136,6 +352,9 @@ matrix_rtc_media_finalize(
 
 	self = MATRIX_RTC_MEDIA(object);
 	g_free(self->identity);
+	g_thread_pool_free(self->states, FALSE, FALSE);
+	g_ptr_array_unref(self->remote);
+	g_ptr_array_unref(self->early);
 	g_queue_clear_full(&self->subscriber_offers, (GDestroyNotify)gst_webrtc_session_description_free);
 	g_ptr_array_unref(self->local);
 	g_hash_table_unref(self->remote_msid);
@@ -168,6 +387,23 @@ matrix_rtc_media_class_init(
 	/* error(GError) */
 	signals[SIGNAL_ERROR] = g_signal_new("error", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_ERROR);
+	/* started(GError or NULL): matrix_rtc_media_start() worked, or not */
+	signals[SIGNAL_STARTED] = g_signal_new("started", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+		NULL, NULL, NULL, G_TYPE_NONE, 1, G_TYPE_ERROR);
+	/* stopped(): the pipeline is at NULL, the capture sources are free */
+	signals[SIGNAL_STOPPED] = g_signal_new("stopped", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
+		NULL, NULL, NULL, G_TYPE_NONE, 0);
+}
+
+static void
+early_candidate_free(
+	gpointer data
+){
+	EarlyCandidate *c;
+
+	c = data;
+	g_free(c->candidate);
+	g_free(c);
 }
 
 static void
@@ -175,7 +411,10 @@ matrix_rtc_media_init(
 	MatrixRtcMedia *self
 ){
 	matrix_context_capture(G_OBJECT(self));
+	self->states = g_thread_pool_new(run_state_job, NULL, 1, FALSE, NULL);
 	self->local = g_ptr_array_new_with_free_func(local_track_free);
+	self->remote = g_ptr_array_new_with_free_func(remote_track_unref);
+	self->early = g_ptr_array_new_with_free_func(early_candidate_free);
 	self->remote_msid = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 }
 
@@ -577,6 +816,20 @@ matrix_rtc_media_add_ice_candidate(
 		mline = 0;   /* max-bundle: everything rides the first m-line */
 	if (*candidate == '\0')
 		return TRUE;  /* end of candidates */
+	if (!self->running)
+	{
+		EarlyCandidate *early;
+
+		/* webrtcbin takes it once it runs (on_started()) */
+		if (self->early->len >= MAX_EARLY_CANDIDATES)
+			return TRUE;
+		early = g_new0(EarlyCandidate, 1);
+		early->target = target;
+		early->mline = (guint)mline;
+		early->candidate = g_strdup(candidate);
+		g_ptr_array_add(self->early, early);
+		return TRUE;
+	}
 	g_signal_emit_by_name(target == MATRIX_RTC_LK_TARGET_PUBLISHER ? self->publisher : self->subscriber,
 	                      "add-ice-candidate", (guint)mline, candidate);
 	return TRUE;
@@ -615,6 +868,8 @@ typedef struct
 {
 	MatrixRtcMedia     *self;
 	GstPad             *pad;
+	gchar              *mid;
+	gchar              *msid;     /* "stream track" */
 	gchar              *identity;
 	MatrixRtcMediaKind  kind;
 	guint               source;   /* LiveKit TrackSource */
@@ -720,18 +975,187 @@ keyframe_to_pli(
 	return GST_PAD_PROBE_DROP;
 }
 
+/* The track of @pad, or %NULL. */
+static RemoteTrack *
+find_remote(
+	MatrixRtcMedia *self,
+	GstPad         *pad
+){
+	guint i;
+
+	for (i = 0; i < self->remote->len; i++)
+	{
+		RemoteTrack *t;
+
+		t = g_ptr_array_index(self->remote, i);
+		if (t->pad == pad)
+			return t;
+	}
+	return NULL;
+}
+
+static gboolean resolve_remote_idle(gpointer data);
+
+/*
+ * drop_until_wanted:
+ *
+ * The hold on a pad whose track ended.  When another track has got the
+ * m-line (@wanted), its first packet asks for a branch: only then do the
+ * pad's caps say what it is.  Streaming thread.
+ */
+static GstPadProbeReturn
+drop_until_wanted(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	RemoteTrack *t;
+
+	(void)info;
+	t = user_data;
+	if (g_atomic_int_compare_and_exchange(&t->wanted, TRUE, FALSE))
+	{
+		RemoteData *r;
+
+		r = g_new0(RemoteData, 1);
+		r->self = g_object_ref(t->self);
+		r->pad = gst_object_ref(pad);
+		matrix_idle_add(matrix_context_of(G_OBJECT(t->self)), resolve_remote_idle, r);
+	}
+	return GST_PAD_PROBE_DROP;
+}
+
+/* Serial worker: the pad of @t drops its packets, see drop_until_wanted(). */
+static void
+hold_remote(
+	RemoteTrack *t
+){
+	if (t->hold == 0)
+		t->hold = gst_pad_add_probe(t->pad, GST_PAD_PROBE_TYPE_BUFFER | GST_PAD_PROBE_TYPE_BUFFER_LIST,
+		                            drop_until_wanted, g_atomic_rc_box_acquire(t), remote_track_unref);
+}
+
+/*
+ * detach_branch:
+ *
+ * Serial worker: takes the branch @job->element off its pad and has it
+ * stopped.  The hold comes first: a push on an unlinked pad would stop
+ * the transport for every track (matrix_rtc_media_hold_pad()).
+ */
+static void
+detach_branch(
+	StateJob *job
+){
+	RemoteTrack *t;
+	g_autoptr(GstPad) peer = NULL;
+
+	t = job->track;
+	hold_remote(t);
+	if (t->pli != 0)
+		gst_pad_remove_probe(t->pad, t->pli);
+	t->pli = 0;
+	peer = gst_pad_get_peer(t->pad);
+	if (peer != NULL)
+		gst_pad_unlink(t->pad, peer);
+	hand_over_retire(job);
+}
+
+/* The track of @t ended: its decoder, its sink and their threads go. */
+static void
+end_remote(
+	MatrixRtcMedia *self,
+	RemoteTrack    *t
+){
+	StateJob *job;
+
+	if (t->branch == NULL || self->stopped)
+		return;
+	job = state_job_new(detach_branch, NULL, t->branch);
+	job->parent = gst_object_ref(self->pipeline);
+	job->track = g_atomic_rc_box_acquire(t);
+	gst_clear_object(&t->branch);
+	g_clear_pointer(&t->msid, g_free);
+	g_thread_pool_push(self->states, job, NULL);
+}
+
+/* The context: the branch plays (or could not be started). */
+static gboolean
+on_branch_started(
+	gpointer data
+){
+	StateJob *job;
+	MatrixRtcMedia *self;
+
+	job = data;
+	self = job->self;
+	/* stopped, or the track ended meanwhile */
+	if (self->stopped || job->track->branch != job->element)
+		return G_SOURCE_REMOVE;
+	if (!job->ok)
+	{
+		emit_error(self, "Could not start the decoding branch of a remote track");
+		end_remote(self, job->track);
+		return G_SOURCE_REMOVE;
+	}
+	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, job->identity, job->kind, job->source, job->sink);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * start_branch:
+ *
+ * Serial worker: starts the decoding branch, and links the track to it
+ * once it can take data.  A branch that does not start stays unlinked and
+ * the pad held: an error returned from it would stop the transport.
+ */
+static void
+start_branch(
+	StateJob *job
+){
+	MatrixRtcMedia *self;
+	RemoteTrack *t;
+	g_autoptr(GstPad) sinkpad = NULL;
+
+	self = job->self;
+	t = job->track;
+	/* the first hold gives way to ours, which stays if this fails */
+	hold_remote(t);
+	matrix_rtc_media_release_pad(t->pad, job->hold);
+	job->hold = 0;
+	sinkpad = gst_element_get_static_pad(job->element, "sink");
+	job->ok = gst_element_sync_state_with_parent(job->element) &&
+	          gst_pad_link(t->pad, sinkpad) == GST_PAD_LINK_OK;
+	if (job->ok)
+	{
+		/* linked: the packets go through, and video asks the sender for a
+		 * keyframe (the ones dropped while unlinked may have held it);
+		 * every further request of this branch leaves as a PLI too.  The
+		 * probe takes no reference: we outlive the pipeline's threads. */
+		if (job->kind == MATRIX_RTC_MEDIA_KIND_VIDEO)
+			t->pli = gst_pad_add_probe(t->pad, GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, keyframe_to_pli, self, NULL);
+		matrix_rtc_media_release_pad(t->pad, t->hold);
+		t->hold = 0;
+		if (job->kind == MATRIX_RTC_MEDIA_KIND_VIDEO && self->bwe != NULL)
+			matrix_rtc_bwe_request_pli(self->bwe, pad_ssrc(t->pad));
+	}
+	finish_on_context(job, on_branch_started);
+}
+
 static void
 remote_data_free(
 	RemoteData *r
 ){
 	gst_object_unref(r->pad);
+	g_free(r->mid);
+	g_free(r->msid);
 	g_free(r->identity);
 	g_object_unref(r->self);
 	g_free(r);
 }
 
-/* Builds depay ! decrypt ! decode ! convert ! sink for @r's pad, on the
- * media's context (the sink callback runs there); takes @r. */
+/* Builds the bin depay ! decrypt ! decode ! convert ! sink for @r's pad,
+ * on the media's context (the sink callback runs there); start_branch()
+ * starts and links it.  Takes @r. */
 static void
 attach_remote(
 	RemoteData *r
@@ -743,10 +1167,21 @@ attach_remote(
 	GstElement *convert;
 	GstElement *resample;
 	GstElement *sink;
+	GstElement *branch;
 	GstPad *sinkpad;
+	RemoteTrack *t;
+	StateJob *job;
 	gboolean audio;
 
 	self = r->self;
+	t = find_remote(self, r->pad);
+	if (t != NULL && t->branch != NULL)
+	{
+		/* announced twice: it plays already */
+		matrix_rtc_media_release_pad(r->pad, r->hold);
+		remote_data_free(r);
+		return;
+	}
 	audio = r->kind == MATRIX_RTC_MEDIA_KIND_AUDIO;
 	depay = make(audio ? "rtpopusdepay" : "rtpvp8depay");
 	decode = make(audio ? "opusdec" : "vp8dec");
@@ -767,37 +1202,40 @@ attach_remote(
 	if (!audio && g_object_class_find_property(G_OBJECT_GET_CLASS(depay), "request-keyframe") != NULL)
 		g_object_set(depay, "request-keyframe", TRUE, "wait-for-keyframe", TRUE, NULL);
 	gst_object_ref_sink(sink);
-	gst_bin_add_many(GST_BIN(self->pipeline), depay, decrypt, decode, convert, resample, sink, NULL);
+	branch = gst_object_ref_sink(gst_bin_new(NULL));
+	gst_bin_add_many(GST_BIN(branch), depay, decrypt, decode, convert, resample, sink, NULL);
 	if (!gst_element_link_many(depay, decrypt, decode, convert, resample, sink, NULL))
-		emit_error(self, "Could not link the decoding branch of a remote track");
-	gst_element_sync_state_with_parent(depay);
-	gst_element_sync_state_with_parent(decrypt);
-	gst_element_sync_state_with_parent(decode);
-	gst_element_sync_state_with_parent(convert);
-	gst_element_sync_state_with_parent(resample);
-	gst_element_sync_state_with_parent(sink);
-	sinkpad = gst_element_get_static_pad(depay, "sink");
-	if (gst_pad_link(r->pad, sinkpad) != GST_PAD_LINK_OK)
-		emit_error(self, "Could not link a remote track");
-	else
 	{
-		/* linked: the packets go through, and video asks the sender for a
-		 * keyframe (the ones dropped while unlinked may have held it) */
-		matrix_rtc_media_release_pad(r->pad, r->hold);
-		r->hold = 0;
-		if (!audio)
-		{
-			/* every keyframe request of this branch leaves as a PLI, and
-			 * the first now: the dropped packets may have held one */
-			/* no reference: the pad lives in our pipeline, which goes first */
-			gst_pad_add_probe(r->pad, GST_PAD_PROBE_TYPE_EVENT_UPSTREAM, keyframe_to_pli, self, NULL);
-			if (self->bwe != NULL)
-				matrix_rtc_bwe_request_pli(self->bwe, pad_ssrc(r->pad));
-		}
+		emit_error(self, "Could not link the decoding branch of a remote track");
+		gst_object_unref(sink);
+		gst_object_unref(branch);
+		depay = decrypt = decode = convert = resample = sink = NULL;
+		goto out;
 	}
+	sinkpad = gst_element_get_static_pad(depay, "sink");
+	gst_element_add_pad(branch, gst_ghost_pad_new("sink", sinkpad));
 	gst_object_unref(sinkpad);
-	g_signal_emit(self, signals[SIGNAL_REMOTE_SINK], 0, r->identity, r->kind, r->source, sink);
-	gst_object_unref(sink);
+	gst_bin_add(GST_BIN(self->pipeline), branch);
+	if (t == NULL)
+	{
+		t = g_atomic_rc_box_new0(RemoteTrack);
+		t->self = self;
+		t->pad = gst_object_ref(r->pad);
+		g_ptr_array_add(self->remote, t);
+	}
+	g_free(t->mid);
+	g_free(t->msid);
+	t->mid = g_steal_pointer(&r->mid);
+	t->msid = g_steal_pointer(&r->msid);
+	t->branch = branch;   /* our reference */
+	job = state_job_new(start_branch, self, branch);
+	job->track = g_atomic_rc_box_acquire(t);
+	job->hold = r->hold;
+	job->sink = sink;     /* our reference */
+	job->identity = g_strdup(r->identity);
+	job->kind = r->kind;
+	job->source = r->source;
+	g_thread_pool_push(self->states, job, NULL);
 	depay = decrypt = decode = convert = resample = sink = NULL;
 out:
 	if (depay != NULL)
@@ -904,6 +1342,8 @@ resolve_remote_idle(
 	    source > MATRIX_RTC_LK_SOURCE_SCREEN_SHARE_AUDIO)
 		source = MATRIX_RTC_LK_SOURCE_UNKNOWN;
 	r->source = source;
+	r->mid = g_steal_pointer(&mid);
+	r->msid = g_strdup(line);
 	attach_remote(r);
 	return G_SOURCE_REMOVE;
 }
@@ -933,6 +1373,45 @@ on_subscriber_pad(
 	r->self = g_object_ref(self);
 	r->pad = gst_object_ref(pad);
 	matrix_idle_add(matrix_context_of(G_OBJECT(self)), resolve_remote_idle, r);
+}
+
+/* The context: webrtcbin took the pad away. */
+static gboolean
+remote_gone_idle(
+	gpointer data
+){
+	RemoteData *r;
+	RemoteTrack *t;
+
+	r = data;
+	t = find_remote(r->self, r->pad);
+	if (t != NULL)
+	{
+		end_remote(r->self, t);
+		g_ptr_array_remove(r->self->remote, t);
+	}
+	remote_data_free(r);
+	return G_SOURCE_REMOVE;
+}
+
+/* webrtcbin's "pad-removed", on whatever thread it happens. */
+static void
+on_subscriber_pad_gone(
+	GstElement *webrtc,
+	GstPad     *pad,
+	gpointer    user_data
+){
+	MatrixRtcMedia *self;
+	RemoteData *r;
+
+	(void)webrtc;
+	self = user_data;
+	if (GST_PAD_DIRECTION(pad) != GST_PAD_SRC)
+		return;
+	r = g_new0(RemoteData, 1);
+	r->self = g_object_ref(self);
+	r->pad = gst_object_ref(pad);
+	matrix_idle_add(matrix_context_of(G_OBJECT(self)), remote_gone_idle, r);
 }
 
 /* ── Construction ────────────────────────────────────────────────────── */
@@ -973,6 +1452,7 @@ matrix_rtc_media_new(
 	g_signal_connect(self->publisher, "on-ice-candidate", G_CALLBACK(on_ice_candidate), self);
 	g_signal_connect(self->subscriber, "on-ice-candidate", G_CALLBACK(on_ice_candidate), self);
 	g_signal_connect(self->subscriber, "pad-added", G_CALLBACK(on_subscriber_pad), self);
+	g_signal_connect(self->subscriber, "pad-removed", G_CALLBACK(on_subscriber_pad_gone), self);
 	self->bwe = matrix_rtc_bwe_new();
 	return g_steal_pointer(&self);
 }
@@ -1270,25 +1750,63 @@ matrix_rtc_media_add_local_track(
 	t->webrtc_pad = webrtc_pad;
 	t->active = TRUE;
 	g_ptr_array_add(self->local, t);
-	gst_element_sync_state_with_parent(bin);
+	/* before the pipeline starts, it starts with it */
+	if (self->start_requested)
+		g_thread_pool_push(self->states, state_job_new(start_element, NULL, bin), NULL);
 	return TRUE;
+}
+
+/* The source pad that feeds a send bin's converter, or %NULL. */
+static GstPad *
+send_bin_source_pad(
+	GstElement *bin
+){
+	g_autoptr(GstElement) convert = NULL;
+	g_autoptr(GstPad) sink = NULL;
+
+	convert = gst_bin_get_by_name(GST_BIN(bin), "convert");
+	sink = convert != NULL ? gst_element_get_static_pad(convert, "sink") : NULL;
+	return sink != NULL ? gst_pad_get_peer(sink) : NULL;
+}
+
+/* Whether @source can feed @sink at all, asked before anything is undone. */
+static gboolean
+source_fits(
+	GstElement *source,
+	GstPad     *sink
+){
+	g_autoptr(GstPad) pad = NULL;
+	g_autoptr(GstCaps) offered = NULL;
+	g_autoptr(GstCaps) taken = NULL;
+
+	pad = gst_element_get_static_pad(source, "src");
+	if (pad == NULL)
+		return TRUE;   /* the link says */
+	offered = gst_pad_query_caps(pad, NULL);
+	taken = gst_pad_get_pad_template_caps(sink);
+	return gst_caps_can_intersect(offered, taken);
 }
 
 /*
  * matrix_rtc_media_swap_source:
+ * @states: (nullable): the queue of the media the bin belongs to
  *
  * Replaces the capture source of a send bin (one made by
- * matrix_rtc_media_make_send_bin()) while it may be playing: the old
- * source is unlinked from the bin's converter, stopped and removed; the
- * new one (@source, or the default device source when %NULL) is added,
- * linked and brought to the bin's state.  The encoder, the encryptor and
- * the payloader keep running, so the track, its transceiver and its key
- * stay; the new source's caps go through the converter and the scaler as
- * the old ones did.  Call it on the main thread.  @source is taken
- * (transfer full; a floating reference is sunk first).
+ * matrix_rtc_media_make_send_bin()) while it may be playing: the new
+ * source (@source, or the default device source when %NULL) is added and
+ * linked in place of the old one, which leaves the bin.  Starting the new
+ * and stopping the old happen on other threads (see "State changes, off
+ * the loop"): the old one's streaming thread may be held in the bin's
+ * queue for as long as webrtcbin takes no data.  The encoder, the encryptor
+ * and the payloader keep running, so the track, its transceiver and its
+ * key stay; the new source's caps go through the converter and the scaler
+ * as the old ones did.  A new source that does not fit is refused and the
+ * old one goes on.  @source is taken (transfer full; a floating reference
+ * is sunk first).
  */
 gboolean
 matrix_rtc_media_swap_source(
+	GThreadPool        *states,
 	GstElement         *bin,
 	MatrixRtcMediaKind  kind,
 	GstElement         *source,
@@ -1298,9 +1816,13 @@ matrix_rtc_media_swap_source(
 	g_autoptr(GstPad) sink = NULL;
 	g_autoptr(GstPad) peer = NULL;
 	g_autoptr(GstElement) old = NULL;
-	GstElement *fresh;
+	g_autoptr(GstElement) fresh = NULL;
+	StateJob *job;
+	gulong hold;
 
 	g_return_val_if_fail(GST_IS_BIN(bin), FALSE);
+	if (states == NULL)
+		states = default_states();
 	fresh = source != NULL ? source : make(kind == MATRIX_RTC_MEDIA_KIND_AUDIO ? "autoaudiosrc" : "autovideosrc");
 	if (fresh == NULL)
 	{
@@ -1312,37 +1834,49 @@ matrix_rtc_media_swap_source(
 		gst_object_ref_sink(fresh);
 	convert = gst_bin_get_by_name(GST_BIN(bin), "convert");
 	sink = (convert != NULL) ? gst_element_get_static_pad(convert, "sink") : NULL;
-	peer = (sink != NULL) ? gst_pad_get_peer(sink) : NULL;
+	peer = send_bin_source_pad(bin);
 	old = (peer != NULL) ? gst_pad_get_parent_element(peer) : NULL;
 	if (old == NULL || GST_OBJECT_PARENT(old) != GST_OBJECT(bin))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not a send bin with a source");
-		gst_object_unref(fresh);
 		return FALSE;
 	}
+	if (fresh == old)
+		return TRUE;
 
-	/* 1. The old source stops and leaves (its streaming thread ends). */
-	gst_pad_unlink(peer, sink);
-	gst_element_set_locked_state(old, TRUE);
-	gst_element_set_state(old, GST_STATE_NULL);
-	gst_bin_remove(GST_BIN(bin), old);
-
-	/* 2. The new one comes in and runs at the bin's state. */
-	if (!gst_bin_add(GST_BIN(bin), fresh))
+	/* 1. The new one comes in, or nothing changes. */
+	if (!source_fits(fresh, sink))
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+		                    "The new source does not produce the raw media of this track");
+		return FALSE;
+	}
+	if (GST_OBJECT_PARENT(fresh) != NULL || !gst_bin_add(GST_BIN(bin), fresh))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "The new source is already in a bin");
-		gst_object_unref(fresh);
 		return FALSE;
 	}
+
+	/* 2. It takes the old one's place.  Held, the old one can go on
+	 * pushing meanwhile: into nothing, not into an error. */
+	hold = matrix_rtc_media_hold_pad(peer);
+	gst_pad_unlink(peer, sink);
 	if (!gst_element_link(fresh, convert))
 	{
+		if (gst_pad_link(peer, sink) == GST_PAD_LINK_OK)
+			matrix_rtc_media_release_pad(peer, hold);
 		gst_bin_remove(GST_BIN(bin), fresh);
-		gst_object_unref(fresh);
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "Could not link the new media source");
 		return FALSE;
 	}
-	gst_element_sync_state_with_parent(fresh);
-	gst_object_unref(fresh);   /* the bin keeps it */
+
+	/* 3. The old one leaves and stops, the new one starts. */
+	gst_bin_remove(GST_BIN(bin), old);
+	job = state_job_new(hand_over_retire, NULL, old);
+	job->pad = gst_object_ref(peer);
+	job->hold = hold;
+	g_thread_pool_push(states, job, NULL);
+	g_thread_pool_push(states, state_job_new(start_element, NULL, fresh), NULL);
 	return TRUE;
 }
 
@@ -1369,7 +1903,7 @@ matrix_rtc_media_replace_source(
 		LocalTrack *t = g_ptr_array_index(self->local, i);
 
 		if (t->active && t->bin != NULL && t->kind == kind && t->source == lk_source)
-			return matrix_rtc_media_swap_source(t->bin, kind, source, error);
+			return matrix_rtc_media_swap_source(self->states, t->bin, kind, source, error);
 	}
 	if (source != NULL)
 	{
@@ -1381,19 +1915,50 @@ matrix_rtc_media_replace_source(
 }
 
 /*
- * matrix_rtc_media_remove_local_track:
+ * retire_track:
  *
- * Stops the track published as @cid: its bin goes to NULL (the capture
- * source with it) and leaves the pipeline, and its transceiver turns
- * inactive, so the next publisher offer withdraws it.  The request pad
- * stays (its m-line keeps its place in the SDP).  Returns whether the
- * track was active.
+ * Worker: stops a send bin and takes it off webrtcbin's pad @job->pad.
  *
  * webrtcbin may hold the track's streaming thread in a blocking probe on
  * its sink pad (a stream not negotiated yet); taking the bin to NULL
- * then waits for that thread forever.  A flush-start through the bin's
- * source pad first releases it; a flush-stop after the unlink leaves
- * webrtcbin's pad ready for the m-line's next track.
+ * then waits for that thread.  A flush-start through the bin's source pad
+ * first releases it; a flush-stop after the unlink leaves webrtcbin's pad
+ * ready for the m-line's next track.
+ */
+static void
+retire_track(
+	StateJob *job
+){
+	g_autoptr(GstPad) srcpad = NULL;
+
+	srcpad = gst_element_get_static_pad(job->element, "src");
+	if (srcpad != NULL)
+		gst_pad_push_event(srcpad, gst_event_new_flush_start());
+	gst_element_set_state(job->element, GST_STATE_NULL);
+	if (srcpad != NULL)
+		gst_pad_unlink(srcpad, job->pad);
+	gst_pad_send_event(job->pad, gst_event_new_flush_stop(FALSE));
+	gst_bin_remove(GST_BIN(job->parent), job->element);
+	state_job_free(job);
+}
+
+/* Serial worker: as hand_over_retire(), for a send bin. */
+static void
+hand_over_track(
+	StateJob *job
+){
+	job->func = retire_track;
+	g_thread_pool_push(retire_pool(), job, NULL);
+}
+
+/*
+ * matrix_rtc_media_remove_local_track:
+ *
+ * Ends the track published as @cid: its bin stops (the capture source
+ * with it, on another thread, retire_track()) and leaves the pipeline, and
+ * its transceiver turns inactive, so the next publisher offer withdraws
+ * it.  The request pad stays (its m-line keeps its place in the SDP).
+ * Returns whether the track was active.
  */
 gboolean
 matrix_rtc_media_remove_local_track(
@@ -1402,24 +1967,18 @@ matrix_rtc_media_remove_local_track(
 ){
 	LocalTrack *t;
 	g_autoptr(GstWebRTCRTPTransceiver) trans = NULL;
-	GstPad *srcpad;
+	StateJob *job;
 
 	t = find_local(self, cid);
 	if (t == NULL || !t->active)
 		return FALSE;
 	t->active = FALSE;
-	srcpad = gst_element_get_static_pad(t->bin, "src");
-	if (srcpad != NULL)
-		gst_pad_push_event(srcpad, gst_event_new_flush_start());
+	/* the pipeline's own state changes pass it by from now on */
 	gst_element_set_locked_state(t->bin, TRUE);
-	gst_element_set_state(t->bin, GST_STATE_NULL);
-	if (srcpad != NULL)
-	{
-		gst_pad_unlink(srcpad, t->webrtc_pad);
-		gst_object_unref(srcpad);
-	}
-	gst_pad_send_event(t->webrtc_pad, gst_event_new_flush_stop(FALSE));
-	gst_bin_remove(GST_BIN(self->pipeline), t->bin);
+	job = state_job_new(hand_over_track, NULL, t->bin);
+	job->parent = gst_object_ref(self->pipeline);
+	job->pad = gst_object_ref(t->webrtc_pad);
+	g_thread_pool_push(self->states, job, NULL);
 	g_clear_object(&t->bin);
 	t->valve = NULL;
 	g_object_get(t->webrtc_pad, "transceiver", &trans, NULL);
@@ -1428,19 +1987,129 @@ matrix_rtc_media_remove_local_track(
 	return TRUE;
 }
 
-gboolean
-matrix_rtc_media_start(
-	MatrixRtcMedia *self,
-	GError        **error
+static void subscriber_negotiate_next(MatrixRtcMedia *self);
+
+/* The context: webrtcbin runs, what waited for it goes on. */
+static gboolean
+on_started(
+	gpointer data
 ){
-	if (gst_element_set_state(self->pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
+	StateJob *job;
+	MatrixRtcMedia *self;
+	g_autoptr(GPtrArray) early = NULL;
+	guint i;
+
+	job = data;
+	self = job->self;
+	if (self->stopped)
+		return G_SOURCE_REMOVE;
+	if (!job->ok)
 	{
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_FAILED, "The media pipeline failed to start");
-		return FALSE;
+		g_autoptr(GError) error = NULL;
+
+		error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_FAILED, "The media pipeline failed to start");
+		g_signal_emit(self, signals[SIGNAL_STARTED], 0, error);
+		return G_SOURCE_REMOVE;
 	}
-	return TRUE;
+	self->running = TRUE;
+	subscriber_negotiate_next(self);
+	early = g_steal_pointer(&self->early);
+	self->early = g_ptr_array_new_with_free_func(early_candidate_free);
+	for (i = 0; i < early->len; i++)
+	{
+		EarlyCandidate *c;
+
+		c = g_ptr_array_index(early, i);
+		g_signal_emit_by_name(c->target == MATRIX_RTC_LK_TARGET_PUBLISHER ? self->publisher : self->subscriber,
+		                      "add-ice-candidate", c->mline, c->candidate);
+	}
+	g_signal_emit(self, signals[SIGNAL_STARTED], 0, NULL);
+	return G_SOURCE_REMOVE;
 }
 
+/* Serial worker. */
+static void
+start_pipeline(
+	StateJob *job
+){
+	job->ok = gst_element_set_state(job->element, GST_STATE_PLAYING) != GST_STATE_CHANGE_FAILURE;
+	finish_on_context(job, on_started);
+}
+
+/*
+ * matrix_rtc_media_start:
+ *
+ * Starts the pipeline, on another thread; "started" says when it plays, or
+ * why it does not.  Offers and candidates that come before wait for it.
+ */
+void
+matrix_rtc_media_start(
+	MatrixRtcMedia *self
+){
+	if (self->start_requested || self->stopped)
+		return;
+	self->start_requested = TRUE;
+	g_thread_pool_push(self->states, state_job_new(start_pipeline, self, self->pipeline), NULL);
+}
+
+/* The pipeline is at NULL: webrtcbin has nothing more to tell, and the
+ * capture sources leave their bins, so that the next connection can use
+ * them. */
+static void
+release_sources(
+	MatrixRtcMedia *self
+){
+	guint i;
+
+	if (self->publisher != NULL)
+		g_signal_handlers_disconnect_by_data(self->publisher, self);
+	if (self->subscriber != NULL)
+		g_signal_handlers_disconnect_by_data(self->subscriber, self);
+	for (i = 0; i < self->local->len; i++)
+	{
+		LocalTrack *t;
+		g_autoptr(GstPad) pad = NULL;
+		g_autoptr(GstElement) source = NULL;
+
+		t = g_ptr_array_index(self->local, i);
+		pad = t->bin != NULL ? send_bin_source_pad(t->bin) : NULL;
+		source = pad != NULL ? gst_pad_get_parent_element(pad) : NULL;
+		if (source != NULL)
+			gst_bin_remove(GST_BIN(t->bin), source);
+	}
+	self->down = TRUE;
+}
+
+/* The context: nothing of the pipeline runs any more. */
+static gboolean
+on_stopped(
+	gpointer data
+){
+	StateJob *job;
+
+	job = data;
+	release_sources(job->self);
+	g_signal_emit(job->self, signals[SIGNAL_STOPPED], 0);
+	return G_SOURCE_REMOVE;
+}
+
+/* Serial worker. */
+static void
+stop_pipeline(
+	StateJob *job
+){
+	gst_element_set_state(job->element, GST_STATE_NULL);
+	finish_on_context(job, on_stopped);
+}
+
+/*
+ * matrix_rtc_media_stop:
+ *
+ * Stops for good.  The pipeline is taken to NULL on another thread, which
+ * keeps a reference to the media until then; "stopped" follows on the
+ * media's context, unless matrix_rtc_media_is_down() is %TRUE at once (a
+ * media that was never started).
+ */
 void
 matrix_rtc_media_stop(
 	MatrixRtcMedia *self
@@ -1451,13 +2120,25 @@ matrix_rtc_media_stop(
 	 * a reference to us, not to the owner: once stopped, nothing calls
 	 * them again, so the owner may be freed with a track in that queue.
 	 */
+	if (self->stopped)
+		return;
 	self->stopped = TRUE;
+	self->running = FALSE;
 	self->identity_func = NULL;
 	self->identity_data = NULL;
 	self->sink_func = NULL;
 	self->sink_data = NULL;
-	if (self->pipeline != NULL)
-		gst_element_set_state(self->pipeline, GST_STATE_NULL);
+	if (self->start_requested)
+		g_thread_pool_push(self->states, state_job_new(stop_pipeline, self, self->pipeline), NULL);
+	else
+		release_sources(self);   /* it never left NULL */
+}
+
+gboolean
+matrix_rtc_media_is_down(
+	MatrixRtcMedia *self
+){
+	return self->down;
 }
 
 void
@@ -1637,6 +2318,18 @@ create_offer_when_ready(
 
 	wait = data;
 	self = wait->self;
+	if (self->stopped)
+	{
+		g_object_unref(self);
+		g_free(wait);
+		return G_SOURCE_REMOVE;
+	}
+	if (!self->running)
+	{
+		/* the time for the SSRCs counts from when the encoders run */
+		wait->deadline = g_get_monotonic_time() + OFFER_SSRC_WAIT_US;
+		return G_SOURCE_CONTINUE;
+	}
 	if (!tracks_have_ssrc(self))
 	{
 		if (g_get_monotonic_time() < wait->deadline)
@@ -1802,8 +2495,6 @@ request_retransmission(
 	g_array_unref(transceivers);
 }
 
-static void subscriber_negotiate_next(MatrixRtcMedia *self);
-
 /* The answer is in (on the media's context): adjust, apply, emit. */
 static void
 on_answer_created(
@@ -1876,7 +2567,7 @@ subscriber_negotiate_next(
 	GstWebRTCSessionDescription *offer;
 	GstPromise *promise;
 
-	if (self->subscriber_busy)
+	if (self->subscriber_busy || !self->running)
 		return;
 	offer = g_queue_pop_head(&self->subscriber_offers);
 	if (offer == NULL)
@@ -1886,6 +2577,48 @@ subscriber_negotiate_next(
 	                             (GDestroyNotify)gst_webrtc_session_description_free);
 	g_signal_emit_by_name(self->subscriber, "set-remote-description", offer, promise);
 	gst_promise_unref(promise);
+}
+
+/* Whether @media is marked "a=inactive" (an attribute without a value). */
+static gboolean
+media_is_inactive(
+	const GstSDPMedia *media
+){
+	guint a;
+
+	for (a = 0; a < gst_sdp_media_attributes_len(media); a++)
+		if (g_strcmp0(gst_sdp_media_get_attribute(media, a)->key, "inactive") == 0)
+			return TRUE;
+	return FALSE;
+}
+
+/*
+ * follow_offer:
+ *
+ * An offer says of m-line @mid that @msid sends there now, or nobody
+ * (%NULL).  The branch of a track that ended goes; when the m-line has
+ * another track already, that one's first packet gets a new branch
+ * (drop_until_wanted()).
+ */
+static void
+follow_offer(
+	MatrixRtcMedia *self,
+	const gchar    *mid,
+	const gchar    *msid
+){
+	guint i;
+
+	for (i = 0; i < self->remote->len; i++)
+	{
+		RemoteTrack *t;
+
+		t = g_ptr_array_index(self->remote, i);
+		if (g_strcmp0(t->mid, mid) != 0)
+			continue;
+		if (t->branch != NULL && g_strcmp0(t->msid, msid) != 0)
+			end_remote(self, t);
+		g_atomic_int_set(&t->wanted, t->branch == NULL && msid != NULL);
+	}
 }
 
 /*
@@ -1917,8 +2650,18 @@ matrix_rtc_media_set_subscriber_offer(
 		media = gst_sdp_message_get_media(offer->sdp, m);
 		mid = gst_sdp_media_get_attribute_val(media, "mid");
 		msid = gst_sdp_media_get_attribute_val(media, "msid");
-		if (mid != NULL && msid != NULL && strlen(mid) <= 64 && strlen(msid) <= 512)
+		if (mid == NULL || strlen(mid) > 64)
+			continue;
+		if (msid != NULL && strlen(msid) > 512)
+			continue;
+		/* nobody sends there any more (an SFU keeps the m-line) */
+		if (media_is_inactive(media))
+			msid = NULL;
+		if (msid != NULL)
 			g_hash_table_replace(self->remote_msid, g_strdup(mid), g_strdup(msid));
+		else
+			g_hash_table_remove(self->remote_msid, mid);
+		follow_offer(self, mid, msid);
 	}
 	g_queue_push_tail(&self->subscriber_offers, offer);
 	subscriber_negotiate_next(self);
