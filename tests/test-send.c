@@ -1868,6 +1868,73 @@ test_client_actions(void)
 	teardown(&f);
 }
 
+/* The server's m.ignored_user_list: GET reads it, PUT replaces it. */
+static void
+serve_ignored(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	gchar **stored = user_data;
+	const gchar *body = "{}";
+
+	(void)mock;
+	if (strcmp(request->method, "PUT") == 0)
+	{
+		g_free(*stored);
+		*stored = g_strdup(request->body);
+	}
+	else
+		body = *stored;
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+/*
+ * Ignoring a user before any sync brought the list, twice in quick
+ * succession: nobody is lost, neither who was on the server's list nor
+ * the first of the two.  When the list cannot be read nothing is written.
+ */
+static void
+test_account_data_updates(void)
+{
+	static const gchar path[] = "/_matrix/client/v3/user/@alice:example.org/account_data/m.ignored_user_list";
+	SendFixture f;
+	g_autoptr(GAsyncResult) first = NULL;
+	g_autoptr(GAsyncResult) second = NULL;
+	g_autoptr(GAsyncResult) third = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *stored = g_strdup("{\"ignored_users\":{\"@old:example.org\":{}}}");
+
+	setup(&f);
+	mock_homeserver_add_handler(f.mock, "GET", path, serve_ignored, &stored);
+	mock_homeserver_add_handler(f.mock, "PUT", path, serve_ignored, &stored);
+	matrix_client_ignore_user_async(f.client, "@one:example.org", TRUE, NULL, mock_store_result, &first);
+	matrix_client_ignore_user_async(f.client, "@two:example.org", TRUE, NULL, mock_store_result, &second);
+	mock_await(&second);
+	mock_await(&first);
+	g_assert_true(matrix_client_ignore_user_finish(f.client, first, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_ignore_user_finish(f.client, second, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(stored, "@old:example.org"));
+	g_assert_nonnull(strstr(stored, "@one:example.org"));
+	g_assert_nonnull(strstr(stored, "@two:example.org"));
+	g_assert_true(matrix_client_is_user_ignored(f.client, "@old:example.org"));
+	teardown(&f);
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "GET", path, 500, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"down\"}", NULL, NULL);
+	mock_homeserver_add_handler(f.mock, "PUT", path, serve_ignored, &stored);
+	matrix_client_ignore_user_async(f.client, "@one:example.org", TRUE, NULL, mock_store_result, &third);
+	mock_await(&third);
+	g_assert_false(matrix_client_ignore_user_finish(f.client, third, &error));
+	g_assert_nonnull(error);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, path), ==, 1);
+	teardown(&f);
+}
+
 /* ── Session persistence through the client ──────────────────────────── */
 
 static void
@@ -2341,5 +2408,6 @@ main(
 	g_test_add_func("/send/media-caption", test_media_caption);
 	g_test_add_func("/send/delayed-events", test_delayed_events);
 	g_test_add_func("/send/presence", test_presence);
+	g_test_add_func("/send/account-data-updates", test_account_data_updates);
 	return g_test_run();
 }
