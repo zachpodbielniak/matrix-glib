@@ -37,7 +37,7 @@ A claimed one-time or fallback key is used only if its signature verifies agains
 
 ** 7. Backup trust is never inferred from decryption — enforced
 
-=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is uploaded to only if its =auth_data= is signed by our trusted master key or one of our own verified devices, or its public key is the public half of the backup key we hold; any other backup is =MATRIX_KEY_BACKUP_STATE_UNTRUSTED= and never receives a key. A backup key (from secret storage, secret sharing or a recovery key) is accepted only if its public key equals the backup's. Restored sessions must decrypt to the session id they are listed under. Test: =/e2ee/backup/create-upload-restore-untrusted=.
+=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is uploaded to only if its =auth_data= is signed by our trusted master key or one of our own verified devices, or its public key is the public half of the backup key we hold; any other backup is =MATRIX_KEY_BACKUP_STATE_UNTRUSTED= and never receives a key. This is looked at again for every batch of an upload, so a backup swapped in while keys are being uploaded gets none. A backup key (from secret storage, secret sharing or a recovery key) is accepted only if its public key equals the backup's. Restored sessions must decrypt to the session id they are listed under. Tests: =/e2ee/backup/create-upload-restore-untrusted=, =/e2ee/backup/swapped-while-uploading=.
 
 ** 8. Verification MACs in constant time — enforced
 

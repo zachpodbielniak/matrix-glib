@@ -718,8 +718,33 @@ refuse_backup(
 	e2ee_reply_text(msg, GPOINTER_TO_UINT(user_data), "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"not now\"}");
 }
 
+/* Counts how often the backup's state became UNKNOWN. */
+static void
+on_backup_state(
+	MatrixCryptoMachine *machine,
+	GParamSpec          *pspec,
+	gpointer             user_data
+){
+	(void)pspec;
+	if (matrix_crypto_machine_get_key_backup_state(machine) == MATRIX_KEY_BACKUP_STATE_UNKNOWN)
+		(*(guint *)user_data)++;
+}
+
+/* The sessions of the room the server's backup holds. */
+static guint
+backed_up_sessions(
+	MockE2ee *server
+){
+	JsonObject *rooms;
+
+	rooms = json_object_get_object_member(server->backup_keys, "rooms");
+	return json_object_get_size(json_object_get_object_member(json_object_get_object_member(rooms, E2EE_ROOM),
+	                                                          "sessions"));
+}
+
 /* An upload that failed leaves the backup on: the keys go again after a
- * later sync.  Only a backup that changed turns it off. */
+ * later sync.  Only a backup that changed turns it off, until it was
+ * looked at again. */
 static void
 test_key_backup_upload_failed(void)
 {
@@ -728,6 +753,7 @@ test_key_backup_upload_failed(void)
 	g_autoptr(GAsyncResult) result = NULL;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *version = NULL;
+	guint unknown = 0;
 	guint puts;
 
 	server = mock_e2ee_new();
@@ -762,12 +788,378 @@ test_key_backup_upload_failed(void)
 	g_assert_true(json_object_has_member(json_object_get_object_member(server->backup_keys, "rooms"), E2EE_ROOM));
 	g_assert_cmpint(alice->machine->backup_retry_us, ==, 0);
 
-	/* another version on the server: not the backup we checked */
+	/* Another version on the server: not the backup we checked, so nothing
+	 * more goes to it until it is.  It is ours after all, and backing up
+	 * goes on with it by itself: every key, the new one too. */
 	json_object_set_string_member(server->backup, "version", "2");
+	g_clear_pointer(&server->backup_keys, json_object_unref);
+	server->backup_keys = json_object_new();
+	g_signal_connect(alice->machine, "notify::key-backup-state", G_CALLBACK(on_backup_state), &unknown);
 	g_hash_table_remove(alice->machine->outbound, E2EE_ROOM);
 	send_and_wait(alice, "two");
 	e2ee_settle_one(alice);
-	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_UNKNOWN);
+	g_assert_cmpuint(unknown, ==, 1);
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_ENABLED);
+	g_assert_cmpstr(alice->machine->backup_version, ==, "2");
+	alice->machine->backup_retry_us = alice->machine->backup_retry_us != 0 ? 1 : 0;
+	e2ee_sync(alice);
+	e2ee_settle_one(alice);
+	g_assert_cmpuint(backed_up_sessions(server), ==, 2);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* Holds the upload it is given; the test answers it with release_held(). */
+static void
+hold_backup(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	SoupServerMessage **held = user_data;
+
+	(void)mock;
+	(void)request;
+	soup_server_message_pause(msg);
+	*held = g_object_ref(msg);
+}
+
+static void
+wait_held(
+	SoupServerMessage **held
+){
+	gint64 deadline;
+
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (*held == NULL)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+static void
+release_held(
+	SoupServerMessage **held
+){
+	e2ee_reply_text(*held, 200, "{\"count\":1,\"etag\":\"1\"}");
+	soup_server_message_unpause(*held);
+	g_clear_object(held);
+}
+
+/* Queues @text and waits until it is sent, whatever else is in flight. */
+static void
+send_only(
+	E2eeDevice  *device,
+	const gchar *text
+){
+	g_autoptr(MatrixEvent) echo = NULL;
+	gint64 deadline;
+
+	echo = matrix_room_send_text(matrix_client_get_room(device->client, E2EE_ROOM), text, NULL, NULL);
+	g_assert_nonnull(echo);
+	deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+}
+
+/* Alice with a room and a backup of hers whose uploads are held. */
+static E2eeDevice *
+backup_held_setup(
+	MockE2ee           *server,
+	SoupServerMessage **held
+){
+	E2eeDevice *alice;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	mock_e2ee_create_room(server, E2EE_ROOM, ROOM_MEMBERS);
+	e2ee_sync(alice);
+	e2ee_settle_one(alice);
+	e2ee_bootstrap(alice);
+	matrix_crypto_machine_create_key_backup_async(alice->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	version = matrix_crypto_machine_create_key_backup_finish(alice->machine, result, &error);
+	g_assert_no_error(error);
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/room_keys/keys", hold_backup, held);
+	return alice;
+}
+
+/*
+ * The server swaps in a backup with a key of its own while an upload is on
+ * its way, and the client finds out: the upload goes on in batches, and
+ * no further one may be encrypted to that key.
+ */
+static void
+test_key_backup_swapped_while_uploading(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	SoupServerMessage *held = NULL;
+	g_autoptr(MatrixPkDecryption) attacker = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *pub = NULL;
+	JsonObject *auth_data;
+	guint puts;
+
+	server = mock_e2ee_new();
+	alice = backup_held_setup(server, &held);
+	send_only(alice, "one");
+	wait_held(&held);
+	puts = mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys");
+
+	attacker = matrix_crypto_provider_create_pk_decryption(matrix_crypto_provider_get_default(), NULL, NULL);
+	pub = matrix_pk_decryption_get_public_key(attacker);
+	json_object_set_string_member(server->backup, "version", "666");
+	auth_data = json_object_new();
+	json_object_set_string_member(auth_data, "public_key", pub);
+	json_object_set_object_member(server->backup, "auth_data", auth_data);
+	matrix_crypto_machine_check_key_backup_async(alice->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_cmpint(matrix_crypto_machine_check_key_backup_finish(alice->machine, result, &error), ==,
+	                MATRIX_KEY_BACKUP_STATE_UNTRUSTED);
+	g_assert_no_error(error);
+
+	/* another key waits for the next batch */
+	g_hash_table_remove(alice->machine->outbound, E2EE_ROOM);
+	send_only(alice, "two");
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/room_keys/keys", h_backup_keys, server);
+	release_held(&held);
+	e2ee_settle_one(alice);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys"), ==, puts);
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_UNTRUSTED);
+	g_assert_false(alice->machine->backup_uploading);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* A session that was replaced by another copy while the first was being
+ * uploaded is not backed up: the new copy goes next. */
+static void
+test_key_backup_session_replaced(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	SoupServerMessage *held = NULL;
+	MatrixInboundEntry *entry;
+	GHashTableIter iter;
+	gpointer value;
+	gchar *exported;
+	guint puts;
+
+	server = mock_e2ee_new();
+	alice = backup_held_setup(server, &held);
+	send_only(alice, "one");
+	wait_held(&held);
+	puts = mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys");
+	g_hash_table_iter_init(&iter, alice->machine->inbound);
+	g_assert_true(g_hash_table_iter_next(&iter, NULL, &value));
+	entry = value;
+	exported = matrix_megolm_inbound_session_export_at(entry->session, 0, NULL);
+	g_assert_nonnull(exported);
+	g_object_unref(entry->session);
+	entry->session = matrix_crypto_provider_import_megolm_inbound_session(matrix_crypto_provider_get_default(),
+	                                                                      exported, NULL);
+	matrix_secure_free_string(exported);
+	g_assert_nonnull(entry->session);
+
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/room_keys/keys", h_backup_keys, server);
+	release_held(&held);
+	e2ee_settle_one(alice);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/room_keys/keys"), ==, puts + 1);
+	g_assert_true(entry->backed_up);
+	g_assert_cmpuint(backed_up_sessions(server), ==, 1);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* ── The backup's key in secret storage ──────────────────────────────── */
+
+typedef struct
+{
+	MockE2ee *server;
+	guint     failures;   /* PUTs still to refuse */
+	guint     puts;
+} BackupKeyPuts;
+
+static void
+flaky_account_data(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	BackupKeyPuts *puts = user_data;
+
+	if (g_str_has_suffix(request->path, "/" MATRIX_SECRET_MEGOLM_BACKUP))
+	{
+		puts->puts++;
+		if (puts->failures > 0)
+		{
+			puts->failures--;
+			e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad gateway\"}");
+			return;
+		}
+	}
+	h_account_data(mock, msg, request, puts->server);
+}
+
+static gchar *
+create_backup_stored(
+	E2eeDevice *device,
+	gboolean   *stored
+){
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	gchar *version;
+
+	matrix_crypto_machine_create_key_backup_stored_async(device->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	version = matrix_crypto_machine_create_key_backup_stored_finish(device->machine, result, stored, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(version);
+	return version;
+}
+
+static gboolean
+store_backup_key(
+	E2eeDevice *device,
+	GError    **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+
+	matrix_crypto_machine_store_backup_key_async(device->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	return matrix_crypto_machine_store_backup_key_finish(device->machine, result, error);
+}
+
+static gboolean
+server_has_backup_key(
+	MockE2ee *server
+){
+	return json_object_has_member(json_object_get_object_member(server->account_data, E2EE_USER_A),
+	                              MATRIX_SECRET_MEGOLM_BACKUP);
+}
+
+/* Creating a backup says whether its key is in secret storage, after the
+ * write and not before, and a failure that passes is tried again. */
+static void
+test_key_backup_key_stored(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	BackupKeyPuts puts = { NULL, 1, 0 };
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+	gchar *recovery;
+	gboolean stored = FALSE;
+
+	server = mock_e2ee_new();
+	puts.server = server;
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	g_assert_false(matrix_crypto_machine_is_secret_storage_open(alice->machine));
+	recovery = create_ssss(alice, NULL);
+	g_assert_true(matrix_crypto_machine_is_secret_storage_open(alice->machine));
+
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/user/*", flaky_account_data, &puts);
+	version = create_backup_stored(alice, &stored);
+	g_assert_true(stored);
+	g_assert_cmpuint(puts.puts, ==, 2);
+	g_assert_true(server_has_backup_key(server));
+
+	/* so the recovery key alone gets a new device the backup's key */
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	g_assert_true(unlock_ssss(alice2, recovery, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(alice2->machine->backup_key);
+	g_assert_true(g_bytes_equal(alice2->machine->backup_key, alice->machine->backup_key));
+	matrix_secure_free_string(recovery);
+	e2ee_device_free(alice2);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* Secret storage locked: the backup is made and in use, its key is not
+ * stored, the caller is told, and can store it after an unlock. */
+static void
+test_key_backup_key_not_stored(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+	gchar *recovery;
+	gboolean stored = TRUE;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice, NULL);
+	e2ee_device_stop(alice);
+	e2ee_device_start(alice);
+	g_assert_false(matrix_crypto_machine_is_secret_storage_open(alice->machine));
+
+	/* no backup yet: no key to store */
+	g_assert_false(store_backup_key(alice, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+
+	version = create_backup_stored(alice, &stored);
+	g_assert_false(stored);
+	g_assert_false(server_has_backup_key(server));
+	g_assert_cmpint(matrix_crypto_machine_get_key_backup_state(alice->machine), ==, MATRIX_KEY_BACKUP_STATE_ENABLED);
+	g_assert_false(store_backup_key(alice, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	g_clear_error(&error);
+
+	g_assert_true(unlock_ssss(alice, recovery, NULL, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_crypto_machine_is_secret_storage_open(alice->machine));
+	g_assert_true(store_backup_key(alice, &error));
+	g_assert_no_error(error);
+	g_assert_true(server_has_backup_key(server));
+	matrix_secure_free_string(recovery);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* Another client replaced secret storage: a secret under the old key is
+ * lost to everyone, so nothing is written and the storage is closed. */
+static void
+test_key_backup_storage_replaced(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	JsonObject *other;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+	gchar *recovery;
+	gboolean stored = TRUE;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice, NULL);
+	other = json_object_new();
+	json_object_set_string_member(other, "key", "someone-elses");
+	json_object_set_object_member(json_object_get_object_member(server->account_data, E2EE_USER_A),
+	                              "m.secret_storage.default_key", other);
+	version = create_backup_stored(alice, &stored);
+	g_assert_false(stored);
+	g_assert_false(server_has_backup_key(server));
+	g_assert_false(matrix_crypto_machine_is_secret_storage_open(alice->machine));
+	g_assert_false(store_backup_key(alice, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_KEY);
+	matrix_secure_free_string(recovery);
 	e2ee_device_free(alice);
 	mock_e2ee_free(server);
 }
@@ -968,6 +1360,11 @@ main(
 	g_test_add_func("/e2ee/ssss/secret-sharing", test_secret_sharing);
 	g_test_add_func("/e2ee/ssss/passphrase-off-loop", test_ssss_passphrase_off_loop);
 	g_test_add_func("/e2ee/backup/upload-failed", test_key_backup_upload_failed);
+	g_test_add_func("/e2ee/backup/swapped-while-uploading", test_key_backup_swapped_while_uploading);
+	g_test_add_func("/e2ee/backup/session-replaced-while-uploading", test_key_backup_session_replaced);
+	g_test_add_func("/e2ee/backup/key-stored", test_key_backup_key_stored);
+	g_test_add_func("/e2ee/backup/key-not-stored", test_key_backup_key_not_stored);
+	g_test_add_func("/e2ee/backup/secret-storage-replaced", test_key_backup_storage_replaced);
 	g_test_add_func("/e2ee/backup/create-upload-restore-untrusted", test_key_backup);
 	return g_test_run();
 }

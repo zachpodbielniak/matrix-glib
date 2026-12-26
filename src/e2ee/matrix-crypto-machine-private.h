@@ -105,6 +105,10 @@ G_BEGIN_DECLS
 /* After a failed automatic key backup: the first wait, doubled up to the last. */
 #define MATRIX_E2EE_BACKUP_RETRY_MIN_S     (60)
 #define MATRIX_E2EE_BACKUP_RETRY_MAX_S     (3600)
+/* A secret written to secret storage: tries after a failure that may pass,
+ * and the first wait, doubled each time. */
+#define MATRIX_E2EE_STORE_SECRET_RETRIES   (3)
+#define MATRIX_E2EE_STORE_SECRET_RETRY_MS  (1000)
 #define MATRIX_E2EE_MAX_KEY_REQUESTS       (500)
 /* With that many out, one unanswered this long makes room for another. */
 #define MATRIX_E2EE_KEY_REQUEST_EXPIRY_MS  (G_GINT64_CONSTANT(10) * 60 * 1000)
@@ -387,6 +391,7 @@ struct _MatrixCryptoMachine
 	guint                 backup_timer;
 	gint64                backup_retry_us; /* monotonic: when a failed automatic upload goes again; 0 = none did */
 	guint                 backup_retry_s;  /* the last wait */
+	gboolean              backup_recheck;  /* the version went under an upload: ask for the current one */
 	guint                 restore_max_sessions; /* tests: overrides MATRIX_BACKUP_RESTORE_MAX_SESSIONS when non-zero */
 	GHashTable           *backup_lookups; /* "session_id|room_id" -> MatrixBackupLookup (not NONE) */
 	guint                 backup_lookups_in_flight;
@@ -1137,6 +1142,22 @@ matrix_crypto_machine_handle_secret_send_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_crypto_machine_store_secret_async_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *name,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_crypto_machine_store_secret_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+G_GNUC_INTERNAL void
 matrix_crypto_machine_store_in_ssss_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *name
@@ -1193,6 +1214,11 @@ matrix_crypto_machine_restore_backup_internal(
 
 G_GNUC_INTERNAL void
 matrix_crypto_machine_schedule_backup_internal(
+	MatrixCryptoMachine *self
+);
+
+G_GNUC_INTERNAL void
+matrix_crypto_machine_recheck_backup_internal(
 	MatrixCryptoMachine *self
 );
 

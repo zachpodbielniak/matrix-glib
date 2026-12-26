@@ -11,7 +11,7 @@ Room keys are uploaded encrypted to a Curve25519 public key whose private half o
 
 | State | Meaning |
 |-------+---------|
-| =UNKNOWN= | not checked (or an upload found the backup changed or gone) |
+| =UNKNOWN= | not checked (or an upload found the backup changed or gone, and it is being checked again) |
 | =NONE= | no backup on the server |
 | =UNTRUSTED= | a backup exists but is not trusted; nothing is ever uploaded to it |
 | =TRUSTED_NO_KEY= | trusted, but this device lacks the decryption key; keys are still uploaded |
@@ -25,9 +25,19 @@ Room keys are uploaded encrypted to a Curve25519 public key whose private half o
 
 =matrix_crypto_machine_create_key_backup_async()= generates a fresh key pair through the provider (=MatrixPkDecryption=), signs =auth_data= with this device and, when held, our master key, posts the version, keeps the key in the secret store (and in secret storage if it was created or unlocked this session) and becomes =ENABLED=. The finish function returns the version.
 
+A backup whose key is not in secret storage cannot be opened with the recovery key on a new device, and the function above does not say whether it is there. Since 0.25.0:
+
+| Function | Purpose |
+|----------+---------|
+| =matrix_crypto_machine_is_secret_storage_open()= | whether the storage key is held, so that secrets can be written; when the account has secret storage and this is =FALSE=, ask for the recovery key and unlock it before creating a backup |
+| =matrix_crypto_machine_create_key_backup_stored_async()= / =_finish(&key_stored)= | the same creation, but ends only once the key was written to secret storage or could not be. The result is the version (the backup is in use either way) and =key_stored= says which |
+| =matrix_crypto_machine_store_backup_key_async()= / =_finish()= | writes the key of the current backup later: after an unlock, or after a failure. =MATRIX_ERROR_KEY= when this device does not hold the key or secret storage is not open |
+
+The write ([[file:secret-storage.org][secret-storage.org]], "Writing a secret later") is tried again up to three times when the failure may pass, and is refused when another client replaced secret storage meanwhile.
+
 * Uploading
 
-New inbound sessions are uploaded automatically (coalesced into one upload per main-loop iteration); =matrix_crypto_machine_upload_room_keys_async()= forces it and returns the count. An upload that fails leaves the state as it is, and the keys not backed up yet go again with the next new session or after a sync at least a minute later (doubling to an hour); only =M_WRONG_ROOM_KEYS_VERSION= and =M_NOT_FOUND= make it =UNKNOWN=, until the backup is checked again. Refused with =MATRIX_ERROR_UNTRUSTED= unless the backup is =ENABLED= or =TRUSTED_NO_KEY=. Each session is exported at its first known index; =session_data= (algorithm, sender key, claimed Ed25519 key, forwarding chain, session key) is encrypted with =matrix_crypto_provider_pk_encrypt()= and sent in batches of 100 with =first_message_index=, =forwarded_count= and =is_verified= (our "trusted" flag).
+New inbound sessions are uploaded automatically (coalesced into one upload per main-loop iteration); =matrix_crypto_machine_upload_room_keys_async()= forces it and returns the count. An upload that fails leaves the state as it is, and the keys not backed up yet go again with the next new session or after a sync at least a minute later (doubling to an hour); only =M_WRONG_ROOM_KEYS_VERSION= and =M_NOT_FOUND= (another client reset the backup) make it =UNKNOWN=. The machine then checks the backup again by itself, at once the first time and after the same waits when that keeps happening; if the new version is trusted every key goes to it. Trust and the version are looked at again for every batch, and each batch is encrypted to the key of the version it names: when a check finds an untrusted backup in the place of the old one while a batch is on its way, nothing more is sent and the upload ends with =MATRIX_ERROR_UNTRUSTED=. A session counts as backed up only if the copy that was sent is still the one held and the version is still the current one. Refused with =MATRIX_ERROR_UNTRUSTED= unless the backup is =ENABLED= or =TRUSTED_NO_KEY=. Each session is exported at its first known index; =session_data= (algorithm, sender key, claimed Ed25519 key, forwarding chain, session key) is encrypted with =matrix_crypto_provider_pk_encrypt()= and sent in batches of 100 with =first_message_index=, =forwarded_count= and =is_verified= (our "trusted" flag).
 
 * Restoring
 
@@ -86,6 +96,6 @@ After a restore, =matrix_client_reindex_encrypted_history_async()= ([[file:../st
 
 * Tests
 
-=tests/test-e2ee-trust.c=: =/e2ee/backup/create-upload-restore-untrusted= (signed creation, automatic upload, wrong key refused, restore on a new device with UNTRUSTED_FORWARDED results, a server-substituted backup is untrusted and never uploaded to).
+=tests/test-e2ee-trust.c=: =/e2ee/backup/create-upload-restore-untrusted= (signed creation, automatic upload, wrong key refused, restore on a new device with UNTRUSTED_FORWARDED results, a server-substituted backup is untrusted and never uploaded to), =/e2ee/backup/upload-failed= (a refused upload goes again later; a version reset by another client is picked up), =/e2ee/backup/swapped-while-uploading=, =/e2ee/backup/session-replaced-while-uploading=, =/e2ee/backup/key-stored= (a failed write is retried, a new device gets the key with the recovery key), =/e2ee/backup/key-not-stored= (locked, then unlocked and stored), =/e2ee/backup/secret-storage-replaced=.
 
 =tests/test-e2ee-backup-restore.c=: =/e2ee/backup/restore-progress= (report order and counts over three batches, no report inside the call, destroy notify once), =/e2ee/backup/restore-cancel= (cancelled from the first batch report: exactly that batch imported, no =DONE=; an already-cancelled cancellable reports nothing; the legacy API restores the rest), =/e2ee/backup/restore-malformed= (nine kinds of broken entry counted as failed beside three good ones, a session id mismatch warned about, =rooms= not an object refused, no =rooms= an empty backup), =/e2ee/backup/restore-oversized= (over the entry cap and over the HTTP response cap: refused, nothing imported), =/e2ee/backup/restore-progress-boxed=, =/e2ee/backup/lookup-found= (an undecryptable message asks the backup for its session, which is imported; one request), =/e2ee/backup/lookup-not-found= (asked once, remembered across decryptions, asked again on retry), =/e2ee/backup/lookup-bounds= (nothing without a backup key; at most =MATRIX_BACKUP_LOOKUP_MAX_IN_FLIGHT= in flight), =/e2ee/backup/key-before-check= (a key shared before the backup was checked is held, then imported), =/e2ee/backup/key-received= (emitted once for a key not held before, not for the same key; it forgets =NOT_FOUND= lookups). The mock serves =GET /room_keys/keys/{room}/{session}= (=h_backup_session= in =tests/mock-e2ee.c=).
