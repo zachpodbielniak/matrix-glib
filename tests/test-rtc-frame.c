@@ -1995,14 +1995,13 @@ test_remote_branch_ends(void)
 	wait_for_branches(context, media, 3, &seen, 3);
 	g_assert_cmpstr(seen.identity, ==, "A");
 
-	/* the pad itself goes */
+	/* the pad itself goes, and nothing of ours keeps it */
 	g_signal_emit_by_name(subscriber, "pad-removed", pad);
 	wait_for_branches(context, media, 2, &seen, 3);
-
 	drop_media(context, &media);
 	g_main_context_pop_thread_default(context);
 	g_free(seen.identity);
-	gst_object_unref(pad);
+	g_assert_finalize_object(pad);
 }
 
 /* ── A promise's notify after its idle (#748), a stopped media (#808) ── */

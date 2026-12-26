@@ -1035,6 +1035,31 @@ hold_remote(
 		                            drop_until_wanted, g_atomic_rc_box_acquire(t), remote_track_unref);
 }
 
+/* Takes our probes off @t's pad: the hold owns a reference to @t, which
+ * owns the pad, so neither would ever be freed. */
+static void
+unhold_remote(
+	RemoteTrack *t
+){
+	if (t->hold != 0)
+		gst_pad_remove_probe(t->pad, t->hold);
+	if (t->pli != 0)
+		gst_pad_remove_probe(t->pad, t->pli);
+	t->hold = 0;
+	t->pli = 0;
+}
+
+/* Serial worker: webrtcbin has removed the pad of @job->track.  Should
+ * something still push on it, a hold without a reference drops it. */
+static void
+forget_remote(
+	StateJob *job
+){
+	matrix_rtc_media_hold_pad(job->track->pad);
+	unhold_remote(job->track);
+	state_job_free(job);
+}
+
 /*
  * detach_branch:
  *
@@ -1384,10 +1409,16 @@ remote_gone_idle(
 	RemoteTrack *t;
 
 	r = data;
-	t = find_remote(r->self, r->pad);
+	/* once stopped, release_sources() sees to all of them */
+	t = !r->self->stopped ? find_remote(r->self, r->pad) : NULL;
 	if (t != NULL)
 	{
+		StateJob *job;
+
 		end_remote(r->self, t);
+		job = state_job_new(forget_remote, NULL, NULL);
+		job->track = g_atomic_rc_box_acquire(t);
+		g_thread_pool_push(r->self->states, job, NULL);
 		g_ptr_array_remove(r->self->remote, t);
 	}
 	remote_data_free(r);
@@ -2077,6 +2108,10 @@ release_sources(
 		if (source != NULL)
 			gst_bin_remove(GST_BIN(t->bin), source);
 	}
+	/* no job of the serial worker comes after the stop */
+	for (i = 0; i < self->remote->len; i++)
+		unhold_remote(g_ptr_array_index(self->remote, i));
+	g_ptr_array_set_size(self->remote, 0);
 	self->down = TRUE;
 }
 
