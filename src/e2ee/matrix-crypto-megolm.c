@@ -230,7 +230,8 @@ sessions_agree(
 /* Stores a new inbound session (taking a ref to @session).  An existing
  * session with the same id is replaced only by a strictly better one
  * (lower first index without losing trust, or more trust without losing
- * history); a different sender key for a known session id is refused. */
+ * history).  A different sender key for a known session id is refused,
+ * unless what is stored is a weaker claim with another ratchet: junk. */
 gboolean
 matrix_crypto_machine_add_inbound_internal(
 	MatrixCryptoMachine        *self,
@@ -265,15 +266,24 @@ matrix_crypto_machine_add_inbound_internal(
 		guint32 old_first;
 		gboolean better;
 
-		if (g_strcmp0(existing->sender_key, sender_key) != 0)
+		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
+		rank = key_source_rank(source);
+		old_rank = key_source_rank(existing->source);
+		/*
+		 * The sender key of a backup entry is as unauthenticated as the
+		 * rest of it, so a forged one must not lock out the genuine key
+		 * either: a stronger claim with another ratchet replaces it.  When
+		 * the ratchets agree the stored one is no forgery, and the sender
+		 * key alone proves nothing (any member of the room can send on a
+		 * key they were given, from a later index): it stays.
+		 */
+		if (g_strcmp0(existing->sender_key, sender_key) != 0 &&
+		    (rank <= old_rank || sessions_agree(existing->session, session, MAX(first, old_first))))
 		{
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
 			                    "A room key reuses a known session id with another sender key");
 			return FALSE;
 		}
-		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
-		rank = key_source_rank(source);
-		old_rank = key_source_rank(existing->source);
 		better = (trusted >= existing->trusted && first < old_first) ||
 		         (rank > old_rank && first <= old_first);
 		/*
@@ -2286,6 +2296,11 @@ on_job_olm_ready(
 		g_hash_table_replace(entry->addressed, g_steal_pointer(&pair), g_strdup(device->curve25519));
 	}
 	matrix_e2ee_json_wipe_object(room_key);
+	/* On disk before the request leaves (sending waits for the store): the
+	 * answer may be lost, or withheld by the server, after the key was
+	 * delivered, and the session has to end when one of them leaves. */
+	if (json_object_get_size(sent) > 0)
+		save_outbound(self, entry);
 	matrix_crypto_machine_send_to_device_internal(self, "m.room.encrypted", messages, on_room_keys_sent, task);
 }
 
