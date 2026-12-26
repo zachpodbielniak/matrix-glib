@@ -603,6 +603,68 @@ test_redact_in_place(void)
 	}
 }
 
+/*
+ * The size limit is the event's own: what the server adds in `unsigned`
+ * does not count, is bounded apart, and is trimmed instead of losing the
+ * event.  What is kept survives the store's string form.
+ */
+static void
+test_unsigned_not_counted(void)
+{
+	static const struct { gsize body; gsize extra; gboolean kept; } cases[] = {
+		{ 60000, 60000, TRUE },                                /* a thread root with a big reply */
+		{ 60000, 2 * MATRIX_EVENT_MAX_CLIENT_SIZE, FALSE }     /* trimmed */
+	};
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(cases); i++)
+	{
+		g_autofree gchar *body = g_strnfill(cases[i].body, 'b');
+		g_autofree gchar *extra = g_strnfill(cases[i].extra, 'x');
+		g_autofree gchar *json = NULL;
+		g_autofree gchar *again_json = NULL;
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(MatrixEvent) event = NULL;
+		g_autoptr(MatrixEvent) again = NULL;
+		g_autoptr(GError) error = NULL;
+		JsonObject *added;
+
+		json = g_strdup_printf("{\"type\":\"m.room.message\",\"event_id\":\"$e\",\"sender\":\"@a:example.org\","
+		                       "\"origin_server_ts\":1,\"content\":{\"msgtype\":\"m.text\",\"body\":\"%s\"},"
+		                       "\"unsigned\":{\"transaction_id\":\"t1\",\"prev_content\":{\"x\":\"%s\"},"
+		                       "\"m.relations\":{}}}", body, extra);
+		node = json_from_string(json, NULL);
+		event = matrix_event_new_from_json(node, "!r:example.org", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(event);
+		added = matrix_event_get_unsigned(event);
+		g_assert_nonnull(added);
+		g_assert_cmpint(json_object_has_member(added, "prev_content"), ==, cases[i].kept);
+		g_assert_cmpstr(json_object_get_string_member(added, "transaction_id"), ==, "t1");
+
+		again_json = matrix_event_to_json_string(event);
+		g_assert_cmpuint(strlen(again_json), <=, MATRIX_EVENT_MAX_CLIENT_SIZE);
+		again = matrix_event_new_from_string(again_json, "!r:example.org", &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(again);
+	}
+
+	/* a hostile rest of `unsigned` goes as a whole */
+	{
+		g_autofree gchar *extra = g_strnfill(MATRIX_EVENT_MAX_CLIENT_SIZE, 'x');
+		g_autofree gchar *json = NULL;
+		g_autoptr(JsonNode) node = NULL;
+		g_autoptr(MatrixEvent) event = NULL;
+
+		json = g_strdup_printf("{\"type\":\"m.x\",\"event_id\":\"$e\",\"sender\":\"@a:example.org\","
+		                       "\"origin_server_ts\":1,\"content\":{},\"unsigned\":{\"junk\":\"%s\"}}", extra);
+		node = json_from_string(json, NULL);
+		event = matrix_event_new_from_json(node, NULL, NULL);
+		g_assert_nonnull(event);
+		g_assert_null(matrix_event_get_unsigned(event));
+	}
+}
+
 int
 main(
 	int    argc,
@@ -614,6 +676,7 @@ main(
 	g_test_add_func("/events/edit-shape", test_edit_shape);
 	g_test_add_func("/events/other-kinds", test_other_kinds);
 	g_test_add_func("/events/hostile", test_hostile);
+	g_test_add_func("/events/unsigned-not-counted", test_unsigned_not_counted);
 	g_test_add_func("/events/registry", test_registry);
 	g_test_add_func("/events/redaction-rules", test_redaction_rules);
 	g_test_add_func("/events/redact-in-place", test_redact_in_place);

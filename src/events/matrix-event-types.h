@@ -19,9 +19,23 @@ G_BEGIN_DECLS
  * MATRIX_EVENT_MAX_SIZE:
  *
  * Largest serialised event matrix-glib accepts, in bytes (64 KiB, the
- * spec's PDU size limit).  Larger events are dropped as hostile.
+ * spec's PDU size limit).  Larger events are dropped as hostile.  The
+ * `unsigned` object, which servers add to what was sent, does not count;
+ * see %MATRIX_EVENT_MAX_CLIENT_SIZE.
  */
 #define MATRIX_EVENT_MAX_SIZE (65536)
+
+/**
+ * MATRIX_EVENT_MAX_CLIENT_SIZE:
+ *
+ * Largest serialised event matrix-glib keeps with its `unsigned` object,
+ * in bytes.  A server may put whole events there (`prev_content`, the
+ * latest event of a thread, the redaction); past this size
+ * `prev_content` and `m.relations` are dropped from it, not the event.
+ *
+ * Since: 0.25
+ */
+#define MATRIX_EVENT_MAX_CLIENT_SIZE (4 * MATRIX_EVENT_MAX_SIZE)
 
 /**
  * MatrixRelationType:
