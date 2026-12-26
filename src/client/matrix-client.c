@@ -12,7 +12,8 @@
  *
  * Session lifetime: the session JSON (tokens included) is kept only in
  * the secret store, never in the local store.  When the homeserver
- * reports M_UNKNOWN_TOKEN with soft_logout and a refresh token exists,
+ * reports M_UNKNOWN_TOKEN (with soft_logout or without: not every server
+ * says so for an expired token) and a refresh token exists,
  * the client stops syncing, refreshes (at the OAuth 2.0 issuer's token
  * endpoint for an OAuth session, with /refresh otherwise), saves the new
  * session and resumes; otherwise (or if the server refuses the refresh)
@@ -68,6 +69,7 @@ struct _MatrixClient
 	GPtrArray          *load_waiters;   /* GTask*: matrix_client_load_from_store_async() callers */
 	gboolean            refreshing;
 	gboolean            resume_sync;
+	gboolean            refresh_soft_logout; /* what the server said when the token was refused */
 	GCancellable       *refresh_cancel;   /* the attempt that is running, or NULL */
 	guint               refresh_timer;    /* the next attempt, after one that got no answer */
 	guint               refresh_failures; /* such attempts in a row */
@@ -1677,7 +1679,7 @@ refreshed_with(
 		g_debug("Token refresh failed: %s", local_error != NULL ? local_error->message : "no session");
 		self->refreshing = FALSE;
 		matrix_http_end_token_refresh_internal(self->http, FALSE);
-		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, TRUE);
+		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, self->refresh_soft_logout);
 		g_object_unref(self);
 		return;
 	}
@@ -1808,8 +1810,11 @@ retry_refresh(
 
 /*
  * on_token_invalid:
- * M_UNKNOWN_TOKEN on any request.  A soft logout with a refresh token is
- * repaired in place; anything else is the application's to handle.
+ * M_UNKNOWN_TOKEN on any request.  With a refresh token it is repaired in
+ * place: whether the session is over is for the token endpoint to say,
+ * not for a flag that servers leave out.  @soft_logout matters once that
+ * is refused, or without a refresh token: the application then hears
+ * whether it may keep the device.
  */
 static void
 on_token_invalid(
@@ -1825,9 +1830,10 @@ on_token_invalid(
 		return;
 	was_syncing = matrix_client_get_sync_state(self) != MATRIX_SYNC_STATE_STOPPED;
 	matrix_client_stop_sync(self);
-	if (soft_logout && self->session != NULL && matrix_session_get_refresh_token(self->session) != NULL)
+	if (self->session != NULL && matrix_session_get_refresh_token(self->session) != NULL)
 	{
 		self->refreshing = TRUE;
+		self->refresh_soft_logout = soft_logout;
 		self->resume_sync = was_syncing;
 		/* the requests that hit the expired token wait for the new one */
 		matrix_http_begin_token_refresh_internal(self->http);

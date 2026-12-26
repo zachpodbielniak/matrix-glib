@@ -242,6 +242,17 @@ on_invalidated(
 	((SyncFixture *)user_data)->invalidated++;
 }
 
+/* what the application is told about the logout */
+static void
+on_invalidated_flag(
+	MatrixClient *client,
+	gboolean      soft,
+	gpointer      user_data
+){
+	(void)client;
+	*(gint *)user_data = soft;
+}
+
 static void
 fixture_setup(
 	SyncFixture *f,
@@ -1238,6 +1249,159 @@ test_sync_soft_logout_oidc_issuer_changed(void)
 	fixture_teardown(&f);
 }
 
+/* answers a held message */
+static gboolean
+unpause_later(
+	gpointer user_data
+){
+	soup_server_message_unpause(SOUP_SERVER_MESSAGE(user_data));
+	return G_SOURCE_REMOVE;
+}
+
+/* Answers after 600 ms: the expired token once, then as @user_data says:
+ * %TRUE succeeds, %FALSE drops the connection. */
+static void
+slow_whoami(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar refusal[] = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\",\"soft_logout\":true}";
+	static const gchar ok[] = "{\"user_id\":\"@alice:example.org\"}";
+
+	(void)mock;
+	if (g_strcmp0(request->authorization, "Bearer fresh") != 0)
+	{
+		soup_server_message_set_status(msg, 401, NULL);
+		soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, refusal, strlen(refusal));
+		soup_server_message_pause(msg);
+		g_timeout_add_full(G_PRIORITY_DEFAULT, 600, unpause_later, g_object_ref(msg), g_object_unref);
+	}
+	else if (*(gboolean *)user_data)
+	{
+		soup_server_message_set_status(msg, 200, NULL);
+		soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, ok, strlen(ok));
+	}
+	else
+	{
+		g_autoptr(GIOStream) io = soup_server_message_steal_connection(msg);
+
+		g_io_stream_close(io, NULL, NULL);
+	}
+}
+
+/* The refresh, answered after 600 ms. */
+static void
+slow_refresh(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar body[] = "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\"}";
+
+	(void)mock;
+	(void)request;
+	(void)user_data;
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, body, strlen(body));
+	soup_server_message_pause(msg);
+	g_timeout_add_full(G_PRIORITY_DEFAULT, 600, unpause_later, g_object_ref(msg), g_object_unref);
+}
+
+/*
+ * A request that waited for a token refresh starts afresh: the deadline
+ * of its first attempt (here it passes during the wait) does not cut the
+ * second, and when the second gets no answer the result says so (status
+ * 0, worth a retry) and not the 401 of the first.
+ */
+static void
+test_resend_starts_afresh(void)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++)
+	{
+		SyncFixture f;
+		g_autoptr(MatrixSession) session = NULL;
+		g_autoptr(GAsyncResult) result = NULL;
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) root = NULL;
+		gboolean answers = i == 0;
+		guint status = 999;
+		MatrixHttp *http;
+
+		fixture_setup(&f, NULL);
+		session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+		matrix_session_set_refresh_token(session, "r1");
+		matrix_client_set_session(f.client, session, NULL);
+		mock_homeserver_add_handler(f.mock, "GET", WHOAMI_PATH, slow_whoami, &answers);
+		mock_homeserver_add_handler(f.mock, "POST", REFRESH_PATH, slow_refresh, NULL);
+		http = matrix_client_get_http(f.client);
+		matrix_http_set_timeout(http, 1);
+		matrix_http_request_async(http, "GET", WHOAMI_PATH, NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL,
+		                          mock_store_result, &result);
+		mock_await(&result);
+		root = matrix_http_request_finish(http, result, &status, &error);
+		if (answers)
+		{
+			g_assert_no_error(error);
+			g_assert_nonnull(root);
+			g_assert_cmpuint(status, ==, 200);
+		}
+		else
+		{
+			g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+			g_assert_cmpuint(status, ==, 0);
+		}
+		g_assert_cmpuint(f.invalidated, ==, 0);
+		fixture_teardown(&f);
+	}
+}
+
+/*
+ * M_UNKNOWN_TOKEN without soft_logout, but we hold a refresh token: it is
+ * tried (a server may leave the flag out for a token that expired).  Only
+ * its refusal ends the session, and the application hears the flag as the
+ * server gave it.
+ */
+static void
+test_sync_refresh_without_soft_logout(void)
+{
+	guint i;
+
+	for (i = 0; i < 2; i++)
+	{
+		SyncFixture f;
+		g_autoptr(MatrixSession) session = NULL;
+		gint soft = -1;
+
+		fixture_setup(&f, NULL);
+		g_signal_connect(f.client, "session-invalidated", G_CALLBACK(on_invalidated_flag), &soft);
+		session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
+		matrix_session_set_refresh_token(session, "r1");
+		matrix_client_set_session(f.client, session, NULL);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 401,
+		                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}", NULL, NULL);
+		mock_homeserver_add_response(f.mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+		if (i == 0)
+			mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 200, "{\"access_token\":\"fresh\"}",
+			                             NULL, NULL);
+		else
+			mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 401,
+			                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"gone\"}", NULL, NULL);
+		matrix_client_start_sync(f.client);
+		while (f.synced == 0 && f.invalidated == 0)
+			g_main_context_iteration(NULL, TRUE);
+		run_until_stopped(&f);
+		g_assert_cmpuint(f.invalidated, ==, i);
+		g_assert_cmpint(soft, ==, i == 0 ? -1 : 0);
+		g_assert_cmpuint(mock_homeserver_count(f.mock, REFRESH_PATH), ==, 1);
+		fixture_teardown(&f);
+	}
+}
+
 /* A hard logout stops sync in ERROR and tells the application. */
 static void
 test_sync_hard_logout(void)
@@ -1279,5 +1443,7 @@ main(
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
 	g_test_add_func("/sync/soft-logout-oidc-token-endpoint-moved", test_sync_soft_logout_oidc_token_endpoint_moved);
 	g_test_add_func("/sync/hard-logout", test_sync_hard_logout);
+	g_test_add_func("/sync/resend-starts-afresh", test_resend_starts_afresh);
+	g_test_add_func("/sync/refresh-without-soft-logout", test_sync_refresh_without_soft_logout);
 	return g_test_run();
 }
