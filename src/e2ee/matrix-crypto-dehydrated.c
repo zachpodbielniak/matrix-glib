@@ -93,26 +93,17 @@ matrix_crypto_machine_import_dehydration_key_internal(
 	return TRUE;
 }
 
-/* Makes sure we hold a dehydration key, generating one (and storing it in
- * secret storage) when needed.  A new key is only made while secret
- * storage is open: a key that exists nowhere but on this device would
- * make the dehydrated device useless to every future login. */
+/* A new random dehydration key.  Only made while secret storage is open: a
+ * key that exists nowhere but on this device would make the dehydrated
+ * device useless to every future login. */
 static gboolean
-ensure_dehydration_key(
+make_dehydration_key(
 	MatrixCryptoMachine *self,
 	GError             **error
 ){
 	g_autoptr(GBytes) key = NULL;
 	guint8 *raw;
 
-	if (self->dehydration_key != NULL)
-		return TRUE;
-	if (self->ssss_key == NULL)
-	{
-		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
-		                    "Create or unlock secret storage before creating a dehydrated device");
-		return FALSE;
-	}
 	raw = g_malloc(MATRIX_PICKLE_KEY_LEN);
 	if (!matrix_secure_random(raw, MATRIX_PICKLE_KEY_LEN, error))
 	{
@@ -121,10 +112,7 @@ ensure_dehydration_key(
 		return FALSE;
 	}
 	key = matrix_secure_bytes_new_take(raw, MATRIX_PICKLE_KEY_LEN);
-	if (!matrix_crypto_machine_import_dehydration_key_internal(self, key, error))
-		return FALSE;
-	matrix_crypto_machine_store_in_ssss_internal(self, MATRIX_SECRET_DEHYDRATED_DEVICE);
-	return TRUE;
+	return matrix_crypto_machine_import_dehydration_key_internal(self, key, error);
 }
 
 /* ── Building the device ─────────────────────────────────────────────── */
@@ -312,16 +300,22 @@ on_rotated(
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	MatrixCryptoMachine *self;
 	g_autoptr(GError) error = NULL;
 	g_autofree gchar *device_id = NULL;
 
-	device_id = matrix_crypto_machine_create_dehydrated_device_finish(MATRIX_CRYPTO_MACHINE(source), result,
-	                                                                  &error);
+	self = MATRIX_CRYPTO_MACHINE(source);
+	device_id = matrix_crypto_machine_create_dehydrated_device_finish(self, result, &error);
 	/* stopped (matrix_crypto_machine_stop()): not a failure */
 	if (device_id == NULL && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
 		g_debug("E2EE: rotating the dehydrated device was cancelled");
 	else if (device_id == NULL)
+	{
 		g_warning("E2EE: could not rotate the dehydrated device: %s", error->message);
+		/* the old one is still there: replace it next time */
+		if (self->dehydrated_state == MATRIX_DEHYDRATED_DEVICE_STATE_ACTIVE && self->dehydration_timer == 0)
+			schedule_rotation(self);
+	}
 }
 
 static gboolean
@@ -391,6 +385,39 @@ matrix_crypto_machine_set_dehydrated_device_rotation(
 
 /* ── Creating ────────────────────────────────────────────────────────── */
 
+typedef struct
+{
+	GBytes *key;            /* the dehydration key that is (being) stored */
+	gchar  *ssss_key_id;    /* storage closed: the account's default key */
+	gchar  *device_id;      /* of the device being put */
+} CreateDeviceData;
+
+static void
+create_device_data_free(
+	gpointer data
+){
+	CreateDeviceData *cd = data;
+
+	g_clear_pointer(&cd->key, g_bytes_unref);
+	g_free(cd->ssss_key_id);
+	g_free(cd->device_id);
+	g_free(cd);
+}
+
+/* Ends a create (takes @task and @error). */
+static void
+create_failed(
+	GTask  *task,
+	GError *error
+){
+	MatrixCryptoMachine *self;
+
+	self = g_task_get_source_object(task);
+	self->dehydrating = FALSE;
+	g_task_return_error(task, error);
+	g_object_unref(task);
+}
+
 static void
 on_dehydrated_put(
 	GObject      *source,
@@ -418,7 +445,7 @@ on_dehydrated_put(
 
 	/* The server must have stored it under the id we chose: senders look
 	 * the device up by it and MSC3814 binds it to the Curve25519 key. */
-	wanted = g_task_get_task_data(task);
+	wanted = ((CreateDeviceData *)g_task_get_task_data(task))->device_id;
 	given = matrix_json_object_get_string(json_node_get_object(root), "device_id");
 	if (given != NULL && g_strcmp0(given, wanted) != 0)
 	{
@@ -435,6 +462,188 @@ on_dehydrated_put(
 	g_object_unref(task);
 }
 
+static void check_key_stored(GTask *task);
+
+/* The dehydration key is in secret storage: makes the device and puts it
+ * (takes @task). */
+static void
+put_device(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	CreateDeviceData *cd;
+	g_autoptr(JsonObject) body = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	GError *error;
+
+	self = g_task_get_source_object(task);
+	cd = g_task_get_task_data(task);
+	if (self->dehydration_key == NULL || !g_bytes_equal(self->dehydration_key, cd->key))
+	{
+		/* another one meanwhile (unlocked, or sent by a device of ours) */
+		check_key_stored(task);
+		return;
+	}
+	error = NULL;
+	if (self->self_signing_seed == NULL)
+	{
+		create_failed(task, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                                        "A dehydrated device must be cross-signed: the self-signing key "
+		                                        "is needed"));
+		return;
+	}
+	body = build_dehydrated_device(self, &cd->device_id, &error);
+	if (body == NULL)
+	{
+		create_failed(task, error);
+		return;
+	}
+	node = json_node_new(JSON_NODE_OBJECT);
+	json_node_set_object(node, body);
+	matrix_crypto_machine_request_internal(self, "PUT", DEHYDRATED_PATH, NULL, node, on_dehydrated_put, task);
+}
+
+static void
+on_dehydration_key_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GError *error;
+
+	error = NULL;
+	if (matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		put_device(user_data);
+	else
+		create_failed(user_data, error);
+}
+
+/* Nobody but this device has the key, as far as we can tell. */
+static GError *
+key_not_stored_error(void)
+{
+	return g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+	                           "Create or unlock secret storage before creating a dehydrated device");
+}
+
+/* What the account data has under the dehydration key's name: a copy that
+ * the account's recovery key opens? */
+static void
+on_stored_key_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task;
+	CreateDeviceData *cd;
+	g_autoptr(JsonNode) root = NULL;
+	JsonObject *encrypted;
+	GError *error;
+
+	task = user_data;
+	cd = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_passing_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
+	if (root == NULL && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		create_failed(task, error);
+		return;
+	}
+	g_clear_error(&error);
+	encrypted = root != NULL ? matrix_json_get_object(json_node_get_object(root), "encrypted") : NULL;
+	if (encrypted == NULL || matrix_json_get_object(encrypted, cd->ssss_key_id) == NULL)
+		create_failed(task, key_not_stored_error());
+	else
+		put_device(task);
+}
+
+static void
+on_default_key_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	CreateDeviceData *cd;
+	g_autoptr(JsonNode) root = NULL;
+	g_autofree gchar *path = NULL;
+	const gchar *key_id;
+	GError *error;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	cd = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_passing_internal(self, result, &error);
+	if (root == NULL && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		create_failed(task, error);
+		return;
+	}
+	g_clear_error(&error);
+	key_id = root != NULL ? matrix_json_object_get_string(json_node_get_object(root), "key") : NULL;
+	if (key_id == NULL)
+	{
+		create_failed(task, key_not_stored_error());
+		return;
+	}
+	g_free(cd->ssss_key_id);
+	cd->ssss_key_id = g_strdup(key_id);
+	path = matrix_crypto_machine_account_data_path_internal(self, MATRIX_SECRET_DEHYDRATED_DEVICE);
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_stored_key_read, task);
+}
+
+/*
+ * check_key_stored:
+ * @task: (transfer full): a create
+ *
+ * The device goes to the server only after its key is known to be in
+ * secret storage.  In the other order (or with a key whose write failed)
+ * the next login finds a device nobody can open, and the room keys sent
+ * to it are lost.  Asked every time, rotation included: an earlier write
+ * may have failed, and the storage may have been replaced since.  While
+ * the storage is open the key is simply written; closed, the server must
+ * have a copy under the account's default key.
+ */
+static void
+check_key_stored(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	CreateDeviceData *cd;
+	g_autofree gchar *path = NULL;
+	GError *error;
+
+	self = g_task_get_source_object(task);
+	cd = g_task_get_task_data(task);
+	error = NULL;
+	if (self->dehydration_key == NULL)
+	{
+		if (self->ssss_key == NULL)
+		{
+			create_failed(task, key_not_stored_error());
+			return;
+		}
+		if (!make_dehydration_key(self, &error))
+		{
+			create_failed(task, error);
+			return;
+		}
+	}
+	g_clear_pointer(&cd->key, g_bytes_unref);
+	cd->key = g_bytes_ref(self->dehydration_key);
+	if (self->ssss_key != NULL)
+	{
+		matrix_crypto_machine_store_secret_async_internal(self, MATRIX_SECRET_DEHYDRATED_DEVICE,
+		                                                  g_task_get_cancellable(task),
+		                                                  on_dehydration_key_stored, task);
+		return;
+	}
+	path = matrix_crypto_machine_account_data_path_internal(self, "m.secret_storage.default_key");
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_default_key_read, task);
+}
+
 /**
  * matrix_crypto_machine_create_dehydrated_device_async:
  * @self: a started #MatrixCryptoMachine
@@ -442,7 +651,9 @@ on_dehydrated_put(
  * @callback: called when done
  * @user_data: data for @callback
  *
- * Creates (or replaces) the user's MSC3814 dehydrated device so room keys sent while none of the user's devices is online are kept for the next login.  Needs the self-signing key (bootstrap cross-signing or import it first: senders refuse an uncross-signed dehydrated device) and secret storage open, unless the dehydration key is already held.  The device is then replaced every rotation interval while this machine runs.
+ * Creates (or replaces) the user's MSC3814 dehydrated device so room keys sent while none of the user's devices is online are kept for the next login.  Needs the self-signing key (bootstrap cross-signing or import it first: senders refuse an uncross-signed dehydrated device) and secret storage open, unless the dehydration key is held and secret storage has a copy of it already (%MATRIX_ERROR_NOT_SUPPORTED otherwise).
+ *
+ * The dehydration key is in secret storage before the device is sent to the server.  When it cannot be written this fails, no device is sent, and the next call writes the key again.  The device is then replaced every rotation interval while this machine runs.
  */
 void
 matrix_crypto_machine_create_dehydrated_device_async(
@@ -452,16 +663,10 @@ matrix_crypto_machine_create_dehydrated_device_async(
 	gpointer             user_data
 ){
 	GTask *task;
-	GError *error;
-	g_autoptr(JsonObject) body = NULL;
-	g_autoptr(JsonNode) node = NULL;
-	gchar *device_id;
 
 	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
 
 	task = g_task_new(self, cancellable, callback, user_data);
-	error = NULL;
-	device_id = NULL;
 	if (!self->ready)
 	{
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The machine is not started");
@@ -482,17 +687,9 @@ matrix_crypto_machine_create_dehydrated_device_async(
 		g_object_unref(task);
 		return;
 	}
-	if (!ensure_dehydration_key(self, &error) || (body = build_dehydrated_device(self, &device_id, &error)) == NULL)
-	{
-		g_task_return_error(task, error);
-		g_object_unref(task);
-		return;
-	}
-	g_task_set_task_data(task, device_id, g_free);
+	g_task_set_task_data(task, g_new0(CreateDeviceData, 1), create_device_data_free);
 	self->dehydrating = TRUE;
-	node = json_node_new(JSON_NODE_OBJECT);
-	json_node_set_object(node, body);
-	matrix_crypto_machine_request_internal(self, "PUT", DEHYDRATED_PATH, NULL, node, on_dehydrated_put, task);
+	check_key_stored(task);
 }
 
 /**
@@ -744,8 +941,27 @@ on_replaced(
 	g_object_unref(task);
 }
 
+/*
+ * Whether nobody told us @sender's devices: the query failed, their server
+ * did not answer it, or they did not fit in it.  That is not "the sender
+ * has no such device", and what they sent must not be lost over it.
+ */
+static gboolean
+sender_unanswered(
+	MatrixCryptoMachine *self,
+	const gchar         *sender
+){
+	MatrixUserDevices *user;
+
+	user = matrix_crypto_machine_lookup_user_internal(self, sender);
+	return user == NULL || user->outdated;
+}
+
 /* Imports the collected room keys once the senders' devices are known,
- * then replaces (or deletes) the dehydrated device. */
+ * then replaces (or deletes) the dehydrated device.  The server's copy of
+ * the messages goes with the device, so a key whose sender could not be
+ * asked about is held here, on disk, as one that came over sync would be;
+ * when there are too many for that the device stays. */
 static void
 on_senders_known(
 	GObject      *source,
@@ -756,6 +972,7 @@ on_senders_known(
 	GTask *task;
 	RehydrateData *rd;
 	g_autoptr(GError) error = NULL;
+	g_autoptr(GPtrArray) unanswered = NULL;
 	guint i;
 
 	self = MATRIX_CRYPTO_MACHINE(source);
@@ -763,6 +980,7 @@ on_senders_known(
 	rd = g_task_get_task_data(task);
 	if (!matrix_crypto_machine_ensure_devices_finish_internal(self, result, &error))
 		g_debug("E2EE: key query for rehydration failed: %s", error->message);
+	unanswered = g_ptr_array_new();
 
 	for (i = 0; i < rd->payloads->len; i++)
 	{
@@ -785,6 +1003,11 @@ on_senders_known(
 		/* Same binding as a live Olm message: the sender's device must
 		 * be listed with this Curve25519 and Ed25519 key. */
 		device = matrix_crypto_machine_device_by_curve_internal(self, sender, sender_key);
+		if (device == NULL && sender_unanswered(self, sender))
+		{
+			g_ptr_array_add(unanswered, held);
+			continue;
+		}
 		if (device == NULL || device->dehydrated || device->ed25519 == NULL ||
 		    g_strcmp0(device->ed25519, claimed_ed25519) != 0)
 		{
@@ -803,6 +1026,24 @@ on_senders_known(
 		                                                                                        "session_id")) !=
 		    NULL)
 			rd->imported++;
+	}
+	if (unanswered->len + g_queue_get_length(&self->pending_to_device) > MATRIX_E2EE_MAX_PENDING_TO_DEVICE / 2)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_HTTP,
+		                        "The devices that sent %u room keys could not be asked for: the dehydrated device "
+		                        "was kept, rehydrate it again later%s%s", unanswered->len, error != NULL ? ": " : "",
+		                        error != NULL ? error->message : "");
+		g_object_unref(task);
+		return;
+	}
+	for (i = 0; i < unanswered->len; i++)
+	{
+		JsonObject *held;
+
+		held = g_ptr_array_index(unanswered, i);
+		matrix_crypto_machine_hold_payload_internal(self, matrix_json_object_get_string(held, "sender"),
+		                                            matrix_json_object_get_string(held, "sender_key"),
+		                                            matrix_json_get_object(held, "payload"));
 	}
 	g_ptr_array_set_size(rd->payloads, 0);
 	g_clear_object(&rd->account);
@@ -1008,6 +1249,8 @@ on_dehydrated_device(
  * @user_data: data for @callback
  *
  * Rehydrates the user's MSC3814 dehydrated device (typically right after a new login, once secret storage is unlocked so the dehydration key is held): downloads it, decrypts the to-device messages sent to it, imports the room keys among them with the same checks and trust as keys delivered over Olm to this device, and replaces the dehydrated device with a fresh one (or deletes it when the self-signing key is not held).  Finishes with 0 imported keys when the server has no dehydrated device.
+ *
+ * A room key whose sender's device list could not be fetched is not counted: it is kept and imported when the list arrives.  With more of those than are kept (%MATRIX_ERROR_HTTP) the dehydrated device stays on the server, so that rehydrating again later finds them; creating a new one before that would lose them.
  */
 void
 matrix_crypto_machine_rehydrate_async(

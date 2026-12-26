@@ -119,7 +119,8 @@ Reactions, edits (=m.replace=) and redactions are indexed (=matrix_timeline_look
 
 - *Edits*: valid only with the same sender and type as the original, neither being state, the original not itself an edit, and an =m.new_content= with =body= and =msgtype=. Stricter than the spec: an edit of an encrypted original must be encrypted itself; a cleartext =m.replace= of an =m.room.encrypted= event is never applied, however new (our own unsent local echo is exempt). The latest valid one by =origin_server_ts= (ties: greatest event id) wins; if it is redacted, the previous one applies again. An edit that arrives (or decrypts) while its original is still undecrypted cannot be judged yet: it is kept (at most =MATRIX_TIMELINE_MAX_PENDING_EDITS=, 64, per original) and validated when the original decrypts, so a late room key no longer loses the edit. =matrix_event_get_replacement()= is the edit's plaintext; =matrix_event_get_replacement_envelope()= is the edit as received (the =MatrixEncryptedEvent= for an encrypted edit), whose =matrix_encrypted_event_get_verification()= is the edit's own verdict: a view shows the edited text with that verdict, not the original's, and redraws on the target's =items-changed= (re-announced when the edit's verdict changes). Test: =/room/edits-encrypted=.
 - *Reactions*: aggregated into =MatrixReactionSummary=; redacting a reaction removes it.
-- *Redactions*: applied only when the redacter is the sender or may redact others (from room version 3 on, servers do not check this for clients). The target is stripped in place per its room version and the stripped JSON is persisted, so a restart does not resurrect it.
+- *Redactions*: applied only when the redacter is the sender or may redact others (from room version 3 on, servers do not check this for clients). The target is stripped in place per its room version and the stripped JSON is persisted, so a restart does not resurrect it. A target that is not loaded is looked up in the store on its thread and stripped there and in the search index at once, not when somebody scrolls back to it (0.25.0; tests =/event-index/redacted-unloaded=, =/off-loop/redact-unloaded=).
+- *Redacted state*: when the target is a current state event, the room goes by what is left of it: a redacted name, topic or avatar is unset, a redacted member falls back to the user id and keeps the membership. The stripped event is what is stored. =m.room.encryption= is exempt (invariant 1). Test: =/room/state-redacted=.
 - A relation whose target is not loaded yet is parked (at most 5000) and applied when the target arrives, e.g. by back-pagination.
 
 ** Gaps
@@ -136,7 +137,7 @@ Live events are written to the store *before* the model changes; a store failure
 
 ** Local echo
 
-The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place*; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it. A reaction echo is aggregated on its target under the placeholder id =$local.<txn>=; when the send response (or the remote echo) brings the real event id, the =MatrixReactionSummary= entry is renamed, so =matrix_reaction_summary_get_reaction_event_id()= — and an un-react that redacts it — uses the id the server knows (test =/send/reaction-real-id=).
+The send queue appends an echo at once (=matrix_event_is_local_echo()=, =send-state=). The remote copy is matched by =unsigned.transaction_id= (or by the event id the send response returned) and replaces the echo *in place* (the echo object, which the send queue and the application may hold, gets the real event id and =SENT=); a copy that comes with history or from the store drops the echo; if the remote copy arrives before the send response, the echo is dropped when the response comes. Cancelling an echo removes it. A reaction echo is aggregated on its target under the placeholder id =$local.<txn>=; when the send response (or the remote echo) brings the real event id, the =MatrixReactionSummary= entry is renamed, so =matrix_reaction_summary_get_reaction_event_id()= — and an un-react that redacts it — uses the id the server knows (test =/send/reaction-real-id=).
 
 * Threads, relations and context (=matrix-thread.h=)
 
@@ -208,7 +209,7 @@ Besides the =MatrixStore= interface's own tables (see [[file:../storage/index.or
 | Key (=matrix_store_set_value=) | Content |
 |--------------------------------+---------|
 | =matrix.rooms= | ={room id: membership}= for every listed room |
-| =matrix.room.<room id>= | the room summary: membership, sticky =encrypted= + =algorithm=, unread counts, heroes and member counts, the state and account-data types to reload, stripped state |
+| =matrix.room.<room id>= | the room summary: membership, sticky =encrypted= + =algorithm=, unread counts, heroes and member counts, the account-data types to reload (the state events are read by room: a list of their types grew with what members sent, and past the store's value limit it stopped every sync; test =/room/state-types-unbounded=), stripped state |
 | =matrix.account_data_types= | the global account-data types to reload |
 
 State events, room and global account data, timelines (with gap markers) and pagination tokens use the dedicated store calls.

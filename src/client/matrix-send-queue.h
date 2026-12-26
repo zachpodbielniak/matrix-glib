@@ -76,6 +76,28 @@ matrix_send_queue_cancel(
 	GError         **error
 );
 
+GPtrArray *
+matrix_send_queue_get_held(
+	MatrixSendQueue *self
+);
+
+gboolean
+matrix_send_queue_is_held(
+	MatrixSendQueue *self,
+	MatrixEvent     *local_echo,
+	gboolean        *maybe_sent
+);
+
+guint
+matrix_send_queue_resume_held(
+	MatrixSendQueue *self
+);
+
+guint
+matrix_send_queue_discard_held(
+	MatrixSendQueue *self
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_SEND_QUEUE_H */

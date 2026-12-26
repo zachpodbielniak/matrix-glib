@@ -810,6 +810,7 @@ typedef struct
 	guint              delays;
 	SoupServerMessage *held;
 	guint              refuse;       /* answer the joins with this status */
+	gboolean           no_delays;    /* a server without delayed events */
 } Refresh;
 
 static void
@@ -880,6 +881,11 @@ on_refresh_delay(
 	Refresh *r = user_data;
 	g_autofree gchar *body = NULL;
 
+	if (r->no_delays)
+	{
+		refresh_answer(msg, 404, "{\"errcode\":\"M_UNRECOGNIZED\"}");
+		return;
+	}
 	g_string_append_c(r->sent, 'd');
 	body = g_strdup_printf("{\"delay_id\":\"d%u\"}", ++r->delays);
 	refresh_answer(msg, 200, body);
@@ -1211,6 +1217,50 @@ test_join_given_up(void)
 	refresh_teardown(&r);
 }
 
+/* Without a delayed leave on the server nothing would end a join that got
+ * no clear answer: our leave does, before a join that follows.  A refused
+ * one needs none. */
+static void
+test_join_taken_back(void)
+{
+	Refresh r;
+	g_autoptr(GAsyncResult) joined = NULL;
+	g_autoptr(GAsyncResult) again = NULL;
+	g_autoptr(GError) error = NULL;
+
+	refresh_setup(&r);
+	leave_session(r.session);
+	r.no_delays = TRUE;
+	r.refuse = 403;
+	g_string_truncate(r.sent, 0);
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &joined);
+	mock_await(&joined);
+	g_assert_false(matrix_rtc_session_join_finish(r.session, joined, &error));
+	g_clear_error(&error);
+	g_clear_object(&joined);
+	refresh_run(200);
+	g_assert_cmpstr(r.sent->str, ==, "J");
+
+	r.refuse = 502;
+	g_string_truncate(r.sent, 0);
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &joined);
+	mock_await(&joined);
+	g_assert_false(matrix_rtc_session_join_finish(r.session, joined, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	r.refuse = 0;
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &again);
+	mock_await(&again);
+	g_assert_true(matrix_rtc_session_join_finish(r.session, again, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(r.sent->str, ==, "JLJ");
+	leave_session(r.session);
+	refresh_teardown(&r);
+}
+
 static void
 on_state_send(
 	MockHomeserver    *mock,
@@ -1383,6 +1433,65 @@ test_session_memberships(void)
 	feed_room(&f, "{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_m.call\","
 	              "\"sender\":\"" BOB "\",\"event_id\":\"$b2\",\"origin_server_ts\":99,\"content\":{}}", NULL);
 	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 1);
+	teardown(&f);
+}
+
+/* One legacy membership, for test_session_many_memberships(). */
+static void
+append_membership(
+	GString     *state,
+	const gchar *state_key,
+	const gchar *user,
+	const gchar *device,
+	gint64       ts,
+	gint64       expires
+){
+	g_string_append_printf(state,
+		"%s{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"%s\",\"sender\":\"%s\",\"event_id\":\"$%s\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"application\":\"m.call\",\"call_id\":\"\","
+		"\"device_id\":\"%s\",\"expires\":%" G_GINT64_FORMAT "}}",
+		state->len > 0 ? "," : "", state_key, user, device, ts, device, expires);
+}
+
+/* More ended memberships than the list may hold, sorting before bob's, do
+ * not hide him; and one user does not fill the list alone. */
+static void
+test_session_many_memberships(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GString) state = NULL;
+	GListModel *list;
+	gint64 now;
+	guint i;
+
+	setup(&f);
+	state = g_string_new(JOINED(BOB) "," JOINED("@aaa:example.org"));
+	now = g_get_real_time() / 1000;
+	for (i = 0; i < 1100; i++)
+	{
+		g_autofree gchar *key = g_strdup_printf("_@aaa:example.org_OLD%04u_m.call", i);
+		g_autofree gchar *device = g_strdup_printf("OLD%04u", i);
+
+		append_membership(state, key, "@aaa:example.org", device, now - 100000, 1000);
+	}
+	for (i = 0; i < 40; i++)
+	{
+		g_autofree gchar *key = g_strdup_printf("_@aaa:example.org_ZNEW%02u_m.call", i);
+		g_autofree gchar *device = g_strdup_printf("ZNEW%02u", i);
+
+		append_membership(state, key, "@aaa:example.org", device, now - 1000 + i, 600000);
+	}
+	append_membership(state, "_@bob:example.org_BOB_m.call", BOB, "BOB", now, 600000);
+	feed_room(&f, state->str, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	matrix_rtc_session_refresh(session);
+	list = matrix_rtc_session_get_memberships(session);
+	g_assert_nonnull(matrix_rtc_session_find_membership(session, BOB, "BOB"));
+	g_assert_cmpuint(g_list_model_get_n_items(list), ==, 33);
+	/* the newest ones of the user with too many */
+	g_assert_nonnull(matrix_rtc_session_find_membership(session, "@aaa:example.org", "ZNEW39"));
+	g_assert_null(matrix_rtc_session_find_membership(session, "@aaa:example.org", "ZNEW00"));
 	teardown(&f);
 }
 
@@ -1767,7 +1876,9 @@ main(
 	g_test_add_func("/rtc/session/leave/wait-cancelled", test_leave_wait_cancelled);
 	g_test_add_func("/rtc/session/leave/cancelled-state", test_leave_cancelled_state);
 	g_test_add_func("/rtc/session/join/given-up", test_join_given_up);
+	g_test_add_func("/rtc/session/join/taken-back", test_join_taken_back);
 	g_test_add_func("/rtc/session/memberships", test_session_memberships);
+	g_test_add_func("/rtc/session/many-memberships", test_session_many_memberships);
 	g_test_add_func("/rtc/sfu/legacy-openid", test_sfu_legacy);
 	g_test_add_func("/rtc/sfu/msc4195", test_sfu_msc4195);
 	g_test_add_func("/rtc/ringing/content", test_notification_content);

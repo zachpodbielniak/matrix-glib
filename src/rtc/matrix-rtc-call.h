@@ -102,6 +102,22 @@ matrix_rtc_call_get_allow_unencrypted(
 );
 
 void
+matrix_rtc_call_set_allow_direct_media(
+	MatrixRtcCall *self,
+	gboolean       allow
+);
+
+gboolean
+matrix_rtc_call_get_allow_direct_media(
+	MatrixRtcCall *self
+);
+
+gboolean
+matrix_rtc_call_needs_direct_media(
+	MatrixRtcCall *self
+);
+
+void
 matrix_rtc_call_set_media_enabled(
 	MatrixRtcCall *self,
 	gboolean       enabled

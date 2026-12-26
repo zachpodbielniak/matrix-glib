@@ -868,12 +868,45 @@ matrix_server_state_claim_due_internal(
 	       server->claim_retry_us <= matrix_e2ee_monotonic_us();
 }
 
-/* Applies a /keys/query response for the users we asked about. */
-gboolean
-matrix_crypto_machine_process_keys_query_internal(
+typedef struct
+{
+	GHashTable *serials;   /* user_id -> serial at query time */
+	guint64     seq;       /* MatrixCryptoMachine.query_seq */
+} QueryData;
+
+static void
+query_data_free(
+	gpointer data
+){
+	QueryData *qd;
+
+	qd = data;
+	g_hash_table_unref(qd->serials);
+	g_free(qd);
+}
+
+/*
+ * Whether the response to @qd says something new about @user.  Queries
+ * overlap (a message asks for its recipients while another query that
+ * waits for a slow server is on its way) and may be answered in any order:
+ * an older list applied over a newer one would bring back a device that
+ * was removed, or drop a new one, until the user's next change.
+ */
+static gboolean
+query_is_news(
+	MatrixUserDevices *user,
+	QueryData         *qd
+){
+	return g_hash_table_contains(qd->serials, user->user_id) && qd->seq > user->listed_seq;
+}
+
+/* Applies a /keys/query response for the tracked users asked about in @qd
+ * (NULL: whoever is in it), but not over the answer to a later query. */
+static void
+apply_keys_query(
 	MatrixCryptoMachine *self,
 	JsonObject          *response,
-	GError             **error
+	QueryData           *qd
 ){
 	JsonObject *device_keys;
 	JsonObject *masters;
@@ -895,7 +928,7 @@ matrix_crypto_machine_process_keys_query_internal(
 
 		/* Only users we track are taken from the response. */
 		user = value;
-		if (!user->tracked)
+		if (!user->tracked || (qd != NULL && !query_is_news(user, qd)))
 			continue;
 		devices = device_keys != NULL ? matrix_json_get_object(device_keys, user->user_id) : NULL;
 		if (devices == NULL || no_answer(response, user->user_id))
@@ -908,6 +941,17 @@ matrix_crypto_machine_process_keys_query_internal(
 		               matrix_json_get_object(usks, user->user_id) : NULL);
 	}
 	matrix_crypto_machine_recompute_trust_internal(self);
+}
+
+/* Applies a whole /keys/query response, whoever is in it (tests). */
+gboolean
+matrix_crypto_machine_process_keys_query_internal(
+	MatrixCryptoMachine *self,
+	JsonObject          *response,
+	GError             **error
+){
+	(void)error;
+	apply_keys_query(self, response, NULL);
 	return TRUE;
 }
 
@@ -1182,23 +1226,6 @@ matrix_crypto_machine_restore_users_internal(
 
 /* ── Querying ────────────────────────────────────────────────────────── */
 
-typedef struct
-{
-	GHashTable *serials;   /* user_id -> serial at query time */
-	guint64     seq;       /* MatrixCryptoMachine.query_seq */
-} QueryData;
-
-static void
-query_data_free(
-	gpointer data
-){
-	QueryData *qd;
-
-	qd = data;
-	g_hash_table_unref(qd->serials);
-	g_free(qd);
-}
-
 static void
 on_keys_queried(
 	GObject      *source,
@@ -1232,11 +1259,7 @@ on_keys_queried(
 		g_task_return_error(task, error);
 		return;
 	}
-	if (!matrix_crypto_machine_process_keys_query_internal(self, json_node_get_object(root), &error))
-	{
-		g_task_return_error(task, error);
-		return;
-	}
+	apply_keys_query(self, json_node_get_object(root), qd);
 
 	/* Up to date unless a newer "changed" arrived meanwhile, or their
 	 * server did not answer (asked again later); persist. */
@@ -1246,8 +1269,8 @@ on_keys_queried(
 		MatrixUserDevices *user;
 
 		user = g_hash_table_lookup(self->users, key);
-		if (user == NULL)
-			continue;
+		if (user == NULL || !query_is_news(user, qd))
+			continue;   /* a later query was answered first */
 		if (no_answer(json_node_get_object(root), user->user_id))
 		{
 			query_failed(user);
@@ -1259,7 +1282,7 @@ on_keys_queried(
 			user->query_passed = FALSE;
 			user->query_retry_us = 0;
 			user->listed = TRUE;
-			user->listed_seq = MAX(user->listed_seq, qd->seq);
+			user->listed_seq = qd->seq;
 			if (g_hash_table_size(user->devices) > 0)
 				user->server->useful = TRUE;
 			if (user->serial == GPOINTER_TO_UINT(value))

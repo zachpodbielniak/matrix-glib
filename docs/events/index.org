@@ -9,7 +9,7 @@ Every room event matrix-glib hands to an application is a =MatrixEvent= (or a su
 
 | Header | Declares |
 |--------+----------|
-| =matrix-event-types.h= (=src/events/=) | =MatrixRelationType=, =MatrixSendState=, =MatrixMsgType=, =MatrixReceiptType=, =MATRIX_EVENT_MAX_SIZE=; boxed =MatrixRelation=, =MatrixReactionSummary=, =MatrixReceipt= |
+| =matrix-event-types.h= (=src/events/=) | =MatrixRelationType=, =MatrixSendState=, =MatrixMsgType=, =MatrixReceiptType=, =MATRIX_EVENT_MAX_SIZE=, =MATRIX_EVENT_MAX_CLIENT_SIZE=; boxed =MatrixRelation=, =MatrixReactionSummary=, =MatrixReceipt= |
 | =matrix-event.h= | =MatrixEvent= (derivable), =matrix_event_strip_for_redaction()= |
 | =matrix-event-registry.h= | =MatrixEventRegistry= |
 | =matrix-message-event.h= | =MatrixMessageEvent= (=m.room.message=, =m.sticker=) |
@@ -34,7 +34,7 @@ else if (MATRIX_IS_MESSAGE_EVENT(event))
 
 Construction (=matrix_event_new_from_json()=, =matrix_event_new_from_string()=, =matrix_event_registry_parse()=) always:
 
-1. Serialises the node and refuses anything over =MATRIX_EVENT_MAX_SIZE= (64 KiB, the PDU limit) with =MATRIX_ERROR_TOO_LARGE=. String input is length-checked before parsing.
+1. Serialises the node and refuses anything over =MATRIX_EVENT_MAX_SIZE= (64 KiB, the PDU limit) with =MATRIX_ERROR_TOO_LARGE=. The =unsigned= object does not count: servers add it, and =prev_content= or a thread's =latest_event= in it can be as large as an event. With it an event may take =MATRIX_EVENT_MAX_CLIENT_SIZE= (256 KiB); past that =prev_content= and =m.relations= are dropped (then all of =unsigned=, if the rest is still too large), never the event. String input is length-checked against the larger limit before parsing. Test: =/events/unsigned-not-counted=.
 2. Re-parses into a *private, mutable* tree: the event never aliases the caller's JSON (json-glib's =json_node_copy()= is shallow, so a real copy is made).
 3. Validates the base fields; any failure is =MATRIX_ERROR_PROTOCOL=:
    - =type=: non-empty string, at most 255 bytes;

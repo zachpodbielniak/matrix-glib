@@ -73,6 +73,7 @@ matrix_outbound_entry_free(
 	g_free(entry->room_id);
 	g_free(entry->session_id);
 	g_hash_table_unref(entry->shared);
+	g_hash_table_unref(entry->addressed);
 	g_hash_table_unref(entry->withheld);
 	g_free(entry);
 }
@@ -229,7 +230,8 @@ sessions_agree(
 /* Stores a new inbound session (taking a ref to @session).  An existing
  * session with the same id is replaced only by a strictly better one
  * (lower first index without losing trust, or more trust without losing
- * history); a different sender key for a known session id is refused. */
+ * history).  A different sender key for a known session id is refused,
+ * unless what is stored is a weaker claim with another ratchet: junk. */
 gboolean
 matrix_crypto_machine_add_inbound_internal(
 	MatrixCryptoMachine        *self,
@@ -264,15 +266,24 @@ matrix_crypto_machine_add_inbound_internal(
 		guint32 old_first;
 		gboolean better;
 
-		if (g_strcmp0(existing->sender_key, sender_key) != 0)
+		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
+		rank = key_source_rank(source);
+		old_rank = key_source_rank(existing->source);
+		/*
+		 * The sender key of a backup entry is as unauthenticated as the
+		 * rest of it, so a forged one must not lock out the genuine key
+		 * either: a stronger claim with another ratchet replaces it.  When
+		 * the ratchets agree the stored one is no forgery, and the sender
+		 * key alone proves nothing (any member of the room can send on a
+		 * key they were given, from a later index): it stays.
+		 */
+		if (g_strcmp0(existing->sender_key, sender_key) != 0 &&
+		    (rank <= old_rank || sessions_agree(existing->session, session, MAX(first, old_first))))
 		{
 			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
 			                    "A room key reuses a known session id with another sender key");
 			return FALSE;
 		}
-		old_first = matrix_megolm_inbound_session_get_first_known_index(existing->session);
-		rank = key_source_rank(source);
-		old_rank = key_source_rank(existing->source);
 		better = (trusted >= existing->trusted && first < old_first) ||
 		         (rank > old_rank && first <= old_first);
 		/*
@@ -374,6 +385,11 @@ save_outbound(
 		json_object_set_string_member(map, key, value);
 	json_object_set_object_member(record, "shared", map);
 	map = json_object_new();
+	g_hash_table_iter_init(&iter, entry->addressed);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+		json_object_set_string_member(map, key, value);
+	json_object_set_object_member(record, "addressed", map);
+	map = json_object_new();
 	g_hash_table_iter_init(&iter, entry->withheld);
 	while (g_hash_table_iter_next(&iter, &key, &value))
 		json_object_set_string_member(map, key, value);
@@ -464,6 +480,7 @@ matrix_crypto_machine_restore_megolm_internal(
 		                       DEFAULT_ROTATION_MSGS;
 		entry->invalidated = matrix_json_get_bool(record, "invalidated", FALSE);
 		entry->shared = string_map(matrix_json_get_object(record, "shared"));
+		entry->addressed = string_map(matrix_json_get_object(record, "addressed"));
 		entry->withheld = string_map(matrix_json_get_object(record, "withheld"));
 		g_hash_table_replace(self->outbound, g_strdup(loaded->id), entry);
 	}
@@ -479,8 +496,25 @@ matrix_crypto_machine_restore_megolm_internal(
 	}
 }
 
-/* Marks outbound sessions shared with @user_id (or all, for NULL) for
- * rotation before their next use. */
+/* Whether @table (device pairs) names a device whose pair key starts with
+ * @prefix. */
+static gboolean
+names_user(
+	GHashTable  *table,
+	const gchar *prefix
+){
+	GHashTableIter iter;
+	gpointer key;
+
+	g_hash_table_iter_init(&iter, table);
+	while (g_hash_table_iter_next(&iter, &key, NULL))
+		if (g_str_has_prefix(key, prefix))
+			return TRUE;
+	return FALSE;
+}
+
+/* Marks outbound sessions shared with @user_id (or all, for NULL), or that
+ * may have been, for rotation before their next use. */
 void
 matrix_crypto_machine_invalidate_outbound_internal(
 	MatrixCryptoMachine *self,
@@ -495,15 +529,10 @@ matrix_crypto_machine_invalidate_outbound_internal(
 	while (g_hash_table_iter_next(&iter, NULL, &value))
 	{
 		MatrixOutboundEntry *entry;
-		GHashTableIter siter;
-		gpointer key;
 		gboolean hit;
 
 		entry = value;
-		hit = prefix == NULL;
-		g_hash_table_iter_init(&siter, entry->shared);
-		while (!hit && g_hash_table_iter_next(&siter, &key, NULL))
-			hit = g_str_has_prefix(key, prefix);
+		hit = prefix == NULL || names_user(entry->shared, prefix) || names_user(entry->addressed, prefix);
 		if (hit && !entry->invalidated)
 		{
 			entry->invalidated = TRUE;
@@ -1801,6 +1830,7 @@ new_outbound(
 	entry->created_ms = g_get_real_time() / 1000;
 	rotation_params(room, &entry->rotation_ms, &entry->rotation_msgs);
 	entry->shared = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	entry->addressed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	entry->withheld = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	entry->dedicated = dedicated;
 	/* a dedicated session belongs to its job, not to the room */
@@ -1811,6 +1841,29 @@ new_outbound(
 	return entry;
 }
 
+/* Whether every device in @holders ("user|device" -> curve25519) is still in
+ * @allowed ("user|device" -> MatrixDevice*), with the same identity key. */
+static gboolean
+all_allowed(
+	GHashTable *holders,
+	GHashTable *allowed
+){
+	GHashTableIter iter;
+	gpointer key;
+	gpointer value;
+
+	g_hash_table_iter_init(&iter, holders);
+	while (g_hash_table_iter_next(&iter, &key, &value))
+	{
+		MatrixDevice *device;
+
+		device = g_hash_table_lookup(allowed, key);
+		if (device == NULL || g_strcmp0(device->curve25519, value) != 0)
+			return FALSE;
+	}
+	return TRUE;
+}
+
 /* Whether @entry must rotate before sharing with @job's recipients. */
 static gboolean
 needs_rotation(
@@ -1819,9 +1872,6 @@ needs_rotation(
 	EncryptJob          *job
 ){
 	g_autoptr(GHashTable) allowed = NULL;
-	GHashTableIter iter;
-	gpointer key;
-	gpointer value;
 	gint64 now;
 	guint i;
 
@@ -1830,8 +1880,9 @@ needs_rotation(
 	    now - entry->created_ms >= entry->rotation_ms || now < entry->created_ms)
 		return TRUE;
 
-	/* Everyone who holds the key must still be an allowed recipient,
-	 * with the same identity key. */
+	/* Everyone who holds the key, or may hold it (a request nobody
+	 * confirmed can have been delivered), must still be an allowed
+	 * recipient, with the same identity key. */
 	allowed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	for (i = 0; i < job->share->len; i++)
 	{
@@ -1840,16 +1891,7 @@ needs_rotation(
 		device = g_ptr_array_index(job->share, i);
 		g_hash_table_insert(allowed, matrix_e2ee_pair_key(device->user_id, device->device_id), device);
 	}
-	g_hash_table_iter_init(&iter, entry->shared);
-	while (g_hash_table_iter_next(&iter, &key, &value))
-	{
-		MatrixDevice *device;
-
-		device = g_hash_table_lookup(allowed, key);
-		if (device == NULL || g_strcmp0(device->curve25519, value) != 0)
-			return TRUE;
-	}
-	return FALSE;
+	return !all_allowed(entry->shared, allowed) || !all_allowed(entry->addressed, allowed);
 }
 
 static void
@@ -2039,7 +2081,8 @@ on_room_keys_sent(
 		return;
 	}
 
-	/* Only now do these devices hold the key. */
+	/* Only now do these devices hold the key for certain: they are not
+	 * sent it again. */
 	for (i = 0; i < job->share->len; i++)
 	{
 		MatrixDevice *device;
@@ -2048,7 +2091,10 @@ on_room_keys_sent(
 		device = g_ptr_array_index(job->share, i);
 		pair = matrix_e2ee_pair_key(device->user_id, device->device_id);
 		if (sent != NULL && json_object_has_member(sent, pair))
+		{
+			g_hash_table_remove(entry->addressed, pair);
 			g_hash_table_replace(entry->shared, g_steal_pointer(&pair), g_strdup(device->curve25519));
+		}
 	}
 	save_outbound(self, entry);
 	send_withheld(self, entry, job);
@@ -2247,8 +2293,14 @@ on_job_olm_ready(
 		}
 		json_object_set_object_member(per_user, device->device_id, encrypted);
 		json_object_set_boolean_member(sent, pair, TRUE);
+		g_hash_table_replace(entry->addressed, g_steal_pointer(&pair), g_strdup(device->curve25519));
 	}
 	matrix_e2ee_json_wipe_object(room_key);
+	/* On disk before the request leaves (sending waits for the store): the
+	 * answer may be lost, or withheld by the server, after the key was
+	 * delivered, and the session has to end when one of them leaves. */
+	if (json_object_get_size(sent) > 0)
+		save_outbound(self, entry);
 	matrix_crypto_machine_send_to_device_internal(self, "m.room.encrypted", messages, on_room_keys_sent, task);
 }
 

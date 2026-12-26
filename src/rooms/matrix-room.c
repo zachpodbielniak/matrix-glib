@@ -55,7 +55,6 @@ struct _MatrixRoom
 	gchar                  *room_id;
 	MatrixTimeline         *timeline;
 	GHashTable             *state;         /* "type\x1fstate_key" -> MatrixEvent* */
-	GHashTable             *state_types;   /* set of state event types seen */
 	GHashTable             *members;       /* user id -> MatrixRoomMember* */
 	GListStore             *member_list;
 	GHashTable             *account_data;  /* type -> JsonObject* */
@@ -315,7 +314,6 @@ matrix_room_finalize(
 	self = MATRIX_ROOM(object);
 	g_free(self->room_id);
 	g_hash_table_unref(self->state);
-	g_hash_table_unref(self->state_types);
 	g_hash_table_unref(self->sticky);
 	g_hash_table_unref(self->sticky_expiry);
 	g_hash_table_unref(self->members);
@@ -576,7 +574,6 @@ matrix_room_init(
 	MatrixRoom *self
 ){
 	self->state = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
-	self->state_types = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	self->sticky = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
 	self->sticky_expiry = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->members = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
@@ -1354,10 +1351,7 @@ apply_state(
 
 	/* Keep the event (stripped state has none to keep). */
 	if (event != NULL)
-	{
 		g_hash_table_replace(self->state, g_strconcat(type, STATE_KEY_SEP, state_key, NULL), g_object_ref(event));
-		g_hash_table_add(self->state_types, g_strdup(type));
-	}
 	g_signal_emit(self, signals[SIGNAL_STATE_CHANGED], 0, type, state_key);
 	return TRUE;
 }
@@ -1381,6 +1375,49 @@ apply_state_event(
 	json = matrix_event_to_json_string(event);
 	return matrix_store_set_state_event(store, self->room_id, matrix_event_get_event_type(event),
 	                                    matrix_event_get_state_key(event), json, error);
+}
+
+/*
+ * matrix_room_redact_state_internal:
+ *
+ * Applies @redaction to the current state: when its target is the current
+ * event of some type and state key, the room goes by what is left of it (a
+ * redacted name, topic, avatar or display name is not shown any more), and
+ * that is what is stored.  The sender must be allowed to, as for messages.
+ * m.room.encryption is left alone: encryption never goes away, and its
+ * parameters stay those we saw.
+ */
+void
+matrix_room_redact_state_internal(
+	MatrixRoom  *self,
+	MatrixEvent *redaction
+){
+	g_autoptr(MatrixEvent) target = NULL;
+	g_autoptr(GError) error = NULL;
+	GHashTableIter iter;
+	gpointer value;
+	const gchar *target_id;
+	const gchar *sender;
+
+	target_id = matrix_redaction_event_get_redacts(MATRIX_REDACTION_EVENT(redaction));
+	sender = matrix_event_get_sender(redaction);
+	if (target_id == NULL)
+		return;
+	g_hash_table_iter_init(&iter, self->state);
+	while (target == NULL && g_hash_table_iter_next(&iter, NULL, &value))
+		if (g_strcmp0(matrix_event_get_event_id(value), target_id) == 0)
+			target = g_object_ref(value);
+	if (target == NULL || g_strcmp0(matrix_event_get_event_type(target), "m.room.encryption") == 0 ||
+	    (g_strcmp0(sender, matrix_event_get_sender(target)) != 0 &&
+	     !matrix_room_can_user(self, sender, MATRIX_ROOM_ACTION_REDACT_OTHERS, NULL)))
+		return;
+	/* (redacted already if it is the timeline's own object) */
+	matrix_event_redact(target, redaction, self->room_version);
+	if (!apply_state_event(self, target, &error))
+		g_debug("Could not store a redacted state event: %s", error->message);
+	if (g_strcmp0(matrix_event_get_event_type(target), "m.room.member") == 0)
+		recompute_member_names(self);
+	recompute_display_name(self);
 }
 
 /* Stripped state (invite/knock): applied without event objects. */
@@ -1855,8 +1892,16 @@ own_receipts_content(
 /*
  * save_summary:
  * The room's non-event state (membership, sticky encryption, counts,
- * heroes, our own read receipts, the state and account-data types to
- * reload, stripped state) as one store value.
+ * heroes, our own read receipts, the account-data types to reload,
+ * stripped state) as one store value.
+ *
+ * Nothing in it may grow with what the members of a room send: a value
+ * the store refuses fails the whole sync batch, and the same batch comes
+ * back for ever.  So the state events are not listed here (they are read
+ * by room); a list of their types was, and a room with enough distinct
+ * types stopped sync for every room.  The lists that remain are the
+ * server's word about our own account; should they be too much, the
+ * summary is stored without them.
  */
 static gboolean
 save_summary(
@@ -1870,6 +1915,7 @@ save_summary(
 	MatrixStore *store;
 	GHashTableIter iter;
 	gpointer type;
+	GError *local_error = NULL;
 
 	store = room_store(self);
 	if (store == NULL)
@@ -1888,7 +1934,6 @@ save_summary(
 	json_object_set_int_member(summary, "invited", self->invited_count);
 	if (self->heroes != NULL)
 		json_object_set_array_member(summary, "heroes", strv_to_array(self->heroes));
-	json_object_set_array_member(summary, "state_types", set_to_array(self->state_types));
 	account_types = g_hash_table_new(g_str_hash, g_str_equal);
 	g_hash_table_iter_init(&iter, self->account_data);
 	while (g_hash_table_iter_next(&iter, &type, NULL))
@@ -1905,7 +1950,21 @@ save_summary(
 
 	json = matrix_json_object_to_string(summary);
 	key = g_strconcat(MATRIX_STORE_KEY_ROOM_PREFIX, self->room_id, NULL);
-	return matrix_store_set_value(store, key, json, error);
+	if (matrix_store_set_value(store, key, json, &local_error))
+		return TRUE;
+	if (g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE))
+	{
+		g_debug("The summary of %s is too large; stored without its receipts and account data types",
+		        self->room_id);
+		g_clear_error(&local_error);
+		json_object_remove_member(summary, "own_receipts");
+		json_object_remove_member(summary, "account_data_types");
+		g_free(json);
+		json = matrix_json_object_to_string(summary);
+		return matrix_store_set_value(store, key, json, error);
+	}
+	g_propagate_error(error, local_error);
+	return FALSE;
 }
 
 /* Parses sync timeline/state arrays into events, skipping bad ones. */
@@ -2571,22 +2630,18 @@ matrix_room_read_stored_internal(
 	if (root != NULL)
 	{
 		JsonObject *summary = json_node_get_object(root);
+		g_autofree gchar **rows = NULL;
 
-		/* State events, by type. */
-		types = matrix_json_get_array(summary, "state_types");
-		for (i = 0; types != NULL && i < json_array_get_length(types); i++)
+		/* State events: all the room has (a summary of an older version
+		 * lists their types, which is not needed). */
+		rows = matrix_store_get_state_events(store, room_id, NULL, &local_error);
+		if (rows == NULL)
 		{
-			g_auto(GStrv) rows = NULL;
-			const gchar *type;
-			guint j;
-
-			type = json_node_get_string(json_array_get_element(types, i));
-			if (type == NULL)
-				continue;
-			rows = matrix_store_get_state_events(store, room_id, type, NULL);
-			for (j = 0; rows != NULL && rows[j] != NULL; j++)
-				g_ptr_array_add(stored->state, g_strdup(rows[j]));
+			g_debug("Could not read the state of %s: %s", room_id, local_error->message);
+			g_clear_error(&local_error);
 		}
+		for (i = 0; rows != NULL && rows[i] != NULL; i++)
+			g_ptr_array_add(stored->state, rows[i]);   /* takes the string */
 
 		/* Room account data. */
 		types = matrix_json_get_array(summary, "account_data_types");

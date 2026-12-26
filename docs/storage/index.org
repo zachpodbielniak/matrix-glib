@@ -135,6 +135,8 @@ Each room's timeline is a strictly ordered sequence of positions (=gint64=).
 
 Pickles are crypto state already encrypted with a pickle key (=MATRIX_PICKLE_KEY_LEN=, 32 bytes, kept in the secret store). Kinds are short names such as =olm_account=, =olm_session=, =megolm_inbound=, =megolm_outbound=. Free returned pickles with =matrix_secure_free_string()=.
 
+One kind is not crypto state: =client.outbox=, the send queue's unsent messages ([[file:../client/index.org][client]]). They are the user's own text as JSON, with no key material, protected by the store's own encryption as the event index is.
+
 * MatrixStoreSql
 
 #+begin_src c

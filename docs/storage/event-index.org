@@ -71,12 +71,12 @@ Every place a timeline learns something calls =matrix_client_index_event()= (=sr
 | restored from the store, or paginated | rows (an upsert, harmless if already there) |
 | an encrypted event decrypts, now or when its key arrives | its row appears |
 | a valid edit is applied (same sender, same type) | the target's row gets the new text |
-| a redaction is applied | the row is removed |
+| a redaction is applied | the row is removed, also when the message is only in the store; for a redacted edit the row has the original text again |
 | leaving or forgetting a room | every row of the room is removed |
 
 ** Stored history
 
-=matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It reads =MATRIX_EVENT_INDEXER_CHUNK= (100) stored events at a time on the index's thread, and decrypts and queues each chunk on the main loop between reads.
+=matrix_client_index_history_async(client, NULL, ...)= walks what the store already holds, for rooms whose timeline was never opened since indexing was turned on. It reads =MATRIX_EVENT_INDEXER_CHUNK= (100) stored events at a time on the index's thread, and decrypts and queues each chunk on the main loop between reads. Redactions it passes are applied to the older events they name, by the timeline's rule (the sender, or who may redact others): the event is stripped in the store and gets no row, and a redacted edit does not count. Test: =/event-index/history-redacted=.
 
 - It reads each room newest first, so an edit is seen before the message it edits. Edits are kept per (message, sender), the newest of each by =origin_server_ts=, and only the one from the message's own sender is applied when the message comes up (an encrypted message only takes an encrypted edit, as in the timeline): a newer fake edit from another user can no longer hide the author's real edit from the index (=/event-index/history=).
 - Encrypted messages are decrypted with the keys this device holds (=matrix_encryptor_process_event()=, not live: in-room verification messages are never acted on). Messages whose keys are missing are skipped; they get their row later, when a timeline decrypts them.

@@ -851,6 +851,106 @@ test_request_timeout(void)
 	mock_homeserver_free(mock);
 }
 
+/* Refuses the token it is sent; meanwhile the transport got a new one
+ * (as when a refresh for another request ends while this one is out). */
+static void
+refuse_replaced_token(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar refusal[] = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\"}";
+	static const gchar ok[] = "{\"ok\":true}";
+	gboolean current;
+
+	current = g_strcmp0(request->authorization, "Bearer new") == 0;
+	if (!current)
+		matrix_http_set_access_token((MatrixHttp *)user_data, "new");
+	soup_server_message_set_status(msg, current ? 200 : 401, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, current ? ok : refusal,
+	                                 current ? strlen(ok) : strlen(refusal));
+}
+
+/* Says "slow down" and, like above, a refresh ends during the wait. */
+static void
+limit_and_replace_token(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar limited[] = "{\"errcode\":\"M_LIMIT_EXCEEDED\",\"error\":\"slow\",\"retry_after_ms\":10}";
+	static const gchar ok[] = "{\"ok\":true}";
+	gboolean current;
+
+	current = g_strcmp0(request->authorization, "Bearer new") == 0;
+	matrix_http_set_access_token((MatrixHttp *)user_data, "new");
+	soup_server_message_set_status(msg, current ? 200 : 429, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, current ? ok : limited,
+	                                 current ? strlen(ok) : strlen(limited));
+}
+
+/* Takes the session away while the request is out, then refuses it. */
+static void
+refuse_after_clear(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	static const gchar refusal[] = "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"gone\"}";
+
+	matrix_http_set_access_token((MatrixHttp *)user_data, NULL);
+	soup_server_message_set_status(msg, 401, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, refusal, strlen(refusal));
+}
+
+/*
+ * The refusal of a token that was replaced meanwhile says nothing about
+ * the session: the request goes out again with the current one and
+ * ::token-invalid is not emitted.  It used to be, and a client without a
+ * refresh in progress then took the account for signed out.
+ */
+static void
+test_superseded_token(void)
+{
+	static const gchar * const paths[] = { "/_matrix/client/v3/one", "/_matrix/client/v3/two" };
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GError) error = NULL;
+	gint signalled = 0;
+	guint i;
+
+	mock = mock_homeserver_new();
+	http = mock_http_new(mock);
+	g_signal_connect(http, "token-invalid", G_CALLBACK(on_token_invalid), &signalled);
+	mock_homeserver_add_handler(mock, "GET", paths[0], refuse_replaced_token, http);
+	mock_homeserver_add_handler(mock, "GET", paths[1], limit_and_replace_token, http);
+	for (i = 0; i < G_N_ELEMENTS(paths); i++)
+	{
+		g_autoptr(JsonNode) node = NULL;
+
+		matrix_http_set_access_token(http, "old");
+		node = do_request(http, "GET", paths[i], NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(node);
+		g_assert_cmpuint(mock_homeserver_count(mock, paths[i]), ==, 2);
+		g_assert_cmpstr(mock_homeserver_last(mock, paths[i])->authorization, ==, "Bearer new");
+		g_assert_cmpint(signalled, ==, 0);
+	}
+
+	/* no session any more: the request fails, the signal stays silent */
+	matrix_http_set_access_token(http, "old");
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/three", refuse_after_clear, http);
+	g_assert_null(do_request(http, "GET", "/_matrix/client/v3/three", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL,
+	                         &error));
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_UNKNOWN_TOKEN);
+	g_assert_cmpuint(mock_homeserver_count(mock, "/_matrix/client/v3/three"), ==, 1);
+	g_assert_cmpint(signalled, ==, 0);
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int   argc,
@@ -874,5 +974,6 @@ main(
 	g_test_add_func("/http/proxy/no-direct-fallback", test_proxy_no_direct_fallback);
 	g_test_add_func("/http/proxy/used", test_proxy_used);
 	g_test_add_func("/http/timeout", test_request_timeout);
+	g_test_add_func("/http/superseded-token", test_superseded_token);
 	return g_test_run();
 }

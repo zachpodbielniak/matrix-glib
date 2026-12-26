@@ -663,6 +663,57 @@ test_trust_policy(void)
 	call_teardown(&c);
 }
 
+static void
+on_key_sent_count(
+	MatrixRtcKeyExchange *keys,
+	guint                 index,
+	guint                 devices,
+	gpointer              user_data
+){
+	*(guint *)user_data += devices;
+}
+
+/* A key that did not get out (the server fails the send)
+ * is sent again, and only a send that worked is announced. */
+static void
+test_send_retried(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+	gint64 deadline;
+	guint sent;
+
+	call_setup(&c, TRUE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	alice_id = identity_of(&c.alice);
+	sent = 0;
+	g_signal_connect(c.alice.keys, "key-sent", G_CALLBACK(on_key_sent_count), &sent);
+	c.server->fail_to_device = 1;
+	start_keys(&c.alice);
+	while (c.server->fail_to_device > 0)
+		g_main_context_iteration(NULL, TRUE);
+	spin_ms(100);
+	g_assert_cmpuint(sent, ==, 0);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (sent == 0)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_assert_cmpuint(sent, ==, 1);
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
+	start_keys(&c.bob);
+	sync_all(&c);
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	/* it has arrived: no more tries */
+	spin_ms(2500);
+	g_assert_cmpuint(sent, ==, 1);
+	call_teardown(&c);
+}
+
 /* Starts @member's keys alone, so that the @failures the server has for
  * to-device messages are all hers, and waits for the last of them. */
 static void
@@ -1240,6 +1291,7 @@ main(
 	g_test_add_func("/rtc/keys/only-members", test_reject_non_members);
 	g_test_add_func("/rtc/keys/cleartext-rejected", test_reject_cleartext);
 	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
+	g_test_add_func("/rtc/keys/send-retried", test_send_retried);
 	g_test_add_func("/rtc/keys/failed-send-again", test_failed_send_again);
 	g_test_add_func("/rtc/keys/unreached-again", test_unreached_again);
 	g_test_add_func("/rtc/keys/leaver-not-owed", test_leaver_not_owed);

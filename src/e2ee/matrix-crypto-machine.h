@@ -493,6 +493,11 @@ matrix_crypto_machine_unlock_secret_storage_finish(
 );
 
 gboolean
+matrix_crypto_machine_is_secret_storage_open(
+	MatrixCryptoMachine *self
+);
+
+gboolean
 matrix_crypto_machine_request_secrets(
 	MatrixCryptoMachine *self,
 	GError             **error
@@ -535,6 +540,37 @@ matrix_crypto_machine_create_key_backup_async(
 
 gchar *
 matrix_crypto_machine_create_key_backup_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_create_key_backup_stored_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gchar *
+matrix_crypto_machine_create_key_backup_stored_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	gboolean            *key_stored,
+	GError             **error
+);
+
+void
+matrix_crypto_machine_store_backup_key_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+);
+
+gboolean
+matrix_crypto_machine_store_backup_key_finish(
 	MatrixCryptoMachine *self,
 	GAsyncResult        *result,
 	GError             **error

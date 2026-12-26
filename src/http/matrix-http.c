@@ -1205,7 +1205,9 @@ typedef struct
 	GCancellable    *outer;       /* the caller's cancellable */
 	gulong           outer_handler;
 	gboolean         timed_out;
+	gboolean         session_token; /* @token is the transport's own, not an override */
 	gboolean         token_retried; /* sent again once with a refreshed token */
+	gboolean         superseded_retried; /* sent again once because its token had been replaced */
 	GError          *parked_error;  /* its M_UNKNOWN_TOKEN, while it waits for the refresh */
 } RequestData;
 
@@ -1271,6 +1273,43 @@ request_data_free(
 	g_clear_object(&data->stream);
 	g_clear_error(&data->parked_error);
 	g_free(data);
+}
+
+/*
+ * request_data_clear_deadline:
+ * The attempt is over (its body is read): its deadline must not fire
+ * into what follows, a wait for a retry or for a token refresh, where it
+ * would cancel @op, and with it every later attempt.
+ */
+static void
+request_data_clear_deadline(
+	RequestData *data
+){
+	if (data->deadline_source == NULL)
+		return;
+	g_source_destroy(data->deadline_source);
+	g_clear_pointer(&data->deadline_source, g_source_unref);
+}
+
+/*
+ * token_is_current:
+ * Whether the token this attempt carried is still the transport's.  A
+ * token that was replaced (a refresh finished while the request was on
+ * its way), an override, or one of a session that is gone says nothing
+ * about the current session when the server refuses it.
+ */
+static gboolean
+token_is_current(
+	RequestData *data
+){
+	const gchar *current;
+	gsize len;
+
+	current = data->self->access_token;
+	if (data->token == NULL || current == NULL)
+		return FALSE;
+	len = strlen(current);
+	return strlen(data->token) == len && matrix_secure_equal(data->token, current, len);
 }
 
 static void start_attempt(GTask *task);
@@ -1365,12 +1404,6 @@ schedule_retry(
 	context = g_task_get_context(task);
 	cancellable = g_task_get_cancellable(task);
 
-	/* The finished attempt's deadline must not cut the next one. */
-	if (data->deadline_source != NULL)
-	{
-		g_source_destroy(data->deadline_source);
-		g_clear_pointer(&data->deadline_source, g_source_unref);
-	}
 
 	data->timeout_source = g_timeout_source_new(delay_ms);
 	g_source_set_callback(data->timeout_source, on_retry_timeout, task, NULL);
@@ -1431,8 +1464,9 @@ error_from_response(
 		safe_code = matrix_sanitize_server_text(errcode);
 		safe_text = matrix_sanitize_server_text(matrix_json_object_get_string(object, "error"));
 
-		/* Tell the client its token is gone (and whether to refresh). */
-		if (code == MATRIX_SERVER_ERROR_UNKNOWN_TOKEN && data->token != NULL)
+		/* Tell the client its token is gone (and whether to refresh);
+		 * the refusal of a token it no longer uses is not news. */
+		if (code == MATRIX_SERVER_ERROR_UNKNOWN_TOKEN && token_is_current(data))
 		{
 			JsonNode *soft;
 			gboolean soft_logout;
@@ -1567,6 +1601,7 @@ finish_response(
 	ParseJob *job;
 
 	data = g_task_get_task_data(task);
+	request_data_clear_deadline(data);
 
 	g_debug("%s %s -> HTTP %u (%u bytes)", data->method, g_uri_get_path(data->uri),
 	        data->status, (guint)data->len);
@@ -1682,7 +1717,24 @@ finish_parsed(
 	}
 
 	{
-		GError *error = error_from_response(data, root);
+		GError *error;
+
+		/* The token was replaced while this request was under way: it
+		 * goes out again with the current one, once, and nobody is told
+		 * that a token is invalid. */
+		if (matrix_server_error_from_errcode(matrix_json_object_get_string(object, "errcode")) ==
+		    MATRIX_SERVER_ERROR_UNKNOWN_TOKEN && data->session_token && data->token != NULL &&
+		    data->self->access_token != NULL && !token_is_current(data) && !data->superseded_retried)
+		{
+			g_debug("%s %s: sent with a replaced access token; sending again", data->method,
+			        g_uri_get_path(data->uri));
+			data->superseded_retried = TRUE;
+			request_data_reset_buffer(data);
+			start_attempt(task);
+			return;
+		}
+
+		error = error_from_response(data, root);
 
 		/* An expired token while the client refreshes it (its
 		 * ::token-invalid handler, run inside error_from_response(),
@@ -1780,15 +1832,9 @@ matrix_http_end_token_refresh_internal(
 
 		if (refreshed && self->access_token != NULL && !g_cancellable_is_cancelled(g_task_get_cancellable(task)))
 		{
-			g_clear_pointer(&data->token, matrix_secure_free_string);
-			data->token = g_strdup(self->access_token);
+			/* start_attempt() takes the new token */
 			data->token_retried = TRUE;
 			g_clear_error(&data->parked_error);
-			if (data->deadline_source != NULL)
-			{
-				g_source_destroy(data->deadline_source);
-				g_clear_pointer(&data->deadline_source, g_source_unref);
-			}
 			request_data_clear_sources(data);
 			start_attempt(task);
 		}
@@ -2194,6 +2240,18 @@ start_attempt(
 		return;
 	}
 
+	/* What the last attempt got is not this one's result: an attempt
+	 * that fails without an answer reports status 0. */
+	data->status = 0;
+
+	/* A retry may start long after the request was made: it carries the
+	 * token of now, not one that a refresh replaced meanwhile. */
+	if (data->session_token && data->token != NULL && data->self->access_token != NULL && !token_is_current(data))
+	{
+		g_clear_pointer(&data->token, matrix_secure_free_string);
+		data->token = g_strdup(data->self->access_token);
+	}
+
 	g_clear_object(&data->msg);
 	data->msg = soup_message_new_from_uri(data->method, data->uri);
 	if (data->msg == NULL)
@@ -2223,11 +2281,7 @@ start_attempt(
 		soup_message_set_request_body_from_bytes(data->msg, data->content_type, data->body);
 
 	/* The deadline covers this attempt: connect, send, read. */
-	if (data->deadline_source != NULL)
-	{
-		g_source_destroy(data->deadline_source);
-		g_clear_pointer(&data->deadline_source, g_source_unref);
-	}
+	request_data_clear_deadline(data);
 	if (data->timeout_ms > 0)
 	{
 		data->deadline_source = g_timeout_source_new(data->timeout_ms);
@@ -2317,7 +2371,10 @@ send_common(
 	token = token_override != NULL ? token_override : self->access_token;
 	if (token != NULL && !(flags & (MATRIX_HTTP_FLAG_NO_AUTH | MATRIX_HTTP_FLAG_FOLLOW_REDIRECT)) &&
 	    uri_same_origin(uri, self->homeserver_uri))
+	{
 		data->token = g_strdup(token);
+		data->session_token = token_override == NULL;
+	}
 
 	start_attempt(task);
 }

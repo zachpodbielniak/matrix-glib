@@ -22,7 +22,9 @@ G_BEGIN_DECLS
 G_DECLARE_FINAL_TYPE(MatrixRtcLivekitSignal, matrix_rtc_livekit_signal, MATRIX_RTC, LIVEKIT_SIGNAL, GObject)
 
 G_GNUC_INTERNAL MatrixRtcLivekitSignal *
-matrix_rtc_livekit_signal_new(void);
+matrix_rtc_livekit_signal_new(
+	const gchar *proxy
+);
 
 G_GNUC_INTERNAL gchar *
 matrix_rtc_livekit_signal_build_url(

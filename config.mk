@@ -10,7 +10,7 @@
 # ── Project ────────────────────────────────────────────────────────────
 PROJECT_NAME  = matrix-glib
 VERSION_MAJOR = 0
-VERSION_MINOR = 24
+VERSION_MINOR = 25
 VERSION_MICRO = 1
 VERSION       = $(VERSION_MAJOR).$(VERSION_MINOR).$(VERSION_MICRO)
 
@@ -89,7 +89,7 @@ BUILD_FLAGS_STAMP = $(OUTDIR)/.build-flags
 #
 #   glib/gobject/gio  - everything
 #   libsoup-3.0       - client-server API transport
-#   json-glib-1.0     - event and API bodies
+#   json-glib-1.0     - event and API bodies (1.10 or later: strict parsing)
 #   libcrypto         - AES-CTR/HMAC/HKDF/PBKDF2/SHA-256 (attachments,
 #                       SSSS, key backup); Olm/Megolm/SAS come from vodozemac
 #   libsecret-1       - MatrixSecretStore default backend

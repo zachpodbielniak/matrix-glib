@@ -152,6 +152,71 @@ test_room_names(void)
 
 /* ── Power levels ────────────────────────────────────────────────────── */
 
+#define REDACT(id, sender, target) \
+	"{\"type\":\"m.room.redaction\",\"event_id\":\"" id "\",\"sender\":\"" sender "\",\"origin_server_ts\":9," \
+	"\"redacts\":\"" target "\",\"content\":{\"redacts\":\"" target "\"}}"
+
+/*
+ * Redacted state is not shown any more: the room's name, a member's
+ * display name.  Not when the sender may not redact it, encryption never
+ * goes away, and a restart does not bring the text back.
+ */
+static void
+test_state_redacted(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRoom *r;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL,
+	          STATE("m.room.create", "", "$c", "@alice:example.org", "{\"room_version\":\"10\"}") ","
+	          STATE("m.room.power_levels", "", "$pl", "@alice:example.org",
+	                "{\"users\":{\"@alice:example.org\":100},\"redact\":50}") ","
+	          STATE("m.room.encryption", "", "$enc", "@alice:example.org", "{\"algorithm\":\"m.megolm.v1.aes-sha2\"}") ","
+	          STATE("m.room.name", "", "$n", "@alice:example.org", "{\"name\":\"Rude name\"}") ","
+	          MEMBER("@alice:example.org", "", "join", "$a") ","
+	          MEMBER("@bob:example.org", NAMED("Rude Bob"), "join", "$b"), NULL);
+	r = room(&f);
+	(void)matrix_room_get_timeline(r);
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Rude name");
+
+	feed_room(&f, NULL, NULL, REDACT("$r0", "@bob:example.org", "$n"));
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Rude name");
+
+	feed_room(&f, NULL, NULL, REDACT("$r1", "@alice:example.org", "$n") ","
+	                          REDACT("$r2", "@alice:example.org", "$b") ","
+	                          REDACT("$r3", "@alice:example.org", "$enc"));
+	g_assert_null(matrix_room_get_name(r));
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "@bob:example.org");
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                "@bob:example.org");
+	g_assert_cmpint(matrix_room_member_get_membership(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                MATRIX_MEMBERSHIP_JOIN);
+	g_assert_true(matrix_room_is_encrypted(r));
+
+	/* a name that came in the timeline, so both hold the same event */
+	feed_room(&f, NULL, NULL, STATE("m.room.name", "", "$n2", "@alice:example.org", "{\"name\":\"Again\"}"));
+	g_assert_cmpstr(matrix_room_get_name(r), ==, "Again");
+	feed_room(&f, NULL, NULL, REDACT("$r4", "@alice:example.org", "$n2"));
+	g_assert_null(matrix_room_get_name(r));
+
+	http = mock_http_new(f.mock);
+	restored = matrix_client_new(http, NULL, f.store);
+	g_assert_true(matrix_client_load_from_store(restored, &error));
+	g_assert_no_error(error);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_nonnull(r);
+	g_assert_null(matrix_room_get_name(r));
+	g_assert_cmpstr(matrix_room_member_get_display_name(matrix_room_get_member(r, "@bob:example.org")), ==,
+	                "@bob:example.org");
+	g_assert_true(matrix_room_is_encrypted(r));
+	g_clear_object(&restored);
+	teardown(&f);
+}
+
 static void
 test_power_levels(void)
 {
@@ -802,6 +867,57 @@ test_own_receipts_restored(void)
 	teardown(&f);
 }
 
+/*
+ * A room with more state event types than one store value could list:
+ * the sync still commits (it was refused, and came back for ever, for
+ * every room), and a restart reads all of the state back.
+ */
+static void
+test_state_types_unbounded(void)
+{
+	RoomFixture f;
+	g_autoptr(GString) sync = NULL;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autofree gchar *summary = NULL;
+	g_autofree gchar *last_type = NULL;
+	g_autofree gchar *filler = NULL;
+	MatrixRoom *r;
+	guint n;
+	guint i;
+
+	/* each type costs six bytes per control character once serialised */
+	n = MATRIX_STORE_MAX_VALUE / (200 * 6) + 10;
+	filler = g_malloc(200 * 6 + 1);
+	for (i = 0; i < 200; i++)
+		memcpy(filler + i * 6, "\\u0001", 6);
+	filler[200 * 6] = '\0';
+	sync = g_string_new("{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	                    STATE("m.room.name", "", "$n", "@alice:example.org", "{\"name\":\"Big\"}"));
+	for (i = 0; i < n; i++)
+		g_string_append_printf(sync, ",{\"type\":\"t%u.%s\",\"state_key\":\"\",\"event_id\":\"$s%u\","
+		                       "\"sender\":\"@bob:example.org\",\"origin_server_ts\":1,\"content\":{}}", i, filler, i);
+	g_string_append(sync, "]}}}}}");
+
+	setup(&f, NULL);
+	feed(&f, sync->str);   /* asserts success */
+	r = room(&f);
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "Big");
+	summary = matrix_store_get_value(f.store, MATRIX_STORE_KEY_ROOM_PREFIX ROOM, NULL);
+	g_assert_nonnull(summary);
+	g_assert_cmpuint(strlen(summary), <, 4096);
+
+	restored = restore_client(&f);
+	r = matrix_client_get_room(restored, ROOM);
+	g_assert_cmpstr(matrix_room_get_display_name(r), ==, "Big");
+	{
+		g_autofree gchar *raw = g_strnfill(200, '\x01');
+
+		last_type = g_strdup_printf("t%u.%s", n - 1, raw);
+	}
+	g_assert_nonnull(matrix_room_get_state_event(r, last_type, ""));
+	teardown(&f);
+}
+
 /* An invite's stripped state, as rooms.invite.ROOM gives it. */
 #define INVITE_SYNC(batch, events) \
 	"{\"next_batch\":\"" batch "\",\"rooms\":{\"invite\":{\"" ROOM "\":{\"invite_state\":{\"events\":[" \
@@ -1430,6 +1546,7 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/room/names", test_room_names);
+	g_test_add_func("/room/state-redacted", test_state_redacted);
 	g_test_add_func("/room/power-levels", test_power_levels);
 	g_test_add_func("/room/encryption-sticky", test_encryption_sticky);
 	g_test_add_func("/room/relations", test_relations);
@@ -1441,6 +1558,7 @@ main(
 	g_test_add_func("/room/pagination-across-gap", test_pagination_across_gap);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
+	g_test_add_func("/room/state-types-unbounded", test_state_types_unbounded);
 	g_test_add_func("/room/invite-sender", test_invite_sender);
 	g_test_add_func("/room/tombstone-full-state", test_tombstone_full_state);
 	g_test_add_func("/room/rederive-after-invite", test_rederive_after_invite);

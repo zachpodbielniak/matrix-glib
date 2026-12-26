@@ -326,7 +326,8 @@ matrix_rtc_key_exchange_class_init(
 	 * @index: our key index
 	 * @devices: how many devices it was sent to
 	 *
-	 * Emitted after our key was handed to devices.
+	 * Emitted when the server took our key for these devices.  A device that
+	 * could not be reached is not counted; it is sent the key again.
 	 */
 	signals[SIGNAL_KEY_SENT] = g_signal_new("key-sent", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
@@ -675,6 +676,7 @@ on_key_sent(
 	g_autoptr(GPtrArray) unreached = NULL;
 	g_autoptr(GError) error = NULL;
 	gboolean sent;
+	guint reached = 0;
 	guint i;
 
 	d = user_data;
@@ -691,7 +693,12 @@ on_key_sent(
 		m = g_ptr_array_index(d->memberships, i);
 		if (!sent || g_ptr_array_find_with_equal_func(unreached, m, is_device_of, NULL))
 			owe(d->self, m, d->index, TRUE);
+		else
+			reached++;
 	}
+	/* said once the server has it, not when it is on its way */
+	if (reached > 0)
+		g_signal_emit(d->self, signals[SIGNAL_KEY_SENT], 0, d->index, reached);
 	send_data_free(d);
 }
 
@@ -794,7 +801,6 @@ send_key(
 		matrix_crypto_machine_send_encrypted_to_device_async(machine, devices, MATRIX_RTC_ENCRYPTION_KEYS_TYPE,
 		                                                     content, NULL, on_key_sent, sending);
 		matrix_rtc_json_wipe(content);
-		g_signal_emit(self, signals[SIGNAL_KEY_SENT], 0, (guint)self->index, devices->len);
 	}
 	if (d != NULL)
 		send_data_free(d);

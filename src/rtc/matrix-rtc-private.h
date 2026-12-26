@@ -25,6 +25,8 @@ G_BEGIN_DECLS
 #define MATRIX_RTC_MAX_URL_LEN         (2048)
 #define MATRIX_RTC_MAX_TRANSPORTS      (16)
 #define MATRIX_RTC_MAX_MEMBERSHIPS     (1024)
+/* Active memberships of one user (a device each). */
+#define MATRIX_RTC_MAX_USER_MEMBERSHIPS (32)
 #define MATRIX_RTC_MAX_JWT_LEN         (16384)
 #define MATRIX_RTC_MAX_LIFETIME_MS     (G_GINT64_CONSTANT(4) * 60 * 60 * 1000)
 #define MATRIX_RTC_DEFAULT_EXPIRES_MS  (G_GINT64_CONSTANT(4) * 60 * 60 * 1000)

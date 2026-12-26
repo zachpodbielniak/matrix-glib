@@ -250,6 +250,7 @@ apply_backup_version(
 	gboolean key_matches;
 	MatrixKeyBackupState state;
 
+	self->backup_recheck = FALSE;   /* this is the answer it waited for */
 	if (info == NULL)
 	{
 		g_clear_pointer(&self->backup_version, g_free);
@@ -404,6 +405,50 @@ matrix_crypto_machine_check_key_backup_finish(
 
 /* ── Creating a backup ───────────────────────────────────────────────── */
 
+/* What a create task ends with. */
+typedef struct
+{
+	GBytes   *key;          /* wipe-on-free */
+	gchar    *public_key;
+	gboolean  wait_stored;  /* try to store the key also when secret storage is closed, to say so */
+	gchar    *version;      /* once created */
+	gboolean  key_stored;
+} CreateData;
+
+static void
+create_data_free(
+	gpointer data
+){
+	CreateData *cd;
+
+	cd = data;
+	g_clear_pointer(&cd->key, g_bytes_unref);
+	g_free(cd->public_key);
+	g_free(cd->version);
+	g_free(cd);
+}
+
+/* The new backup's key was written to secret storage, or was not.  Either
+ * way the backup exists and is in use. */
+static void
+on_new_key_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	g_autoptr(GError) error = NULL;
+	CreateData *cd;
+
+	task = user_data;
+	cd = g_task_get_task_data(task);
+	cd->key_stored = matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result,
+	                                                                    &error);
+	if (!cd->key_stored)
+		g_message("E2EE: the new key backup's key is not in secret storage: %s", error->message);
+	g_task_return_pointer(task, g_strdup(cd->version), g_free);
+}
+
 static void
 on_backup_created(
 	GObject      *source,
@@ -415,8 +460,7 @@ on_backup_created(
 	g_autoptr(JsonNode) root = NULL;
 	GError *error;
 	const gchar *version;
-	GBytes *key;
-	const gchar *pub;
+	CreateData *cd;
 	GHashTableIter iter;
 	gpointer value;
 
@@ -435,18 +479,18 @@ on_backup_created(
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "No backup version in the response");
 		return;
 	}
-	key = g_object_get_data(G_OBJECT(task), "key");
-	pub = g_object_get_data(G_OBJECT(task), "public-key");
+	cd = g_task_get_task_data(task);
+	cd->version = g_strdup(version);
+	self->backup_recheck = FALSE;
 
 	/* Ours, by construction: enabled; every session must be uploaded. */
 	g_free(self->backup_version);
 	self->backup_version = g_strdup(version);
 	g_free(self->backup_public_key);
-	self->backup_public_key = g_strdup(pub);
+	self->backup_public_key = g_strdup(cd->public_key);
 	g_clear_pointer(&self->backup_key, g_bytes_unref);
-	self->backup_key = g_bytes_ref(key);
-	matrix_crypto_machine_store_secret_internal(self, MATRIX_E2EE_SECRET_BACKUP, key);
-	matrix_crypto_machine_store_in_ssss_internal(self, MATRIX_SECRET_MEGOLM_BACKUP);
+	self->backup_key = g_bytes_ref(cd->key);
+	matrix_crypto_machine_store_secret_internal(self, MATRIX_E2EE_SECRET_BACKUP, cd->key);
 	g_hash_table_iter_init(&iter, self->inbound);
 	while (g_hash_table_iter_next(&iter, NULL, &value))
 	{
@@ -462,8 +506,21 @@ on_backup_created(
 	matrix_crypto_machine_set_backup_state_internal(self, MATRIX_KEY_BACKUP_STATE_ENABLED);
 	save_backup_record(self);
 	matrix_crypto_machine_schedule_backup_internal(self);
+
+	/* Without its key in secret storage the recovery key does not open the
+	 * backup, and a client that ends as soon as this is done must not leave
+	 * it like that: done is when the key was written, or cannot be. */
+	if (cd->wait_stored || self->ssss_key != NULL)
+	{
+		matrix_crypto_machine_store_secret_async_internal(self, MATRIX_SECRET_MEGOLM_BACKUP,
+		                                                  g_task_get_cancellable(task), on_new_key_stored,
+		                                                  g_object_ref(task));
+		return;
+	}
 	g_task_return_pointer(task, g_strdup(version), g_free);
 }
+
+static void create_backup(GTask *task, gboolean wait_stored);
 
 /**
  * matrix_crypto_machine_create_key_backup_async:
@@ -475,8 +532,12 @@ on_backup_created(
  * Creates a new backup version with a fresh decryption key.  Its
  * `auth_data` is signed by this device and, when we hold it, our master
  * key.  The key is kept in the secret store and, if secret storage was
- * created or unlocked in this session, stored there too.  Existing room
- * keys are uploaded in the background.
+ * created or unlocked in this session, stored there too before this ends
+ * (a failure to do so does not make it fail).  Existing room keys are
+ * uploaded in the background.
+ *
+ * Whether the key reached secret storage is not reported; use
+ * matrix_crypto_machine_create_key_backup_stored_async() to know.
  */
 void
 matrix_crypto_machine_create_key_backup_async(
@@ -486,6 +547,53 @@ matrix_crypto_machine_create_key_backup_async(
 	gpointer             user_data
 ){
 	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_create_key_backup_async);
+	create_backup(task, FALSE);
+}
+
+/**
+ * matrix_crypto_machine_create_key_backup_stored_async:
+ * @self: a #MatrixCryptoMachine
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * As matrix_crypto_machine_create_key_backup_async(), but ends only when
+ * the new backup's key was written to secret storage or could not be
+ * (tried again a few times when the failure may pass), and says which.
+ * A backup whose key is not in secret storage cannot be opened with the
+ * recovery key on a new device.  Secret storage has to be open for the
+ * write (matrix_crypto_machine_is_secret_storage_open()): when the account
+ * has one, ask for the recovery key and unlock it first.
+ *
+ * Since: 0.25.0
+ */
+void
+matrix_crypto_machine_create_key_backup_stored_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_create_key_backup_stored_async);
+	create_backup(task, TRUE);
+}
+
+/* Makes the key pair and posts the version (takes @task). */
+static void
+create_backup(
+	GTask    *task,
+	gboolean  wait_stored
+){
+	MatrixCryptoMachine *self;
+	CreateData *cd;
 	g_autoptr(MatrixPkDecryption) decryption = NULL;
 	g_autoptr(GBytes) key = NULL;
 	g_autoptr(JsonObject) body = NULL;
@@ -494,9 +602,7 @@ matrix_crypto_machine_create_key_backup_async(
 	g_autofree gchar *pub = NULL;
 	GError *error;
 
-	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
-	task = g_task_new(self, cancellable, callback, user_data);
-	g_task_set_source_tag(task, matrix_crypto_machine_create_key_backup_async);
+	self = g_task_get_source_object(task);
 	error = NULL;
 	if (!self->ready)
 	{
@@ -535,8 +641,11 @@ matrix_crypto_machine_create_key_backup_async(
 	if (!matrix_crypto_machine_sign_json_internal(self, auth_data, &error))
 		goto fail;
 
-	g_object_set_data_full(G_OBJECT(task), "key", g_bytes_ref(key), (GDestroyNotify)g_bytes_unref);
-	g_object_set_data_full(G_OBJECT(task), "public-key", g_strdup(pub), g_free);
+	cd = g_new0(CreateData, 1);
+	cd->key = g_bytes_ref(key);
+	cd->public_key = g_strdup(pub);
+	cd->wait_stored = wait_stored;
+	g_task_set_task_data(task, cd, create_data_free);
 	node = json_node_new(JSON_NODE_OBJECT);
 	json_node_set_object(node, body);
 	matrix_crypto_machine_request_internal(self, "POST", "/_matrix/client/v3/room_keys/version", NULL, node,
@@ -569,13 +678,153 @@ matrix_crypto_machine_create_key_backup_finish(
 	return g_task_propagate_pointer(G_TASK(result), error);
 }
 
+/**
+ * matrix_crypto_machine_create_key_backup_stored_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @key_stored: (out) (optional): whether the backup's key is in secret
+ *   storage now
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_crypto_machine_create_key_backup_stored_async().  A
+ * backup that was created is in use even if its key could not be stored:
+ * the result is the version then, with @key_stored %FALSE, and the
+ * application should say so and try
+ * matrix_crypto_machine_store_backup_key_async() again once secret storage
+ * is open.
+ *
+ * Returns: (transfer full) (nullable): the new backup version, or %NULL
+ *   when none was created
+ *
+ * Since: 0.25.0
+ */
+gchar *
+matrix_crypto_machine_create_key_backup_stored_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	gboolean            *key_stored,
+	GError             **error
+){
+	CreateData *cd;
+
+	if (key_stored != NULL)
+		*key_stored = FALSE;
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	g_return_val_if_fail(g_async_result_is_tagged(result, matrix_crypto_machine_create_key_backup_stored_async), NULL);
+	cd = g_task_get_task_data(G_TASK(result));
+	if (key_stored != NULL && cd != NULL)
+		*key_stored = cd->key_stored;
+	return g_task_propagate_pointer(G_TASK(result), error);
+}
+
+static void
+on_backup_key_stored(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = NULL;
+	GError *error;
+
+	task = user_data;
+	error = NULL;
+	if (matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+		g_task_return_boolean(task, TRUE);
+	else
+		g_task_return_error(task, error);
+}
+
+/**
+ * matrix_crypto_machine_store_backup_key_async:
+ * @self: a #MatrixCryptoMachine
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: called when done
+ * @user_data: data for @callback
+ *
+ * Writes the key of the current backup to secret storage, for a backup
+ * whose key did not get there when it was created (secret storage was
+ * locked, or the write failed).  Fails with %MATRIX_ERROR_KEY when this
+ * device does not hold the key of the backup in use or secret storage is
+ * not open, and with %MATRIX_ERROR_UNTRUSTED when another client made
+ * another secret storage key the default one since it was opened: it is
+ * closed then, and has to be unlocked with the new recovery key.  A
+ * failure that may pass is tried again a few times before it is reported.
+ *
+ * Since: 0.25.0
+ */
+void
+matrix_crypto_machine_store_backup_key_async(
+	MatrixCryptoMachine *self,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+
+	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_store_backup_key_async);
+	if (!self->ready)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "The machine is not started");
+		g_object_unref(task);
+		return;
+	}
+	if (self->backup_key == NULL || self->backup_state != MATRIX_KEY_BACKUP_STATE_ENABLED)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY,
+		                        "This device does not hold the key of the current key backup");
+		g_object_unref(task);
+		return;
+	}
+	matrix_crypto_machine_store_secret_async_internal(self, MATRIX_SECRET_MEGOLM_BACKUP, cancellable,
+	                                                  on_backup_key_stored, task);
+}
+
+/**
+ * matrix_crypto_machine_store_backup_key_finish:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Finishes matrix_crypto_machine_store_backup_key_async().
+ *
+ * Returns: %TRUE if the key is in secret storage
+ *
+ * Since: 0.25.0
+ */
+gboolean
+matrix_crypto_machine_store_backup_key_finish(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
 /* ── Uploading ───────────────────────────────────────────────────────── */
 
-/* The encrypted session_data of one session, or NULL. */
+/* Whether room keys may go to the backup we know of now: only then may
+ * anything be encrypted to its public key. */
+static gboolean
+backup_accepts_uploads(
+	MatrixCryptoMachine *self
+){
+	return (self->backup_state == MATRIX_KEY_BACKUP_STATE_ENABLED ||
+	        self->backup_state == MATRIX_KEY_BACKUP_STATE_TRUSTED_NO_KEY) &&
+	       self->backup_public_key != NULL && self->backup_version != NULL;
+}
+
+/* The encrypted session_data of one session for the backup whose public
+ * key is @public_key, or NULL. */
 static JsonObject *
 encrypt_session(
 	MatrixCryptoMachine *self,
 	MatrixInboundEntry  *entry,
+	const gchar         *public_key,
 	GError             **error
 ){
 	g_autoptr(JsonObject) plain = NULL;
@@ -611,7 +860,7 @@ encrypt_session(
 	matrix_e2ee_json_wipe_object(plain);
 	plaintext = matrix_secure_bytes_new(json, strlen(json));
 	matrix_secure_wipe(json, strlen(json));
-	if (!matrix_crypto_provider_pk_encrypt(self->provider, self->backup_public_key, plaintext, &ciphertext, &mac,
+	if (!matrix_crypto_provider_pk_encrypt(self->provider, public_key, plaintext, &ciphertext, &mac,
 	                                       &ephemeral, error))
 		return NULL;
 	out = json_object_new();
@@ -623,8 +872,10 @@ encrypt_session(
 
 typedef struct
 {
-	GPtrArray *batch;     /* MatrixInboundEntry* in flight (borrowed by key) */
-	GPtrArray *keys;      /* their table keys */
+	GPtrArray *keys;       /* table keys of the entries in flight */
+	GPtrArray *sessions;   /* MatrixMegolmInboundSession*: what was encrypted for each */
+	gchar     *version;    /* the backup the request in flight is for */
+	gchar     *public_key;
 	guint      uploaded;
 } UploadData;
 
@@ -635,12 +886,69 @@ upload_data_free(
 	UploadData *ud;
 
 	ud = data;
-	g_ptr_array_unref(ud->batch);
 	g_ptr_array_unref(ud->keys);
+	g_ptr_array_unref(ud->sessions);
+	g_free(ud->version);
+	g_free(ud->public_key);
 	g_free(ud);
 }
 
 static void upload_batch(GTask *task);
+
+/* Whether the backup is still the one the request in flight was for: a
+ * version check may have been answered while it was on its way. */
+static gboolean
+same_backup(
+	MatrixCryptoMachine *self,
+	UploadData          *ud
+){
+	return g_strcmp0(ud->version, self->backup_version) == 0 &&
+	       g_strcmp0(ud->public_key, self->backup_public_key) == 0;
+}
+
+/* Puts off the next automatic try (matrix_crypto_machine_after_sync_internal()),
+ * longer after every failure in a row. */
+static void
+backup_back_off(
+	MatrixCryptoMachine *self
+){
+	self->backup_retry_s = CLAMP(self->backup_retry_s * 2, MATRIX_E2EE_BACKUP_RETRY_MIN_S,
+	                             MATRIX_E2EE_BACKUP_RETRY_MAX_S);
+	self->backup_retry_us = g_get_monotonic_time() + (gint64)self->backup_retry_s * G_USEC_PER_SEC;
+}
+
+static void
+on_backup_rechecked(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	g_autoptr(GError) error = NULL;
+
+	(void)user_data;
+	self = MATRIX_CRYPTO_MACHINE(source);
+	(void)matrix_crypto_machine_check_key_backup_finish(self, result, &error);
+	if (error == NULL)
+		return;   /* trusted: the check scheduled the upload */
+	g_debug("E2EE: could not check the key backup again: %s", error->message);
+	backup_back_off(self);
+}
+
+/*
+ * matrix_crypto_machine_recheck_backup_internal:
+ *
+ * Asks for the current backup after the server refused an upload because
+ * the version is gone (the backup was reset by another client).  Until it
+ * is known no key is backed up; if the new one is trusted, checking it
+ * starts the upload again.
+ */
+void
+matrix_crypto_machine_recheck_backup_internal(
+	MatrixCryptoMachine *self
+){
+	matrix_crypto_machine_check_key_backup_async(self, NULL, on_backup_rechecked, NULL);
+}
 
 static void
 on_batch_uploaded(
@@ -653,6 +961,7 @@ on_batch_uploaded(
 	UploadData *ud;
 	g_autoptr(JsonNode) root = NULL;
 	GError *error;
+	gboolean gone;
 	guint i;
 
 	self = MATRIX_CRYPTO_MACHINE(source);
@@ -662,24 +971,47 @@ on_batch_uploaded(
 	root = matrix_crypto_machine_request_finish_internal(self, result, &error);
 	if (root == NULL)
 	{
+		gone = g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION) ||
+		       g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND);
+		if (gone && !same_backup(self, ud) && backup_accepts_uploads(self))
+		{
+			/* the replacement is known already: on with that one */
+			g_error_free(error);
+			upload_batch(task);
+			return;
+		}
 		self->backup_uploading = FALSE;
 		/* The backup changed or went under us: it must be checked
 		 * again.  Any other failure (a dropped connection, a 5xx)
 		 * says nothing about it and used to end the backing up of
 		 * keys for the whole run. */
-		if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_WRONG_ROOM_KEYS_VERSION) ||
-		    g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+		if (gone && same_backup(self, ud) && backup_accepts_uploads(self))
+		{
 			matrix_crypto_machine_set_backup_state_internal(self, MATRIX_KEY_BACKUP_STATE_UNKNOWN);
+			/* Nobody else asks: keys would silently stay out of the
+			 * backup.  At once the first time, then with the back-off
+			 * of failed uploads: a server that names a version and
+			 * refuses it must not have us ask in a loop. */
+			self->backup_recheck = TRUE;
+			if (self->backup_retry_s == 0)
+				matrix_crypto_machine_recheck_backup_internal(self);
+			else if (self->backup_retry_us == 0)
+				self->backup_retry_us = g_get_monotonic_time() +
+				                        (gint64)self->backup_retry_s * G_USEC_PER_SEC;
+		}
 		g_task_return_error(task, error);
 		g_object_unref(task);
 		return;
 	}
-	for (i = 0; i < ud->keys->len; i++)
+	/* Only what was sent is backed up, and only in the backup it was sent
+	 * to: an entry may have been replaced by a better copy of the session,
+	 * or the version by a new one, while the request was on its way. */
+	for (i = 0; i < ud->keys->len && same_backup(self, ud); i++)
 	{
 		MatrixInboundEntry *entry;
 
 		entry = g_hash_table_lookup(self->inbound, g_ptr_array_index(ud->keys, i));
-		if (entry != NULL && !entry->backed_up)
+		if (entry != NULL && !entry->backed_up && entry->session == g_ptr_array_index(ud->sessions, i))
 		{
 			entry->backed_up = TRUE;
 			matrix_crypto_machine_save_inbound_internal(self, entry);
@@ -689,6 +1021,10 @@ on_batch_uploaded(
 	upload_batch(task);
 }
 
+/* Sends the next batch, or finishes @task (taken) when there is none.
+ * Trust is decided anew for every batch: the backup may have been replaced
+ * by one the server made up while the last was on its way, and its key
+ * would open every session sent from then on. */
 static void
 upload_batch(
 	GTask *task
@@ -706,6 +1042,19 @@ upload_batch(
 	self = g_task_get_source_object(task);
 	ud = g_task_get_task_data(task);
 	g_ptr_array_set_size(ud->keys, 0);
+	g_ptr_array_set_size(ud->sessions, 0);
+	if (!backup_accepts_uploads(self))
+	{
+		self->backup_uploading = FALSE;
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "The key backup was replaced by one that is not trusted");
+		g_object_unref(task);
+		return;
+	}
+	g_free(ud->version);
+	ud->version = g_strdup(self->backup_version);
+	g_free(ud->public_key);
+	ud->public_key = g_strdup(self->backup_public_key);
 	body = json_object_new();
 	rooms = json_object_new();
 	json_object_set_object_member(body, "rooms", rooms);
@@ -722,7 +1071,7 @@ upload_batch(
 		entry = value;
 		if (entry->backed_up)
 			continue;
-		session_data = encrypt_session(self, entry, &error);
+		session_data = encrypt_session(self, entry, ud->public_key, &error);
 		if (session_data == NULL)
 			continue;
 		room = matrix_json_get_object(rooms, entry->room_id);
@@ -742,6 +1091,7 @@ upload_batch(
 		json_object_set_object_member(item, "session_data", session_data);
 		json_object_set_object_member(sessions, entry->session_id, item);
 		g_ptr_array_add(ud->keys, g_strdup(key));
+		g_ptr_array_add(ud->sessions, g_object_ref(entry->session));
 	}
 	if (ud->keys->len == 0)
 	{
@@ -751,7 +1101,7 @@ upload_batch(
 		return;
 	}
 	query = g_hash_table_new(g_str_hash, g_str_equal);
-	g_hash_table_insert(query, (gpointer)"version", self->backup_version);
+	g_hash_table_insert(query, (gpointer)"version", ud->version);
 	node = json_node_new(JSON_NODE_OBJECT);
 	json_node_set_object(node, body);
 	matrix_crypto_machine_request_internal(self, "PUT", "/_matrix/client/v3/room_keys/keys", query, node,
@@ -767,7 +1117,8 @@ upload_batch(
  *
  * Uploads every room key not yet in the backup.  New keys are uploaded
  * automatically; this forces it.  Refused (%MATRIX_ERROR_UNTRUSTED) unless
- * the backup is trusted.
+ * the backup is trusted, and ended with that error when a version check
+ * finds an untrusted one in its place while keys are being uploaded.
  */
 void
 matrix_crypto_machine_upload_room_keys_async(
@@ -782,9 +1133,7 @@ matrix_crypto_machine_upload_room_keys_async(
 	g_return_if_fail(MATRIX_IS_CRYPTO_MACHINE(self));
 	task = g_task_new(self, cancellable, callback, user_data);
 	g_task_set_source_tag(task, matrix_crypto_machine_upload_room_keys_async);
-	if ((self->backup_state != MATRIX_KEY_BACKUP_STATE_ENABLED &&
-	     self->backup_state != MATRIX_KEY_BACKUP_STATE_TRUSTED_NO_KEY) || self->backup_public_key == NULL ||
-	    self->backup_version == NULL)
+	if (!backup_accepts_uploads(self))
 	{
 		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
 		                        "There is no trusted key backup to upload to");
@@ -799,8 +1148,8 @@ matrix_crypto_machine_upload_room_keys_async(
 	}
 	self->backup_uploading = TRUE;
 	ud = g_new0(UploadData, 1);
-	ud->batch = g_ptr_array_new();
 	ud->keys = g_ptr_array_new_with_free_func(g_free);
+	ud->sessions = g_ptr_array_new_with_free_func(g_object_unref);
 	g_task_set_task_data(task, ud, upload_data_free);
 	upload_batch(task);
 }
@@ -848,9 +1197,7 @@ on_auto_uploaded(
 	}
 	g_debug("E2EE: automatic key backup failed: %s", error->message);
 	/* again after a later sync, even if no new key comes */
-	self->backup_retry_s = CLAMP(self->backup_retry_s * 2, MATRIX_E2EE_BACKUP_RETRY_MIN_S,
-	                             MATRIX_E2EE_BACKUP_RETRY_MAX_S);
-	self->backup_retry_us = g_get_monotonic_time() + (gint64)self->backup_retry_s * G_USEC_PER_SEC;
+	backup_back_off(self);
 }
 
 static gboolean

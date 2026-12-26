@@ -20,6 +20,7 @@
 #include "matrix-glib.h"
 #include "client/matrix-client-private.h"
 #include "rooms/matrix-room-private.h"
+#include "util/matrix-util-private.h"
 
 #include <string.h>
 

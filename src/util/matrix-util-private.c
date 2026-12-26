@@ -107,6 +107,10 @@ matrix_json_to_secure_bytes(
  * matrix_json_parse_object:
  * Parses untrusted JSON that must be an object.  Not valid UTF-8, not
  * JSON, or not an object all yield MATRIX_ERROR_PROTOCOL.
+ *
+ * Strict, and not only on principle: without it json-glib puts several
+ * values after one another ("{}{}") into an array it forgets to make
+ * immutable, and json_parser_get_root() then aborts on its own assertion.
  */
 JsonNode *
 matrix_json_parse_object(
@@ -132,6 +136,7 @@ matrix_json_parse_object(
 	}
 
 	parser = json_parser_new_immutable();
+	json_parser_set_strict(parser, TRUE);
 	if (!json_parser_load_from_data(parser, data, (gssize)len, &local_error))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL,
