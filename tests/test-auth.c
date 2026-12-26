@@ -1138,6 +1138,29 @@ test_oidc_registration_reuse(void)
 	mock_homeserver_free(mock);
 }
 
+/* A body is one JSON object.  Several values in a row, which any server can
+ * send, made json-glib abort the process. */
+static void
+test_json_one_object(void)
+{
+	static const gchar *const bad[] = {
+		"{}{}", "{}{\"a\":1}", "{} []", "[] {}", "5 {}", "{}5", "{} x", "[]", "5", "null", "{'a':1}", "/* */ {}", "{"
+	};
+	g_autoptr(JsonNode) good = NULL;
+	g_autoptr(GError) error = NULL;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+	{
+		g_assert_null(matrix_json_parse_object(bad[i], strlen(bad[i]), &error));
+		g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+		g_clear_error(&error);
+	}
+	good = matrix_json_parse_object(" {\"a\":1} \n", 10, &error);
+	g_assert_no_error(error);
+	g_assert_true(json_node_is_immutable(good));
+}
+
 int
 main(
 	int   argc,
@@ -1147,6 +1170,7 @@ main(
 	g_test_add_func("/auth/session/json-roundtrip", test_session_json_roundtrip);
 	g_test_add_func("/auth/session/json-invalid", test_session_json_invalid);
 	g_test_add_func("/auth/session/json-wipe", test_json_wipe);
+	g_test_add_func("/auth/json-one-object", test_json_one_object);
 	g_test_add_func("/auth/session/login-response-validation", test_login_response_validation);
 	g_test_add_func("/auth/password/success", test_password_login_success);
 	g_test_add_func("/auth/password/failure", test_password_login_failure);

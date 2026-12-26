@@ -117,7 +117,10 @@ matrix_rtc_json_parse(
 	g_autoptr(JsonParser) parser = NULL;
 	JsonNode *root;
 
+	/* strict: several values in a row abort json-glib otherwise, see
+	 * matrix_json_parse_object() */
 	parser = json_parser_new_immutable();
+	json_parser_set_strict(parser, TRUE);
 	if (text == NULL || !json_parser_load_from_data(parser, text, len, NULL))
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_DECODE, "Malformed JSON");
