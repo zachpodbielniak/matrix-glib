@@ -63,6 +63,7 @@ struct _MatrixClient
 	MatrixPushRules    *push_rules;     /* from m.push_rules */
 	GHashTable         *ignored;        /* set of ignored user ids */
 	GHashTable         *account_data;   /* type -> JsonObject* */
+	GHashTable         *updates;        /* type -> GQueue of GTask: changes to account data, the first is under way */
 	GHashTable         *presence;       /* user id -> JsonObject* */
 	gint                sync_presence;  /* MatrixPresence sent with /sync, or -1 (the server's default) */
 	gboolean            loaded;
@@ -252,6 +253,7 @@ matrix_client_finalize(
 	g_clear_pointer(&self->server_info, matrix_server_info_unref);
 	g_clear_object(&self->rooms);
 	g_hash_table_unref(self->account_data);
+	g_hash_table_unref(self->updates);   /* empty: a queued task holds the client */
 	g_hash_table_unref(self->presence);
 	g_hash_table_unref(self->ignored);
 	g_clear_object(&self->push_rules);
@@ -457,6 +459,7 @@ matrix_client_init(
 ){
 	matrix_context_capture(G_OBJECT(self));
 	self->account_data = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
+	self->updates = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)g_queue_free);
 	self->presence = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)json_object_unref);
 	self->sync_presence = -1;
 	self->ignored = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
@@ -3833,6 +3836,214 @@ matrix_client_set_account_data_finish(
 	return finish_boolean(self, result, error);
 }
 
+/* ── Changing a part of account data ─────────────────────────────────── */
+
+/* One change, waiting for its turn or under way. */
+typedef struct
+{
+	gchar                  *type;
+	MatrixAccountDataUpdate update;
+	gpointer                data;
+	GDestroyNotify          data_free;
+} AccountUpdate;
+
+static void
+account_update_free(
+	gpointer data
+){
+	AccountUpdate *update = data;
+
+	g_free(update->type);
+	if (update->data_free != NULL)
+		update->data_free(update->data);
+	g_free(update);
+}
+
+static void start_account_update(MatrixClient *self, GTask *task);
+
+/*
+ * end_account_update:
+ * The change under way (@task, a reference is taken) is over with @root
+ * or @error (both taken): the next one of its type starts, then the
+ * caller hears.
+ */
+static void
+end_account_update(
+	GTask    *task_in,
+	JsonNode *root,
+	GError   *error
+){
+	g_autoptr(GTask) task = task_in;
+	MatrixClient *self = MATRIX_CLIENT(g_task_get_source_object(task));
+	AccountUpdate *update = g_task_get_task_data(task);
+	GQueue *queue;
+
+	queue = g_hash_table_lookup(self->updates, update->type);
+	g_queue_pop_head(queue);
+	if (g_queue_is_empty(queue))
+		g_hash_table_remove(self->updates, update->type);
+	else
+		start_account_update(self, g_queue_peek_head(queue));
+	if (error != NULL)
+		g_task_return_error(task, error);
+	else
+		g_task_return_pointer(task, root, (GDestroyNotify)json_node_unref);
+}
+
+static void
+on_account_update_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	JsonNode *root;
+	GError *error = NULL;
+
+	root = finish_node(MATRIX_CLIENT(source), result, &error);
+	end_account_update(G_TASK(user_data), root, error);
+}
+
+/* What the server has now: changed, and written back. */
+static void
+on_account_update_read(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	GTask *task = G_TASK(user_data);
+	MatrixClient *self = MATRIX_CLIENT(source);
+	AccountUpdate *update = g_task_get_task_data(task);
+	g_autoptr(JsonNode) root = NULL;
+	g_autoptr(JsonObject) content = NULL;
+	GError *error = NULL;
+
+	root = finish_node(self, result, &error);
+	if (root != NULL)
+		content = matrix_json_object_copy(json_node_get_object(root));
+	else if (g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND) ||
+	         g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_UNRECOGNIZED))
+	{
+		/* nothing stored (or a server that cannot say): what sync told
+		 * us, if anything */
+		JsonObject *current = g_hash_table_lookup(self->account_data, update->type);
+
+		g_clear_error(&error);
+		content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
+	}
+	else
+	{
+		/* not known: writing would replace all of it by one entry */
+		end_account_update(task, NULL, error);
+		return;
+	}
+	update->update(content, update->data);
+	matrix_client_set_account_data_async(self, update->type, content, g_task_get_cancellable(task),
+	                                     on_account_update_written, task);
+}
+
+static void
+start_account_update(
+	MatrixClient *self,
+	GTask        *task
+){
+	AccountUpdate *update = g_task_get_task_data(task);
+	g_autofree gchar *type = NULL;
+	g_autofree gchar *suffix = NULL;
+	g_autofree gchar *path = NULL;
+
+	type = matrix_http_escape_path_segment(update->type);
+	suffix = g_strconcat("/account_data/", type, NULL);
+	path = user_path(self, "/_matrix/client/v3/user/", matrix_client_get_user_id(self), suffix);
+	client_request(self, start_account_update, "GET", path, NULL, NULL, g_task_get_cancellable(task),
+	               on_account_update_read, task);
+}
+
+/*
+ * matrix_client_update_account_data_internal:
+ *
+ * Account data is written whole, so a change of one entry needs all the
+ * others.  The local copy is not good enough for that: before the first
+ * sync there is none, after a start it is as old as the last session,
+ * and of two changes made in quick succession the second would not know
+ * the first.  So every change reads the server's copy, and the changes
+ * of one type run one after the other.
+ */
+void
+matrix_client_update_account_data_internal(
+	MatrixClient           *self,
+	const gchar            *event_type,
+	MatrixAccountDataUpdate update,
+	gpointer                data,
+	GDestroyNotify          data_free,
+	GCancellable           *cancellable,
+	GAsyncReadyCallback     callback,
+	gpointer                user_data
+){
+	AccountUpdate *queued;
+	GQueue *queue;
+	GTask *task;
+
+	if (!check_logged_in(self, matrix_client_update_account_data_internal, callback, user_data))
+	{
+		if (data_free != NULL)
+			data_free(data);
+		return;
+	}
+	queued = g_new0(AccountUpdate, 1);
+	queued->type = g_strdup(event_type);
+	queued->update = update;
+	queued->data = data;
+	queued->data_free = data_free;
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_client_update_account_data_internal);
+	g_task_set_task_data(task, queued, account_update_free);
+
+	queue = g_hash_table_lookup(self->updates, event_type);
+	if (queue == NULL)
+	{
+		queue = g_queue_new();
+		g_hash_table_insert(self->updates, g_strdup(event_type), queue);
+	}
+	g_queue_push_tail(queue, task);
+	if (g_queue_get_length(queue) == 1)
+		start_account_update(self, task);
+}
+
+/* An ignore or its end. */
+typedef struct
+{
+	gchar   *user_id;
+	gboolean ignore;
+} IgnoreUpdate;
+
+static void
+ignore_update_free(
+	gpointer data
+){
+	g_free(((IgnoreUpdate *)data)->user_id);
+	g_free(data);
+}
+
+static void
+update_ignored(
+	JsonObject *content,
+	gpointer    data
+){
+	IgnoreUpdate *update = data;
+	JsonObject *users;
+
+	users = matrix_json_get_object(content, "ignored_users");
+	if (users == NULL)
+	{
+		users = json_object_new();
+		json_object_set_object_member(content, "ignored_users", users);
+	}
+	if (!update->ignore)
+		json_object_remove_member(users, update->user_id);
+	else if (!json_object_has_member(users, update->user_id))
+		json_object_set_object_member(users, update->user_id, json_object_new());
+}
+
 /**
  * matrix_client_ignore_user_async:
  * @self: a #MatrixClient
@@ -3842,7 +4053,7 @@ matrix_client_set_account_data_finish(
  * @callback: (scope async): called when done
  * @user_data: data for @callback
  *
- * Updates `m.ignored_user_list`.
+ * Updates `m.ignored_user_list`, starting from the server's current list.
  */
 void
 matrix_client_ignore_user_async(
@@ -3853,9 +4064,7 @@ matrix_client_ignore_user_async(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
-	g_autoptr(JsonObject) content = NULL;
-	JsonObject *current;
-	JsonObject *users;
+	IgnoreUpdate *update;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	g_return_if_fail(user_id != NULL);
@@ -3865,19 +4074,11 @@ matrix_client_ignore_user_async(
 		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid user id");
 		return;
 	}
-	current = g_hash_table_lookup(self->account_data, "m.ignored_user_list");
-	content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
-	users = matrix_json_get_object(content, "ignored_users");
-	if (users == NULL)
-	{
-		users = json_object_new();
-		json_object_set_object_member(content, "ignored_users", users);
-	}
-	if (ignore)
-		json_object_set_object_member(users, user_id, json_object_new());
-	else
-		json_object_remove_member(users, user_id);
-	matrix_client_set_account_data_async(self, "m.ignored_user_list", content, cancellable, callback, user_data);
+	update = g_new0(IgnoreUpdate, 1);
+	update->user_id = g_strdup(user_id);
+	update->ignore = ignore;
+	matrix_client_update_account_data_internal(self, "m.ignored_user_list", update_ignored, update,
+	                                           ignore_update_free, cancellable, callback, user_data);
 }
 
 /**
@@ -4259,12 +4460,30 @@ on_direct_updated(
 	task = G_TASK(user_data);
 	dm = g_task_get_task_data(task);
 	error = NULL;
-	if (!matrix_client_set_account_data_finish(MATRIX_CLIENT(source), result, &error))
+	if (!finish_boolean(MATRIX_CLIENT(source), result, &error))
 	{
 		g_task_return_error(task, error);
 		return;
 	}
 	g_task_return_pointer(task, g_strdup(dm->room_id), g_free);
+}
+
+/* Records the room in m.direct under the other user. */
+static void
+update_direct(
+	JsonObject *content,
+	gpointer    data
+){
+	DmData *dm = data;
+	JsonArray *rooms;
+
+	rooms = matrix_json_get_array(content, dm->user_id);
+	if (rooms == NULL)
+	{
+		rooms = json_array_new();
+		json_object_set_array_member(content, dm->user_id, rooms);
+	}
+	json_array_add_string_element(rooms, dm->room_id);
 }
 
 static void
@@ -4274,10 +4493,7 @@ on_dm_created(
 	gpointer      user_data
 ){
 	g_autoptr(GTask) task = NULL;
-	g_autoptr(JsonObject) content = NULL;
 	MatrixClient *self;
-	JsonObject *current;
-	JsonArray *rooms;
 	DmData *dm;
 	GError *error;
 	GCancellable *cancellable;
@@ -4293,19 +4509,10 @@ on_dm_created(
 		return;
 	}
 
-	/* Record the room in m.direct under the other user. */
-	current = g_hash_table_lookup(self->account_data, "m.direct");
-	content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
-	rooms = matrix_json_get_array(content, dm->user_id);
-	if (rooms == NULL)
-	{
-		rooms = json_array_new();
-		json_object_set_array_member(content, dm->user_id, rooms);
-	}
-	json_array_add_string_element(rooms, dm->room_id);
+	/* @dm lives as long as the task, which waits for the update */
 	cancellable = g_task_get_cancellable(task);
-	matrix_client_set_account_data_async(self, "m.direct", content, cancellable, on_direct_updated,
-	                                     g_steal_pointer(&task));
+	matrix_client_update_account_data_internal(self, "m.direct", update_direct, dm, NULL, cancellable,
+	                                           on_direct_updated, g_steal_pointer(&task));
 }
 
 /**

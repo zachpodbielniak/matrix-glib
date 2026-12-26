@@ -51,6 +51,8 @@ Tokens live only in the secret store, never in the local store. On =M_UNKNOWN_TO
 
 =set_account_data_async(type, content)= (=PUT /user/{userId}/account_data/{type}=): once the server accepts, =get_account_data(type)= returns the new content, derived state follows (=m.direct= and the rest) and =::account-data-changed= is emitted, without waiting for sync (from 0.10.9); the sync then stores it as usual. Test: =/send/room-actions=.
 
+Account data is written whole. The calls that change one entry (=ignore_user_async=, =create_dm_async= for =m.direct=, =set_emote_room_enabled_async=) therefore read the server's copy first (=GET=), change it and write it back, and changes of one type run one after the other; when the copy cannot be read nothing is written. They used to start from the local copy, which does not exist before the first sync and does not know a change still under way, so entries were lost. An application that changes part of a type with =set_account_data_async= has to do the same. Test: =/send/account-data-updates=.
+
 *** Presence (0.17.0)
 
 - =matrix_client_get_user_presence(client, user_id, &presence, &last_active_ms, &currently_active, &status_msg)= reads the last presence seen (sync's =presence= section, or a fetch) safely: an unknown =presence= value is =MATRIX_PRESENCE_OFFLINE=, a negative or absurd =last_active_ago= is -1, =currently_active= must be a boolean, and the status has control and bidirectional-override characters replaced and is cut to =MATRIX_CLIENT_STATUS_MSG_MAX= (256) characters. =FALSE= when nothing is known.

@@ -958,6 +958,56 @@ matrix_client_set_user_emote_pack_finish(
 	return matrix_client_set_account_data_finish(self, result, error);
 }
 
+/* One room pack switched on or off in every room. */
+typedef struct
+{
+	gchar   *room_id;
+	gchar   *state_key;
+	gboolean enabled;
+} EmoteRoomUpdate;
+
+static void
+emote_room_update_free(
+	gpointer data
+){
+	EmoteRoomUpdate *update = data;
+
+	g_free(update->room_id);
+	g_free(update->state_key);
+	g_free(update);
+}
+
+static void
+update_emote_rooms(
+	JsonObject *content,
+	gpointer    data
+){
+	EmoteRoomUpdate *update = data;
+	JsonObject *rooms;
+	JsonObject *keys;
+
+	rooms = matrix_json_get_object(content, "rooms");
+	if (rooms == NULL)
+	{
+		rooms = json_object_new();
+		json_object_set_object_member(content, "rooms", rooms);
+	}
+	keys = matrix_json_get_object(rooms, update->room_id);
+	if (keys == NULL)
+	{
+		keys = json_object_new();
+		json_object_set_object_member(rooms, update->room_id, keys);
+	}
+	if (update->enabled)
+		json_object_set_object_member(keys, update->state_key, json_object_new());
+	else
+	{
+		json_object_remove_member(keys, update->state_key);
+		if (json_object_get_size(keys) == 0)
+			json_object_remove_member(rooms, update->room_id);
+	}
+}
+
 /**
  * matrix_client_set_emote_room_enabled_async:
  * @self: a #MatrixClient
@@ -968,7 +1018,7 @@ matrix_client_set_user_emote_pack_finish(
  * @callback: (scope async): called when done
  * @user_data: data for @callback
  *
- * Updates `im.ponies.emote_rooms`.
+ * Updates `im.ponies.emote_rooms`, starting from the server's current copy.
  */
 void
 matrix_client_set_emote_room_enabled_async(
@@ -980,10 +1030,7 @@ matrix_client_set_emote_room_enabled_async(
 	GAsyncReadyCallback callback,
 	gpointer            user_data
 ){
-	g_autoptr(JsonObject) content = NULL;
-	JsonObject *current;
-	JsonObject *rooms;
-	JsonObject *keys;
+	EmoteRoomUpdate *update;
 
 	g_return_if_fail(MATRIX_IS_CLIENT(self));
 	g_return_if_fail(room_id != NULL);
@@ -994,30 +1041,12 @@ matrix_client_set_emote_room_enabled_async(
 		                        MATRIX_ERROR_INVALID_ARGUMENT, "Invalid room id or state key");
 		return;
 	}
-	current = matrix_client_get_account_data(self, MATRIX_EMOTE_PACK_ROOMS_TYPE);
-	content = current != NULL ? matrix_json_object_copy(current) : json_object_new();
-	rooms = matrix_json_get_object(content, "rooms");
-	if (rooms == NULL)
-	{
-		rooms = json_object_new();
-		json_object_set_object_member(content, "rooms", rooms);
-	}
-	keys = matrix_json_get_object(rooms, room_id);
-	if (keys == NULL)
-	{
-		keys = json_object_new();
-		json_object_set_object_member(rooms, room_id, keys);
-	}
-	if (enabled)
-		json_object_set_object_member(keys, state_key, json_object_new());
-	else
-	{
-		json_object_remove_member(keys, state_key);
-		if (json_object_get_size(keys) == 0)
-			json_object_remove_member(rooms, room_id);
-	}
-	matrix_client_set_account_data_async(self, MATRIX_EMOTE_PACK_ROOMS_TYPE, content, cancellable, callback,
-	                                     user_data);
+	update = g_new0(EmoteRoomUpdate, 1);
+	update->room_id = g_strdup(room_id);
+	update->state_key = g_strdup(state_key);
+	update->enabled = enabled;
+	matrix_client_update_account_data_internal(self, MATRIX_EMOTE_PACK_ROOMS_TYPE, update_emote_rooms, update,
+	                                           emote_room_update_free, cancellable, callback, user_data);
 }
 
 /**
