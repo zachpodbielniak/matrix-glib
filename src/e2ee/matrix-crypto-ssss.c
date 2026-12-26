@@ -103,6 +103,8 @@ typedef struct
 	guint      next;
 	gboolean   merged;   /* a secret has copies under other keys */
 	gboolean   cleaning; /* the new key is the default: dropping those */
+	guint      late;     /* writes of secrets that changed meanwhile */
+	gboolean   waiting;  /* only for those */
 	GBytes    *key;
 	gchar     *key_id;
 	gchar     *result;   /* the recovery key (secret) */
@@ -237,14 +239,41 @@ secret_is_current(
 	return now != NULL && g_bytes_equal(now, g_ptr_array_index(wd->raws, i - 1));
 }
 
+/* A secret that changed while the storage was being created was written
+ * after all, or could not be: the new storage stands, and its recovery key
+ * must be shown. */
+static void
+on_late_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+	g_autoptr(GError) error = NULL;
+	WriteData *wd;
+
+	wd = g_task_get_task_data(task);
+	if (!matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error) &&
+	    !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
+	wd->late--;
+	if (wd->waiting && wd->late == 0)
+		write_next(task);
+}
+
 /* Everything is stored: from now on this session writes under the new
- * key.  Secrets that came or changed while it was being written follow. */
+ * key.  Secrets that came or changed while it was being written follow,
+ * and the creation ends after them. */
 static void
 storage_created(
-	MatrixCryptoMachine *self,
-	WriteData           *wd
+	GTask *task
 ){
+	MatrixCryptoMachine *self;
+	WriteData *wd;
 	guint i;
+
+	self = g_task_get_source_object(task);
+	wd = g_task_get_task_data(task);
 
 	g_clear_pointer(&self->ssss_key, g_bytes_unref);
 	self->ssss_key = g_steal_pointer(&wd->key);
@@ -253,12 +282,16 @@ storage_created(
 	for (i = 0; SECRET_NAMES[i] != NULL; i++)
 	{
 		g_autofree gchar *path = account_data_path(self, SECRET_NAMES[i]);
-
+		g_autoptr(GBytes) held = NULL;
 		guint at;
 
-		if (!g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, &at) ||
-		    !secret_is_current(self, wd, at))
-			matrix_crypto_machine_store_in_ssss_internal(self, SECRET_NAMES[i]);
+		held = matrix_crypto_machine_get_local_secret_internal(self, SECRET_NAMES[i]);
+		if (held == NULL || (g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, &at) &&
+		                     secret_is_current(self, wd, at)))
+			continue;
+		wd->late++;
+		matrix_crypto_machine_store_secret_async_internal(self, SECRET_NAMES[i], NULL, on_late_written,
+		                                                  g_object_ref(task));
 	}
 }
 
@@ -274,7 +307,7 @@ write_next(
 	wd = g_task_get_task_data(task);
 	if (!wd->cleaning && wd->next >= wd->paths->len)
 	{
-		storage_created(self, wd);
+		storage_created(task);
 		wd->cleaning = TRUE;
 		wd->next = 1;
 	}
@@ -285,6 +318,11 @@ write_next(
 	{
 		gchar *recovery;
 
+		if (wd->late > 0)
+		{
+			wd->waiting = TRUE;
+			return;   /* on_late_written() goes on */
+		}
 		recovery = wd->result;
 		wd->result = NULL;
 		g_task_return_pointer(task, recovery, (GDestroyNotify)matrix_secure_free_string);
@@ -1244,41 +1282,6 @@ matrix_crypto_machine_store_secret_finish_internal(
 ){
 	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
 	return g_task_propagate_boolean(G_TASK(result), error);
-}
-
-static void
-on_single_written(
-	GObject      *source,
-	GAsyncResult *result,
-	gpointer      user_data
-){
-	g_autoptr(GError) error = NULL;
-
-	(void)user_data;
-	if (matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
-		return;
-	/* stopped (matrix_crypto_machine_stop()): not a failure */
-	if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-		g_debug("E2EE: storing a secret in secret storage was cancelled");
-	else
-		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
-}
-
-/* Writes the secret @name to secret storage, if it is open and we hold
- * the secret, for callers that do not need the outcome. */
-void
-matrix_crypto_machine_store_in_ssss_internal(
-	MatrixCryptoMachine *self,
-	const gchar         *name
-){
-	g_autoptr(GBytes) raw = NULL;
-
-	if (self->ssss_key == NULL)
-		return;
-	raw = matrix_crypto_machine_get_local_secret_internal(self, name);
-	if (raw == NULL)
-		return;
-	matrix_crypto_machine_store_secret_async_internal(self, name, NULL, on_single_written, NULL);
 }
 
 /**

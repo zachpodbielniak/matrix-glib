@@ -8,7 +8,8 @@
  * secret storage, rehydrates, and reads the message.  The negative cases
  * cover a wrong dehydration key, a dehydrated device whose id does not
  * match its key, an uncross-signed dehydrated device (never shared with),
- * payloads that are not room keys, and endless paging.
+ * payloads that are not room keys, endless paging, and a dehydration key
+ * that did not reach secret storage.
  */
 
 #include "mock-e2ee.c"
@@ -346,6 +347,216 @@ test_rehydrate_none(void)
 	g_assert_cmpint(matrix_crypto_machine_get_dehydrated_device_state(alice->machine), ==,
 	                MATRIX_DEHYDRATED_DEVICE_STATE_NONE);
 	(void)id;
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* dehydrate(), and nothing after it: what is still under way when it is
+ * done, is under way when this returns. */
+static gchar *
+dehydrate_only(
+	E2eeDevice *device,
+	GError    **error
+){
+	g_autoptr(GAsyncResult) result = NULL;
+
+	matrix_crypto_machine_create_dehydrated_device_async(device->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	return matrix_crypto_machine_create_dehydrated_device_finish(device->machine, result, error);
+}
+
+/* What secret storage has under the dehydration key's name, or NULL. */
+static JsonObject *
+stored_key(
+	MockE2ee *server
+){
+	JsonObject *mine = json_object_get_object_member(server->account_data, E2EE_USER_A);
+
+	return json_object_has_member(mine, MATRIX_SECRET_DEHYDRATED_DEVICE) ?
+	       json_object_get_object_member(mine, MATRIX_SECRET_DEHYDRATED_DEVICE) : NULL;
+}
+
+/* The place of the first @method request to a path with @part in it. */
+static guint
+request_index(
+	MockE2ee    *server,
+	const gchar *method,
+	const gchar *part
+){
+	guint i;
+
+	for (i = 0; i < server->mock->requests->len; i++)
+	{
+		MockRequest *request = g_ptr_array_index(server->mock->requests, i);
+
+		if (strcmp(request->method, method) == 0 && strstr(request->path, part) != NULL)
+			return i;
+	}
+	g_assert_not_reached();
+}
+
+/*
+ * The client ends the moment its dehydrated device is made: the key is in
+ * secret storage by then (it went first), so the next login reads what was
+ * sent meanwhile.
+ */
+static void
+test_create_then_stop(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	E2eeDevice *alice2;
+	E2eeDevice *bob;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	bob = e2ee_device_new(server, E2EE_USER_B, "BOB1");
+	mock_e2ee_create_room(server, E2EE_ROOM, MEMBERS);
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	id = dehydrate_only(alice, &error);
+	g_assert_no_error(error);
+	e2ee_device_free(alice);
+	g_assert_nonnull(stored_key(server));
+	g_assert_cmpuint(request_index(server, "PUT", "/account_data/" MATRIX_SECRET_DEHYDRATED_DEVICE), <,
+	                 request_index(server, "PUT", "/dehydrated_device"));
+
+	e2ee_sync(bob);
+	e2ee_settle_one(bob);
+	bob_trusts(bob, id);
+	send_text(bob, "sent while you were away");
+
+	alice2 = e2ee_device_new(server, E2EE_USER_A, "ALICE2");
+	unlock_ssss(alice2, recovery);
+	g_assert_cmpuint(rehydrate(alice2, &error), ==, 1);
+	g_assert_no_error(error);
+	e2ee_device_free(alice2);
+	e2ee_device_free(bob);
+	mock_e2ee_free(server);
+}
+
+/* Refuses the dehydration key; everything else is served. */
+static void
+refuse_dehydration_key(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	if (g_str_has_suffix(request->path, "/" MATRIX_SECRET_DEHYDRATED_DEVICE))
+		e2ee_reply_text(msg, 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"no\"}");
+	else
+		h_account_data(mock, msg, request, user_data);
+}
+
+/*
+ * A key that cannot be written: no device.  The key is held from then on,
+ * which must not pass for stored: not on the next try, and not after a
+ * restart with secret storage closed.
+ */
+static void
+test_create_key_not_stored(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	JsonObject *data;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *id = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/user/*", refuse_dehydration_key, server);
+	g_assert_null(dehydrate(alice, &error));
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_FORBIDDEN);
+	g_clear_error(&error);
+	g_assert_null(dehydrate(alice, &error));
+	g_assert_error(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_FORBIDDEN);
+	g_clear_error(&error);
+	g_assert_nonnull(alice->machine->dehydration_key);
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+	g_assert_null(stored_key(server));
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/user/*", h_account_data, server);
+
+	e2ee_device_stop(alice);
+	e2ee_device_start(alice);
+	g_assert_nonnull(alice->machine->dehydration_key);
+	g_assert_null(dehydrate(alice, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+	g_assert_false(json_object_has_member(server->dehydrated, E2EE_USER_A));
+
+	unlock_ssss(alice, recovery);
+	id = dehydrate_only(alice, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(id);
+	g_assert_nonnull(stored_key(server));
+	g_clear_pointer(&id, g_free);
+
+	/* stored: enough after a restart, with secret storage closed... */
+	e2ee_device_stop(alice);
+	e2ee_device_start(alice);
+	id = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(id);
+
+	/* ...unless the account has another secret storage key by now */
+	data = json_object_new();
+	json_object_set_string_member(data, "key", "another");
+	json_object_set_object_member(json_object_get_object_member(server->account_data, E2EE_USER_A),
+	                              "m.secret_storage.default_key", data);
+	g_assert_null(dehydrate(alice, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	e2ee_device_free(alice);
+	mock_e2ee_free(server);
+}
+
+/* A rotation that failed is tried again after the next interval. */
+static void
+test_rotation_failed(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *recovery = NULL;
+	g_autofree gchar *first = NULL;
+	gint64 deadline;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	recovery = create_ssss(alice);
+	first = dehydrate(alice, &error);
+	g_assert_no_error(error);
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/user/*", refuse_dehydration_key, server);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*could not rotate the dehydrated device*");
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 200);
+	deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	while (alice->machine->dehydration_timer != 0 || alice->machine->dehydrating)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+		/* (armed again: the failure is behind us) */
+		if (mock_homeserver_count(server->mock, "/_matrix/client/v3/user/" E2EE_USER_A "/account_data/"
+		                          MATRIX_SECRET_DEHYDRATED_DEVICE) >= 2 && !alice->machine->dehydrating)
+			break;
+	}
+	g_test_assert_expected_messages();
+	g_assert_cmpstr(matrix_crypto_machine_get_dehydrated_device_id(alice->machine), ==, first);
+	g_assert_cmpuint(alice->machine->dehydration_timer, !=, 0);
+	mock_homeserver_add_handler(server->mock, "PUT", "/_matrix/client/v3/user/*", h_account_data, server);
+	while (g_strcmp0(matrix_crypto_machine_get_dehydrated_device_id(alice->machine), first) == 0)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	matrix_crypto_machine_set_dehydration_rotation_ms_for_testing(alice->machine, 0);
+	e2ee_settle_one(alice);
 	e2ee_device_free(alice);
 	mock_e2ee_free(server);
 }
@@ -704,6 +915,9 @@ main(
 	g_test_add_func("/e2ee/dehydrated/create-preconditions", test_create_preconditions);
 	g_test_add_func("/e2ee/dehydrated/rehydrate-tampered", test_rehydrate_tampered);
 	g_test_add_func("/e2ee/dehydrated/uncross-signed-never-shared", test_uncross_signed_never_shared);
+	g_test_add_func("/e2ee/dehydrated/create-then-stop", test_create_then_stop);
+	g_test_add_func("/e2ee/dehydrated/create-key-not-stored", test_create_key_not_stored);
+	g_test_add_func("/e2ee/dehydrated/rotation-failed", test_rotation_failed);
 	g_test_add_func("/e2ee/dehydrated/rotation", test_rotation);
 	g_test_add_func("/e2ee/dehydrated/delete", test_delete);
 	g_test_add_func("/e2ee/dehydrated/rehydrate-only-room-keys", test_rehydrate_only_room_keys);

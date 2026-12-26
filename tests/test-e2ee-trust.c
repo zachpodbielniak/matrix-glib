@@ -25,8 +25,9 @@ requery(
 	e2ee_settle_one(device);
 }
 
+/* Ends when the creation does: what is still under way then stays so. */
 static gchar *
-create_ssss(
+create_ssss_only(
 	E2eeDevice  *device,
 	const gchar *passphrase
 ){
@@ -39,6 +40,17 @@ create_ssss(
 	recovery = matrix_crypto_machine_create_secret_storage_finish(device->machine, result, &error);
 	g_assert_no_error(error);
 	g_assert_nonnull(recovery);
+	return recovery;
+}
+
+static gchar *
+create_ssss(
+	E2eeDevice  *device,
+	const gchar *passphrase
+){
+	gchar *recovery;
+
+	recovery = create_ssss_only(device, passphrase);
 	e2ee_settle_one(device);
 	return recovery;
 }
@@ -364,7 +376,7 @@ test_ssss_secret_replaced(void)
 		fresh = g_bytes_new(raw, sizeof raw);
 		replace.fresh = g_bytes_ref(fresh);
 		mock_homeserver_add_handler(replace.server->mock, "PUT", path, replace_secret, &replace);
-		recovery = create_ssss(replace.device, NULL);
+		recovery = create_ssss_only(replace.device, NULL);
 		g_assert_null(replace.fresh);
 		data = json_object_get_object_member(replace.server->account_data, E2EE_USER_A);
 		encrypted = json_object_get_object_member(
@@ -1088,6 +1100,32 @@ test_key_backup_key_stored(void)
 	mock_e2ee_free(server);
 }
 
+/* The older call does not say so, but its key is written, too, when it is
+ * done: the client may end right there. */
+static void
+test_key_backup_create_then_stop(void)
+{
+	MockE2ee *server;
+	E2eeDevice *alice;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *version = NULL;
+
+	server = mock_e2ee_new();
+	alice = e2ee_device_new(server, E2EE_USER_A, "ALICE1");
+	e2ee_bootstrap(alice);
+	matrix_secure_free_string(create_ssss(alice, NULL));
+	matrix_crypto_machine_create_key_backup_async(alice->machine, NULL, mock_store_result, &result);
+	mock_await(&result);
+	version = matrix_crypto_machine_create_key_backup_finish(alice->machine, result, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(version);
+	g_clear_object(&result);
+	e2ee_device_free(alice);
+	g_assert_true(server_has_backup_key(server));
+	mock_e2ee_free(server);
+}
+
 /* Secret storage locked: the backup is made and in use, its key is not
  * stored, the caller is told, and can store it after an unlock. */
 static void
@@ -1363,6 +1401,7 @@ main(
 	g_test_add_func("/e2ee/backup/swapped-while-uploading", test_key_backup_swapped_while_uploading);
 	g_test_add_func("/e2ee/backup/session-replaced-while-uploading", test_key_backup_session_replaced);
 	g_test_add_func("/e2ee/backup/key-stored", test_key_backup_key_stored);
+	g_test_add_func("/e2ee/backup/create-then-stop", test_key_backup_create_then_stop);
 	g_test_add_func("/e2ee/backup/key-not-stored", test_key_backup_key_not_stored);
 	g_test_add_func("/e2ee/backup/secret-storage-replaced", test_key_backup_storage_replaced);
 	g_test_add_func("/e2ee/backup/create-upload-restore-untrusted", test_key_backup);

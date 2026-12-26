@@ -1167,12 +1167,6 @@ matrix_crypto_machine_store_secret_finish_internal(
 	GError             **error
 );
 
-G_GNUC_INTERNAL void
-matrix_crypto_machine_store_in_ssss_internal(
-	MatrixCryptoMachine *self,
-	const gchar         *name
-);
-
 /* /_matrix/client/v3/user/{our id}/account_data/{type}, escaped. */
 G_GNUC_INTERNAL gchar *
 matrix_crypto_machine_account_data_path_internal(

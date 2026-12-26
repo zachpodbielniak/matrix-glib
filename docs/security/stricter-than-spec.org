@@ -315,6 +315,10 @@ An SFU's =MuteTrackRequest= for our own track is honoured only when it mutes. On
 
 With a proxy configured, signalling uses it without a direct fallback, and a call with media, which cannot use it, is refused with =MATRIX_ERROR_UNTRUSTED= before anything is sent, unless =matrix_rtc_call_set_allow_direct_media()= was called. A reconnection checks again. Tests: =/rtc/call/proxy-refused=, =/rtc/livekit/proxy=.
 
+** 75. A dehydrated device reaches the server only after its key is in secret storage — enforced
+
+A dehydrated device whose key no later login can get swallows the room keys sent to it. Before each =PUT /dehydrated_device= the key is written to secret storage, or, while that is closed, found there under the account's default key; otherwise creating fails (=MATRIX_ERROR_NOT_SUPPORTED=, or the write's error) and nothing is sent. Tests: =/e2ee/dehydrated/create-then-stop=, =/e2ee/dehydrated/create-key-not-stored=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].

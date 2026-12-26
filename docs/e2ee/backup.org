@@ -23,7 +23,7 @@ Room keys are uploaded encrypted to a Curve25519 public key whose private half o
 
 * Creating
 
-=matrix_crypto_machine_create_key_backup_async()= generates a fresh key pair through the provider (=MatrixPkDecryption=), signs =auth_data= with this device and, when held, our master key, posts the version, keeps the key in the secret store (and in secret storage if it was created or unlocked this session) and becomes =ENABLED=. The finish function returns the version.
+=matrix_crypto_machine_create_key_backup_async()= generates a fresh key pair through the provider (=MatrixPkDecryption=), signs =auth_data= with this device and, when held, our master key, posts the version, keeps the key in the secret store (and in secret storage if it was created or unlocked this session, before the call ends; test =/e2ee/backup/create-then-stop=) and becomes =ENABLED=. The finish function returns the version.
 
 A backup whose key is not in secret storage cannot be opened with the recovery key on a new device, and the function above does not say whether it is there. Since 0.25.0:
 

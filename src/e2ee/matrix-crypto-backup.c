@@ -410,7 +410,7 @@ typedef struct
 {
 	GBytes   *key;          /* wipe-on-free */
 	gchar    *public_key;
-	gboolean  wait_stored;  /* end only once the key is in secret storage, or cannot be */
+	gboolean  wait_stored;  /* try to store the key also when secret storage is closed, to say so */
 	gchar    *version;      /* once created */
 	gboolean  key_stored;
 } CreateData;
@@ -508,15 +508,15 @@ on_backup_created(
 	matrix_crypto_machine_schedule_backup_internal(self);
 
 	/* Without its key in secret storage the recovery key does not open the
-	 * backup: a caller that has to tell the user waits for the outcome. */
-	if (cd->wait_stored)
+	 * backup, and a client that ends as soon as this is done must not leave
+	 * it like that: done is when the key was written, or cannot be. */
+	if (cd->wait_stored || self->ssss_key != NULL)
 	{
 		matrix_crypto_machine_store_secret_async_internal(self, MATRIX_SECRET_MEGOLM_BACKUP,
 		                                                  g_task_get_cancellable(task), on_new_key_stored,
 		                                                  g_object_ref(task));
 		return;
 	}
-	matrix_crypto_machine_store_in_ssss_internal(self, MATRIX_SECRET_MEGOLM_BACKUP);
 	g_task_return_pointer(task, g_strdup(version), g_free);
 }
 
@@ -532,8 +532,9 @@ static void create_backup(GTask *task, gboolean wait_stored);
  * Creates a new backup version with a fresh decryption key.  Its
  * `auth_data` is signed by this device and, when we hold it, our master
  * key.  The key is kept in the secret store and, if secret storage was
- * created or unlocked in this session, stored there too.  Existing room
- * keys are uploaded in the background.
+ * created or unlocked in this session, stored there too before this ends
+ * (a failure to do so does not make it fail).  Existing room keys are
+ * uploaded in the background.
  *
  * Whether the key reached secret storage is not reported; use
  * matrix_crypto_machine_create_key_backup_stored_async() to know.
