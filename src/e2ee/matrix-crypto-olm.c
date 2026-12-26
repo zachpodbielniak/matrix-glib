@@ -743,6 +743,7 @@ matrix_crypto_machine_olm_encrypt_internal(
 typedef struct
 {
 	GPtrArray  *devices;
+	GPtrArray  *unreached;   /* those there was no session with */
 	gchar      *event_type;
 	JsonObject *content;
 } SendOlmData;
@@ -755,6 +756,7 @@ send_olm_data_free(
 
 	sd = data;
 	g_ptr_array_unref(sd->devices);
+	g_ptr_array_unref(sd->unreached);
 	g_free(sd->event_type);
 	matrix_e2ee_json_wipe_object(sd->content);
 	json_object_unref(sd->content);
@@ -811,7 +813,10 @@ on_olm_ready_for_send(
 		encrypted = matrix_crypto_machine_olm_encrypt_internal(self, device, sd->event_type, sd->content,
 		                                                       &local_error);
 		if (encrypted == NULL)
+		{
+			g_ptr_array_add(sd->unreached, g_object_ref(device));
 			continue;
+		}
 		per_user = matrix_json_get_object(messages, device->user_id);
 		if (per_user == NULL)
 		{
@@ -849,6 +854,7 @@ matrix_crypto_machine_send_olm_async_internal(
 	task = g_task_new(self, NULL, callback, user_data);
 	sd = g_new0(SendOlmData, 1);
 	sd->devices = g_ptr_array_new_with_free_func(g_object_unref);
+	sd->unreached = g_ptr_array_new_with_free_func(g_object_unref);
 	for (i = 0; i < devices->len; i++)
 		g_ptr_array_add(sd->devices, g_object_ref(g_ptr_array_index(devices, i)));
 	sd->event_type = g_strdup(event_type);
@@ -856,6 +862,18 @@ matrix_crypto_machine_send_olm_async_internal(
 	sd->content = matrix_e2ee_json_deep_copy(content);
 	g_task_set_task_data(task, sd, send_olm_data_free);
 	matrix_crypto_machine_ensure_olm_async_internal(self, sd->devices, NULL, on_olm_ready_for_send, task);
+}
+
+/* The devices the message of @result did not go to, of a send that
+ * succeeded for the others: there was no session with them. */
+GPtrArray *
+matrix_crypto_machine_send_olm_unreached_internal(
+	GAsyncResult *result
+){
+	SendOlmData *sd;
+
+	sd = g_task_get_task_data(G_TASK(result));
+	return sd->unreached;
 }
 
 gboolean

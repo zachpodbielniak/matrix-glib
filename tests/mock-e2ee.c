@@ -52,6 +52,7 @@ typedef struct
 	gboolean        limited;       /* the next syncs say "limited" (a gap) */
 	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
 	guint           fail_queries;  /* this many /keys/query get a 502 */
+	guint           fail_to_device; /* this many PUT /sendToDevice get a 502 */
 	guint           fail_claims;   /* this many /keys/claim get a 502 */
 	const gchar    *claim_failing; /* /keys/claim: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
@@ -408,6 +409,12 @@ h_send_to_device(
 
 	server = user_data;
 	sender = e2ee_caller_user(server, request);
+	if (server->fail_to_device > 0)
+	{
+		server->fail_to_device--;
+		e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad gateway\"}");
+		return;
+	}
 	/* /_matrix/client/v3/sendToDevice/{type}/{txn} */
 	parts = g_strsplit(request->path, "/", -1);
 	body = e2ee_parse(request->body);

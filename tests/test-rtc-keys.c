@@ -663,6 +663,168 @@ test_trust_policy(void)
 	call_teardown(&c);
 }
 
+/* Starts @member's keys alone, so that the @failures the server has for
+ * to-device messages are all hers, and waits for the last of them. */
+static void
+start_failing(
+	Call   *c,
+	Member *member,
+	guint   failures
+){
+	gint64 deadline;
+
+	c->server->fail_to_device = failures;
+	start_keys(member);
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (c->server->fail_to_device > 0 && g_get_monotonic_time() < deadline)
+		spin_ms(5);
+	g_assert_cmpuint(c->server->fail_to_device, ==, 0);
+}
+
+/* Runs until @to holds @from's key @index, syncing @to; whether it does. */
+static gboolean
+key_arrives(
+	Call   *c,
+	Member *from,
+	Member *to,
+	guint   index
+){
+	g_autofree gchar *identity = NULL;
+	gint64 deadline;
+
+	identity = identity_of(from);
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (!matrix_rtc_keyring_has_key(to->keyring, identity, index) && g_get_monotonic_time() < deadline)
+	{
+		spin_ms(20);
+		sync_all(c);
+	}
+	return matrix_rtc_keyring_has_key(to->keyring, identity, index);
+}
+
+/*
+ * A key whose send fails is sent again until it is there (#1038): the
+ * member was recorded as having it, and heard nothing for 90 minutes.  The
+ * same key, at the same index: a retry is no rotation.
+ */
+static void
+test_failed_send_again(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+
+	call_setup(&c, TRUE, FALSE);
+	alice_id = identity_of(&c.alice);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	g_object_set(c.alice.keys, "retry-interval-ms", 50, NULL);
+	start_failing(&c, &c.alice, 3);
+	start_keys(&c.bob);
+	g_assert_true(key_arrives(&c, &c.alice, &c.bob, 0));
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
+	assert_can_decrypt(&c.alice, &c.bob, TRUE);
+	call_teardown(&c);
+}
+
+/* One of two cannot be reached: only that one is tried again. */
+static void
+test_unreached_again(void)
+{
+	Call c;
+	Member *joined[3];
+	guint puts;
+
+	call_setup(&c, TRUE, TRUE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	joined[2] = &c.carol;
+	share_memberships(&c, joined, 3);
+	g_object_set(c.alice.keys, "retry-interval-ms", 50, NULL);
+	c.server->claim_failing = E2EE_USER_C;
+	start_keys(&c.bob);
+	start_keys(&c.carol);
+	start_keys(&c.alice);
+	g_assert_true(key_arrives(&c, &c.alice, &c.bob, 0));
+	c.server->claim_failing = NULL;
+	c.bob.received = 0;
+	puts = matrix_rtc_key_exchange_get_rotation_count(c.alice.keys);
+	g_assert_true(key_arrives(&c, &c.alice, &c.carol, 0));
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, puts);
+	g_assert_cmpuint(c.bob.received, ==, 0);
+	call_teardown(&c);
+}
+
+/* A member who left while owed a key is not sent it. */
+static void
+test_leaver_not_owed(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *leave = NULL;
+	g_autofree gchar *alice_id = NULL;
+
+	call_setup(&c, TRUE, FALSE);
+	alice_id = identity_of(&c.alice);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	g_object_set(c.alice.keys, "retry-interval-ms", 400, NULL);
+	start_failing(&c, &c.alice, 1);
+	start_keys(&c.bob);
+	spin_ms(20);   /* the failure reaches her: the key is owed */
+	leave = membership_json(&c.bob, TRUE, g_get_real_time() / 1000);
+	deliver_state(&c.alice, leave);
+	spin_ms(700);
+	sync_all(&c);
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	call_teardown(&c);
+}
+
+/*
+ * Verifying each other during the call is enough: what was withheld is
+ * sent, and what was held is used, without waiting for a rotation.
+ */
+static void
+test_verified_during_call(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+	g_autofree gchar *bob_id = NULL;
+	guint warned;
+
+	call_setup(&c, FALSE, FALSE);
+	alice_id = identity_of(&c.alice);
+	bob_id = identity_of(&c.bob);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	sync_all(&c);
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+
+	/* Alice trusts Bob: he is sent her key, and holds it unused. */
+	warned = c.alice.warnings;
+	e2ee_trust(c.alice.device, c.bob.device);
+	sync_all(&c);
+	g_assert_cmpuint(c.alice.warnings, ==, warned);
+	g_assert_cmpuint(c.bob.warnings, >, 0);
+	g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	assert_can_decrypt(&c.alice, &c.bob, FALSE);
+
+	/* Bob trusts Alice: he uses it, and she gets his. */
+	e2ee_trust(c.bob.device, c.alice.device);
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	sync_all(&c);
+	g_assert_true(matrix_rtc_keyring_has_key(c.alice.keyring, bob_id, 0));
+	assert_can_decrypt(&c.alice, &c.bob, TRUE);
+	assert_can_decrypt(&c.bob, &c.alice, TRUE);
+	call_teardown(&c);
+}
+
 /* ── Rotation ────────────────────────────────────────────────────────── */
 
 static void
@@ -1078,6 +1240,10 @@ main(
 	g_test_add_func("/rtc/keys/only-members", test_reject_non_members);
 	g_test_add_func("/rtc/keys/cleartext-rejected", test_reject_cleartext);
 	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
+	g_test_add_func("/rtc/keys/failed-send-again", test_failed_send_again);
+	g_test_add_func("/rtc/keys/unreached-again", test_unreached_again);
+	g_test_add_func("/rtc/keys/leaver-not-owed", test_leaver_not_owed);
+	g_test_add_func("/rtc/keys/verified-during-call", test_verified_during_call);
 	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
 	g_test_add_func("/rtc/keys/listen-before-token", test_listen_before_token);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
