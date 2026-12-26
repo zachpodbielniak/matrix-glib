@@ -1817,6 +1817,10 @@ unconfirmed_share(
 		e2ee_sync(p.alice);
 		e2ee_settle(p.alice, p.bob, NULL);
 		g_assert_cmpstr(sending_session(p.alice), ==, first);
+		/* setting the policy marks every session for replacement; the
+		 * restart alone must be enough to know that bob may hold it */
+		entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+		entry->invalidated = FALSE;
 	}
 	/* he is not known to hold it: he would be sent it again */
 	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);

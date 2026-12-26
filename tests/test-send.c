@@ -481,6 +481,15 @@ feed_copy(
 	feed(f, sync);
 }
 
+/* So that a wait for something that never comes ends at its deadline. */
+static gboolean
+on_tick(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
 /*
  * The server took a message but its answer was lost, and sync brings the
  * message while the queue waits for its next try (@failed: after it gave
@@ -497,8 +506,10 @@ check_answer_lost(
 	g_autoptr(GPtrArray) puts = NULL;
 	MatrixSendQueue *queue;
 	guint sent = 0;
+	guint tick;
 
 	setup(&f);
+	tick = g_timeout_add(100, on_tick, NULL);
 	queue = matrix_client_get_send_queue(f.client);
 	matrix_send_queue_set_max_retries(queue, failed ? 0 : 5);
 	matrix_send_queue_set_backoff_ms(queue, 60000);
@@ -514,14 +525,15 @@ check_answer_lost(
 
 	feed_copy(&f, "$one", matrix_event_get_transaction_id(one));
 	g_assert_cmpint(matrix_event_get_send_state(one), ==, MATRIX_SEND_STATE_SENT);
-	g_assert_cmpstr(matrix_event_get_event_id(one), ==, "$one");
 	wait_state(two, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpstr(matrix_event_get_event_id(one), ==, "$one");
 	while (matrix_send_queue_get_pending_count(queue) > 0)
 		g_main_context_iteration(NULL, TRUE);
 	g_assert_cmpuint(sent, ==, 2);
 	puts = requests_with_prefix(&f, SEND_MSG);
 	g_assert_cmpuint(puts->len, ==, 2);
 	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, 1))->body, "\"two\""));
+	g_source_remove(tick);
 	teardown(&f);
 }
 

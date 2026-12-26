@@ -812,6 +812,15 @@ stored_text(
 	return FALSE;
 }
 
+/* So that a wait for something that never comes ends at its deadline. */
+static gboolean
+on_tick(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
 /* Runs the main loop until search() for @text gives @expected. */
 static void
 wait_search(
@@ -819,17 +828,19 @@ wait_search(
 	const gchar   *text,
 	const gchar   *expected
 ){
-	gint64 deadline = g_get_monotonic_time() + 30 * G_USEC_PER_SEC;
+	gint64 deadline = g_get_monotonic_time() + 20 * G_USEC_PER_SEC;
+	guint tick = g_timeout_add(50, on_tick, NULL);
 
 	for (;;)
 	{
 		g_autofree gchar *got = search(f, text);
 
 		if (strcmp(got, expected) == 0)
-			return;
+			break;
 		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
 		g_main_context_iteration(NULL, TRUE);
 	}
+	g_source_remove(tick);
 }
 
 /*
