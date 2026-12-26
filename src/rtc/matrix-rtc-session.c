@@ -1799,6 +1799,23 @@ join_data_free(
 	g_free(j);
 }
 
+/*
+ * take_back_join:
+ *
+ * A join we gave up on, or got no clear answer to, may be in the room, and
+ * no delayed leave is there to end it (a server without MSC4140): we would
+ * be shown in the call until the membership expires, in hours.  So our
+ * leave is sent, once.  A join that comes meanwhile waits for it, as after
+ * any leave.
+ */
+static void
+take_back_join(
+	MatrixRtcSession *self
+){
+	self->leaving = TRUE;
+	leave_now(self, g_task_new(self, NULL, NULL, NULL));
+}
+
 static void
 on_join_published(
 	GObject      *source,
@@ -1819,7 +1836,12 @@ on_join_published(
 		/* Refused, there is nothing to leave.  Else (cancelled, the answer
 		 * lost, a 5xx) the server may show us as joined: the delayed leave,
 		 * no longer restarted, ends that. */
-		if (self->delay_id != NULL && !((PublishData *)g_task_get_task_data(G_TASK(result)))->perhaps)
+		if (((PublishData *)g_task_get_task_data(G_TASK(result)))->perhaps)
+		{
+			if (self->delay_id == NULL)
+				take_back_join(self);
+		}
+		else if (self->delay_id != NULL)
 		{
 			delayed_action(self, MATRIX_DELAYED_ACTION_CANCEL, NULL, NULL, NULL);
 			g_clear_pointer(&self->delay_id, g_free);

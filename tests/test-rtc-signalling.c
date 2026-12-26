@@ -810,6 +810,7 @@ typedef struct
 	guint              delays;
 	SoupServerMessage *held;
 	guint              refuse;       /* answer the joins with this status */
+	gboolean           no_delays;    /* a server without delayed events */
 } Refresh;
 
 static void
@@ -880,6 +881,11 @@ on_refresh_delay(
 	Refresh *r = user_data;
 	g_autofree gchar *body = NULL;
 
+	if (r->no_delays)
+	{
+		refresh_answer(msg, 404, "{\"errcode\":\"M_UNRECOGNIZED\"}");
+		return;
+	}
 	g_string_append_c(r->sent, 'd');
 	body = g_strdup_printf("{\"delay_id\":\"d%u\"}", ++r->delays);
 	refresh_answer(msg, 200, body);
@@ -1208,6 +1214,50 @@ test_join_given_up(void)
 		refresh_run(300);
 		g_assert_cmpstr(r.sent->str, ==, i == 0 ? "dJ" : "dJc4");
 	}
+	refresh_teardown(&r);
+}
+
+/* Without a delayed leave on the server nothing would end a join that got
+ * no clear answer: our leave does, before a join that follows.  A refused
+ * one needs none. */
+static void
+test_join_taken_back(void)
+{
+	Refresh r;
+	g_autoptr(GAsyncResult) joined = NULL;
+	g_autoptr(GAsyncResult) again = NULL;
+	g_autoptr(GError) error = NULL;
+
+	refresh_setup(&r);
+	leave_session(r.session);
+	r.no_delays = TRUE;
+	r.refuse = 403;
+	g_string_truncate(r.sent, 0);
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &joined);
+	mock_await(&joined);
+	g_assert_false(matrix_rtc_session_join_finish(r.session, joined, &error));
+	g_clear_error(&error);
+	g_clear_object(&joined);
+	refresh_run(200);
+	g_assert_cmpstr(r.sent->str, ==, "J");
+
+	r.refuse = 502;
+	g_string_truncate(r.sent, 0);
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &joined);
+	mock_await(&joined);
+	g_assert_false(matrix_rtc_session_join_finish(r.session, joined, &error));
+	g_assert_nonnull(error);
+	g_clear_error(&error);
+	r.refuse = 0;
+	matrix_rtc_session_join_async(r.session, MATRIX_RTC_CALL_INTENT_AUDIO, r.transports, NULL, mock_store_result,
+	                              &again);
+	mock_await(&again);
+	g_assert_true(matrix_rtc_session_join_finish(r.session, again, &error));
+	g_assert_no_error(error);
+	g_assert_cmpstr(r.sent->str, ==, "JLJ");
+	leave_session(r.session);
 	refresh_teardown(&r);
 }
 
@@ -1826,6 +1876,7 @@ main(
 	g_test_add_func("/rtc/session/leave/wait-cancelled", test_leave_wait_cancelled);
 	g_test_add_func("/rtc/session/leave/cancelled-state", test_leave_cancelled_state);
 	g_test_add_func("/rtc/session/join/given-up", test_join_given_up);
+	g_test_add_func("/rtc/session/join/taken-back", test_join_taken_back);
 	g_test_add_func("/rtc/session/memberships", test_session_memberships);
 	g_test_add_func("/rtc/session/many-memberships", test_session_many_memberships);
 	g_test_add_func("/rtc/sfu/legacy-openid", test_sfu_legacy);
