@@ -96,7 +96,9 @@ struct _MatrixRtcCall
 	gboolean                 screen_sharing;
 	gchar                   *screen_cid;     /* the share's cid on this connection */
 
+	MatrixRtcTransport      *transport;      /* the SFU we joined on */
 	MatrixRtcSfuCredentials *credentials;
+	guint                    connection;     /* counts them: an answer for an older one is late */
 	MatrixRtcLivekitSignal  *signal;
 	gboolean                 sfu_joined;     /* the JoinResponse of @signal came */
 	MatrixRtcMedia          *media;
@@ -187,6 +189,7 @@ matrix_rtc_call_dispose(
 	g_clear_pointer(&self->screen_cid, g_free);
 	g_clear_object(&self->cancellable);
 	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+	g_clear_object(&self->transport);
 	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->dispose(object);
 }
@@ -877,6 +880,7 @@ teardown_connection(
 	MatrixRtcCall *self
 ){
 	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
+	self->connection++;
 	self->connect_waiting = FALSE;
 	self->sfu_joined = FALSE;
 	if (self->signal != NULL)
@@ -900,15 +904,75 @@ teardown_connection(
 	}
 }
 
+/* What a token request of a reconnection was for. */
+typedef struct
+{
+	MatrixRtcCall *self;         /* ref */
+	guint          connection;
+} Renewal;
+
+static void
+on_credentials_renewed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Renewal *renewal;
+	g_autoptr(MatrixRtcCall) self = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRtcSfuCredentials *credentials;
+	gboolean late;
+
+	renewal = user_data;
+	self = renewal->self;
+	late = renewal->connection != self->connection;
+	g_free(renewal);
+	credentials = matrix_rtc_get_sfu_credentials_finish(MATRIX_RTC_SESSION(source), result, &error);
+	/* left, or given up on, while the token was being fetched */
+	if (late || self->state != MATRIX_RTC_CALL_STATE_RECONNECTING)
+	{
+		if (credentials != NULL)
+			matrix_rtc_sfu_credentials_unref(credentials);
+		return;
+	}
+	if (credentials != NULL)
+	{
+		g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+		self->credentials = credentials;
+	}
+	else
+		/* the old token may still do; else the next attempt asks again */
+		g_debug("MatrixRTC: no new SFU token: %s", error->message);
+	connect_signal(self);
+}
+
+/*
+ * on_reconnect_due:
+ *
+ * The token of the join is good for a while only (an hour or so), and the
+ * SFU refuses a new connection with it afterwards.  So every reconnection
+ * starts with a fresh one, for the SFU we were on.
+ */
 static gboolean
 on_reconnect_due(
 	gpointer user_data
 ){
 	MatrixRtcCall *self;
+	Renewal *renewal;
 
 	self = user_data;
 	self->reconnect_source = 0;
-	connect_signal(self);
+	if (self->transport == NULL)
+	{
+		connect_signal(self);
+		return G_SOURCE_REMOVE;
+	}
+	self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S, on_join_timeout, self);
+	renewal = g_new0(Renewal, 1);
+	renewal->self = g_object_ref(self);
+	renewal->connection = self->connection;
+	matrix_rtc_get_sfu_credentials_async(self->session, self->transport, self->cancellable, on_credentials_renewed,
+	                                     renewal);
 	return G_SOURCE_REMOVE;
 }
 
@@ -932,6 +996,40 @@ connection_lost(
 	self->reconnect_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)),
 	                                            MIN(self->reconnect_ms << MIN(self->attempts - 1, 6), 60000),
 	                                            on_reconnect_due, self);
+}
+
+/*
+ * forget_absent:
+ *
+ * A JoinResponse names everyone in the room.  Whoever left while we were
+ * not connected is not in it, and nothing else would tell us.
+ */
+static void
+forget_absent(
+	MatrixRtcCall   *self,
+	MatrixRtcLkJoin *join
+){
+	guint i;
+
+	for (i = g_list_model_get_n_items(G_LIST_MODEL(self->participants)); i-- > 0;)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+		gboolean present;
+		guint k;
+
+		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+		present = matrix_rtc_participant_is_local(p);
+		for (k = 0; !present && k < join->others->len; k++)
+		{
+			const MatrixRtcLkParticipant *info;
+
+			info = g_ptr_array_index(join->others, k);
+			present = info->identity != NULL &&
+			          g_strcmp0(info->identity, matrix_rtc_participant_get_identity(p)) == 0;
+		}
+		if (!present)
+			g_list_store_remove(self->participants, i);
+	}
 }
 
 /* The connection is complete. */
@@ -962,6 +1060,7 @@ on_join_response(
 
 	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
 	self->sfu_joined = TRUE;
+	forget_absent(self, join);
 	if (self->local == NULL)
 	{
 		self->local = matrix_rtc_participant_new_internal(matrix_rtc_session_get_own_livekit_identity(self->session),
@@ -1264,6 +1363,7 @@ on_session_joined(
 		g_object_unref(self);
 		return;
 	}
+	g_set_object(&self->transport, transport);   /* reconnections ask it again */
 	/* Listen for media keys now, not after the SFU token: the others send
 	 * theirs as soon as they see our membership, and a key that arrived
 	 * before the exchange ran was dropped (Element Call's, in about one

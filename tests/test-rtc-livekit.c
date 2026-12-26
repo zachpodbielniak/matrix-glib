@@ -40,6 +40,7 @@ typedef struct
 	guint                    connections;
 	gboolean                 answer_pings;
 	gboolean                 publish_tracks;   /* answer AddTrackRequests */
+	gboolean                 bob_left;         /* JoinResponses without him */
 	guint                    published;
 	gint                     ping_interval;
 	gint                     ping_timeout;
@@ -100,7 +101,8 @@ sfu_send_join(
 	join->join->room_sid = g_strdup("RM_1");
 	join->join->participant = participant("PA_me", "@alice:example.org:ALICE", 1);
 	join->join->others = g_ptr_array_new_with_free_func(matrix_rtc_lk_participant_free);
-	g_ptr_array_add(join->join->others, participant("PA_bob", "@bob:example.org:BOB", 2));
+	if (!sfu->bob_left)
+		g_ptr_array_add(join->join->others, participant("PA_bob", "@bob:example.org:BOB", 2));
 	join->join->ice_servers = g_ptr_array_new_with_free_func(matrix_rtc_lk_ice_server_free);
 	join->join->ping_interval = sfu->ping_interval;
 	join->join->ping_timeout = sfu->ping_timeout;
@@ -1297,6 +1299,57 @@ test_call_screen_share_publish(void)
 	call_fixture_teardown(&f);
 }
 
+/* ── Reconnecting, moderation ───────────────────────────────── */
+
+/*
+ * A reconnection asks for a new token (the one of the join has expired in
+ * a long call), and a participant who left meanwhile, whom the new
+ * JoinResponse does not name, is gone from the list.
+ */
+static void
+test_call_reconnect_afresh(void)
+{
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GListModel *participants;
+
+	call_fixture_setup(&f, FALSE);
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	matrix_rtc_call_set_media_enabled(call, FALSE);
+	g_object_set(call, "reconnect-delay-ms", 20, NULL);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_AUDIO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_no_error(error);
+	participants = matrix_rtc_call_get_participants(call);
+	g_assert_cmpuint(g_list_model_get_n_items(participants), ==, 2);
+
+	g_free(f.jwt_answer);
+	f.jwt_answer = g_strdup_printf("{\"url\":\"%s\",\"jwt\":\"second-jwt\"}", f.sfu->url);
+	f.sfu->bob_left = TRUE;
+	soup_websocket_connection_close(f.sfu->conn, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
+	wait_until(call_reconnecting, call, 10);
+	wait_until(call_connected, call, 10);
+	g_assert_cmpstr(f.sfu->last_token, ==, "second-jwt");
+	g_assert_cmpuint(g_list_model_get_n_items(participants), ==, 1);
+
+	/* no new token to be had: the old one is tried */
+	g_free(f.jwt_answer);
+	f.jwt_answer = g_strdup("{}");
+	soup_websocket_connection_close(f.sfu->conn, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
+	wait_until(call_reconnecting, call, 10);
+	wait_until(call_connected, call, 10);
+	g_assert_cmpuint(f.sfu->connections, ==, 3);
+	g_assert_cmpstr(f.sfu->last_token, ==, "second-jwt");
+
+	g_clear_object(&result);
+	matrix_rtc_call_leave_async(call, NULL, mock_store_result, &result);
+	mock_await(&result);
+	call_fixture_teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1308,6 +1361,7 @@ main(
 	g_test_add_func("/rtc/call/join-participants-reconnect-leave", test_call);
 	g_test_add_func("/rtc/call/legacy-member-hashed-identity", test_call_legacy_member_hashed);
 	g_test_add_func("/rtc/call/reconnect-gives-up", test_call_reconnect_gives_up);
+	g_test_add_func("/rtc/call/reconnect-afresh", test_call_reconnect_afresh);
 	g_test_add_func("/rtc/call/leave-while-connecting", test_call_leave_while_connecting);
 	g_test_add_func("/rtc/call/encryption-required", test_call_encryption_required);
 	g_test_add_func("/rtc/call/media-requirements", test_call_media_requirements);
