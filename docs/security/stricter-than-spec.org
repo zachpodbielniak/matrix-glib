@@ -37,7 +37,7 @@ A claimed one-time or fallback key is used only if its signature verifies agains
 
 ** 7. Backup trust is never inferred from decryption — enforced
 
-=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is uploaded to only if its =auth_data= is signed by our trusted master key or one of our own verified devices, or its public key is the public half of the backup key we hold; any other backup is =MATRIX_KEY_BACKUP_STATE_UNTRUSTED= and never receives a key. A backup key (from secret storage, secret sharing or a recovery key) is accepted only if its public key equals the backup's. Restored sessions must decrypt to the session id they are listed under. Test: =/e2ee/backup/create-upload-restore-untrusted=.
+=m.megolm_backup.v1.curve25519-aes-sha2= does not authenticate ciphertexts (=MatrixPkDecryption= documents this). A backup version is uploaded to only if its =auth_data= is signed by our trusted master key or one of our own verified devices, or its public key is the public half of the backup key we hold; any other backup is =MATRIX_KEY_BACKUP_STATE_UNTRUSTED= and never receives a key. This is looked at again for every batch of an upload, so a backup swapped in while keys are being uploaded gets none. A backup key (from secret storage, secret sharing or a recovery key) is accepted only if its public key equals the backup's. Restored sessions must decrypt to the session id they are listed under. Tests: =/e2ee/backup/create-upload-restore-untrusted=, =/e2ee/backup/swapped-while-uploading=.
 
 ** 8. Verification MACs in constant time — enforced
 
@@ -53,7 +53,7 @@ Certificate verification cannot be disabled by any option, environment variable 
 
 ** 11. Bounded input — enforced
 
-Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked. Today: response bodies are capped while read (16 MiB default, 64 KiB for =.well-known=, 256 KiB for =/versions=), and every JSON field the auth layer reads is type-checked and length-bounded. Events are capped at 64 KiB (=MATRIX_EVENT_MAX_SIZE=) before they are kept; every event field is type- and format-checked (ids, timestamps, content shape) and malformed or hostile events are skipped, never asserted on; lists taken from the network are bounded (typing users, pinned events, receipts, heroes, mentions, device lists, pending relations; to-device events are bounded by the response body cap and sliding sync's requested =limit= instead, because one skipped is lost); media uploads and downloads are capped per request. Tests: =/http/body-cap=, =/discovery/garbage=, =/auth/session/login-response-validation=, =/events/hostile=, =/sync/full=, =/media/download/too-large=.
+Every network-facing parser enforces size limits (request bodies, event content, media, sync responses) before allocation and fails with =MATRIX_ERROR_TOO_LARGE=. Integer arithmetic on sizes is overflow-checked. Today: response bodies are capped while read (16 MiB default, 64 KiB for =.well-known=, 256 KiB for =/versions=), and every JSON field the auth layer reads is type-checked and length-bounded. Events are capped at 64 KiB (=MATRIX_EVENT_MAX_SIZE=) before they are kept; every event field is type- and format-checked (ids, timestamps, content shape) and malformed or hostile events are skipped, never asserted on; a body is exactly one JSON object, parsed strictly (several values in a row, which abort json-glib when it is not told to be strict, are =MATRIX_ERROR_PROTOCOL=); lists taken from the network are bounded (typing users, pinned events, receipts, heroes, mentions, device lists, pending relations; to-device events are bounded by the response body cap and sliding sync's requested =limit= instead, because one skipped is lost); media uploads and downloads are capped per request. Tests: =/http/body-cap=, =/auth/json-one-object=, =/discovery/garbage=, =/auth/session/login-response-validation=, =/events/hostile=, =/sync/full=, =/media/download/too-large=.
 
 ** 12. Secrets never in logs or errors — enforced
 
@@ -101,7 +101,7 @@ Sending to an encrypted room requires the client's =MatrixEncryptor=. Without on
 
 ** 23. Redactions checked client-side — enforced
 
-From room version 3 on, servers deliver redactions without checking the target, so the timeline applies a redaction only when its sender is the target's sender or holds the power to redact others; anything else is ignored. Edits are applied only when valid (same sender and type, not state, the original not an edit, usable =m.new_content=), so an impostor cannot rewrite another user's message. Test: =/room/relations=.
+From room version 3 on, servers deliver redactions without checking the target, so the timeline applies a redaction only when its sender is the target's sender or holds the power to redact others; anything else is ignored. Edits are applied only when valid (same sender and type, not state, the original not an edit, usable =m.new_content=), so an impostor cannot rewrite another user's message. The same rule holds for a target that is only in the store, for the walk that indexes stored history, and for current room state. Tests: =/room/relations=, =/room/state-redacted=, =/event-index/redacted-unloaded=, =/event-index/history-redacted=.
 
 ** 24. Untrusted display text is sanitised — enforced
 
@@ -177,7 +177,7 @@ MSC3814 says clients must not encrypt to a dehydrated device its owner did not c
 
 ** 40. Rehydration imports only bound room keys, with direct-delivery trust — enforced
 
-A dehydrated device is used only if its pickle decrypts under our key and its id equals its Curve25519 key (=MATRIX_ERROR_PICKLE= / =MATRIX_ERROR_UNTRUSTED=). From its inbox only =m.room_key= payloads are taken, only when they bind the sender, us and the dehydrated device's Ed25519 key, and only after the sender's device is confirmed to hold the sending Curve25519 and claimed Ed25519 keys; forwarded keys, secrets and verification messages are dropped. Paging that does not end is cut off. A dehydrated device never takes part in secret sharing, and Olm messages claiming to come from one are dropped. Tests: =/e2ee/dehydrated/rehydrate-tampered=, =/e2ee/dehydrated/rehydrate-only-room-keys=, =/e2ee/dehydrated/rehydrate-reads-offline-message=.
+A dehydrated device is used only if its pickle decrypts under our key and its id equals its Curve25519 key (=MATRIX_ERROR_PICKLE= / =MATRIX_ERROR_UNTRUSTED=). From its inbox only =m.room_key= payloads are taken, only when they bind the sender, us and the dehydrated device's Ed25519 key, and only after the sender's device is confirmed to hold the sending Curve25519 and claimed Ed25519 keys (kept until then when nobody can say); forwarded keys, secrets and verification messages are dropped. Paging that does not end is cut off. A dehydrated device never takes part in secret sharing, and Olm messages claiming to come from one are dropped. Tests: =/e2ee/dehydrated/rehydrate-tampered=, =/e2ee/dehydrated/rehydrate-only-room-keys=, =/e2ee/dehydrated/rehydrate-reads-offline-message=.
 
 ** 41. Sign in with QR: nothing before the check code, nothing to a stranger — enforced
 
@@ -301,7 +301,23 @@ A pre-key message makes an inbound Olm session before anything says who sent it:
 
 ** 71. A backup entry never outranks a key from our own devices — enforced
 
-Backup entries are unauthenticated (=m.megolm_backup.v1.curve25519-aes-sha2= is encrypted to a public key) and exported keys are unsigned, so the homeserver can pair a genuine session id with a ratchet that decrypts nothing. Room keys are ranked DIRECT/OWN over FORWARDED (from our own verified device, on request) over BACKUP. Two claims of different rank for one session must agree (constant-time comparison of their exports) at the later of their first indexes; if they disagree the higher rank is kept whatever its first index, and the lower is refused with =MATRIX_ERROR_UNTRUSTED= as a security warning. A backup entry that cannot decrypt a well-formed message sends a key request to our own verified devices. Test: =/e2ee/megolm/forged-backup-entry= (a forged index-0 backup entry is replaced by the genuine forwarded key, which then decrypts; a forged index-0 entry does not displace a genuine forwarded copy from index 1; the failed decrypt requested the key).
+Backup entries are unauthenticated (=m.megolm_backup.v1.curve25519-aes-sha2= is encrypted to a public key) and exported keys are unsigned, so the homeserver can pair a genuine session id with a ratchet that decrypts nothing. Room keys are ranked DIRECT/OWN over FORWARDED (from our own verified device, on request) over BACKUP. Two claims of different rank for one session must agree (constant-time comparison of their exports) at the later of their first indexes; if they disagree the higher rank is kept whatever its first index, and the lower is refused with =MATRIX_ERROR_UNTRUSTED= as a security warning. That holds when they name different sender keys, too: a forged entry must not keep the genuine key out by naming another device (when the ratchets agree, the copy we have stays). A backup entry that cannot decrypt a well-formed message sends a key request to our own verified devices. Test: =/e2ee/megolm/forged-backup-entry= (a forged index-0 backup entry is replaced by the genuine forwarded key, which then decrypts; a forged index-0 entry does not displace a genuine forwarded copy from index 1; the failed decrypt requested the key), =/e2ee/megolm/forged-backup-sender=.
+
+** 72. An unsent message is kept only in the encrypted store, and never sent by surprise — enforced
+
+A queued message is written nowhere but to the client's store (SQLCipher), as its content and never as ciphertext, and its record is deleted (=secure_delete=) once it is sent, cancelled or discarded. Verification messages and everything else that is part of a running exchange are not kept. After a restart it is held: only the application, on the user's word, sends it. It is never sent for another user than the one who wrote it, keeps its transaction id on the device that made it, is dropped when its copy turns up, and never leaves in plaintext if the room was encrypted when it was written or is now (=MATRIX_ERROR_UNTRUSTED= without an encryptor). A record that does not parse is dropped. Tests: =/send/restart/resume=, =/discard=, =/delivered=, =/identity=, =/encrypted=.
+
+** 73. A server never opens our microphone or camera — enforced
+
+An SFU's =MuteTrackRequest= for our own track is honoured only when it mutes. One that unmutes the microphone or enables the camera changes nothing and is answered with the true state. Test: =/rtc/call/sfu-mutes-only=.
+
+** 74. Call media never goes around a configured proxy unasked — enforced
+
+With a proxy configured, signalling uses it without a direct fallback, and a call with media, which cannot use it, is refused with =MATRIX_ERROR_UNTRUSTED= before anything is sent, unless =matrix_rtc_call_set_allow_direct_media()= was called. A reconnection checks again. Tests: =/rtc/call/proxy-refused=, =/rtc/livekit/proxy=.
+
+** 75. A dehydrated device reaches the server only after its key is in secret storage — enforced
+
+A dehydrated device whose key no later login can get swallows the room keys sent to it. Before each =PUT /dehydrated_device= the key is written to secret storage, or, while that is closed, found there under the account's default key; otherwise creating fails (=MATRIX_ERROR_NOT_SUPPORTED=, or the write's error) and nothing is sent. Tests: =/e2ee/dehydrated/create-then-stop=, =/e2ee/dehydrated/create-key-not-stored=.
 
 * Adding an invariant
 

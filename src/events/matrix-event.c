@@ -326,10 +326,35 @@ parse_base(
 }
 
 /*
+ * unsigned_size:
+ * What the `unsigned` member of @object takes in its serialised form,
+ * the member's name and comma included; 0 without one.
+ */
+static gsize
+unsigned_size(
+	JsonObject *object
+){
+	g_autofree gchar *text = NULL;
+	JsonNode *node;
+
+	node = json_object_get_member(object, "unsigned");
+	if (node == NULL)
+		return 0;
+	text = json_to_string(node, FALSE);
+	return text != NULL ? strlen(text) + strlen("\"unsigned\":,") : 0;
+}
+
+/*
  * matrix_event_new_internal:
  * Builds an event of @type (a MatrixEvent subtype) from @node, which is
  * not modified: it is serialised (bounding the size) and re-parsed into
  * a private mutable tree.
+ *
+ * MATRIX_EVENT_MAX_SIZE bounds what the sender sent.  What the server
+ * added (`unsigned`: prev_content, a thread's latest event, each as
+ * large as an event may be) has a bound of its own: over it, those parts
+ * are left out.  Counting them against the event's own limit dropped
+ * valid events, a power level change or a thread's root among them.
  */
 MatrixEvent *
 matrix_event_new_internal(
@@ -345,6 +370,7 @@ matrix_event_new_internal(
 	MatrixEventPrivate *priv;
 	MatrixEventClass *klass;
 	gsize len;
+	gsize own;
 
 	if (node == NULL || !JSON_NODE_HOLDS_OBJECT(node))
 	{
@@ -355,7 +381,10 @@ matrix_event_new_internal(
 	/* Bound the size before keeping anything. */
 	text = json_to_string(node, FALSE);
 	len = text != NULL ? strlen(text) : 0;
-	if (len == 0 || len > MATRIX_EVENT_MAX_SIZE)
+	own = len;
+	if (len > MATRIX_EVENT_MAX_SIZE)
+		own -= MIN(len, unsigned_size(json_node_get_object(node)));
+	if (len == 0 || own > MATRIX_EVENT_MAX_SIZE)
 	{
 		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
 		            "Event exceeds the %d-byte limit", MATRIX_EVENT_MAX_SIZE);
@@ -374,6 +403,21 @@ matrix_event_new_internal(
 	priv = matrix_event_get_instance_private(self);
 	priv->root = json_node_ref(json_parser_get_root(parser));
 	priv->object = json_node_get_object(priv->root);
+	if (len > MATRIX_EVENT_MAX_CLIENT_SIZE)
+	{
+		JsonObject *extra = matrix_json_get_object(priv->object, "unsigned");
+
+		/* the two members that carry other events' content; what is
+		 * left (an age, a transaction id, the redaction) is small
+		 * unless the server is hostile */
+		if (extra != NULL)
+		{
+			json_object_remove_member(extra, "prev_content");
+			json_object_remove_member(extra, "m.relations");
+		}
+		if (own + unsigned_size(priv->object) > MATRIX_EVENT_MAX_CLIENT_SIZE)
+			json_object_remove_member(priv->object, "unsigned");
+	}
 
 	if (!parse_base(priv, priv->object, room_id, local_echo, error))
 		return NULL;
@@ -417,7 +461,9 @@ matrix_event_new_from_json(
  * @error: return location for a #GError
  *
  * Like matrix_event_new_from_json() for serialised JSON (e.g. from the
- * store).  Input over %MATRIX_EVENT_MAX_SIZE is refused before parsing.
+ * store).  Input over %MATRIX_EVENT_MAX_CLIENT_SIZE is refused before
+ * parsing, and an event over %MATRIX_EVENT_MAX_SIZE without its
+ * `unsigned` object after it.
  *
  * Returns: (transfer full) (nullable): the event, or %NULL
  */
@@ -432,11 +478,11 @@ matrix_event_new_from_string(
 
 	g_return_val_if_fail(json != NULL, NULL);
 
-	len = strnlen(json, MATRIX_EVENT_MAX_SIZE + 1);
-	if (len > MATRIX_EVENT_MAX_SIZE)
+	len = strnlen(json, MATRIX_EVENT_MAX_CLIENT_SIZE + 1);
+	if (len > MATRIX_EVENT_MAX_CLIENT_SIZE)
 	{
 		g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE,
-		            "Event exceeds the %d-byte limit", MATRIX_EVENT_MAX_SIZE);
+		            "Event exceeds the %d-byte limit", MATRIX_EVENT_MAX_CLIENT_SIZE);
 		return NULL;
 	}
 	root = matrix_json_parse_object(json, len, error);

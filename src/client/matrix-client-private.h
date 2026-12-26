@@ -54,6 +54,24 @@ matrix_client_finish_boolean_internal(
 	GError      **error
 );
 
+/* Changes @content, account data as the server has it, in place. */
+typedef void (*MatrixAccountDataUpdate)(JsonObject *content, gpointer data);
+
+/* Changes one global account data type: reads it from the server, runs
+ * @update on it and writes it back, one update of a type after another.
+ * Completes a task like matrix_client_set_account_data_async(). */
+G_GNUC_INTERNAL void
+matrix_client_update_account_data_internal(
+	MatrixClient           *self,
+	const gchar            *event_type,
+	MatrixAccountDataUpdate update,
+	gpointer                data,
+	GDestroyNotify          data_free,
+	GCancellable           *cancellable,
+	GAsyncReadyCallback     callback,
+	gpointer                user_data
+);
+
 /* FALSE (and the callback reported with an error) when not logged in. */
 G_GNUC_INTERNAL gboolean
 matrix_client_check_logged_in_internal(
@@ -100,6 +118,13 @@ void matrix_client_update_delayed_event_internal(MatrixClient *self, const gchar
                                                  MatrixDelayedAction action, MatrixHttpFlags flags,
                                                  GCancellable *cancellable, GAsyncReadyCallback callback,
                                                  gpointer user_data);
+
+G_GNUC_INTERNAL void
+matrix_client_unindex_event_internal(
+	MatrixClient *self,
+	const gchar  *room_id,
+	const gchar  *event_id
+);
 
 G_END_DECLS
 

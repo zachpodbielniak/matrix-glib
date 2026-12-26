@@ -6,6 +6,7 @@
 
 #include "mock-homeserver.c"
 #include "rooms/matrix-room-private.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -462,6 +463,90 @@ test_retry_and_failure(void)
 	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, puts->len - 1))->body, "\"three\""));
 	g_clear_pointer(&puts, g_ptr_array_unref);
 	teardown(&f);
+}
+
+/* The copy sync brings of our message with transaction id @txn. */
+static void
+feed_copy(
+	SendFixture *f,
+	const gchar *event_id,
+	const gchar *txn
+){
+	g_autofree gchar *sync = NULL;
+
+	sync = g_strdup_printf("{\"next_batch\":\"c\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"events\":["
+	                       "{\"type\":\"m.room.message\",\"event_id\":\"%s\",\"sender\":\"@alice:example.org\","
+	                       "\"origin_server_ts\":5,\"content\":{\"msgtype\":\"m.text\",\"body\":\"copy\"},"
+	                       "\"unsigned\":{\"transaction_id\":\"%s\"}}]}}}}}", event_id, txn);
+	feed(f, sync);
+}
+
+/* So that a wait for something that never comes ends at its deadline. */
+static gboolean
+on_tick(
+	gpointer user_data
+){
+	(void)user_data;
+	return G_SOURCE_CONTINUE;
+}
+
+/*
+ * The server took a message but its answer was lost, and sync brings the
+ * message while the queue waits for its next try (@failed: after it gave
+ * up).  It is sent: not tried again, and the next one is not blocked.
+ */
+static void
+check_answer_lost(
+	gboolean failed
+){
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(MatrixEvent) two = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	MatrixSendQueue *queue;
+	guint sent = 0;
+	guint tick;
+
+	setup(&f);
+	tick = g_timeout_add(100, on_tick, NULL);
+	queue = matrix_client_get_send_queue(f.client);
+	matrix_send_queue_set_max_retries(queue, failed ? 0 : 5);
+	matrix_send_queue_set_backoff_ms(queue, 60000);
+	g_signal_connect(queue, "sent", G_CALLBACK(count_failed), &sent);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 502, NULL, NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$two\"}", NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	g_assert_no_error(error);
+	two = matrix_room_send_text(f.room, "two", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_SENDING);
+	wait_state(one, failed ? MATRIX_SEND_STATE_FAILED : MATRIX_SEND_STATE_QUEUED);
+
+	feed_copy(&f, "$one", matrix_event_get_transaction_id(one));
+	g_assert_cmpint(matrix_event_get_send_state(one), ==, MATRIX_SEND_STATE_SENT);
+	wait_state(two, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpstr(matrix_event_get_event_id(one), ==, "$one");
+	while (matrix_send_queue_get_pending_count(queue) > 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpuint(sent, ==, 2);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 2);
+	g_assert_nonnull(strstr(((MockRequest *)g_ptr_array_index(puts, 1))->body, "\"two\""));
+	g_source_remove(tick);
+	teardown(&f);
+}
+
+static void
+test_answer_lost_waiting(void)
+{
+	check_answer_lost(FALSE);
+}
+
+static void
+test_answer_lost_failed(void)
+{
+	check_answer_lost(TRUE);
 }
 
 /* Whether a failure may pass is told by the HTTP status: an errcode
@@ -1868,6 +1953,73 @@ test_client_actions(void)
 	teardown(&f);
 }
 
+/* The server's m.ignored_user_list: GET reads it, PUT replaces it. */
+static void
+serve_ignored(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	gchar **stored = user_data;
+	const gchar *body = "{}";
+
+	(void)mock;
+	if (strcmp(request->method, "PUT") == 0)
+	{
+		g_free(*stored);
+		*stored = g_strdup(request->body);
+	}
+	else
+		body = *stored;
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_COPY, body, strlen(body));
+}
+
+/*
+ * Ignoring a user before any sync brought the list, twice in quick
+ * succession: nobody is lost, neither who was on the server's list nor
+ * the first of the two.  When the list cannot be read nothing is written.
+ */
+static void
+test_account_data_updates(void)
+{
+	static const gchar path[] = "/_matrix/client/v3/user/@alice:example.org/account_data/m.ignored_user_list";
+	SendFixture f;
+	g_autoptr(GAsyncResult) first = NULL;
+	g_autoptr(GAsyncResult) second = NULL;
+	g_autoptr(GAsyncResult) third = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *stored = g_strdup("{\"ignored_users\":{\"@old:example.org\":{}}}");
+
+	setup(&f);
+	mock_homeserver_add_handler(f.mock, "GET", path, serve_ignored, &stored);
+	mock_homeserver_add_handler(f.mock, "PUT", path, serve_ignored, &stored);
+	matrix_client_ignore_user_async(f.client, "@one:example.org", TRUE, NULL, mock_store_result, &first);
+	matrix_client_ignore_user_async(f.client, "@two:example.org", TRUE, NULL, mock_store_result, &second);
+	mock_await(&second);
+	mock_await(&first);
+	g_assert_true(matrix_client_ignore_user_finish(f.client, first, &error));
+	g_assert_no_error(error);
+	g_assert_true(matrix_client_ignore_user_finish(f.client, second, &error));
+	g_assert_no_error(error);
+	g_assert_nonnull(strstr(stored, "@old:example.org"));
+	g_assert_nonnull(strstr(stored, "@one:example.org"));
+	g_assert_nonnull(strstr(stored, "@two:example.org"));
+	g_assert_true(matrix_client_is_user_ignored(f.client, "@old:example.org"));
+	teardown(&f);
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "GET", path, 500, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"down\"}", NULL, NULL);
+	mock_homeserver_add_handler(f.mock, "PUT", path, serve_ignored, &stored);
+	matrix_client_ignore_user_async(f.client, "@one:example.org", TRUE, NULL, mock_store_result, &third);
+	mock_await(&third);
+	g_assert_false(matrix_client_ignore_user_finish(f.client, third, &error));
+	g_assert_nonnull(error);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, path), ==, 1);
+	teardown(&f);
+}
+
 /* ── Session persistence through the client ──────────────────────────── */
 
 static void
@@ -1927,6 +2079,394 @@ test_login_and_restore(void)
 	g_clear_object(&client);
 	g_clear_object(&second);
 	mock_homeserver_free(mock);
+}
+
+/* ── Unsent messages over a restart ──────────────────────────────────── */
+
+/* A client on @store, the room loaded from it if it was there before. */
+static void
+start_run(
+	SendFixture *f,
+	MatrixStore *store,
+	const gchar *user_id,
+	const gchar *device_id
+){
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	http = mock_http_new(f->mock);
+	matrix_http_set_max_retries(http, 0);
+	f->client = matrix_client_new(http, NULL, store);
+	session = matrix_session_new(mock_homeserver_get_url(f->mock), user_id, device_id, "tok");
+	g_assert_true(matrix_client_set_session(f->client, session, NULL));
+	matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(f->client), 1);
+	matrix_send_queue_set_max_retries(matrix_client_get_send_queue(f->client), 0);
+	matrix_client_load_from_store_async(f->client, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_client_load_from_store_finish(f->client, result, &error));
+	g_assert_no_error(error);
+	f->room = matrix_client_get_room(f->client, ROOM);
+}
+
+/* The first run: the room, encrypted or not. */
+static void
+first_run(
+	SendFixture *f,
+	MatrixStore *store,
+	gboolean     encrypted
+){
+	f->mock = mock_homeserver_new();
+	start_run(f, store, "@alice:example.org", "DEV");
+	g_assert_null(f->room);
+	feed(f, "{\"next_batch\":\"s\",\"rooms\":{\"join\":{\"" ROOM "\":{\"state\":{\"events\":["
+	        "{\"type\":\"m.room.create\",\"state_key\":\"\",\"event_id\":\"$c\",\"sender\":\"@alice:example.org\","
+	        "\"origin_server_ts\":1,\"content\":{\"room_version\":\"11\"}}]}}}}}");
+	f->room = matrix_client_get_room(f->client, ROOM);
+	g_assert_nonnull(f->room);
+	if (encrypted)
+		make_encrypted(f);
+}
+
+static void
+end_run(
+	SendFixture *f
+){
+	f->room = NULL;
+	g_clear_object(&f->client);
+}
+
+/* The records in @store. */
+static GPtrArray *
+records(
+	MatrixStore *store
+){
+	GPtrArray *rows;
+	g_autoptr(GError) error = NULL;
+
+	rows = matrix_store_list_pickles_internal(store, MATRIX_SEND_QUEUE_STORE_KIND, &error);
+	g_assert_no_error(error);
+	return rows;
+}
+
+static guint
+count_records(
+	MatrixStore *store
+){
+	g_autoptr(GPtrArray) rows = records(store);
+
+	return rows->len;
+}
+
+/* Three round trips to the server: a message that was sent by itself would
+ * have got there before them. */
+static void
+settle(
+	SendFixture *f
+){
+	guint i;
+
+	for (i = 0; i < 3; i++)
+	{
+		g_autoptr(GAsyncResult) result = NULL;
+		g_autoptr(JsonNode) root = NULL;
+
+		matrix_http_request_async(matrix_client_get_http(f->client), "GET", "/probe", NULL, NULL,
+		                          MATRIX_HTTP_FLAG_NONE, NULL, mock_store_result, &result);
+		mock_await(&result);
+		root = matrix_http_request_finish(matrix_client_get_http(f->client), result, NULL, NULL);
+	}
+}
+
+/* On the server: the record was on disk, marked, before the request. */
+static void
+on_put_recorded(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	g_autoptr(GPtrArray) rows = records(user_data);
+
+	(void)mock;
+	(void)request;
+	g_assert_cmpuint(rows->len, >=, 1);
+	g_assert_nonnull(strstr(((MatrixStorePickleRow *)g_ptr_array_index(rows, 0))->pickle, "\"attempted\":true"));
+	soup_server_message_set_status(msg, 502, NULL);
+}
+
+/*
+ * What was not sent is there after a restart: held, shown as failed, not
+ * sent by itself, and in no new message's way.  Resumed it goes out in
+ * order under the transaction ids it had.
+ */
+static void
+test_restart_resume(void)
+{
+	SendFixture f;
+	g_autoptr(MatrixStoreMemory) memory = matrix_store_memory_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(MatrixEvent) two = NULL;
+	g_autoptr(MatrixEvent) fresh = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	g_autofree gchar *txn_one = NULL;
+	g_autofree gchar *txn_two = NULL;
+	MatrixSendQueue *queue;
+	gboolean maybe_sent;
+	MatrixEvent *echo;
+
+	first_run(&f, MATRIX_STORE(memory), FALSE);
+	matrix_send_queue_set_max_retries(matrix_client_get_send_queue(f.client), 0);
+	mock_homeserver_add_handler(f.mock, "PUT", SEND_MSG "*", on_put_recorded, memory);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	two = matrix_room_send_text(f.room, "two", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_FAILED);
+	txn_one = g_strdup(matrix_event_get_transaction_id(one));
+	txn_two = g_strdup(matrix_event_get_transaction_id(two));
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 2);
+	end_run(&f);
+	mock_homeserver_free(f.mock);
+	f.mock = mock_homeserver_new();
+
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "DEV");
+	g_assert_nonnull(f.room);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$ok\"}", NULL, NULL);
+	queue = matrix_client_get_send_queue(f.client);
+	held = matrix_send_queue_get_held(queue);
+	g_assert_cmpuint(held->len, ==, 2);
+	echo = g_ptr_array_index(held, 0);
+	g_assert_cmpstr(matrix_event_get_transaction_id(echo), ==, txn_one);
+	g_assert_cmpint(matrix_event_get_send_state(echo), ==, MATRIX_SEND_STATE_FAILED);
+	g_assert_true(matrix_event_is_local_echo(echo));
+	g_assert_true(matrix_send_queue_is_held(queue, echo, &maybe_sent));
+	g_assert_true(maybe_sent);
+	g_assert_true(matrix_send_queue_is_held(queue, g_ptr_array_index(held, 1), &maybe_sent));
+	g_assert_false(maybe_sent);
+	g_assert_true(matrix_timeline_lookup_event(matrix_room_get_timeline(f.room), matrix_event_get_event_id(echo)) == echo);
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(queue), ==, 2);
+	settle(&f);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 0);
+	g_clear_pointer(&puts, g_ptr_array_unref);
+
+	/* a new message goes past them, and leaves them held */
+	fresh = matrix_room_send_text(f.room, "fresh", NULL, &error);
+	g_assert_no_error(error);
+	g_assert_false(matrix_send_queue_is_held(queue, fresh, NULL));
+	wait_state(fresh, MATRIX_SEND_STATE_SENT);
+	settle(&f);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 1);
+	g_clear_pointer(&puts, g_ptr_array_unref);
+
+	g_assert_cmpuint(matrix_send_queue_resume_held(queue), ==, 2);
+	wait_state(g_ptr_array_index(held, 1), MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 3);
+	g_assert_true(g_str_has_suffix(((MockRequest *)g_ptr_array_index(puts, 1))->path, txn_one));
+	g_assert_true(g_str_has_suffix(((MockRequest *)g_ptr_array_index(puts, 2))->path, txn_two));
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(queue), ==, 0);
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 0);
+	teardown(&f);
+}
+
+/* Discarded messages are gone, also from the store; what is part of a
+ * running exchange was never kept. */
+static void
+test_restart_discard(void)
+{
+	SendFixture f;
+	g_autoptr(MatrixStoreMemory) memory = matrix_store_memory_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(MatrixEvent) reaction = NULL;
+	g_autoptr(MatrixEvent) request = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(JsonNode) content = NULL;
+	MatrixSendQueue *queue;
+
+	first_run(&f, MATRIX_STORE(memory), FALSE);
+	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/send/*", 502, NULL, NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	reaction = matrix_room_send_reaction(f.room, "$c", "x", &error);
+	content = json_from_string("{\"msgtype\":\"m.key.verification.request\",\"body\":\"v\"}", NULL);
+	request = matrix_send_queue_enqueue_internal(matrix_client_get_send_queue(f.client), f.room, "m.room.message",
+	                                             json_node_get_object(content), &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_FAILED);
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 1);
+	end_run(&f);
+
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "DEV");
+	queue = matrix_client_get_send_queue(f.client);
+	held = matrix_send_queue_get_held(queue);
+	g_assert_cmpuint(held->len, ==, 1);
+	g_assert_cmpuint(matrix_send_queue_discard_held(queue), ==, 1);
+	g_assert_cmpint(matrix_event_get_send_state(g_ptr_array_index(held, 0)), ==, MATRIX_SEND_STATE_CANCELLED);
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(queue), ==, 0);
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 0);
+	teardown(&f);
+}
+
+/* A held message that did arrive leaves by itself when sync brings it, and
+ * one whose copy is in the timeline already is not held at all. */
+static void
+test_restart_delivered(void)
+{
+	SendFixture f;
+	g_autoptr(MatrixStoreMemory) memory = matrix_store_memory_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	MatrixStorePickleRow *row;
+	MatrixSendQueue *queue;
+
+	first_run(&f, MATRIX_STORE(memory), FALSE);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 502, NULL, NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_FAILED);
+	rows = records(MATRIX_STORE(memory));
+	g_assert_cmpuint(rows->len, ==, 1);
+	end_run(&f);
+
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "DEV");
+	queue = matrix_client_get_send_queue(f.client);
+	held = matrix_send_queue_get_held(queue);
+	g_assert_cmpuint(held->len, ==, 1);
+	feed_copy(&f, "$one", matrix_event_get_transaction_id(one));
+	while (matrix_send_queue_get_pending_count(queue) > 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_assert_cmpint(matrix_event_get_send_state(g_ptr_array_index(held, 0)), ==, MATRIX_SEND_STATE_SENT);
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 0);
+	g_assert_cmpuint(matrix_send_queue_resume_held(queue), ==, 0);
+	end_run(&f);
+
+	/* the application ended before the record was dropped */
+	row = g_ptr_array_index(rows, 0);
+	g_assert_true(matrix_store_set_pickle(MATRIX_STORE(memory), MATRIX_SEND_QUEUE_STORE_KIND, row->id, row->pickle, &error));
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "DEV");
+	(void)matrix_room_get_timeline(f.room);
+	settle(&f);
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(matrix_client_get_send_queue(f.client)), ==, 0);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 1);
+	teardown(&f);
+}
+
+/* A new device gets a new transaction id; another user gets nothing; and
+ * records that are not ours to read are dropped or left. */
+static void
+test_restart_identity(void)
+{
+	static const gchar *const bad[] = {
+		"", "[]", "{}{}", "{\"v\":1}",
+		"{\"v\":1,\"user_id\":\"@alice:example.org\",\"room_id\":\"" ROOM "\",\"type\":\"m.room.message\","
+		"\"txn\":\"t\",\"ts\":1,\"encrypted\":{},\"attempted\":false,\"content\":{\"body\":\"x\"}}",
+		"{\"v\":1,\"user_id\":\"@alice:example.org\",\"room_id\":\"" ROOM "\",\"type\":\"m.room.power_levels\","
+		"\"txn\":\"t\",\"ts\":1,\"encrypted\":false,\"attempted\":false,\"content\":{\"body\":\"x\"}}"
+	};
+	SendFixture f;
+	g_autoptr(MatrixStoreMemory) memory = matrix_store_memory_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	guint i;
+
+	first_run(&f, MATRIX_STORE(memory), FALSE);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 502, NULL, NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_FAILED);
+	end_run(&f);
+
+	start_run(&f, MATRIX_STORE(memory), "@bob:example.org", "BOBDEV");
+	g_assert_cmpuint(matrix_send_queue_get_pending_count(matrix_client_get_send_queue(f.client)), ==, 0);
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 1);
+	end_run(&f);
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+	{
+		g_autofree gchar *id = g_strdup_printf("bad%u", i);
+
+		g_assert_true(matrix_store_set_pickle(MATRIX_STORE(memory), MATRIX_SEND_QUEUE_STORE_KIND, id, bad[i], &error));
+	}
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "NEWDEV");
+	held = matrix_send_queue_get_held(matrix_client_get_send_queue(f.client));
+	g_assert_cmpuint(held->len, ==, 1);
+	g_assert_cmpstr(matrix_event_get_transaction_id(g_ptr_array_index(held, 0)), !=,
+	                matrix_event_get_transaction_id(one));
+	g_assert_cmpuint(count_records(MATRIX_STORE(memory)), ==, 1);
+	teardown(&f);
+}
+
+/* What was written for an encrypted room never leaves in plaintext: not
+ * without an encryptor, and not when the room passes for unencrypted. */
+static void
+test_restart_encrypted(void)
+{
+	SendFixture f;
+	g_autoptr(MatrixStoreMemory) memory = matrix_store_memory_new();
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(GPtrArray) held = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	g_autoptr(TestEncryptor) encryptor = NULL;
+	g_autoptr(GPtrArray) rows = NULL;
+	g_autofree gchar *txn = NULL;
+	MatrixSendQueue *queue;
+	MatrixEvent *echo;
+	guint i;
+
+	encryptor = g_object_new(TEST_TYPE_ENCRYPTOR, NULL);
+	first_run(&f, MATRIX_STORE(memory), TRUE);
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT", SEND_ENC "*", 502, NULL, NULL, NULL);
+	one = matrix_room_send_text(f.room, "SECRET-BODY", NULL, &error);
+	g_assert_no_error(error);
+	txn = g_strdup(matrix_event_get_transaction_id(one));
+	wait_state(one, MATRIX_SEND_STATE_FAILED);
+	rows = records(MATRIX_STORE(memory));
+	g_assert_cmpuint(rows->len, ==, 1);
+	g_assert_null(strstr(((MatrixStorePickleRow *)g_ptr_array_index(rows, 0))->pickle, "ciphertext"));
+	g_assert_nonnull(strstr(((MatrixStorePickleRow *)g_ptr_array_index(rows, 0))->pickle, "\"encrypted\":true"));
+	end_run(&f);
+
+	start_run(&f, MATRIX_STORE(memory), "@alice:example.org", "DEV");
+	queue = matrix_client_get_send_queue(f.client);
+	held = matrix_send_queue_get_held(queue);
+	g_assert_cmpuint(held->len, ==, 1);
+	echo = g_ptr_array_index(held, 0);
+	g_assert_cmpuint(matrix_send_queue_resume_held(queue), ==, 1);
+	wait_state(echo, MATRIX_SEND_STATE_FAILED);
+	g_assert_error(matrix_event_get_send_error(echo), MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED);
+
+	matrix_client_set_encryptor(f.client, MATRIX_ENCRYPTOR(encryptor));
+	mock_homeserver_add_response(f.mock, "PUT", SEND_ENC "*", 200, "{\"event_id\":\"$e\"}", NULL, NULL);
+	/* (the first answer was 502 and may be used up or not) */
+	while (matrix_event_get_send_state(echo) != MATRIX_SEND_STATE_SENT)
+	{
+		if (matrix_event_get_send_state(echo) == MATRIX_SEND_STATE_FAILED)
+			g_assert_true(matrix_send_queue_retry(queue, echo, NULL));
+		g_main_context_iteration(NULL, TRUE);
+	}
+	puts = requests_with_prefix(&f, ROOM_PATH "/send/");
+	g_assert_cmpuint(puts->len, >=, 2);
+	for (i = 0; i < puts->len; i++)
+	{
+		MockRequest *request = g_ptr_array_index(puts, i);
+
+		g_assert_true(g_str_has_prefix(request->path, SEND_ENC));
+		g_assert_true(g_str_has_suffix(request->path, txn));
+		g_assert_null(strstr(request->body, "SECRET-BODY"));
+	}
+	teardown(&f);
 }
 
 /* A session for another homeserver is refused. */
@@ -2321,6 +2861,13 @@ main(
 	g_test_add_func("/send/reaction-real-id", test_reaction_real_id);
 	g_test_add_func("/send/remote-echo-first", test_remote_echo_first);
 	g_test_add_func("/send/retry-and-failure", test_retry_and_failure);
+	g_test_add_func("/send/answer-lost/waiting", test_answer_lost_waiting);
+	g_test_add_func("/send/answer-lost/failed", test_answer_lost_failed);
+	g_test_add_func("/send/restart/resume", test_restart_resume);
+	g_test_add_func("/send/restart/discard", test_restart_discard);
+	g_test_add_func("/send/restart/delivered", test_restart_delivered);
+	g_test_add_func("/send/restart/identity", test_restart_identity);
+	g_test_add_func("/send/restart/encrypted", test_restart_encrypted);
 	g_test_add_func("/send/retry-dropped-connection", test_retry_dropped_connection);
 	g_test_add_func("/send/permanent-failure-and-cancel", test_permanent_failure_and_cancel);
 	g_test_add_func("/send/encrypted-refused-without-encryptor", test_encrypted_refused_without_encryptor);
@@ -2341,5 +2888,6 @@ main(
 	g_test_add_func("/send/media-caption", test_media_caption);
 	g_test_add_func("/send/delayed-events", test_delayed_events);
 	g_test_add_func("/send/presence", test_presence);
+	g_test_add_func("/send/account-data-updates", test_account_data_updates);
 	return g_test_run();
 }

@@ -103,6 +103,8 @@ typedef struct
 	guint      next;
 	gboolean   merged;   /* a secret has copies under other keys */
 	gboolean   cleaning; /* the new key is the default: dropping those */
+	guint      late;     /* writes of secrets that changed meanwhile */
+	gboolean   waiting;  /* only for those */
 	GBytes    *key;
 	gchar     *key_id;
 	gchar     *result;   /* the recovery key (secret) */
@@ -237,14 +239,41 @@ secret_is_current(
 	return now != NULL && g_bytes_equal(now, g_ptr_array_index(wd->raws, i - 1));
 }
 
+/* A secret that changed while the storage was being created was written
+ * after all, or could not be: the new storage stands, and its recovery key
+ * must be shown. */
+static void
+on_late_written(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GTask) task = user_data;
+	g_autoptr(GError) error = NULL;
+	WriteData *wd;
+
+	wd = g_task_get_task_data(task);
+	if (!matrix_crypto_machine_store_secret_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error) &&
+	    !g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
+		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
+	wd->late--;
+	if (wd->waiting && wd->late == 0)
+		write_next(task);
+}
+
 /* Everything is stored: from now on this session writes under the new
- * key.  Secrets that came or changed while it was being written follow. */
+ * key.  Secrets that came or changed while it was being written follow,
+ * and the creation ends after them. */
 static void
 storage_created(
-	MatrixCryptoMachine *self,
-	WriteData           *wd
+	GTask *task
 ){
+	MatrixCryptoMachine *self;
+	WriteData *wd;
 	guint i;
+
+	self = g_task_get_source_object(task);
+	wd = g_task_get_task_data(task);
 
 	g_clear_pointer(&self->ssss_key, g_bytes_unref);
 	self->ssss_key = g_steal_pointer(&wd->key);
@@ -253,12 +282,16 @@ storage_created(
 	for (i = 0; SECRET_NAMES[i] != NULL; i++)
 	{
 		g_autofree gchar *path = account_data_path(self, SECRET_NAMES[i]);
-
+		g_autoptr(GBytes) held = NULL;
 		guint at;
 
-		if (!g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, &at) ||
-		    !secret_is_current(self, wd, at))
-			matrix_crypto_machine_store_in_ssss_internal(self, SECRET_NAMES[i]);
+		held = matrix_crypto_machine_get_local_secret_internal(self, SECRET_NAMES[i]);
+		if (held == NULL || (g_ptr_array_find_with_equal_func(wd->paths, path, g_str_equal, &at) &&
+		                     secret_is_current(self, wd, at)))
+			continue;
+		wd->late++;
+		matrix_crypto_machine_store_secret_async_internal(self, SECRET_NAMES[i], NULL, on_late_written,
+		                                                  g_object_ref(task));
 	}
 }
 
@@ -274,7 +307,7 @@ write_next(
 	wd = g_task_get_task_data(task);
 	if (!wd->cleaning && wd->next >= wd->paths->len)
 	{
-		storage_created(self, wd);
+		storage_created(task);
 		wd->cleaning = TRUE;
 		wd->next = 1;
 	}
@@ -285,6 +318,11 @@ write_next(
 	{
 		gchar *recovery;
 
+		if (wd->late > 0)
+		{
+			wd->waiting = TRUE;
+			return;   /* on_late_written() goes on */
+		}
 		recovery = wd->result;
 		wd->result = NULL;
 		g_task_return_pointer(task, recovery, (GDestroyNotify)matrix_secure_free_string);
@@ -985,57 +1023,288 @@ matrix_crypto_machine_unlock_secret_storage_finish(
 
 /* ── Storing one more secret ─────────────────────────────────────────── */
 
+typedef struct
+{
+	gchar   *name;
+	gchar   *key_id;     /* the secret storage key the write is for */
+	GBytes  *written;    /* the secret in the request on its way; wipe-on-free */
+	guint    failures;
+} StoreSecretData;
+
 static void
-on_single_written(
+store_secret_data_free(
+	gpointer data
+){
+	StoreSecretData *sd;
+
+	sd = data;
+	g_free(sd->name);
+	g_free(sd->key_id);
+	g_clear_pointer(&sd->written, g_bytes_unref);
+	g_free(sd);
+}
+
+static void store_secret_start(GTask *task);
+
+static gboolean
+on_store_secret_retry(
+	gpointer user_data
+){
+	g_autoptr(MatrixCryptoMachine) self = NULL;
+	GTask *task;
+
+	task = user_data;
+	self = g_object_ref(g_task_get_source_object(task));
+	if (g_cancellable_is_cancelled(self->cancellable))
+	{
+		g_task_return_new_error(task, G_IO_ERROR, G_IO_ERROR_CANCELLED, "The crypto machine was stopped");
+		g_object_unref(task);
+	}
+	else
+		store_secret_start(task);
+	matrix_crypto_machine_op_end_internal(self);
+	return G_SOURCE_REMOVE;
+}
+
+/* A step of @task (taken) failed with @error (taken): once more after a
+ * wait if that may help. */
+static void
+store_secret_failed(
+	GTask  *task,
+	GError *error
+){
+	MatrixCryptoMachine *self;
+	StoreSecretData *sd;
+
+	self = g_task_get_source_object(task);
+	sd = g_task_get_task_data(task);
+	if ((!g_error_matches(error, MATRIX_ERROR, MATRIX_ERROR_HTTP) &&
+	     !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_LIMIT_EXCEEDED)) ||
+	    sd->failures >= MATRIX_E2EE_STORE_SECRET_RETRIES)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
+		return;
+	}
+	g_debug("E2EE: storing %s in secret storage failed, trying again: %s", sd->name, error->message);
+	g_error_free(error);
+	matrix_crypto_machine_op_begin_internal(self);
+	matrix_timeout_add(matrix_context_of(G_OBJECT(self)), MATRIX_E2EE_STORE_SECRET_RETRY_MS << sd->failures++,
+	                   on_store_secret_retry, task);
+}
+
+static void
+on_secret_stored(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	StoreSecretData *sd;
 	g_autoptr(JsonNode) root = NULL;
-	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) now = NULL;
+	GError *error;
 
-	root = matrix_crypto_machine_request_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error);
-	/* stopped (matrix_crypto_machine_stop()): not a failure */
-	if (root == NULL && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
-		g_debug("E2EE: storing a secret in secret storage was cancelled");
-	else if (root == NULL)
-		g_warning("E2EE: could not store a secret in secret storage: %s", error->message);
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	sd = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_passing_internal(self, result, &error);
+	if (root == NULL)
+	{
+		store_secret_failed(task, error);
+		return;
+	}
+	/* replaced while it was on its way: the new one belongs there */
+	now = matrix_crypto_machine_get_local_secret_internal(self, sd->name);
+	if (now != NULL && !g_bytes_equal(now, sd->written))
+	{
+		store_secret_start(task);
+		return;
+	}
+	g_task_return_boolean(task, TRUE);
+	g_object_unref(task);
 }
 
-/* Writes the secret @name to secret storage, if it is open. */
-void
-matrix_crypto_machine_store_in_ssss_internal(
-	MatrixCryptoMachine *self,
-	const gchar         *name
+/* Encrypts the secret as it is now and writes it (takes @task). */
+static void
+store_secret_write(
+	GTask *task
 ){
-	g_autoptr(GBytes) raw = NULL;
+	MatrixCryptoMachine *self;
+	StoreSecretData *sd;
 	g_autoptr(GBytes) encoded_bytes = NULL;
 	g_autoptr(JsonObject) content = NULL;
 	g_autoptr(JsonNode) node = NULL;
 	g_autofree gchar *path = NULL;
 	JsonObject *encrypted;
 	JsonObject *per_key;
+	GError *error;
 	gchar *encoded;
 
-	if (self->ssss_key == NULL)
+	self = g_task_get_source_object(task);
+	sd = g_task_get_task_data(task);
+	error = NULL;
+	g_clear_pointer(&sd->written, g_bytes_unref);
+	sd->written = matrix_crypto_machine_get_local_secret_internal(self, sd->name);
+	if (sd->written == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY, "This device does not hold the secret");
+		g_object_unref(task);
 		return;
-	raw = matrix_crypto_machine_get_local_secret_internal(self, name);
-	if (raw == NULL)
-		return;
-	encoded = matrix_unpadded_base64_encode(g_bytes_get_data(raw, NULL), g_bytes_get_size(raw));
+	}
+	encoded = matrix_unpadded_base64_encode(g_bytes_get_data(sd->written, NULL), g_bytes_get_size(sd->written));
 	encoded_bytes = matrix_secure_bytes_new(encoded, strlen(encoded));
 	matrix_secure_free_string(encoded);
-	per_key = matrix_secret_storage_encrypt(self->ssss_key, name, encoded_bytes, NULL);
+	per_key = matrix_secret_storage_encrypt(self->ssss_key, sd->name, encoded_bytes, &error);
 	if (per_key == NULL)
+	{
+		g_task_return_error(task, error);
+		g_object_unref(task);
 		return;
+	}
 	content = json_object_new();
 	encrypted = json_object_new();
-	json_object_set_object_member(encrypted, self->ssss_key_id, per_key);
+	json_object_set_object_member(encrypted, sd->key_id, per_key);
 	json_object_set_object_member(content, "encrypted", encrypted);
 	node = json_node_new(JSON_NODE_OBJECT);
 	json_node_set_object(node, content);
-	path = account_data_path(self, name);
-	matrix_crypto_machine_request_internal(self, "PUT", path, NULL, node, on_single_written, NULL);
+	path = account_data_path(self, sd->name);
+	matrix_crypto_machine_request_internal(self, "PUT", path, NULL, node, on_secret_stored, task);
+}
+
+static void
+on_store_secret_default(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self;
+	GTask *task;
+	StoreSecretData *sd;
+	g_autoptr(JsonNode) root = NULL;
+	GError *error;
+
+	self = MATRIX_CRYPTO_MACHINE(source);
+	task = user_data;
+	sd = g_task_get_task_data(task);
+	error = NULL;
+	root = matrix_crypto_machine_request_finish_passing_internal(self, result, &error);
+	if (root == NULL && !g_error_matches(error, MATRIX_SERVER_ERROR, MATRIX_SERVER_ERROR_NOT_FOUND))
+	{
+		store_secret_failed(task, error);
+		return;
+	}
+	g_clear_error(&error);
+	if (self->ssss_key == NULL || g_strcmp0(self->ssss_key_id, sd->key_id) != 0)
+	{
+		/* closed, or created anew here, while we asked: from the start */
+		store_secret_start(task);
+		return;
+	}
+	if (root == NULL ||
+	    g_strcmp0(matrix_json_object_get_string(json_node_get_object(root), "key"), sd->key_id) != 0)
+	{
+		/* Secret storage was set up again elsewhere (or removed).  Our key
+		 * opens nothing the user has a recovery key for, and a write under
+		 * it would replace the copy that one opens. */
+		g_clear_pointer(&self->ssss_key, g_bytes_unref);
+		g_clear_pointer(&self->ssss_key_id, g_free);
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+		                        "Secret storage was replaced since it was opened; unlock it again");
+		g_object_unref(task);
+		return;
+	}
+	store_secret_write(task);
+}
+
+/* Begins a try of @task (taken): is our key still the default one? */
+static void
+store_secret_start(
+	GTask *task
+){
+	MatrixCryptoMachine *self;
+	StoreSecretData *sd;
+	g_autofree gchar *path = NULL;
+
+	self = g_task_get_source_object(task);
+	sd = g_task_get_task_data(task);
+	if (g_task_return_error_if_cancelled(task))
+	{
+		g_object_unref(task);
+		return;
+	}
+	if (self->ssss_key == NULL)
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_KEY, "Secret storage is not open");
+		g_object_unref(task);
+		return;
+	}
+	g_free(sd->key_id);
+	sd->key_id = g_strdup(self->ssss_key_id);
+	path = account_data_path(self, "m.secret_storage.default_key");
+	matrix_crypto_machine_request_internal(self, "GET", path, NULL, NULL, on_store_secret_default, task);
+}
+
+/*
+ * matrix_crypto_machine_store_secret_async_internal:
+ *
+ * Writes the secret @name we hold to secret storage: %MATRIX_ERROR_KEY if
+ * that is not open, %MATRIX_ERROR_UNTRUSTED (and closed) if its key is no
+ * longer the account's default.  Failures that may pass are tried again
+ * MATRIX_E2EE_STORE_SECRET_RETRIES times.
+ */
+void
+matrix_crypto_machine_store_secret_async_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *name,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	GTask *task;
+	StoreSecretData *sd;
+
+	task = g_task_new(self, cancellable, callback, user_data);
+	g_task_set_source_tag(task, matrix_crypto_machine_store_secret_async_internal);
+	sd = g_new0(StoreSecretData, 1);
+	sd->name = g_strdup(name);
+	g_task_set_task_data(task, sd, store_secret_data_free);
+	store_secret_start(task);
+}
+
+gboolean
+matrix_crypto_machine_store_secret_finish_internal(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GError             **error
+){
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+/**
+ * matrix_crypto_machine_is_secret_storage_open:
+ * @self: a #MatrixCryptoMachine
+ *
+ * Whether secret storage was created or unlocked in this session, so a
+ * new secret (the key of a key backup created now) can be stored there.
+ * The key is never kept past the session: after a restart this is %FALSE
+ * until matrix_crypto_machine_unlock_secret_storage_async() or
+ * matrix_crypto_machine_create_secret_storage_async() completes.  It says
+ * nothing about whether the account has a secret storage.
+ *
+ * Returns: %TRUE if secret storage is open
+ *
+ * Since: 0.25.0
+ */
+gboolean
+matrix_crypto_machine_is_secret_storage_open(
+	MatrixCryptoMachine *self
+){
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), FALSE);
+	return self->ssss_key != NULL;
 }
 
 /* ── Secret sharing ──────────────────────────────────────────────────── */

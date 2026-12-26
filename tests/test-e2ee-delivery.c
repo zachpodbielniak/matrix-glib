@@ -26,6 +26,7 @@ typedef struct
 	MockE2ee   *server;
 	E2eeDevice *alice;
 	E2eeDevice *bob;
+	SoupServerMessage *held;   /* an answer held back */
 } Pair;
 
 static const gchar *const pair_members[] = { E2EE_USER_A, E2EE_USER_B, NULL };
@@ -47,6 +48,7 @@ static void
 pair_setup(
 	Pair *p
 ){
+	p->held = NULL;
 	p->server = mock_e2ee_new();
 	p->alice = e2ee_device_new(p->server, E2EE_USER_A, "ALICE1");
 	p->bob = e2ee_device_new(p->server, E2EE_USER_B, "BOB1");
@@ -905,6 +907,7 @@ query_setup(
 	Pair *p,
 	guint failures
 ){
+	p->held = NULL;
 	p->server = mock_e2ee_new();
 	p->alice = e2ee_device_new(p->server, E2EE_USER_A, "ALICE1");
 	p->bob = e2ee_device_new(p->server, E2EE_USER_B, "BOB1");
@@ -1692,6 +1695,160 @@ test_ratchet_stored_first(void)
 	g_rmdir(dir);
 }
 
+/* ── Answers that come late, or never ────────────────────────────────── */
+
+/* Answers the query with what is listed now, but holds the answer back. */
+static void
+hold_query_answer(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	Pair *p = user_data;
+
+	h_keys_query(mock, msg, request, p->server);
+	soup_server_message_pause(msg);
+	g_assert_null(p->held);
+	p->held = g_object_ref(msg);
+}
+
+static void
+query_bob(
+	Pair          *p,
+	GAsyncResult **result
+){
+	static const gchar *const users[] = { E2EE_USER_B, NULL };
+
+	matrix_crypto_machine_query_keys_async(p->alice->machine, users, NULL, mock_store_result, result);
+}
+
+/*
+ * Two queries about bob overlap and the older one is answered last, from
+ * before he removed a device: the device stays removed.
+ */
+static void
+test_query_answered_out_of_order(void)
+{
+	Pair p;
+	E2eeDevice *bob2;
+	MatrixUserDevices *user;
+	g_autoptr(GAsyncResult) older = NULL;
+	g_autoptr(GAsyncResult) newer = NULL;
+
+	pair_setup(&p);
+	bob2 = e2ee_device_new(p.server, E2EE_USER_B, "BOB2");
+	mock_homeserver_add_handler(p.server->mock, "POST", "/_matrix/client/v3/keys/query", hold_query_answer, &p);
+	query_bob(&p, &older);
+	while (p.held == NULL)
+		g_main_context_iteration(NULL, TRUE);
+
+	json_object_remove_member(json_object_get_object_member(p.server->device_keys, E2EE_USER_B), "BOB2");
+	mock_homeserver_add_handler(p.server->mock, "POST", "/_matrix/client/v3/keys/query", h_keys_query, p.server);
+	query_bob(&p, &newer);
+	mock_await(&newer);
+	g_assert_true(matrix_crypto_machine_query_keys_finish(p.alice->machine, newer, NULL));
+	g_assert_null(older);
+	g_assert_null(matrix_crypto_machine_device_by_curve_internal(p.alice->machine, E2EE_USER_B,
+	                                                             matrix_crypto_machine_get_curve25519_key(bob2->machine)));
+
+	soup_server_message_unpause(p.held);
+	g_clear_object(&p.held);
+	mock_await(&older);
+	g_assert_true(matrix_crypto_machine_query_keys_finish(p.alice->machine, older, NULL));
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_null(matrix_crypto_machine_device_by_curve_internal(p.alice->machine, E2EE_USER_B,
+	                                                             matrix_crypto_machine_get_curve25519_key(bob2->machine)));
+	user = matrix_crypto_machine_lookup_user_internal(p.alice->machine, E2EE_USER_B);
+	g_assert_false(user->outdated);
+	e2ee_device_free(bob2);
+	pair_teardown(&p);
+}
+
+/* Delivers the messages, but the answer is lost on the way back. */
+static void
+deliver_but_fail(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	h_send_to_device(mock, msg, request, user_data);
+	soup_message_body_truncate(soup_server_message_get_response_body(msg));
+	e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"bad gateway\"}");
+}
+
+/*
+ * The room key reached bob although the server said it failed.  Then alice
+ * blocks him: what she writes next is under another session, also when
+ * she restarted in between.
+ */
+static void
+unconfirmed_share(
+	gboolean restart
+){
+	Pair p;
+	MatrixOutboundEntry *entry;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *first = NULL;
+	g_autofree gchar *pair = NULL;
+
+	pair_setup(&p);
+	mock_homeserver_add_handler(p.server->mock, "PUT", "/_matrix/client/v3/sendToDevice/*", deliver_but_fail,
+	                            p.server);
+	echo = queue_text(p.alice, "one");
+	wait_state(echo, MATRIX_SEND_STATE_FAILED);
+	e2ee_settle(p.alice, p.bob, NULL);
+	first = g_strdup(sending_session(p.alice));
+	g_assert_true(matrix_send_queue_cancel(matrix_client_get_send_queue(p.alice->client), echo, NULL));
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_nonnull(matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, first));
+
+	mock_homeserver_add_handler(p.server->mock, "PUT", "/_matrix/client/v3/sendToDevice/*", h_send_to_device,
+	                            p.server);
+	if (restart)
+	{
+		e2ee_device_stop(p.alice);
+		e2ee_device_start(p.alice);
+		share_with_all(p.alice);
+		json_object_remove_member(p.server->cursors, E2EE_USER_A "|ALICE1|" E2EE_ROOM);
+		e2ee_sync(p.alice);
+		e2ee_settle(p.alice, p.bob, NULL);
+		g_assert_cmpstr(sending_session(p.alice), ==, first);
+		/* setting the policy marks every session for replacement; the
+		 * restart alone must be enough to know that bob may hold it */
+		entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+		entry->invalidated = FALSE;
+	}
+	/* he is not known to hold it: he would be sent it again */
+	entry = g_hash_table_lookup(p.alice->machine->outbound, E2EE_ROOM);
+	pair = matrix_e2ee_pair_key(E2EE_USER_B, "BOB1");
+	g_assert_false(g_hash_table_contains(entry->shared, pair));
+	g_assert_true(matrix_crypto_machine_set_device_local_trust(p.alice->machine, E2EE_USER_B, "BOB1",
+	                                                           MATRIX_DEVICE_LOCAL_TRUST_BLOCKED, &error));
+	g_assert_no_error(error);
+	send_text(p.alice, "not for bob");
+	g_assert_cmpstr(sending_session(p.alice), !=, first);
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	g_assert_null(matrix_crypto_machine_lookup_inbound_internal(p.bob->machine, E2EE_ROOM, sending_session(p.alice)));
+	pair_teardown(&p);
+}
+
+static void
+test_unconfirmed_share(void)
+{
+	unconfirmed_share(FALSE);
+}
+
+static void
+test_unconfirmed_share_restart(void)
+{
+	unconfirmed_share(TRUE);
+}
+
 int
 main(
 	int    argc,
@@ -1701,6 +1858,9 @@ main(
 	g_test_add_func("/e2ee-delivery/new-device/same-batch", test_new_device_same_batch);
 	g_test_add_func("/e2ee-delivery/new-device/not-announced", test_new_device_not_announced);
 	g_test_add_func("/e2ee-delivery/new-device/query-in-flight", test_new_device_query_in_flight);
+	g_test_add_func("/e2ee-delivery/query/answered-out-of-order", test_query_answered_out_of_order);
+	g_test_add_func("/e2ee-delivery/share/unconfirmed", test_unconfirmed_share);
+	g_test_add_func("/e2ee-delivery/share/unconfirmed-restart", test_unconfirmed_share_restart);
 	g_test_add_func("/e2ee-delivery/prekey/unwedges", test_prekey_unwedges);
 	g_test_add_func("/e2ee-delivery/prekey/replay-does-not-unwedge", test_prekey_replay_does_not_unwedge);
 	g_test_add_func("/e2ee-delivery/prekey/failed-unwedge-retries", test_unwedge_failed_retries);

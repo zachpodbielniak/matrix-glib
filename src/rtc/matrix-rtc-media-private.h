@@ -88,6 +88,7 @@ matrix_rtc_media_add_local_track(
 
 G_GNUC_INTERNAL gboolean
 matrix_rtc_media_swap_source(
+	GThreadPool        *states,
 	GstElement         *bin,
 	MatrixRtcMediaKind  kind,
 	GstElement         *source,
@@ -109,14 +110,22 @@ matrix_rtc_media_remove_local_track(
 	const gchar    *cid
 );
 
-G_GNUC_INTERNAL gboolean
+/* Starts on another thread: "started" (GError or NULL) follows. */
+G_GNUC_INTERNAL void
 matrix_rtc_media_start(
-	MatrixRtcMedia *self,
-	GError        **error
+	MatrixRtcMedia *self
 );
 
+/* Stops on another thread: "stopped" follows, unless it is down at once
+ * (never started). */
 G_GNUC_INTERNAL void
 matrix_rtc_media_stop(
+	MatrixRtcMedia *self
+);
+
+/* Whether a stop is over: the pipeline is at NULL, its sources are free. */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_is_down(
 	MatrixRtcMedia *self
 );
 

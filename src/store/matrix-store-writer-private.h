@@ -258,6 +258,22 @@ matrix_store_sql_list_pickles_internal(
 	GError        **error
 );
 
+G_GNUC_INTERNAL gchar *
+matrix_store_find_timeline_event_internal(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+);
+
+G_GNUC_INTERNAL gchar *
+matrix_store_sql_find_timeline_event_internal(
+	MatrixStoreSql *self,
+	const gchar    *room_id,
+	const gchar    *event_id,
+	GError        **error
+);
+
 /*
  * MatrixStoreIoHook:
  * @what: the statement (or "configure", "BEGIN IMMEDIATE", ...)

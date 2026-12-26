@@ -16,7 +16,7 @@ A delayed event is a room event the homeserver holds and sends by itself once it
 | =matrix_client_supports_delayed_events(client)= | =unstable_features= has =org.matrix.msc4140= (=MATRIX_DELAYED_EVENTS_FEATURE=) in =/versions= |
 | =matrix_client_send_delayed_event_async(client, room_id, type, content, delay_ms, ...)= → =_finish()= returns the =delay_id= | =PUT /rooms/{roomId}/send/{type}/{txnId}?org.matrix.msc4140.delay=<ms>= |
 | =matrix_client_update_delayed_event_async(client, delay_id, action, ...)= | =POST /_matrix/client/unstable/org.matrix.msc4140/delayed_events/{delay_id}= with ={"action": "cancel" / "restart" / "send"}= (=MatrixDelayedAction=); an event the server no longer holds fails with =MATRIX_SERVER_ERROR_NOT_FOUND=, also on a bare HTTP 404; an empty 200 is a success |
-| =matrix_client_get_delayed_events_async(client, ...)= → =_finish()= returns the =delay_id=s the server still holds (at most 1000) | =GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events= |
+| =matrix_client_get_delayed_events_async(client, ...)= → =_finish()= returns the =delay_id=s the server still holds, all of them or an error | =GET /_matrix/client/unstable/org.matrix.msc4140/delayed_events= |
 
 #+begin_src c
 g_autoptr(JsonObject) content = json_object_new ();
@@ -46,7 +46,7 @@ The MatrixRTC delayed leave ([[file:../rtc/index.org][rtc]]) schedules itself wi
 
 An event the homeserver no longer holds (it was sent, cancelled, or never existed) fails with =MATRIX_SERVER_ERROR_NOT_FOUND=, also when the server answers a bare HTTP 404 without an =errcode= (since 0.18.0). An empty 200 is a success. Rate-limited requests are retried.
 
-=matrix_client_get_delayed_events_async()= lists the =delay_id=s still held (at most 1000; ids that are not valid identifiers are dropped), so an application can tell after a restart which of its scheduled messages went out while it was not running.
+=matrix_client_get_delayed_events_async()= lists the =delay_id=s still held (ids that are not valid identifiers are dropped), so an application can tell after a restart which of its scheduled messages went out while it was not running. Because a missing id reads as "sent", the result is the whole list or an error: every page is read (=next_batch=, asked for with =from=), an answer without a =delayed_events= array, one whose entries have no =delay_id=, or a list without an end is =MATRIX_ERROR_PROTOCOL=, and more than 1000 events are =MATRIX_ERROR_TOO_LARGE=. Before, another shape counted as an empty list and the list was cut at 1000.
 
 * MatrixRTC's delayed leave
 
@@ -55,4 +55,5 @@ An event the homeserver no longer holds (it was sent, cancelled, or never existe
 * Tests
 
 - =/send/delayed-events= (=tests/test-send.c=): the query parameter and =delay_id=, the three actions, a bare 404 as =NOT_FOUND= and an empty 200 as success, the list (bad ids dropped), the refusals, that an encrypted room's request carries ciphertext and no plaintext, and that an event too large once encrypted is refused with =MATRIX_ERROR_TOO_LARGE= and no request.
+- =/send/delayed-events-list=: two pages, and each refused shape.
 - =test-rtc-signalling=: the session's join, restart, 404 republish and leave through the shared call.

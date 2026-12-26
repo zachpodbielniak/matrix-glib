@@ -59,6 +59,8 @@ G_STATIC_ASSERT(MATRIX_RTC_TRACK_SOURCE_SCREEN_SHARE_AUDIO == MATRIX_RTC_LK_SOUR
 /* The name LiveKit clients give a screen share track. */
 #define SCREEN_SHARE_TRACK_NAME "screen_share"
 
+/* For each step of a connection: the end of the one before, the token (of
+ * a reconnection), the JoinResponse, the start of the media. */
 #define JOIN_TIMEOUT_S        (15)
 #define DEFAULT_RECONNECT_MS  (1000)
 #define DEFAULT_MAX_ATTEMPTS  (5)
@@ -77,6 +79,7 @@ struct _MatrixRtcCall
 	GListStore              *participants;
 	MatrixRtcParticipant    *local;
 	gboolean                 allow_unencrypted;
+	gboolean                 allow_direct_media;
 	gboolean                 encrypted;
 	gboolean                 media_enabled;
 	gboolean                 mic_muted;
@@ -94,9 +97,14 @@ struct _MatrixRtcCall
 	gboolean                 screen_sharing;
 	gchar                   *screen_cid;     /* the share's cid on this connection */
 
+	MatrixRtcTransport      *transport;      /* the SFU we joined on */
 	MatrixRtcSfuCredentials *credentials;
+	guint                    connection;     /* counts them: an answer for an older one is late */
 	MatrixRtcLivekitSignal  *signal;
+	gboolean                 sfu_joined;     /* the JoinResponse of @signal came */
 	MatrixRtcMedia          *media;
+	guint                    media_stopping; /* earlier ones that still hold the devices */
+	gboolean                 connect_waiting;/* for them */
 	GTask                   *join_task;
 	guint                    join_timeout;
 	guint                    reconnect_source;
@@ -135,6 +143,10 @@ static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(MatrixRtcCall, matrix_rtc_call, G_TYPE_OBJECT)
 
+static void connect_signal(MatrixRtcCall *self);
+static void connected(MatrixRtcCall *self);
+static gboolean on_join_timeout(gpointer user_data);
+static void send_mute(MatrixRtcCall *self, MatrixRtcMediaKind kind, gboolean muted);
 static void teardown_connection(MatrixRtcCall *self);
 static void forget_screen_share(MatrixRtcCall *self);
 
@@ -147,6 +159,7 @@ matrix_rtc_call_dispose(
 	self = MATRIX_RTC_CALL(object);
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	self->connect_waiting = FALSE;
 	teardown_connection(self);
 	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
 	if (self->keyring != NULL)
@@ -178,6 +191,7 @@ matrix_rtc_call_dispose(
 	g_clear_pointer(&self->screen_cid, g_free);
 	g_clear_object(&self->cancellable);
 	g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+	g_clear_object(&self->transport);
 	matrix_context_release(object);
 	G_OBJECT_CLASS(matrix_rtc_call_parent_class)->dispose(object);
 }
@@ -708,6 +722,36 @@ on_local_candidate(
 	matrix_rtc_livekit_signal_send(self->signal, request);
 }
 
+/* The devices of an earlier connection are free: the next one may go. */
+static void
+on_media_stopped(
+	MatrixRtcMedia *media,
+	gpointer        user_data
+){
+	MatrixRtcCall *self;
+
+	self = MATRIX_RTC_CALL(user_data);
+	self->media_stopping--;
+	if (self->media_stopping == 0 && self->connect_waiting)
+		connect_signal(self);
+}
+
+/* The media engine plays, and with it the call; or it cannot. */
+static void
+on_media_started(
+	MatrixRtcMedia *media,
+	const GError   *error,
+	gpointer        user_data
+){
+	MatrixRtcCall *self;
+
+	self = user_data;
+	if (error != NULL)
+		fail(self, g_error_copy(error));
+	else
+		connected(self);
+}
+
 static void
 on_media_error(
 	MatrixRtcMedia *media,
@@ -758,7 +802,8 @@ publish_screen_share(
 }
 
 /* Builds the media engine and announces our tracks (AddTrackRequest);
- * the offer follows the last TrackPublished. */
+ * the offer follows the last TrackPublished.  "started" of the engine
+ * completes the connection. */
 static gboolean
 start_media(
 	MatrixRtcCall   *self,
@@ -784,6 +829,7 @@ start_media(
 	g_signal_connect(self->media, "ice-candidate", G_CALLBACK(on_local_candidate), self);
 	g_signal_connect(self->media, "remote-sink", G_CALLBACK(on_remote_sink), self);
 	g_signal_connect(self->media, "error", G_CALLBACK(on_media_error), self);
+	g_signal_connect(self->media, "started", G_CALLBACK(on_media_started), self);
 	matrix_rtc_media_set_ice_servers(self->media, join->ice_servers);
 	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_AUDIO, self->mic_muted);
 	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_VIDEO, !self->camera_enabled);
@@ -825,18 +871,20 @@ start_media(
 	/* a share that was running when the connection dropped goes on */
 	if (self->screen_sharing && !publish_screen_share(self, error))
 		return FALSE;
-	return matrix_rtc_media_start(self->media, error);
+	matrix_rtc_media_start(self->media);
+	return TRUE;
 }
 
 /* ── Signalling ──────────────────────────────────────────────────────── */
-
-static void connect_signal(MatrixRtcCall *self);
 
 static void
 teardown_connection(
 	MatrixRtcCall *self
 ){
 	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
+	self->connection++;
+	self->connect_waiting = FALSE;
+	self->sfu_joined = FALSE;
 	if (self->signal != NULL)
 	{
 		g_signal_handlers_disconnect_by_data(self->signal, self);
@@ -847,19 +895,86 @@ teardown_connection(
 	{
 		g_signal_handlers_disconnect_by_data(self->media, self);
 		matrix_rtc_media_stop(self->media);
+		if (!matrix_rtc_media_is_down(self->media))
+		{
+			/* it stops on another thread; the capture sources are its
+			 * own until then (g_signal_connect_object(): we may go first) */
+			self->media_stopping++;
+			g_signal_connect_object(self->media, "stopped", G_CALLBACK(on_media_stopped), self, G_CONNECT_DEFAULT);
+		}
 		g_clear_object(&self->media);
 	}
 }
 
+/* What a token request of a reconnection was for. */
+typedef struct
+{
+	MatrixRtcCall *self;         /* ref */
+	guint          connection;
+} Renewal;
+
+static void
+on_credentials_renewed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	Renewal *renewal;
+	g_autoptr(MatrixRtcCall) self = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixRtcSfuCredentials *credentials;
+	gboolean late;
+
+	renewal = user_data;
+	self = renewal->self;
+	late = renewal->connection != self->connection;
+	g_free(renewal);
+	credentials = matrix_rtc_get_sfu_credentials_finish(MATRIX_RTC_SESSION(source), result, &error);
+	/* left, or given up on, while the token was being fetched */
+	if (late || self->state != MATRIX_RTC_CALL_STATE_RECONNECTING)
+	{
+		if (credentials != NULL)
+			matrix_rtc_sfu_credentials_unref(credentials);
+		return;
+	}
+	if (credentials != NULL)
+	{
+		g_clear_pointer(&self->credentials, matrix_rtc_sfu_credentials_unref);
+		self->credentials = credentials;
+	}
+	else
+		/* the old token may still do; else the next attempt asks again */
+		g_debug("MatrixRTC: no new SFU token: %s", error->message);
+	connect_signal(self);
+}
+
+/*
+ * on_reconnect_due:
+ *
+ * The token of the join is good for a while only (an hour or so), and the
+ * SFU refuses a new connection with it afterwards.  So every reconnection
+ * starts with a fresh one, for the SFU we were on.
+ */
 static gboolean
 on_reconnect_due(
 	gpointer user_data
 ){
 	MatrixRtcCall *self;
+	Renewal *renewal;
 
 	self = user_data;
 	self->reconnect_source = 0;
-	connect_signal(self);
+	if (self->transport == NULL)
+	{
+		connect_signal(self);
+		return G_SOURCE_REMOVE;
+	}
+	self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S, on_join_timeout, self);
+	renewal = g_new0(Renewal, 1);
+	renewal->self = g_object_ref(self);
+	renewal->connection = self->connection;
+	matrix_rtc_get_sfu_credentials_async(self->session, self->transport, self->cancellable, on_credentials_renewed,
+	                                     renewal);
 	return G_SOURCE_REMOVE;
 }
 
@@ -885,6 +1000,58 @@ connection_lost(
 	                                            on_reconnect_due, self);
 }
 
+/*
+ * forget_absent:
+ *
+ * A JoinResponse names everyone in the room.  Whoever left while we were
+ * not connected is not in it, and nothing else would tell us.
+ */
+static void
+forget_absent(
+	MatrixRtcCall   *self,
+	MatrixRtcLkJoin *join
+){
+	guint i;
+
+	for (i = g_list_model_get_n_items(G_LIST_MODEL(self->participants)); i-- > 0;)
+	{
+		g_autoptr(MatrixRtcParticipant) p = NULL;
+		gboolean present;
+		guint k;
+
+		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
+		present = matrix_rtc_participant_is_local(p);
+		for (k = 0; !present && k < join->others->len; k++)
+		{
+			const MatrixRtcLkParticipant *info;
+
+			info = g_ptr_array_index(join->others, k);
+			present = info->identity != NULL &&
+			          g_strcmp0(info->identity, matrix_rtc_participant_get_identity(p)) == 0;
+		}
+		if (!present)
+			g_list_store_remove(self->participants, i);
+	}
+}
+
+/* The connection is complete. */
+static void
+connected(
+	MatrixRtcCall *self
+){
+	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
+	self->attempts = 0;
+	set_state(self, MATRIX_RTC_CALL_STATE_CONNECTED);
+	if (self->join_task != NULL)
+	{
+		GTask *task;
+
+		task = g_steal_pointer(&self->join_task);
+		g_task_return_boolean(task, TRUE);
+		g_object_unref(task);
+	}
+}
+
 static void
 on_join_response(
 	MatrixRtcCall   *self,
@@ -894,6 +1061,8 @@ on_join_response(
 	guint i;
 
 	g_clear_handle_id(&self->join_timeout, matrix_source_remove);
+	self->sfu_joined = TRUE;
+	forget_absent(self, join);
 	if (self->local == NULL)
 	{
 		self->local = matrix_rtc_participant_new_internal(matrix_rtc_session_get_own_livekit_identity(self->session),
@@ -912,15 +1081,48 @@ on_join_response(
 		fail(self, g_steal_pointer(&error));
 		return;
 	}
-	self->attempts = 0;
-	set_state(self, MATRIX_RTC_CALL_STATE_CONNECTED);
-	if (self->join_task != NULL)
-	{
-		GTask *task;
+	/* with media, once that runs (on_media_started()) */
+	if (self->media == NULL)
+		connected(self);
+	else
+		self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S,
+		                                                on_join_timeout, self);
+}
 
-		task = g_steal_pointer(&self->join_task);
-		g_task_return_boolean(task, TRUE);
-		g_object_unref(task);
+/*
+ * mute_ours:
+ *
+ * The SFU says that our track of @source is @muted.  A moderator may mute
+ * us (and stop a screen share); that a microphone or a camera goes on is
+ * the user's decision alone, whatever a server asks for.  Then the server
+ * is told how it really is.
+ */
+static void
+mute_ours(
+	MatrixRtcCall *self,
+	guint          source,
+	gboolean       muted
+){
+	switch (source)
+	{
+	case MATRIX_RTC_LK_SOURCE_MICROPHONE:
+		if (muted)
+			matrix_rtc_call_set_microphone_muted(self, TRUE);
+		else if (self->mic_muted)
+			send_mute(self, MATRIX_RTC_MEDIA_KIND_AUDIO, TRUE);
+		break;
+	case MATRIX_RTC_LK_SOURCE_CAMERA:
+		if (muted)
+			matrix_rtc_call_set_camera_enabled(self, FALSE);
+		else if (!self->camera_enabled)
+			send_mute(self, MATRIX_RTC_MEDIA_KIND_VIDEO, TRUE);
+		break;
+	case MATRIX_RTC_LK_SOURCE_SCREEN_SHARE:
+		if (muted)
+			matrix_rtc_call_stop_screen_share(self);
+		break;
+	default:
+		break;
 	}
 }
 
@@ -937,13 +1139,12 @@ on_signal_response(
 
 	self = user_data;
 	response = data;
-	if (self->state != MATRIX_RTC_CALL_STATE_CONNECTED && response->kind != MATRIX_RTC_LK_RESP_JOIN &&
-	    response->kind != MATRIX_RTC_LK_RESP_LEAVE)
+	if (!self->sfu_joined && response->kind != MATRIX_RTC_LK_RESP_JOIN && response->kind != MATRIX_RTC_LK_RESP_LEAVE)
 		return;   /* nothing but a JoinResponse is valid before joining */
 	switch (response->kind)
 	{
 	case MATRIX_RTC_LK_RESP_JOIN:
-		if (self->state != MATRIX_RTC_CALL_STATE_CONNECTED)
+		if (!self->sfu_joined)
 			on_join_response(self, response->join);
 		break;
 	case MATRIX_RTC_LK_RESP_OFFER:
@@ -982,26 +1183,17 @@ on_signal_response(
 		gpointer key;
 		gpointer value;
 		GHashTableIter iter;
-		gboolean ours;
+		guint ours;
 
-		ours = FALSE;
+		/* found first: a handler of what follows may change the table */
+		ours = MATRIX_RTC_LK_SOURCE_UNKNOWN;
 		g_hash_table_iter_init(&iter, self->local_tracks);
-		while (g_hash_table_iter_next(&iter, &key, &value))
+		while (ours == MATRIX_RTC_LK_SOURCE_UNKNOWN && g_hash_table_iter_next(&iter, &key, &value))
 			if (g_strcmp0(value, response->mute.sid) == 0)
-			{
-				ours = TRUE;
-				if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_MICROPHONE)
-					matrix_rtc_call_set_microphone_muted(self, response->mute.muted);
-				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_CAMERA)
-					matrix_rtc_call_set_camera_enabled(self, !response->mute.muted);
-				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && response->mute.muted)
-				{
-					/* the SFU (a moderator) stopped our screen share */
-					matrix_rtc_call_stop_screen_share(self);
-					break;
-				}
-			}
-		if (!ours)
+				ours = GPOINTER_TO_UINT(key);
+		if (ours != MATRIX_RTC_LK_SOURCE_UNKNOWN)
+			mute_ours(self, ours, response->mute.muted);
+		else
 		{
 			guint n;
 
@@ -1056,6 +1248,7 @@ on_signal_disconnected(
 		connection_lost(self);
 }
 
+/* A step of the connection takes too long. */
 static gboolean
 on_join_timeout(
 	gpointer user_data
@@ -1095,12 +1288,51 @@ on_signal_connected(
 	self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S, on_join_timeout, self);
 }
 
+/*
+ * check_direct_media:
+ *
+ * Media is UDP (or TCP) to the SFU and the servers it names, found by ICE:
+ * nothing an HTTP or SOCKS proxy could carry.  With a proxy configured it
+ * would show the user's address, which is what the proxy is there to
+ * prevent, so somebody has to have said yes
+ * (matrix_rtc_call_set_allow_direct_media()).
+ */
+static gboolean
+check_direct_media(
+	MatrixRtcCall *self,
+	GError       **error
+){
+	if (self->allow_direct_media || !matrix_rtc_call_needs_direct_media(self))
+		return TRUE;
+	g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_UNTRUSTED,
+	                    "Call media cannot go through the configured proxy, and connecting directly was not allowed");
+	return FALSE;
+}
+
+/* Connects to the SFU with self->credentials. */
 static void
 connect_signal(
 	MatrixRtcCall *self
 ){
+	GError *error;
+
 	teardown_connection(self);
-	self->signal = matrix_rtc_livekit_signal_new();
+	/* a proxy may have been configured since the last connection */
+	error = NULL;
+	if (!check_direct_media(self, &error))
+	{
+		fail(self, error);
+		return;
+	}
+	if (self->media_stopping > 0)
+	{
+		/* the devices are still in use by the last connection */
+		self->connect_waiting = TRUE;
+		self->join_timeout = matrix_timeout_add_seconds(matrix_context_of(G_OBJECT(self)), JOIN_TIMEOUT_S,
+		                                                on_join_timeout, self);
+		return;
+	}
+	self->signal = matrix_rtc_livekit_signal_new(matrix_http_get_proxy(matrix_client_get_http(self->client)));
 	g_signal_connect(self->signal, "response", G_CALLBACK(on_signal_response), self);
 	g_signal_connect(self->signal, "disconnected", G_CALLBACK(on_signal_disconnected), self);
 	matrix_rtc_livekit_signal_connect_async(self->signal, matrix_rtc_sfu_credentials_get_url(self->credentials),
@@ -1191,6 +1423,7 @@ on_session_joined(
 		g_object_unref(self);
 		return;
 	}
+	g_set_object(&self->transport, transport);   /* reconnections ask it again */
 	/* Listen for media keys now, not after the SFU token: the others send
 	 * theirs as soon as they see our membership, and a key that arrived
 	 * before the exchange ran was dropped (Element Call's, in about one
@@ -1283,6 +1516,11 @@ matrix_rtc_call_new(
  * Without libnice's GStreamer plugin the media engine is unavailable and
  * the join fails with %MATRIX_ERROR_NOT_SUPPORTED (unless media was
  * disabled with matrix_rtc_call_set_media_enabled()).
+ *
+ * The client's proxy (matrix_http_set_proxy()) carries the token request
+ * and the signalling, but cannot carry media.  With a proxy configured the
+ * join fails with %MATRIX_ERROR_UNTRUSTED, before anything is sent, unless
+ * matrix_rtc_call_set_allow_direct_media() was called or media is disabled.
  */
 void
 matrix_rtc_call_join_async(
@@ -1307,7 +1545,8 @@ matrix_rtc_call_join_async(
 	}
 	g_clear_error(&self->error);
 	error = NULL;
-	if (!matrix_rtc_init(&error) || (self->media_enabled && !matrix_rtc_media_is_available(&error)))
+	if (!check_direct_media(self, &error) || !matrix_rtc_init(&error) ||
+	    (self->media_enabled && !matrix_rtc_media_is_available(&error)))
 	{
 		g_task_return_error(task, g_error_copy(error));
 		g_object_unref(task);
@@ -1587,6 +1826,64 @@ matrix_rtc_call_get_allow_unencrypted(
 }
 
 /**
+ * matrix_rtc_call_set_allow_direct_media:
+ * @self: a #MatrixRtcCall
+ * @allow: whether media may connect around the configured proxy
+ *
+ * Call media is UDP or TCP to the SFU, which no HTTP or SOCKS proxy
+ * carries: the SFU, and the STUN and TURN servers it names, see the user's
+ * own address.  A client with a proxy (matrix_http_set_proxy()) therefore
+ * refuses calls with media until this explicit, user-visible opt-in.  Off
+ * by default; without a proxy it changes nothing.  Signalling goes through
+ * the proxy either way.  Takes effect on the next connection.
+ *
+ * Since: 0.25
+ */
+void
+matrix_rtc_call_set_allow_direct_media(
+	MatrixRtcCall *self,
+	gboolean       allow
+){
+	g_return_if_fail(MATRIX_RTC_IS_CALL(self));
+	self->allow_direct_media = !!allow;
+}
+
+/**
+ * matrix_rtc_call_get_allow_direct_media:
+ * @self: a #MatrixRtcCall
+ *
+ * Returns: whether media may connect around the configured proxy
+ *
+ * Since: 0.25
+ */
+gboolean
+matrix_rtc_call_get_allow_direct_media(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->allow_direct_media;
+}
+
+/**
+ * matrix_rtc_call_needs_direct_media:
+ * @self: a #MatrixRtcCall
+ *
+ * Whether the user has to be asked before joining: the client has a proxy
+ * and the call has media, which would go around it.
+ *
+ * Returns: %TRUE if a join needs matrix_rtc_call_set_allow_direct_media()
+ *
+ * Since: 0.25
+ */
+gboolean
+matrix_rtc_call_needs_direct_media(
+	MatrixRtcCall *self
+){
+	g_return_val_if_fail(MATRIX_RTC_IS_CALL(self), FALSE);
+	return self->media_enabled && matrix_http_get_proxy(matrix_client_get_http(self->client)) != NULL;
+}
+
+/**
  * matrix_rtc_call_set_media_enabled:
  * @self: a #MatrixRtcCall
  * @enabled: %FALSE to join without media (signalling, membership and key
@@ -1625,7 +1922,8 @@ matrix_rtc_call_get_media_enabled(
  * the camera, and, while connected, swaps it into the running track at
  * once (matrix_rtc_media_replace_source()): the track, its transceiver
  * and its media key stay, so nobody has to renegotiate.  A camera that
- * is off still swaps (its track sends nothing while muted).
+ * is off still swaps (its track sends nothing while muted).  When the
+ * swap fails the source in use stays, for later connections too.
  */
 static gboolean
 use_source(
@@ -1635,19 +1933,25 @@ use_source(
 	GError       **error
 ){
 	GstElement **slot = video ? &self->video_source : &self->audio_source;
+	GError *failure;
 
 	if (source != NULL)
 		gst_object_ref_sink(source);
-	gst_clear_object(slot);
-	*slot = source;
-	if (self->media == NULL)
-		return TRUE;
 	/* the media layer takes a reference of its own; we keep ours for the
 	 * next connection */
-	if (!matrix_rtc_media_replace_source(self->media, video ? MATRIX_RTC_MEDIA_KIND_VIDEO : MATRIX_RTC_MEDIA_KIND_AUDIO,
+	failure = NULL;
+	if (self->media != NULL &&
+	    !matrix_rtc_media_replace_source(self->media, video ? MATRIX_RTC_MEDIA_KIND_VIDEO : MATRIX_RTC_MEDIA_KIND_AUDIO,
 	                                     video ? MATRIX_RTC_LK_SOURCE_CAMERA : MATRIX_RTC_LK_SOURCE_MICROPHONE,
-	                                     source != NULL ? gst_object_ref(source) : NULL, error))
-		return error == NULL || *error == NULL;
+	                                     source != NULL ? gst_object_ref(source) : NULL, &failure) && failure != NULL)
+	{
+		if (source != NULL)
+			gst_object_unref(source);
+		g_propagate_error(error, failure);
+		return FALSE;
+	}
+	gst_clear_object(slot);
+	*slot = source;
 	return TRUE;
 }
 

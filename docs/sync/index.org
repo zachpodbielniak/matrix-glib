@@ -60,7 +60,7 @@ The token of a batch is committed *only together with the last of the data it co
 
 | Failure | Behaviour |
 |---------+-----------|
-| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client refreshes the session (soft logout with a refresh token), trying again while the server does not answer, and restarts, or emits =MatrixClient::session-invalidated= |
+| =M_UNKNOWN_TOKEN= / =M_MISSING_TOKEN= | stop in =ERROR=; the client refreshes the session (with a refresh token), trying again while the server does not answer, and restarts, or emits =MatrixClient::session-invalidated= |
 | HTTP 5xx, 429 / =M_LIMIT_EXCEEDED=, transport errors, malformed responses, store failures | =BACKOFF=: wait =backoff-ms= × 2^failures (capped at 60 s), then retry from the same token. The back-off source is attached to the main context captured when the provider was constructed (=matrix_context_capture()=), not the process-global default, so an embedder that iterates only its own context still retries |
 | cancellation (=stop()=) | silent; nothing is committed |
 
@@ -217,4 +217,6 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sync/initial-timeout= | #814: an initial /sync that never answers times out (limit shortened by the test), backs off once, and the retry syncs |
 | =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |
 | =/sync/request-waits-for-refresh= | an ordinary request that hits the expired token waits for the refresh and succeeds with the new token; a failed refresh fails it with its own =M_UNKNOWN_TOKEN= and invalidates the session |
-| =/sync/hard-logout= | =M_UNKNOWN_TOKEN=: =ERROR= and =session-invalidated= |
+| =/sync/hard-logout= | =M_UNKNOWN_TOKEN= without a refresh token: =ERROR= and =session-invalidated= |
+| =/sync/refresh-without-soft-logout= | =M_UNKNOWN_TOKEN= without the flag, but with a refresh token: refreshed; refused, =session-invalidated= with FALSE |
+| =/sync/resend-starts-afresh= | a request that waited for the refresh has a new deadline and its own status |

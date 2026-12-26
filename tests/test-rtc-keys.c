@@ -663,6 +663,57 @@ test_trust_policy(void)
 	call_teardown(&c);
 }
 
+static void
+on_key_sent_count(
+	MatrixRtcKeyExchange *keys,
+	guint                 index,
+	guint                 devices,
+	gpointer              user_data
+){
+	*(guint *)user_data += devices;
+}
+
+/* A key that did not get out (the server fails the send)
+ * is sent again, and only a send that worked is announced. */
+static void
+test_send_retried(void)
+{
+	Call c;
+	Member *joined[2];
+	g_autofree gchar *alice_id = NULL;
+	gint64 deadline;
+	guint sent;
+
+	call_setup(&c, TRUE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	alice_id = identity_of(&c.alice);
+	sent = 0;
+	g_signal_connect(c.alice.keys, "key-sent", G_CALLBACK(on_key_sent_count), &sent);
+	c.server->fail_sends = 1;
+	start_keys(&c.alice);
+	while (c.server->fail_sends > 0)
+		g_main_context_iteration(NULL, TRUE);
+	spin_ms(100);
+	g_assert_cmpuint(sent, ==, 0);
+	deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	while (sent == 0)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_assert_cmpuint(sent, ==, 1);
+	g_assert_cmpuint(matrix_rtc_key_exchange_get_rotation_count(c.alice.keys), ==, 0);
+	start_keys(&c.bob);
+	sync_all(&c);
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, alice_id, 0));
+	/* it has arrived: no more tries */
+	spin_ms(2500);
+	g_assert_cmpuint(sent, ==, 1);
+	call_teardown(&c);
+}
+
 /* ── Rotation ────────────────────────────────────────────────────────── */
 
 static void
@@ -1080,6 +1131,7 @@ main(
 	g_test_add_func("/rtc/keys/trust-policy", test_trust_policy);
 	g_test_add_func("/rtc/keys/call-follows-policy", test_call_follows_policy);
 	g_test_add_func("/rtc/keys/listen-before-token", test_listen_before_token);
+	g_test_add_func("/rtc/keys/send-retried", test_send_retried);
 	g_test_add_func("/rtc/keys/rotate-on-leave", test_rotate_on_leave);
 	g_test_add_func("/rtc/keys/transport-changes", test_transport_changes);
 	g_test_add_func("/rtc/keys/rotate-on-kick", test_rotate_on_kick);

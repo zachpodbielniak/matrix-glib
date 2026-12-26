@@ -1678,7 +1678,10 @@ matrix_crypto_machine_after_sync_internal(
 	if (self->backup_retry_us != 0 && g_get_monotonic_time() >= self->backup_retry_us)
 	{
 		self->backup_retry_us = 0;
-		matrix_crypto_machine_schedule_backup_internal(self);
+		if (self->backup_recheck)
+			matrix_crypto_machine_recheck_backup_internal(self);
+		else
+			matrix_crypto_machine_schedule_backup_internal(self);
 	}
 }
 
