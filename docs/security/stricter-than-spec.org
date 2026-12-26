@@ -307,6 +307,10 @@ Backup entries are unauthenticated (=m.megolm_backup.v1.curve25519-aes-sha2= is 
 
 A queued message is written nowhere but to the client's store (SQLCipher), as its content and never as ciphertext, and its record is deleted (=secure_delete=) once it is sent, cancelled or discarded. Verification messages and everything else that is part of a running exchange are not kept. After a restart it is held: only the application, on the user's word, sends it. It is never sent for another user than the one who wrote it, keeps its transaction id on the device that made it, is dropped when its copy turns up, and never leaves in plaintext if the room was encrypted when it was written or is now (=MATRIX_ERROR_UNTRUSTED= without an encryptor). A record that does not parse is dropped. Tests: =/send/restart/resume=, =/discard=, =/delivered=, =/identity=, =/encrypted=.
 
+** 73. A server never opens our microphone or camera — enforced
+
+An SFU's =MuteTrackRequest= for our own track is honoured only when it mutes. One that unmutes the microphone or enables the camera changes nothing and is answered with the true state. Test: =/rtc/call/sfu-mutes-only=.
+
 * Adding an invariant
 
 Write it here with its status and the error code it uses, add a negative test that proves it rejects the bad case, and reference the test name. If it needs a new error code, append it to =MatrixError= (enums are append-only) and document it in [[file:../api/errors.org][errors.org]].

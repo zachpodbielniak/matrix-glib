@@ -21,6 +21,7 @@
 #include "rooms/matrix-room-private.h"
 #include "matrix-glib-rtc.h"
 #include "rtc/matrix-rtc-livekit-private.h"
+#include "rtc/matrix-rtc-media-private.h"
 
 #include <string.h>
 
@@ -1350,6 +1351,155 @@ test_call_reconnect_afresh(void)
 	call_fixture_teardown(&f);
 }
 
+/* The SFU's word on the track @sid. */
+static void
+sfu_send_mute(
+	MockSfu     *sfu,
+	const gchar *sid,
+	gboolean     muted
+){
+	g_autoptr(MatrixRtcLkResponse) mute = NULL;
+
+	mute = matrix_rtc_lk_response_new(MATRIX_RTC_LK_RESP_MUTE);
+	mute->mute.sid = g_strdup(sid);
+	mute->mute.muted = muted;
+	sfu_send(sfu, mute);
+}
+
+static gboolean
+mic_muted(
+	gpointer data
+){
+	return matrix_rtc_call_get_microphone_muted(MATRIX_RTC_CALL(data));
+}
+
+static gboolean
+camera_off(
+	gpointer data
+){
+	return !matrix_rtc_call_get_camera_enabled(MATRIX_RTC_CALL(data));
+}
+
+/* Our last MuteTrackRequest. */
+static MatrixRtcLkRequest *
+last_mute(
+	MockSfu *sfu
+){
+	guint i;
+
+	for (i = sfu->requests->len; i > 0; i--)
+	{
+		MatrixRtcLkRequest *r;
+
+		r = g_ptr_array_index(sfu->requests, i - 1);
+		if (r->kind == MATRIX_RTC_LK_REQ_MUTE)
+			return r;
+	}
+	return NULL;
+}
+
+/*
+ * An SFU can mute our microphone and turn our camera off, and the
+ * properties say so; it can turn neither on: a request to do that is
+ * answered with how it is.  Then the connection drops, and the next one
+ * takes over the same capture sources.
+ */
+static void
+test_call_sfu_mutes_only(void)
+{
+	static const gchar * const names[] = { "TR_mine1", "TR_mine2" };
+	CallFixture f;
+	g_autoptr(MatrixRtcCall) call = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	GstElement *mic;
+	GstElement *camera;
+	MatrixRtcLkRequest *told;
+	RequestWait w;
+	guint mic_notified;
+	guint camera_notified;
+	guint i;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!matrix_rtc_media_is_available(NULL))
+	{
+		g_test_skip("the media elements are not installed");
+		return;
+	}
+	call_fixture_setup(&f, FALSE);
+	f.sfu->publish_tracks = TRUE;
+	call = matrix_rtc_call_new(f.client, matrix_client_get_room(f.client, ROOM), NULL);
+	mic = gst_element_factory_make("audiotestsrc", NULL);
+	camera = gst_element_factory_make("videotestsrc", NULL);
+	g_object_set(mic, "is-live", TRUE, "volume", 0.0, NULL);
+	g_object_set(camera, "is-live", TRUE, NULL);
+	matrix_rtc_call_set_audio_source(call, mic);
+	matrix_rtc_call_set_video_source(call, camera);
+	g_object_set(call, "reconnect-delay-ms", 20, NULL);
+	matrix_rtc_call_join_async(call, MATRIX_RTC_CALL_INTENT_VIDEO, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_call_join_finish(call, result, &error));
+	g_assert_no_error(error);
+	w.sfu = f.sfu;
+	w.kind = MATRIX_RTC_LK_REQ_OFFER;
+	w.n = 1;
+	wait_until(has_requests, &w, 20);
+	mic_notified = 0;
+	camera_notified = 0;
+	g_signal_connect(call, "notify::microphone-muted", G_CALLBACK(count_notify), &mic_notified);
+	g_signal_connect(call, "notify::camera-enabled", G_CALLBACK(count_notify), &camera_notified);
+
+	/* a moderator mutes both */
+	sfu_send_mute(f.sfu, names[0], TRUE);
+	sfu_send_mute(f.sfu, names[1], TRUE);
+	wait_until(mic_muted, call, 10);
+	wait_until(camera_off, call, 10);
+	g_assert_cmpuint(mic_notified, ==, 1);
+	g_assert_cmpuint(camera_notified, ==, 1);
+	g_assert_true(matrix_rtc_participant_is_audio_muted(matrix_rtc_call_get_local_participant(call)));
+	w.kind = MATRIX_RTC_LK_REQ_MUTE;
+	w.n = 2;
+	wait_until(has_requests, &w, 10);
+
+	/* it wants them on again: they stay off, and it is told */
+	for (i = 0; i < G_N_ELEMENTS(names); i++)
+	{
+		sfu_send_mute(f.sfu, names[i], FALSE);
+		w.n = 3 + i;
+		wait_until(has_requests, &w, 10);
+		told = last_mute(f.sfu);
+		g_assert_nonnull(told);
+		g_assert_true(told->mute.muted);
+		g_assert_cmpstr(told->mute.sid, ==, names[i]);
+		g_assert_true(matrix_rtc_call_get_microphone_muted(call));
+		g_assert_false(matrix_rtc_call_get_camera_enabled(call));
+	}
+	g_assert_cmpuint(mic_notified, ==, 1);
+	g_assert_cmpuint(camera_notified, ==, 1);
+
+	/* the user can */
+	matrix_rtc_call_set_microphone_muted(call, FALSE);
+	g_assert_false(matrix_rtc_call_get_microphone_muted(call));
+
+	/* the next connection publishes both sources again, once the last one
+	 * has let go of them */
+	soup_websocket_connection_close(f.sfu->conn, SOUP_WEBSOCKET_CLOSE_GOING_AWAY, NULL);
+	wait_until(call_reconnecting, call, 10);
+	wait_until(call_connected, call, 20);
+	w.kind = MATRIX_RTC_LK_REQ_ADD_TRACK;
+	w.n = 4;
+	wait_until(has_requests, &w, 10);
+	w.kind = MATRIX_RTC_LK_REQ_OFFER;
+	w.n = 2;
+	wait_until(has_requests, &w, 20);
+	g_assert_nonnull(GST_OBJECT_PARENT(mic));
+
+	g_clear_object(&result);
+	matrix_rtc_call_leave_async(call, NULL, mock_store_result, &result);
+	mock_await(&result);
+	call_fixture_teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1362,6 +1512,7 @@ main(
 	g_test_add_func("/rtc/call/legacy-member-hashed-identity", test_call_legacy_member_hashed);
 	g_test_add_func("/rtc/call/reconnect-gives-up", test_call_reconnect_gives_up);
 	g_test_add_func("/rtc/call/reconnect-afresh", test_call_reconnect_afresh);
+	g_test_add_func("/rtc/call/sfu-mutes-only", test_call_sfu_mutes_only);
 	g_test_add_func("/rtc/call/leave-while-connecting", test_call_leave_while_connecting);
 	g_test_add_func("/rtc/call/encryption-required", test_call_encryption_required);
 	g_test_add_func("/rtc/call/media-requirements", test_call_media_requirements);

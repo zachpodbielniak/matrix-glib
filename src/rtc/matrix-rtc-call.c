@@ -145,6 +145,7 @@ G_DEFINE_FINAL_TYPE(MatrixRtcCall, matrix_rtc_call, G_TYPE_OBJECT)
 static void connect_signal(MatrixRtcCall *self);
 static void connected(MatrixRtcCall *self);
 static gboolean on_join_timeout(gpointer user_data);
+static void send_mute(MatrixRtcCall *self, MatrixRtcMediaKind kind, gboolean muted);
 static void teardown_connection(MatrixRtcCall *self);
 static void forget_screen_share(MatrixRtcCall *self);
 
@@ -1087,6 +1088,43 @@ on_join_response(
 		                                                on_join_timeout, self);
 }
 
+/*
+ * mute_ours:
+ *
+ * The SFU says that our track of @source is @muted.  A moderator may mute
+ * us (and stop a screen share); that a microphone or a camera goes on is
+ * the user's decision alone, whatever a server asks for.  Then the server
+ * is told how it really is.
+ */
+static void
+mute_ours(
+	MatrixRtcCall *self,
+	guint          source,
+	gboolean       muted
+){
+	switch (source)
+	{
+	case MATRIX_RTC_LK_SOURCE_MICROPHONE:
+		if (muted)
+			matrix_rtc_call_set_microphone_muted(self, TRUE);
+		else if (self->mic_muted)
+			send_mute(self, MATRIX_RTC_MEDIA_KIND_AUDIO, TRUE);
+		break;
+	case MATRIX_RTC_LK_SOURCE_CAMERA:
+		if (muted)
+			matrix_rtc_call_set_camera_enabled(self, FALSE);
+		else if (!self->camera_enabled)
+			send_mute(self, MATRIX_RTC_MEDIA_KIND_VIDEO, TRUE);
+		break;
+	case MATRIX_RTC_LK_SOURCE_SCREEN_SHARE:
+		if (muted)
+			matrix_rtc_call_stop_screen_share(self);
+		break;
+	default:
+		break;
+	}
+}
+
 static void
 on_signal_response(
 	MatrixRtcLivekitSignal *signal,
@@ -1144,26 +1182,17 @@ on_signal_response(
 		gpointer key;
 		gpointer value;
 		GHashTableIter iter;
-		gboolean ours;
+		guint ours;
 
-		ours = FALSE;
+		/* found first: a handler of what follows may change the table */
+		ours = MATRIX_RTC_LK_SOURCE_UNKNOWN;
 		g_hash_table_iter_init(&iter, self->local_tracks);
-		while (g_hash_table_iter_next(&iter, &key, &value))
+		while (ours == MATRIX_RTC_LK_SOURCE_UNKNOWN && g_hash_table_iter_next(&iter, &key, &value))
 			if (g_strcmp0(value, response->mute.sid) == 0)
-			{
-				ours = TRUE;
-				if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_MICROPHONE)
-					matrix_rtc_call_set_microphone_muted(self, response->mute.muted);
-				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_CAMERA)
-					matrix_rtc_call_set_camera_enabled(self, !response->mute.muted);
-				else if (GPOINTER_TO_UINT(key) == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE && response->mute.muted)
-				{
-					/* the SFU (a moderator) stopped our screen share */
-					matrix_rtc_call_stop_screen_share(self);
-					break;
-				}
-			}
-		if (!ours)
+				ours = GPOINTER_TO_UINT(key);
+		if (ours != MATRIX_RTC_LK_SOURCE_UNKNOWN)
+			mute_ours(self, ours, response->mute.muted);
+		else
 		{
 			guint n;
 
