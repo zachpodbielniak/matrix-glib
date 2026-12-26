@@ -905,6 +905,11 @@ matrix_crypto_machine_send_olm_async_internal(
 	gpointer             user_data
 );
 
+G_GNUC_INTERNAL GPtrArray *
+matrix_crypto_machine_send_olm_unreached_internal(
+	GAsyncResult *result
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_crypto_machine_send_olm_finish_internal(
 	MatrixCryptoMachine *self,

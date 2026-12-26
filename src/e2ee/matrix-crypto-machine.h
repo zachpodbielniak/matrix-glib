@@ -399,6 +399,14 @@ matrix_crypto_machine_send_encrypted_to_device_finish(
 	GError             **error
 );
 
+gboolean
+matrix_crypto_machine_send_encrypted_to_device_finish_full(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GPtrArray          **unreached,
+	GError             **error
+);
+
 /* ── Decryption ──────────────────────────────────────────────────────── */
 
 gboolean

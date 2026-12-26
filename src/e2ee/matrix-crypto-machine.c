@@ -1403,7 +1403,11 @@ on_encrypted_to_device_sent(
 	task = user_data;
 	error = NULL;
 	if (matrix_crypto_machine_send_olm_finish_internal(MATRIX_CRYPTO_MACHINE(source), result, &error))
+	{
+		g_task_set_task_data(task, g_ptr_array_ref(matrix_crypto_machine_send_olm_unreached_internal(result)),
+		                     (GDestroyNotify)g_ptr_array_unref);
 		g_task_return_boolean(task, TRUE);
+	}
 	else
 		g_task_return_error(task, error);
 }
@@ -1490,7 +1494,8 @@ matrix_crypto_machine_send_encrypted_to_device_async(
  * @error: return location for a #GError
  *
  * Returns: %TRUE if the message was sent to at least one device (or there
- *   was no eligible device)
+ *   was no eligible device); see
+ *   matrix_crypto_machine_send_encrypted_to_device_finish_full() for which
  */
 gboolean
 matrix_crypto_machine_send_encrypted_to_device_finish(
@@ -1498,8 +1503,47 @@ matrix_crypto_machine_send_encrypted_to_device_finish(
 	GAsyncResult        *result,
 	GError             **error
 ){
+	return matrix_crypto_machine_send_encrypted_to_device_finish_full(self, result, NULL, error);
+}
+
+/**
+ * matrix_crypto_machine_send_encrypted_to_device_finish_full:
+ * @self: a #MatrixCryptoMachine
+ * @result: the #GAsyncResult
+ * @unreached: (out) (optional) (transfer container) (element-type MatrixDevice):
+ *   return location for the devices the message did not go to though the
+ *   others got it: their server gave no key to make a session from.  Empty
+ *   when it went to all of them; %NULL when this returns %FALSE, as then it
+ *   went to none.  Blocked and deleted devices are not in it: they are
+ *   never sent anything.
+ * @error: return location for a #GError
+ *
+ * As matrix_crypto_machine_send_encrypted_to_device_finish(), and says who
+ * was left out, for a caller that has to try them again.
+ *
+ * Returns: %TRUE if the message was sent to at least one device (or there
+ *   was no eligible device)
+ *
+ * Since: 0.24.1
+ */
+gboolean
+matrix_crypto_machine_send_encrypted_to_device_finish_full(
+	MatrixCryptoMachine *self,
+	GAsyncResult        *result,
+	GPtrArray          **unreached,
+	GError             **error
+){
+	GPtrArray *missed;
+
 	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
-	return g_task_propagate_boolean(G_TASK(result), error);
+	if (unreached != NULL)
+		*unreached = NULL;
+	missed = g_task_get_task_data(G_TASK(result));
+	if (!g_task_propagate_boolean(G_TASK(result), error))
+		return FALSE;
+	if (unreached != NULL)
+		*unreached = missed != NULL ? g_ptr_array_ref(missed) : g_ptr_array_new_with_free_func(g_object_unref);
+	return TRUE;
 }
 
 /**

@@ -695,6 +695,272 @@ test_swap_source(void)
 	gst_object_unref(pipeline);
 }
 
+/* ── Sound and pictures a program makes ──────────────────────────────── */
+
+#define PROGRAM_RATE  (24000)
+#define PROGRAM_BLOCK (PROGRAM_RATE / 50)   /* 20 ms */
+
+/* What a program has to say and has not said yet: 16-bit mono samples. */
+typedef struct
+{
+	GMutex  lock;
+	GArray *samples;
+} Speech;
+
+/* Each block of the silent live source leaves with the next 20 ms of the
+ * speech in it, if there is any (docs/rtc/index.org, "Media from a
+ * program"). */
+static GstPadProbeReturn
+fill_with_speech(
+	GstPad          *pad,
+	GstPadProbeInfo *info,
+	gpointer         user_data
+){
+	Speech *speech;
+	GstBuffer *buffer;
+	GstMapInfo map;
+	gsize n;
+
+	(void)pad;
+	speech = user_data;
+	buffer = gst_buffer_make_writable(GST_PAD_PROBE_INFO_BUFFER(info));
+	GST_PAD_PROBE_INFO_DATA(info) = buffer;
+	g_mutex_lock(&speech->lock);
+	if (speech->samples->len > 0 && gst_buffer_map(buffer, &map, GST_MAP_WRITE))
+	{
+		n = MIN(map.size / sizeof(gint16), speech->samples->len);
+		memcpy(map.data, speech->samples->data, n * sizeof(gint16));
+		g_array_remove_range(speech->samples, 0, (guint)n);
+		gst_buffer_unmap(buffer, &map);
+		GST_BUFFER_FLAG_UNSET(buffer, GST_BUFFER_FLAG_GAP);
+	}
+	g_mutex_unlock(&speech->lock);
+	return GST_PAD_PROBE_OK;
+}
+
+/* Half a second of a loud square wave, all at once, as a speech service
+ * hands it over. */
+static void
+say(
+	Speech *speech
+){
+	guint i;
+
+	g_mutex_lock(&speech->lock);
+	for (i = 0; i < PROGRAM_RATE / 2; i++)
+	{
+		gint16 sample;
+
+		sample = (i / 30) % 2 == 0 ? 12000 : -12000;
+		g_array_append_val(speech->samples, sample);
+	}
+	g_mutex_unlock(&speech->lock);
+}
+
+/* Pulls 20 ms blocks until @loud (or quiet) ones made @ms in a row, for at
+ * most 5 s; whether they did. */
+static gboolean
+hear(
+	GstElement *sink,
+	gboolean    loud,
+	guint       ms
+){
+	gint64 deadline;
+	guint heard;
+
+	heard = 0;
+	deadline = g_get_monotonic_time() + 5 * G_USEC_PER_SEC;
+	while (heard < ms && g_get_monotonic_time() < deadline)
+	{
+		GstSample *sample;
+		GstMapInfo map;
+		const gint16 *pcm;
+		guint64 sum;
+		gsize n;
+		gsize i;
+
+		sample = gst_app_sink_try_pull_sample(GST_APP_SINK(sink), GST_SECOND);
+		if (sample == NULL)
+			continue;
+		if (gst_buffer_map(gst_sample_get_buffer(sample), &map, GST_MAP_READ))
+		{
+			pcm = (const gint16 *)map.data;
+			n = map.size / sizeof(gint16);
+			sum = 0;
+			for (i = 0; i < n; i++)
+				sum += (guint64)ABS((gint)pcm[i]);
+			if (n > 0 && (sum / n > 4000) == loud)
+				heard += (guint)(n * 1000 / 16000);
+			else
+				heard = 0;
+			gst_buffer_unmap(gst_sample_get_buffer(sample), &map);
+		}
+		gst_sample_unref(sample);
+	}
+	return heard >= ms;
+}
+
+/* @send ! @description, playing; returns the pipeline and its "out". */
+static GstElement *
+play_through(
+	GstElement          *send,
+	const gchar         *description,
+	MatrixRtcKeyring    *ring,
+	MatrixRtcMediaKind   kind,
+	GstElement         **sink
+){
+	g_autoptr(GError) error = NULL;
+	GstElement *pipeline;
+	GstElement *receive;
+	GstElement *dec;
+	GstPad *src;
+	GstPad *sinkpad;
+
+	receive = gst_parse_bin_from_description(description, TRUE, &error);
+	g_assert_no_error(error);
+	pipeline = gst_pipeline_new(NULL);
+	gst_bin_add_many(GST_BIN(pipeline), send, receive, NULL);
+	src = gst_element_get_static_pad(send, "src");
+	sinkpad = gst_element_get_static_pad(receive, "sink");
+	g_assert_cmpint(gst_pad_link(src, sinkpad), ==, GST_PAD_LINK_OK);
+	gst_object_unref(src);
+	gst_object_unref(sinkpad);
+	dec = gst_bin_get_by_name(GST_BIN(receive), "dec");
+	g_object_set(dec, "keyring", ring, "identity", ME, "media-kind", kind, NULL);
+	gst_object_unref(dec);
+	*sink = gst_bin_get_by_name(GST_BIN(receive), "out");
+	g_assert_cmpint(gst_element_set_state(pipeline, GST_STATE_PLAYING), !=, GST_STATE_CHANGE_FAILURE);
+	return pipeline;
+}
+
+/*
+ * A microphone that is a program: silence keeps flowing while it has
+ * nothing to say, speech handed over in one piece is heard at its own
+ * pace, and a second sentence after a pause is heard too.  The far side
+ * takes it as 16 kHz mono, as speech recognition wants it.
+ */
+static void
+test_program_audio(void)
+{
+	static const gchar * const elements[] = {
+		"audiotestsrc", "opusenc", "rtpopuspay", "rtpopusdepay", "opusdec", "appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *description = NULL;
+	GstElement *source;
+	GstElement *send;
+	GstElement *pipeline;
+	GstElement *sink;
+	GstPad *pad;
+	Speech speech;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(elements))
+	{
+		g_test_skip("the opus/audiotestsrc GStreamer plugins are not installed");
+		return;
+	}
+	g_mutex_init(&speech.lock);
+	speech.samples = g_array_new(FALSE, FALSE, sizeof(gint16));
+	send_ring = keyring_with(ME, 3, 0x50);
+	recv_ring = keyring_with(ME, 3, 0x50);
+	description = g_strdup_printf("audiotestsrc is-live=true wave=silence samplesperbuffer=%d ! "
+	                              "capsfilter caps=audio/x-raw,format=S16LE,rate=%d,channels=1", PROGRAM_BLOCK, PROGRAM_RATE);
+	source = gst_parse_bin_from_description(description, TRUE, &error);
+	g_assert_no_error(error);
+	pad = gst_element_get_static_pad(source, "src");
+	gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, fill_with_speech, &speech, NULL);
+	gst_object_unref(pad);
+	send = matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_AUDIO,
+	                                      MATRIX_RTC_TRACK_SOURCE_MICROPHONE, source, &error);
+	g_assert_no_error(error);
+	pipeline = play_through(send, "rtpopusdepay ! matrixrtcdecrypt name=dec ! opusdec ! audioconvert ! "
+	                        "audioresample ! audio/x-raw,format=S16LE,rate=16000,channels=1 ! "
+	                        "appsink name=out sync=false", recv_ring, MATRIX_RTC_MEDIA_KIND_AUDIO, &sink);
+
+	g_assert_true(hear(sink, FALSE, 100));
+	say(&speech);
+	g_assert_true(hear(sink, TRUE, 400));
+	g_assert_true(hear(sink, FALSE, 200));
+	say(&speech);
+	g_assert_true(hear(sink, TRUE, 400));
+	g_assert_true(hear(sink, FALSE, 100));
+
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(sink);
+	gst_object_unref(pipeline);
+	g_array_unref(speech.samples);
+	g_mutex_clear(&speech.lock);
+}
+
+/* One frame of a single colour, pushed when the program has one. */
+static void
+show(
+	GstElement *source,
+	guint8      red,
+	guint8      blue
+){
+	GstBuffer *buffer;
+	GstMapInfo map;
+	gsize i;
+
+	buffer = gst_buffer_new_allocate(NULL, 160 * 120 * 4, NULL);
+	g_assert_true(gst_buffer_map(buffer, &map, GST_MAP_WRITE));
+	for (i = 0; i < map.size; i += 4)
+	{
+		map.data[i] = red;
+		map.data[i + 1] = 0;
+		map.data[i + 2] = blue;
+		map.data[i + 3] = 255;
+	}
+	gst_buffer_unmap(buffer, &map);
+	g_assert_cmpint(gst_app_src_push_buffer(GST_APP_SRC(source), buffer), ==, GST_FLOW_OK);
+}
+
+/* A camera that is a program, and a slow one: every picture arrives when
+ * it is shown, not when the next one is, however long that takes. */
+static void
+test_program_video(void)
+{
+	static const gchar * const elements[] = {
+		"appsrc", "vp8enc", "rtpvp8depay", "vp8dec", "appsink", NULL };
+	g_autoptr(MatrixRtcKeyring) send_ring = NULL;
+	g_autoptr(MatrixRtcKeyring) recv_ring = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GstCaps) caps = NULL;
+	GstElement *source;
+	GstElement *send;
+	GstElement *pipeline;
+	GstElement *sink;
+
+	g_assert_true(matrix_rtc_init(NULL));
+	if (!have_elements(elements))
+	{
+		g_test_skip("the vpx/app GStreamer plugins are not installed");
+		return;
+	}
+	send_ring = keyring_with(ME, 3, 0x50);
+	recv_ring = keyring_with(ME, 3, 0x50);
+	source = gst_element_factory_make("appsrc", NULL);
+	caps = gst_caps_from_string("video/x-raw,format=RGBA,width=160,height=120,framerate=0/1");
+	g_object_set(source, "caps", caps, "is-live", TRUE, "do-timestamp", TRUE, "format", GST_FORMAT_TIME, NULL);
+	send = matrix_rtc_media_make_send_bin(send_ring, ME, TRUE, MATRIX_RTC_MEDIA_KIND_VIDEO,
+	                                      MATRIX_RTC_TRACK_SOURCE_CAMERA, source, &error);
+	g_assert_no_error(error);
+	pipeline = play_through(send, "rtpvp8depay ! matrixrtcdecrypt name=dec ! vp8dec ! videoconvert ! "
+	                        "video/x-raw,format=RGBA ! appsink name=out sync=false", recv_ring,
+	                        MATRIX_RTC_MEDIA_KIND_VIDEO, &sink);
+	show(source, 255, 0);
+	g_assert_true(wait_for_colour(sink, 0));
+	g_usleep(300000);
+	show(source, 0, 255);
+	g_assert_true(wait_for_colour(sink, 2));
+	gst_element_set_state(pipeline, GST_STATE_NULL);
+	gst_object_unref(sink);
+	gst_object_unref(pipeline);
+}
+
 /* A screen share: scaled into 1920x1080 (aspect kept, never enlarged),
  * at most 15 frames per second, encrypted like the camera. */
 static void
@@ -1781,6 +2047,8 @@ main(
 	g_test_add_data_func("/rtc/pipeline/vp8-encrypted", GUINT_TO_POINTER(TRUE), test_pipeline);
 	g_test_add_func("/rtc/pipeline/screen-share-encrypted", test_screen_share_pipeline);
 	g_test_add_func("/rtc/pipeline/swap-source", test_swap_source);
+	g_test_add_func("/rtc/pipeline/program-audio", test_program_audio);
+	g_test_add_func("/rtc/pipeline/program-video", test_program_video);
 	g_test_add_func("/rtc/pipeline/decrypt-requests-keyframe", test_decrypt_requests_keyframe);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-loopback", GUINT_TO_POINTER(FALSE), test_webrtcbin_loopback);
 	g_test_add_data_func("/rtc/pipeline/webrtcbin-late-link", GUINT_TO_POINTER(TRUE), test_webrtcbin_loopback);
