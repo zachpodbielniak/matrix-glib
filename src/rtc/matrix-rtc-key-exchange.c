@@ -42,6 +42,7 @@
 #include "rtc/matrix-rtc-key-exchange.h"
 #include "rtc/matrix-rtc-keyring-private.h"
 #include "rtc/matrix-rtc-private.h"
+#include "e2ee/matrix-crypto-machine-private.h"
 #include "util/matrix-source.h"
 
 #include <string.h>
@@ -51,6 +52,11 @@
 #define DEFAULT_MAX_LIFETIME_MS     (90 * 60 * 1000)
 #define MAX_PENDING                 (64)
 #define PENDING_TTL_US              (G_GINT64_CONSTANT(60) * G_USEC_PER_SEC)
+/* A key that did not reach a member is sent again after 1, 2, 4, ... and
+ * at most 60 seconds, this many times. */
+#define RESEND_FIRST_MS             (1000u)
+#define RESEND_MAX_MS               (60000u)
+#define RESEND_TRIES                (8)
 
 typedef struct
 {
@@ -84,7 +90,11 @@ struct _MatrixRtcKeyExchange
 	guint                 rotations;
 	guint                 rotation_source;
 	guint                 use_source;
-	GHashTable           *shared_with;   /* participation -> identity */
+	guint                 serial;        /* counts our keys; a send names the one it carries */
+	GHashTable           *owed;          /* participation: members our key has not reached */
+	guint                 resend_source;
+	guint                 resends;       /* tries since the last new key or member */
+	GHashTable           *shared_with;   /* participation -> identity: members we know */
 	GHashTable           *also_known;    /* participation -> a legacy member's hashed identity */
 	GQueue                pending;
 	gboolean              querying;
@@ -164,6 +174,7 @@ matrix_rtc_key_exchange_finalize(
 	matrix_secure_wipe(self->key, sizeof self->key);
 	g_hash_table_unref(self->shared_with);
 	g_hash_table_unref(self->also_known);
+	g_hash_table_unref(self->owed);
 	g_queue_clear_full(&self->pending, pending_free);
 	G_OBJECT_CLASS(matrix_rtc_key_exchange_parent_class)->finalize(object);
 }
@@ -290,7 +301,7 @@ matrix_rtc_key_exchange_class_init(
 	 * @index: our key index
 	 * @devices: how many devices it was sent to
 	 *
-	 * Emitted after our key was handed to devices.
+	 * Emitted after the server took our key for these devices.
 	 */
 	signals[SIGNAL_KEY_SENT] = g_signal_new("key-sent", G_TYPE_FROM_CLASS(klass), G_SIGNAL_RUN_LAST, 0,
 		NULL, NULL, NULL, G_TYPE_NONE, 2, G_TYPE_UINT, G_TYPE_UINT);
@@ -318,6 +329,7 @@ matrix_rtc_key_exchange_init(
 	self->index = -1;
 	self->shared_with = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	self->also_known = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+	self->owed = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
 	g_queue_init(&self->pending);
 }
 
@@ -338,8 +350,9 @@ participation(
 	                       matrix_rtc_membership_get_joined_ts(membership));
 }
 
-/* Notes that our key went to @membership, and the identities its keys
- * are kept under (dropped again when it leaves). */
+/* Notes that @membership is one we share our key with, and the identities
+ * its keys are kept under (dropped again when it leaves).  Whether our key
+ * reached it is another matter: self->owed. */
 static void
 remember(
 	MatrixRtcKeyExchange *self,
@@ -513,6 +526,7 @@ typedef struct
 {
 	MatrixRtcKeyExchange *self;
 	GPtrArray            *memberships;   /* MatrixRtcMembership */
+	guint                 serial;        /* of the key to send */
 	guint                 index;
 	gboolean              queried;
 } SendData;
@@ -527,24 +541,104 @@ send_data_free(
 }
 
 static void send_key(SendData *d);
+static void send_to(MatrixRtcKeyExchange *self, GPtrArray *memberships);
+static GPtrArray *remote_memberships(MatrixRtcKeyExchange *self);
 
+/* Another try for the members our key has not reached. */
+static gboolean
+on_resend_due(
+	gpointer user_data
+){
+	MatrixRtcKeyExchange *self;
+	g_autoptr(GPtrArray) members = NULL;
+	guint i;
+
+	self = user_data;
+	self->resend_source = 0;
+	members = remote_memberships(self);
+	for (i = members->len; i-- > 0;)
+	{
+		g_autofree gchar *p = participation(g_ptr_array_index(members, i));
+
+		if (!g_hash_table_contains(self->owed, p))
+			g_ptr_array_remove_index(members, i);
+	}
+	self->resends++;
+	send_to(self, members);
+	return G_SOURCE_REMOVE;
+}
+
+/* After a send: whoever still has no key gets another try, later and
+ * later, unless everyone has it. */
+static void
+schedule_resend(
+	MatrixRtcKeyExchange *self
+){
+	if (g_hash_table_size(self->owed) == 0)
+	{
+		g_clear_handle_id(&self->resend_source, matrix_source_remove);
+		return;
+	}
+	if (self->resend_source != 0)
+		return;
+	if (self->resends >= RESEND_TRIES)
+	{
+		g_message("MatrixRTC: our media key does not reach %u of the call's members; they get the next one",
+		          g_hash_table_size(self->owed));
+		return;
+	}
+	self->resend_source = matrix_timeout_add(matrix_context_of(G_OBJECT(self)),
+	                                         MIN(RESEND_FIRST_MS << self->resends, RESEND_MAX_MS), on_resend_due, self);
+}
+
+/* The server took the key for the devices of @d->memberships, or not.  A
+ * device left out for want of an Olm session (nobody could give us a
+ * one-time key of it) did not get it either way. */
 static void
 on_key_sent(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
-	GError *error;
-	guint *count;
+	MatrixCryptoMachine *machine;
+	MatrixRtcKeyExchange *self;
+	SendData *d;
+	g_autoptr(GError) error = NULL;
+	guint reached;
+	guint i;
 
-	count = user_data;
-	error = NULL;
-	if (!matrix_crypto_machine_send_encrypted_to_device_finish(MATRIX_CRYPTO_MACHINE(source), result, &error))
-	{
+	d = user_data;
+	self = d->self;
+	machine = MATRIX_CRYPTO_MACHINE(source);
+	if (!matrix_crypto_machine_send_encrypted_to_device_finish(machine, result, &error))
 		g_debug("MatrixRTC: sending a media key failed: %s", error->message);
-		g_error_free(error);
+	/* another key since, or stopped: nothing of this one matters */
+	if (!self->running || self->serial != d->serial)
+	{
+		send_data_free(d);
+		return;
 	}
-	g_free(count);
+	reached = 0;
+	for (i = 0; error == NULL && i < d->memberships->len; i++)
+	{
+		MatrixRtcMembership *m;
+		MatrixDevice *device;
+		g_autofree gchar *p = NULL;
+
+		m = g_ptr_array_index(d->memberships, i);
+		device = matrix_crypto_machine_get_device(machine, matrix_rtc_membership_get_user_id(m),
+		                                          matrix_rtc_membership_get_device_id(m));
+		if (device == NULL || !matrix_crypto_machine_has_olm_session_internal(machine, matrix_device_get_curve25519_key(device)))
+			continue;
+		p = participation(m);
+		g_hash_table_remove(self->owed, p);
+		reached++;
+	}
+	if (reached > 0)
+		g_signal_emit(self, signals[SIGNAL_KEY_SENT], 0, d->index, reached);
+	if (self->running && self->serial == d->serial)
+		schedule_resend(self);
+	send_data_free(d);
 }
 
 static void
@@ -567,7 +661,7 @@ on_devices_queried(
 }
 
 /* Sends the current key to each membership's device (querying unknown
- * devices once).  Consumes @d. */
+ * devices once).  Consumes @d.  What does not arrive is tried again. */
 static void
 send_key(
 	SendData *d
@@ -576,12 +670,15 @@ send_key(
 	MatrixCryptoMachine *machine;
 	g_autoptr(GPtrArray) devices = NULL;
 	g_autoptr(GPtrArray) unknown = NULL;
+	g_autoptr(GPtrArray) served = NULL;
+	g_autoptr(GPtrArray) missing = NULL;
 	g_autoptr(JsonObject) content = NULL;
+	SendData *sent;
 	guint i;
 
 	self = d->self;
 	machine = matrix_rtc_session_get_machine(self->session);
-	if (self->index != (gint)d->index)
+	if (self->serial != d->serial)
 	{
 		/* Superseded by a rotation; that one goes to everyone. */
 		send_data_free(d);
@@ -589,6 +686,8 @@ send_key(
 	}
 	devices = g_ptr_array_new();
 	unknown = g_ptr_array_new_with_free_func(g_free);
+	served = g_ptr_array_new_with_free_func(g_object_unref);
+	missing = g_ptr_array_new_with_free_func(g_object_unref);
 	for (i = 0; i < d->memberships->len; i++)
 	{
 		MatrixRtcMembership *membership;
@@ -602,36 +701,47 @@ send_key(
 		{
 			if (!g_ptr_array_find_with_equal_func(unknown, user, g_str_equal, NULL))
 				g_ptr_array_add(unknown, g_strdup(user));
+			g_ptr_array_add(missing, g_object_ref(membership));
 			continue;
 		}
 		if (!device_admitted(self, device))
 		{
+			g_autofree gchar *p = participation(membership);
+
+			/* meant: the next key asks again, no retry does */
+			g_hash_table_remove(self->owed, p);
 			warn(self, MATRIX_ERROR_UNTRUSTED, "Not sending our media key to a device the trust policy excludes");
 			continue;
 		}
+		g_ptr_array_add(served, g_object_ref(membership));
 		if (!g_ptr_array_find(devices, device, NULL))
 			g_ptr_array_add(devices, device);
 	}
+	/* Known devices are served now; the query serves the rest. */
+	if (devices->len > 0)
+	{
+		sent = g_new0(SendData, 1);
+		sent->self = g_object_ref(self);
+		sent->memberships = g_ptr_array_ref(served);
+		sent->serial = d->serial;
+		sent->index = d->index;
+		content = build_key_content(self);
+		matrix_crypto_machine_send_encrypted_to_device_async(machine, devices, MATRIX_RTC_ENCRYPTION_KEYS_TYPE,
+		                                                     content, NULL, on_key_sent, sent);
+		matrix_rtc_json_wipe(content);
+	}
 	if (unknown->len > 0 && !d->queried)
 	{
+		g_ptr_array_unref(d->memberships);
+		d->memberships = g_ptr_array_ref(missing);
 		g_ptr_array_add(unknown, NULL);
 		matrix_crypto_machine_query_keys_async(machine, (const gchar * const *)unknown->pdata, NULL,
 		                                       on_devices_queried, d);
-		/* Known devices are served now; the query retries the rest. */
-		if (devices->len == 0)
-			return;
-		d = NULL;
+		return;
 	}
-	if (devices->len > 0)
-	{
-		content = build_key_content(self);
-		matrix_crypto_machine_send_encrypted_to_device_async(machine, devices, MATRIX_RTC_ENCRYPTION_KEYS_TYPE,
-		                                                     content, NULL, on_key_sent, g_new0(guint, 1));
-		matrix_rtc_json_wipe(content);
-		g_signal_emit(self, signals[SIGNAL_KEY_SENT], 0, (guint)self->index, devices->len);
-	}
-	if (d != NULL)
-		send_data_free(d);
+	if (devices->len == 0)
+		schedule_resend(self);   /* the devices of @missing do not exist, or not yet */
+	send_data_free(d);
 }
 
 static void
@@ -647,6 +757,7 @@ send_to(
 	d->self = g_object_ref(self);
 	d->memberships = g_ptr_array_ref(memberships);
 	d->index = (guint)self->index;
+	d->serial = self->serial;
 	send_key(d);
 }
 
@@ -693,6 +804,7 @@ mint_key(
 		return FALSE;
 	/* The index wraps around the 256-slot ring. */
 	self->index = (self->index + 1) % MATRIX_RTC_KEYRING_SIZE;
+	self->serial++;
 	key = matrix_secure_bytes_new(self->key, self->key_len);
 	if (!matrix_rtc_keyring_set_key(self->keyring, identity, (guint)self->index, key, error))
 		return FALSE;
@@ -724,12 +836,16 @@ rotate_now(
 	members = remote_memberships(self);
 	g_hash_table_remove_all(self->shared_with);
 	g_hash_table_remove_all(self->also_known);
+	g_hash_table_remove_all(self->owed);
+	g_clear_handle_id(&self->resend_source, matrix_source_remove);
+	self->resends = 0;
 	for (i = 0; i < members->len; i++)
 	{
 		MatrixRtcMembership *m;
 
 		m = g_ptr_array_index(members, i);
 		remember(self, m);
+		g_hash_table_add(self->owed, participation(m));
 	}
 	send_to(self, members);
 	schedule_rotation(self);
@@ -1059,6 +1175,7 @@ on_memberships_changed(
 		if (hashed != NULL)
 			matrix_rtc_keyring_remove_participant(self->keyring, hashed);
 		g_hash_table_remove(self->also_known, key);
+		g_hash_table_remove(self->owed, key);
 		g_hash_table_iter_remove(&iter);
 	}
 	if (departed)
@@ -1082,7 +1199,9 @@ on_memberships_changed(
 
 			m = g_ptr_array_index(arrivals, i);
 			remember(self, m);
+			g_hash_table_add(self->owed, participation(m));
 		}
+		self->resends = 0;
 		send_to(self, arrivals);
 	}
 	schedule_rotation(self);
@@ -1227,6 +1346,8 @@ matrix_rtc_key_exchange_stop(
 	g_return_if_fail(MATRIX_RTC_IS_KEY_EXCHANGE(self));
 	g_clear_handle_id(&self->rotation_source, matrix_source_remove);
 	g_clear_handle_id(&self->use_source, matrix_source_remove);
+	g_clear_handle_id(&self->resend_source, matrix_source_remove);
+	self->serial++;
 	if (self->session != NULL)
 	{
 		machine = matrix_rtc_session_get_machine(self->session);
@@ -1242,6 +1363,7 @@ matrix_rtc_key_exchange_stop(
 	self->index = -1;
 	g_hash_table_remove_all(self->shared_with);
 	g_hash_table_remove_all(self->also_known);
+	g_hash_table_remove_all(self->owed);
 	g_queue_clear_full(&self->pending, pending_free);
 	g_queue_init(&self->pending);
 	if (self->keyring != NULL)

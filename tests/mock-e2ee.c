@@ -53,6 +53,7 @@ typedef struct
 	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
 	guint           fail_queries;  /* this many /keys/query get a 502 */
 	guint           fail_claims;   /* this many /keys/claim get a 502 */
+	guint           fail_sends;    /* this many /sendToDevice get a 502 */
 	const gchar    *claim_failing; /* /keys/claim: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
 } MockE2ee;
@@ -407,6 +408,12 @@ h_send_to_device(
 	GList *l;
 
 	server = user_data;
+	if (server->fail_sends > 0)
+	{
+		server->fail_sends--;
+		e2ee_reply_text(msg, 502, "{\"errcode\":\"M_UNKNOWN\",\"error\":\"the mock fails\"}");
+		return;
+	}
 	sender = e2ee_caller_user(server, request);
 	/* /_matrix/client/v3/sendToDevice/{type}/{txn} */
 	parts = g_strsplit(request->path, "/", -1);
