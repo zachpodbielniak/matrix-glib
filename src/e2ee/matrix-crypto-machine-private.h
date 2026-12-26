@@ -878,7 +878,8 @@ matrix_crypto_held_open_internal(
 	GError     **error
 );
 
-G_GNUC_INTERNAL gboolean
+/* Not hidden: the separate MatrixRTC library uses it. */
+gboolean
 matrix_crypto_machine_has_olm_session_internal(
 	MatrixCryptoMachine *self,
 	const gchar         *curve25519
