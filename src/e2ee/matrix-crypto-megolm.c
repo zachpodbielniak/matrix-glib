@@ -227,10 +227,59 @@ sessions_agree(
 	return same;
 }
 
+static void
+reverify_event(
+	MatrixCryptoMachine  *self,
+	MatrixEncryptedEvent *event
+);
+
+/*
+ * upgrade_events:
+ *
+ * The messages already shown that a backed-up or forwarded copy of
+ * @entry's session decrypted were "untrusted".  Now that its sender gave
+ * us the key, they get the verdict decryption would give them.
+ */
+static void
+upgrade_events(
+	MatrixCryptoMachine *self,
+	MatrixInboundEntry  *entry
+){
+	g_autoptr(GPtrArray) events = NULL;
+	MatrixRoom *room;
+	GListModel *timeline;
+	guint i;
+
+	if (self->client == NULL || (room = matrix_client_get_room(self->client, entry->room_id)) == NULL)
+		return;
+	/* a verdict that moves re-announces the event: collect them first */
+	events = g_ptr_array_new_with_free_func(g_object_unref);
+	timeline = G_LIST_MODEL(matrix_room_get_timeline(room));
+	for (i = 0; i < g_list_model_get_n_items(timeline); i++)
+	{
+		g_autoptr(MatrixEvent) event = g_list_model_get_item(timeline, i);
+
+		if (MATRIX_IS_ENCRYPTED_EVENT(event) &&
+		    matrix_encrypted_event_get_verification(MATRIX_ENCRYPTED_EVENT(event)) ==
+		    MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED &&
+		    g_strcmp0(matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(event)), entry->session_id) == 0)
+			g_ptr_array_add(events, g_steal_pointer(&event));
+	}
+	for (i = 0; i < events->len; i++)
+	{
+		MatrixEncryptedEvent *event = g_ptr_array_index(events, i);
+
+		matrix_encrypted_event_set_sender_keys_internal(event, entry->sender_key, entry->sender_ed25519);
+		reverify_event(self, event);
+	}
+}
+
 /* Stores a new inbound session (taking a ref to @session).  An existing
  * session with the same id is replaced only by a strictly better one
  * (lower first index without losing trust, or more trust without losing
- * history).  A different sender key for a known session id is refused,
+ * history).  Two copies of different strength that agree, one starting
+ * earlier and the other better attested, become one with both virtues.
+ * A different sender key for a known session id is refused,
  * unless what is stored is a weaker claim with another ratchet: junk. */
 gboolean
 matrix_crypto_machine_add_inbound_internal(
@@ -248,6 +297,7 @@ matrix_crypto_machine_add_inbound_internal(
 	MatrixInboundEntry *existing;
 	MatrixInboundEntry *entry;
 	gboolean trusted;
+	gboolean upgraded = FALSE;
 	guint32 first;
 	guint rank;
 	guint old_rank;
@@ -311,6 +361,33 @@ matrix_crypto_machine_add_inbound_internal(
 			}
 			if (!agree)
 				better = TRUE;
+			else if (!better && first < old_first)
+			{
+				/*
+				 * An earlier start from a weaker source.  A ratchet
+				 * cannot be run backwards, so the copy that reaches
+				 * the attested one is the same session: the earlier
+				 * start, on the word of the better source.
+				 */
+				sender_key = existing->sender_key;
+				sender_ed25519 = existing->sender_ed25519;
+				forwarding_chain = (const gchar * const *)existing->forwarding_chain;
+				source = existing->source;
+				trusted = existing->trusted;
+				better = TRUE;
+			}
+			else if (!better && rank > old_rank)
+			{
+				/*
+				 * The other way round: a new session restores its
+				 * backup, then the sender's client hands it the key
+				 * from today's message on.  Refusing that left every
+				 * message "untrusted" until the sender changed keys.
+				 */
+				session = existing->session;
+				backed_up = existing->backed_up;
+				better = TRUE;
+			}
 		}
 		if (!better)
 		{
@@ -321,8 +398,10 @@ matrix_crypto_machine_add_inbound_internal(
 			}
 			return TRUE;
 		}
+		upgraded = trusted && !existing->trusted;
 	}
 
+	/* @existing is freed only when the new entry takes its place */
 	entry = g_new0(MatrixInboundEntry, 1);
 	entry->session = g_object_ref(session);
 	entry->room_id = g_strdup(room_id);
@@ -343,6 +422,10 @@ matrix_crypto_machine_add_inbound_internal(
 	if (!backed_up)
 		matrix_crypto_machine_schedule_backup_internal(self);
 	matrix_crypto_machine_retry_utd_internal(self, session_id);
+	/* looked up again: the signals above may have changed the table */
+	entry = matrix_crypto_machine_lookup_inbound_internal(self, room_id, session_id);
+	if (upgraded && entry != NULL)
+		upgrade_events(self, entry);
 	return TRUE;
 }
 
@@ -1275,7 +1358,7 @@ matrix_crypto_machine_decrypt_room_event(
 	matrix_encrypted_event_set_result_internal(event, decrypted, verification,
 	                                           device != NULL ? device->device_id : NULL, NULL);
 	/* the keys behind the verdict, to check it again when trust changes
-	 * (a forwarded or backed-up key's verdict never changes) */
+	 * (a forwarded or backed-up key's changes only with the key) */
 	if (verification == MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED)
 		matrix_encrypted_event_set_sender_keys_internal(event, NULL, NULL);
 	else
@@ -1289,8 +1372,9 @@ matrix_crypto_machine_decrypt_room_event(
  * The verdict of a decrypted event, checked again against what is known
  * now, exactly as decryption decided it (step 6): the device the
  * session's keys belong to, verified or not.  Only verdicts that depend
- * on trust move (verified, unverified device, unknown device); a
- * forwarded key or an undecryptable event stays as it is.
+ * on trust move (verified, unverified device, unknown device); an event
+ * of a forwarded or backed-up key has no sender keys and stays as it is
+ * until its sender's own key arrives (upgrade_events()).
  */
 static void
 reverify_event(
@@ -1305,7 +1389,8 @@ reverify_event(
 
 	if (curve == NULL || matrix_encrypted_event_get_decrypted(event) == NULL ||
 	    (before != MATRIX_EVENT_VERIFICATION_VERIFIED && before != MATRIX_EVENT_VERIFICATION_UNVERIFIED_DEVICE &&
-	     before != MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE))
+	     before != MATRIX_EVENT_VERIFICATION_UNKNOWN_DEVICE &&
+	     before != MATRIX_EVENT_VERIFICATION_UNTRUSTED_FORWARDED))
 		return;
 	device = matrix_crypto_machine_device_by_curve_internal(self, matrix_event_get_sender(MATRIX_EVENT(event)), curve);
 	if (device == NULL || g_strcmp0(device->ed25519, ed25519) != 0)
