@@ -53,6 +53,7 @@ typedef struct
 	const gchar    *query_failing; /* /keys/query: this user's server does not answer */
 	guint           fail_queries;  /* this many /keys/query get a 502 */
 	guint           fail_to_device; /* this many PUT /sendToDevice get a 502 */
+	guint           fail_signatures; /* this many /keys/signatures/upload are refused */
 	guint           fail_claims;   /* this many /keys/claim get a 502 */
 	const gchar    *claim_failing; /* /keys/claim: this user's server does not answer */
 	guint           dehydrated_page; /* events per /events page (paging tests) */
@@ -537,6 +538,12 @@ h_signatures_upload(
 	GList *l;
 
 	server = user_data;
+	if (server->fail_signatures > 0)
+	{
+		server->fail_signatures--;
+		e2ee_reply_text(msg, 403, "{\"errcode\":\"M_FORBIDDEN\",\"error\":\"not now\"}");
+		return;
+	}
 	body = e2ee_parse(request->body);
 	users = json_object_get_members(body);
 	for (l = users; l != NULL; l = l->next)

@@ -342,6 +342,34 @@ upload_signature(
 	                                       on_signatures_uploaded, task);
 }
 
+/* How long a failed upload of this device's own signature waits. */
+#define OWN_SIGN_RETRY_US (G_GINT64_CONSTANT(5) * 60 * G_USEC_PER_SEC)
+
+/*
+ * on_own_device_signed:
+ *
+ * A signature that did not reach the server leaves a session everybody
+ * else withholds room keys from, while it looks fine to itself.  It is
+ * said, and for this very device tried again after a while
+ * (matrix_crypto_machine_after_sync_internal()).
+ */
+static void
+on_own_device_signed(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	MatrixCryptoMachine *self = MATRIX_CRYPTO_MACHINE(source);
+	g_autofree gchar *device_id = user_data;
+	g_autoptr(GError) error = NULL;
+
+	if (g_task_propagate_boolean(G_TASK(result), &error))
+		return;
+	g_message("E2EE: could not publish the signature of session %s: %s", device_id, error->message);
+	if (g_strcmp0(device_id, self->device_id) == 0)
+		self->own_sign_retry_us = matrix_e2ee_monotonic_us() + OWN_SIGN_RETRY_US;
+}
+
 /* Signs @device_id (one of ours) with the self-signing key and uploads. */
 void
 matrix_crypto_machine_sign_own_device_internal(
@@ -371,7 +399,7 @@ matrix_crypto_machine_sign_own_device_internal(
 		return;
 	key_id = g_strconcat("ed25519:", ssk_pub, NULL);
 	matrix_e2ee_add_signature(keys, self->user_id, key_id, signature);
-	task = g_task_new(self, NULL, NULL, NULL);
+	task = g_task_new(self, NULL, on_own_device_signed, g_strdup(device_id));
 	upload_signature(self, self->user_id, device_id, keys, task);
 }
 
@@ -379,7 +407,8 @@ matrix_crypto_machine_sign_own_device_internal(
  * matrix_crypto_machine_repair_own_device_internal:
  *
  * A session that holds the self-signing key but whose own device
- * carries no signature from it signs the device (once per run).  Before
+ * carries no signature from it signs the device (once per run, and again
+ * when the upload failed).  Before
  * matrix-glib 0.10.13 unlocking secret storage imported the key without
  * signing (#273): such a session believed itself trusted while everyone
  * else saw an unverified device and withheld room keys from it.  The key

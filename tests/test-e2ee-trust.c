@@ -1339,6 +1339,7 @@ test_own_device_repair(void)
 	E2eeDevice *alice;
 	E2eeDevice *alice2;
 	E2eeDevice *alice3;
+	E2eeDevice *alice4;
 	guint8 raw[32];
 	guint uploads;
 
@@ -1365,6 +1366,27 @@ test_own_device_repair(void)
 	e2ee_settle_one(alice2);
 	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload"), ==, uploads);
 
+	/* an upload that fails is not the end of it: not at once again, but
+	 * after a while (it was dropped in silence until the next start) */
+	alice4 = e2ee_device_new(server, E2EE_USER_A, "ALICE4");
+	alice4->machine->self_signing_seed = g_bytes_ref(alice->machine->self_signing_seed);
+	server->fail_signatures = 1;
+	requery(alice4, E2EE_USER_A);
+	e2ee_settle_one(alice4);
+	g_assert_cmpuint(server->fail_signatures, ==, 0);
+	g_assert_cmpint(alice4->machine->own_sign_retry_us, !=, 0);
+	uploads = mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload");
+	e2ee_sync(alice4);
+	e2ee_settle_one(alice4);
+	g_assert_cmpuint(mock_homeserver_count(server->mock, "/_matrix/client/v3/keys/signatures/upload"), ==, uploads);
+	matrix_e2ee_clock_skew_us += G_GINT64_CONSTANT(6) * 60 * G_USEC_PER_SEC;
+	e2ee_sync(alice4);
+	e2ee_settle_one(alice4);
+	matrix_e2ee_clock_skew_us = 0;
+	requery(alice, E2EE_USER_A);
+	g_assert_true(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
+	                                                                                "ALICE4")));
+
 	/* a stale self-signing key: no signature */
 	alice3 = e2ee_device_new(server, E2EE_USER_A, "ALICE3");
 	g_assert_true(matrix_secure_random(raw, sizeof(raw), NULL));
@@ -1377,6 +1399,7 @@ test_own_device_repair(void)
 	g_assert_false(matrix_device_is_signed_by_owner(matrix_crypto_machine_get_device(alice->machine, E2EE_USER_A,
 	                                                                                 "ALICE3")));
 
+	e2ee_device_free(alice4);
 	e2ee_device_free(alice3);
 	e2ee_device_free(alice2);
 	e2ee_device_free(alice);
