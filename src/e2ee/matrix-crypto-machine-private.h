@@ -374,6 +374,7 @@ struct _MatrixCryptoMachine
 	GBytes               *self_signing_seed;
 	GBytes               *user_signing_seed;
 	gboolean              own_device_repaired; /* repair_own_device tried this run */
+	gint64                own_sign_retry_us;   /* when a failed own signature is due again, or 0 */
 
 	/* Secret storage (the default key, once created or unlocked). */
 	GBytes               *ssss_key;      /* wipe-on-free */
