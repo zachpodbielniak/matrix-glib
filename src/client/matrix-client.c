@@ -42,6 +42,10 @@
 #define REFRESH_RETRY_MS     (1000u)
 #define REFRESH_RETRY_MAX_MS (60000u)
 
+/* How long a refreshed session waits to be saved before it is used all
+ * the same: a keyring that is locked or gone must not hold up the client. */
+#define SAVE_WAIT_MS         (5000u)
+
 struct _MatrixClient
 {
 	GObject             parent_instance;
@@ -74,6 +78,11 @@ struct _MatrixClient
 	GCancellable       *refresh_cancel;   /* the attempt that is running, or NULL */
 	guint               refresh_timer;    /* the next attempt, after one that got no answer */
 	guint               refresh_failures; /* such attempts in a row */
+	MatrixSession      *unsaved;          /* the refreshed session the secret store does not have yet, or NULL */
+	gboolean            unsaved_in_use;   /* it is the session now; FALSE: it waits to be saved first */
+	GCancellable       *save_cancel;      /* the attempt to save it that is running, or NULL */
+	guint               save_timer;       /* the end of the wait, or the next attempt */
+	guint               save_failures;    /* failed attempts in a row */
 	gulong              token_invalid_id;
 	gboolean            index_events;    /* keep the event index (off by default) */
 	gboolean            index_encrypted; /* index decrypted messages too */
@@ -161,6 +170,22 @@ matrix_room_preset_get_type(void)
 
 /* ── GObject ─────────────────────────────────────────────────────────── */
 
+/* Forgets the refreshed session that is still to be saved: it is saved,
+ * or replaced by another. */
+static void
+forget_unsaved(
+	MatrixClient *self
+){
+	g_autoptr(GCancellable) running = g_steal_pointer(&self->save_cancel);
+
+	g_clear_handle_id(&self->save_timer, matrix_source_remove);
+	g_clear_pointer(&self->unsaved, matrix_session_free);
+	self->unsaved_in_use = FALSE;
+	self->save_failures = 0;
+	if (running != NULL)
+		g_cancellable_cancel(running);
+}
+
 /* Ends a refresh that runs or waits for its next attempt: the session it
  * was for is replaced (@refreshed: by one with a token), or we are
  * going.  What a running attempt still brings is dropped: it is not
@@ -214,6 +239,7 @@ matrix_client_dispose(
 		matrix_send_queue_detach_internal(self->send_queue);
 		g_clear_object(&self->send_queue);
 	}
+	forget_unsaved(self);
 	if (self->http != NULL)
 		abandon_refresh(self, FALSE);
 	if (self->http != NULL && self->token_invalid_id != 0)
@@ -1261,25 +1287,15 @@ matrix_client_get_session(
 	return self->session;
 }
 
-/**
- * matrix_client_set_session:
- * @self: a #MatrixClient
- * @session: (nullable): the session (copied), or %NULL to clear
- * @error: return location for a #GError
- *
- * Uses @session for every request.  Its homeserver must be the client's
- * (%MATRIX_ERROR_INVALID_ARGUMENT otherwise).  Does not persist it.
- *
- * Returns: %TRUE on success
- */
-gboolean
-matrix_client_set_session(
+/* matrix_client_set_session(); @refreshed: @session is the one that was
+ * refreshed, and may still have to be saved. */
+static gboolean
+adopt_session(
 	MatrixClient        *self,
 	const MatrixSession *session,
+	gboolean             refreshed,
 	GError             **error
 ){
-	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
-
 	if (session != NULL)
 	{
 		g_autofree gchar *a = NULL;
@@ -1299,6 +1315,8 @@ matrix_client_set_session(
 			return FALSE;
 		}
 	}
+	if (!refreshed)
+		forget_unsaved(self);
 	g_clear_pointer(&self->session, matrix_session_free);
 	if (session != NULL)
 		self->session = matrix_session_copy(session);
@@ -1308,6 +1326,28 @@ matrix_client_set_session(
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_DEVICE_ID]);
 	g_signal_emit(self, signals[SIGNAL_SESSION_CHANGED], 0);
 	return TRUE;
+}
+
+/**
+ * matrix_client_set_session:
+ * @self: a #MatrixClient
+ * @session: (nullable): the session (copied), or %NULL to clear
+ * @error: return location for a #GError
+ *
+ * Uses @session for every request.  Its homeserver must be the client's
+ * (%MATRIX_ERROR_INVALID_ARGUMENT otherwise).  Does not persist it.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_client_set_session(
+	MatrixClient        *self,
+	const MatrixSession *session,
+	GError             **error
+){
+	g_return_val_if_fail(MATRIX_IS_CLIENT(self), FALSE);
+
+	return adopt_session(self, session, FALSE, error);
 }
 
 /**
@@ -1628,27 +1668,147 @@ matrix_client_logout_finish(
 
 static void retry_refresh(MatrixClient *self);
 
+/* The refresh ended without a session. */
+static void
+refresh_refused(
+	MatrixClient *self,
+	const GError *error
+){
+	g_warning("The session could not be renewed, and is over: %s", error != NULL ? error->message : "no session");
+	self->refreshing = FALSE;
+	matrix_http_end_token_refresh_internal(self->http, FALSE);
+	g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, self->refresh_soft_logout);
+}
+
+/* The refreshed session goes in use: the requests that waited go out with
+ * the new token, and sync resumes. */
+static void
+use_refreshed(
+	MatrixClient        *self,
+	const MatrixSession *session
+){
+	g_autoptr(GError) error = NULL;
+	gboolean resume = self->resume_sync;
+
+	self->unsaved_in_use = self->unsaved != NULL;
+	g_clear_object(&self->refresh_cancel);
+	if (!adopt_session(self, session, TRUE, &error))
+	{
+		forget_unsaved(self);
+		refresh_refused(self, error);
+		return;
+	}
+	self->refreshing = FALSE;
+	matrix_http_end_token_refresh_internal(self->http, TRUE);
+	if (resume)
+		matrix_client_start_sync(self);
+}
+
+typedef struct
+{
+	MatrixClient *client;
+	GCancellable *cancel;
+} SaveAttempt;
+
+static void save_refreshed(MatrixClient *self);
+
+static gboolean
+on_save_retry(
+	gpointer user_data
+){
+	MatrixClient *self = MATRIX_CLIENT(user_data);
+
+	self->save_timer = 0;
+	save_refreshed(self);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+on_save_overdue(
+	gpointer user_data
+){
+	g_autoptr(MatrixClient) self = g_object_ref(MATRIX_CLIENT(user_data));
+	g_autoptr(MatrixSession) session = NULL;
+
+	self->save_timer = 0;
+	g_warning("The secret store does not answer; the renewed session of %s is used before it is saved",
+	          matrix_session_get_user_id(self->unsaved));
+	session = matrix_session_copy(self->unsaved);
+	use_refreshed(self, session);
+	return G_SOURCE_REMOVE;
+}
+
+/*
+ * on_refreshed_saved:
+ * A failed save is tried again, less and less often, for as long as the
+ * session is this one: the store still holds a refresh token that the
+ * server no longer takes, and with it the next start is signed out.
+ */
 static void
 on_refreshed_saved(
 	GObject      *source,
 	GAsyncResult *result,
 	gpointer      user_data
 ){
+	SaveAttempt *attempt = user_data;
+	g_autoptr(MatrixClient) self = attempt->client;
+	g_autoptr(GCancellable) cancel = attempt->cancel;
+	g_autoptr(MatrixSession) session = NULL;
 	g_autoptr(GError) error = NULL;
-	MatrixClient *self;
+	gboolean in_use;
+	guint wait;
 
-	self = MATRIX_CLIENT(user_data);
-	if (!g_task_propagate_boolean(G_TASK(result), &error))
-		g_debug("Could not save the refreshed session: %s", error->message);
-	self->refreshing = FALSE;
-	if (self->resume_sync)
-		matrix_client_start_sync(self);
-	g_object_unref(self);
+	g_free(attempt);
+	matrix_secret_store_store_finish(MATRIX_SECRET_STORE(source), result, &error);
+	/* forget_unsaved(): this is not about the session there is now */
+	if (self->save_cancel != cancel)
+		return;
+	g_clear_object(&self->save_cancel);
+	g_clear_handle_id(&self->save_timer, matrix_source_remove);
+	in_use = self->unsaved_in_use;
+	session = matrix_session_copy(self->unsaved);
+	if (error != NULL)
+	{
+		wait = MIN(REFRESH_RETRY_MS << MIN(self->save_failures, 10), REFRESH_RETRY_MAX_MS);
+		/* said until it is tried only once a minute */
+		if (wait < REFRESH_RETRY_MAX_MS)
+			g_warning("Could not save the renewed session of %s, trying again in %u s: %s",
+			          matrix_session_get_user_id(self->unsaved), wait / 1000, error->message);
+		self->save_failures++;
+		self->save_timer = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), wait, on_save_retry, self);
+	}
+	else
+	{
+		if (self->save_failures > 0)
+			g_message("The renewed session of %s is saved", matrix_session_get_user_id(session));
+		forget_unsaved(self);
+	}
+	if (!in_use)
+		use_refreshed(self, session);
+}
+
+/* One attempt to save the refreshed session.  The attempt holds the
+ * client; the wait for the next one does not. */
+static void
+save_refreshed(
+	MatrixClient *self
+){
+	g_autoptr(GBytes) json = matrix_session_to_json(self->unsaved);
+	SaveAttempt *attempt = g_new0(SaveAttempt, 1);
+
+	self->save_cancel = g_cancellable_new();
+	attempt->client = g_object_ref(self);
+	attempt->cancel = g_object_ref(self->save_cancel);
+	matrix_secret_store_store_async(self->secrets, matrix_session_get_user_id(self->unsaved),
+	                                MATRIX_CLIENT_SESSION_SECRET, json, self->save_cancel, on_refreshed_saved,
+	                                attempt);
 }
 
 /*
  * refreshed_with:
- * The refreshed session (from either grant) goes in and is saved.
+ * The refreshed session (from either grant) is saved, and then used: the
+ * server takes the old refresh token until the new access token is first
+ * seen, so a process that ends in between has a session it can refresh.
  * Without one: @transient failures are tried again later; anything else
  * is the server's refusal, and the session is over.
  */
@@ -1660,7 +1820,6 @@ refreshed_with(
 	gboolean       transient
 ){
 	g_autoptr(GError) local_error = error;
-	GTask *task;
 
 	if (g_error_matches(local_error, G_IO_ERROR, G_IO_ERROR_CANCELLED))
 	{
@@ -1668,7 +1827,8 @@ refreshed_with(
 		g_object_unref(self);
 		return;
 	}
-	g_clear_object(&self->refresh_cancel);
+	if (session == NULL)
+		g_clear_object(&self->refresh_cancel);
 	if (session == NULL && transient && !self->disposed && self->session != NULL)
 	{
 		g_debug("Token refresh got no answer, trying again: %s", local_error->message);
@@ -1677,19 +1837,27 @@ refreshed_with(
 		g_object_unref(self);
 		return;
 	}
-	if (session == NULL || !matrix_client_set_session(self, session, &local_error))
+	if (self->disposed)
 	{
-		g_debug("Token refresh failed: %s", local_error != NULL ? local_error->message : "no session");
-		self->refreshing = FALSE;
-		matrix_http_end_token_refresh_internal(self->http, FALSE);
-		g_signal_emit(self, signals[SIGNAL_SESSION_INVALIDATED], 0, self->refresh_soft_logout);
 		g_object_unref(self);
 		return;
 	}
-	/* the waiting requests go out with the new token */
-	matrix_http_end_token_refresh_internal(self->http, TRUE);
-	task = g_task_new(self, NULL, on_refreshed_saved, g_object_ref(self));
-	save_session(self, task);
+	if (session == NULL)
+	{
+		refresh_refused(self, local_error);
+		g_object_unref(self);
+		return;
+	}
+	forget_unsaved(self);
+	if (self->secrets == NULL)
+		use_refreshed(self, session);
+	else
+	{
+		self->unsaved = matrix_session_copy(session);
+		/* refresh_cancel stays: a session set meanwhile ends this too */
+		self->save_timer = matrix_timeout_add(matrix_context_of(G_OBJECT(self)), SAVE_WAIT_MS, on_save_overdue, self);
+		save_refreshed(self);
+	}
 	g_object_unref(self);
 }
 
@@ -3125,6 +3293,12 @@ matrix_client_start_sync(
 	 * internal()) */
 	if (!self->loaded)
 		matrix_client_load_from_store_async(self, NULL, NULL, NULL);
+	/* the new token is about to be used: sync starts with it */
+	if (self->unsaved != NULL && !self->unsaved_in_use)
+	{
+		self->resume_sync = TRUE;
+		return;
+	}
 	/* nothing syncs with an expired token: once it is refreshed, which
 	 * is worth trying now */
 	if (self->refresh_timer != 0)

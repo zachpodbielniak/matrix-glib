@@ -120,6 +120,102 @@ test_failing_store_init(
 	self->inner = MATRIX_STORE(matrix_store_memory_new());
 }
 
+/* ── A secret store that fails, or does not answer ───────────────────── */
+
+#define TEST_TYPE_BAD_SECRETS (test_bad_secrets_get_type())
+G_DECLARE_FINAL_TYPE(TestBadSecrets, test_bad_secrets, TEST, BAD_SECRETS, GObject)
+
+struct _TestBadSecrets
+{
+	GObject    parent_instance;
+	GBytes    *value;       /* what a restart would read */
+	guint      fail;        /* the next so many stores fail */
+	gboolean   hold;        /* stores wait in @held */
+	GPtrArray *held;        /* GTask* */
+	guint      stores;
+};
+
+static void test_bad_secrets_iface_init(MatrixSecretStoreInterface *iface);
+
+G_DEFINE_FINAL_TYPE_WITH_CODE(TestBadSecrets, test_bad_secrets, G_TYPE_OBJECT,
+	G_IMPLEMENT_INTERFACE(MATRIX_TYPE_SECRET_STORE, test_bad_secrets_iface_init))
+
+static void
+bs_store_async(
+	MatrixSecretStore  *store,
+	const gchar        *account,
+	const gchar        *name,
+	GBytes             *value,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	TestBadSecrets *self = TEST_BAD_SECRETS(store);
+	GTask *task = g_task_new(store, cancellable, callback, user_data);
+
+	(void)account;
+	(void)name;
+	self->stores++;
+	if (self->hold)
+	{
+		g_ptr_array_add(self->held, task);
+		return;
+	}
+	if (self->fail > 0)
+	{
+		self->fail--;
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_FAILED, "the keyring is gone");
+	}
+	else
+	{
+		g_clear_pointer(&self->value, g_bytes_unref);
+		self->value = g_bytes_ref(value);
+		g_task_return_boolean(task, TRUE);
+	}
+	g_object_unref(task);
+}
+
+static gboolean
+bs_store_finish(
+	MatrixSecretStore *store,
+	GAsyncResult      *result,
+	GError           **error
+){
+	(void)store;
+	return g_task_propagate_boolean(G_TASK(result), error);
+}
+
+static void
+test_bad_secrets_iface_init(
+	MatrixSecretStoreInterface *iface
+){
+	iface->store_async = bs_store_async;
+	iface->store_finish = bs_store_finish;
+}
+
+static void
+test_bad_secrets_finalize(
+	GObject *object
+){
+	g_clear_pointer(&TEST_BAD_SECRETS(object)->value, g_bytes_unref);
+	g_clear_pointer(&TEST_BAD_SECRETS(object)->held, g_ptr_array_unref);
+	G_OBJECT_CLASS(test_bad_secrets_parent_class)->finalize(object);
+}
+
+static void
+test_bad_secrets_class_init(
+	TestBadSecretsClass *klass
+){
+	G_OBJECT_CLASS(klass)->finalize = test_bad_secrets_finalize;
+}
+
+static void
+test_bad_secrets_init(
+	TestBadSecrets *self
+){
+	self->held = g_ptr_array_new_with_free_func(g_object_unref);
+}
+
 /* ── Fixture: a logged-in client on the mock ─────────────────────────── */
 
 typedef struct
@@ -253,6 +349,9 @@ on_invalidated_flag(
 	*(gint *)user_data = soft;
 }
 
+/* the client's secret store in the next fixture_setup(), or NULL */
+static MatrixSecretStore *fixture_secrets;
+
 static void
 fixture_setup(
 	SyncFixture *f,
@@ -266,7 +365,7 @@ fixture_setup(
 	f->mock = mock_homeserver_new();
 	http = mock_http_new(f->mock);
 	f->store = store != NULL ? g_object_ref(store) : MATRIX_STORE(matrix_store_memory_new());
-	f->client = matrix_client_new(http, NULL, f->store);
+	f->client = matrix_client_new(http, fixture_secrets, f->store);
 	session = matrix_session_new(mock_homeserver_get_url(f->mock), "@alice:example.org", "DEV", "tok");
 	g_assert_true(matrix_client_set_session(f->client, session, NULL));
 	f->states = g_array_new(FALSE, FALSE, sizeof(MatrixSyncState));
@@ -882,6 +981,7 @@ test_request_waits_for_refresh(void)
 	g_clear_pointer(&root, json_node_unref);
 
 	/* 2. the refresh fails: the request fails with its own error */
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 	fixture_setup(&f, NULL);
 	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "old");
 	matrix_session_set_refresh_token(session, "r1");
@@ -1053,6 +1153,158 @@ hold_refresh(
 	*(SoupServerMessage **)user_data = g_object_ref(msg);
 }
 
+/* A client on @secrets whose token has expired; its refresh succeeds. */
+static void
+unsaved_setup(
+	SyncFixture     *f,
+	TestBadSecrets **secrets
+){
+	g_autoptr(MatrixSession) session = NULL;
+	const gchar *url;
+
+	*secrets = g_object_new(TEST_TYPE_BAD_SECRETS, NULL);
+	fixture_secrets = MATRIX_SECRET_STORE(*secrets);
+	fixture_setup(f, NULL);
+	fixture_secrets = NULL;
+	url = mock_homeserver_get_url(f->mock);
+	session = matrix_session_new(url, "@alice:example.org", "DEV", "old");
+	matrix_session_set_refresh_token(session, "r1");
+	(*secrets)->value = matrix_session_to_json(session);
+	matrix_client_set_session(f->client, session, NULL);
+	mock_homeserver_add_response(f->mock, "GET", SYNC_PATH, 401,
+	                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"expired\",\"soft_logout\":true}",
+	                             NULL, NULL);
+	mock_homeserver_add_response(f->mock, "GET", SYNC_PATH, 200, "{\"next_batch\":\"after\"}", NULL, NULL);
+	mock_homeserver_add_response(f->mock, "POST", REFRESH_PATH, 200,
+	                             "{\"access_token\":\"fresh\",\"refresh_token\":\"r2\",\"expires_in_ms\":60000}",
+	                             NULL, NULL);
+}
+
+/* Answers the store that waits.  Dropped from the list, too: a task holds
+ * its store, which holds the list. */
+static void
+answer_held(
+	TestBadSecrets *secrets
+){
+	g_task_return_boolean(g_ptr_array_index(secrets->held, 0), TRUE);
+	g_ptr_array_set_size(secrets->held, 0);
+}
+
+/* The refresh token a restarted client would find. */
+static void
+assert_saved(
+	TestBadSecrets *secrets,
+	const gchar    *refresh_token
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixSession) session = matrix_session_new_from_json(secrets->value, &error);
+
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_session_get_refresh_token(session), ==, refresh_token);
+}
+
+/* The renewed session is in the secret store before the server sees its
+ * token: until then the server still takes the old refresh token. */
+static void
+test_refreshed_saved_before_use(void)
+{
+	SyncFixture f;
+	g_autoptr(TestBadSecrets) secrets = NULL;
+	gint64 until;
+
+	unsaved_setup(&f, &secrets);
+	secrets->hold = TRUE;
+	matrix_client_start_sync(f.client);
+	while (secrets->held->len == 0)
+		g_main_context_iteration(NULL, TRUE);
+	/* asked to sync meanwhile: with the new token, once it is saved */
+	matrix_client_start_sync(f.client);
+	until = g_get_monotonic_time() + G_USEC_PER_SEC / 5;
+	while (g_get_monotonic_time() < until)
+		g_main_context_iteration(NULL, FALSE);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, SYNC_PATH), ==, 1);
+	g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(f.client)), ==, "old");
+
+	answer_held(secrets);
+	while (f.synced == 0)
+		g_main_context_iteration(NULL, TRUE);
+	run_until_stopped(&f);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer fresh");
+	g_assert_cmpuint(secrets->stores, ==, 1);
+	fixture_teardown(&f);
+}
+
+/* A save that fails is said, does not stop the client, and is tried again
+ * until a restart finds the renewed session. */
+static void
+test_refreshed_save_retried(void)
+{
+	SyncFixture f;
+	g_autoptr(TestBadSecrets) secrets = NULL;
+
+	unsaved_setup(&f, &secrets);
+	secrets->fail = 2;
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*Could not save the renewed session*the keyring is gone*");
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*Could not save the renewed session*the keyring is gone*");
+	g_test_expect_message("Matrix", G_LOG_LEVEL_MESSAGE, "*renewed session*is saved*");
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_client_stop_sync(f.client);
+	assert_saved(secrets, "r1");
+	while (secrets->stores < 3)
+		g_main_context_iteration(NULL, TRUE);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_test_assert_expected_messages();
+	assert_saved(secrets, "r2");
+	g_assert_cmpuint(f.invalidated, ==, 0);
+	fixture_teardown(&f);
+}
+
+/* A store that never answers does not hold the client up for ever, and a
+ * session set while the renewed one waits ends the wait. */
+static void
+test_refreshed_save_unanswered(void)
+{
+	SyncFixture f;
+	g_autoptr(TestBadSecrets) secrets = NULL;
+	g_autoptr(TestBadSecrets) other = NULL;
+	g_autoptr(MatrixSession) fresh = NULL;
+
+	unsaved_setup(&f, &secrets);
+	secrets->hold = TRUE;
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*secret store does not answer*");
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0)
+		g_main_context_iteration(NULL, TRUE);
+	g_test_assert_expected_messages();
+	matrix_client_stop_sync(f.client);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer fresh");
+	answer_held(secrets);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	fixture_teardown(&f);
+
+	unsaved_setup(&f, &other);
+	other->hold = TRUE;
+	matrix_client_start_sync(f.client);
+	while (other->held->len == 0)
+		g_main_context_iteration(NULL, TRUE);
+	fresh = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV2", "new");
+	g_assert_true(matrix_client_set_session(f.client, fresh, NULL));
+	answer_held(other);
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	g_assert_cmpstr(matrix_session_get_access_token(matrix_client_get_session(f.client)), ==, "new");
+	matrix_client_start_sync(f.client);
+	while (f.synced == 0)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_client_stop_sync(f.client);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, SYNC_PATH)->authorization, ==, "Bearer new");
+	fixture_teardown(&f);
+}
+
 /*
  * A new session set while the old one's refresh is under way stands: the
  * old one's answer, good or bad, neither replaces it nor ends it.
@@ -1123,6 +1375,7 @@ test_soft_logout_oidc_retried(void)
 	mock_homeserver_add_response(f.mock, "POST", "/token", 503, "busy", NULL, NULL);
 	mock_homeserver_add_response(f.mock, "POST", "/token", 400, "{\"error\":\"invalid_grant\"}", NULL, NULL);
 	matrix_client_start_sync(f.client);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 	while (mock_homeserver_count(f.mock, "/token") < 2)
 	{
 		g_assert_cmpuint(f.invalidated, ==, 0);
@@ -1215,6 +1468,7 @@ test_sync_soft_logout_oidc_token_endpoint_moved(void)
 	g_autofree gchar *pinned = NULL;
 
 	oidc_session_fixture(&f, "", "https://evil.example.org/token", NULL);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 	matrix_client_start_sync(f.client);
 	while (f.invalidated == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -1226,6 +1480,7 @@ test_sync_soft_logout_oidc_token_endpoint_moved(void)
 	/* pinned at login: even a same-origin move is refused */
 	pinned = g_strdup("http://127.0.0.1:1/token");
 	oidc_session_fixture(&f, "", NULL, pinned);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 	matrix_client_start_sync(f.client);
 	while (f.invalidated == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -1240,6 +1495,7 @@ test_sync_soft_logout_oidc_issuer_changed(void)
 	SyncFixture f;
 
 	oidc_session_fixture(&f, "elsewhere/", NULL, NULL);
+	g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 	matrix_client_start_sync(f.client);
 	while (f.invalidated == 0)
 		g_main_context_iteration(NULL, TRUE);
@@ -1391,6 +1647,8 @@ test_sync_refresh_without_soft_logout(void)
 		else
 			mock_homeserver_add_response(f.mock, "POST", REFRESH_PATH, 401,
 			                             "{\"errcode\":\"M_UNKNOWN_TOKEN\",\"error\":\"gone\"}", NULL, NULL);
+		if (i == 1)
+			g_test_expect_message("Matrix", G_LOG_LEVEL_WARNING, "*session could not be renewed*");
 		matrix_client_start_sync(f.client);
 		while (f.synced == 0 && f.invalidated == 0)
 			g_main_context_iteration(NULL, TRUE);
@@ -1438,6 +1696,9 @@ main(
 	g_test_add_func("/sync/soft-logout-refresh-retried-alone", test_soft_logout_refresh_retried_alone);
 	g_test_add_func("/sync/soft-logout-refresh-no-answer", test_soft_logout_refresh_no_answer);
 	g_test_add_func("/sync/session-replaced-during-refresh", test_session_replaced_during_refresh);
+	g_test_add_func("/sync/refreshed-saved-before-use", test_refreshed_saved_before_use);
+	g_test_add_func("/sync/refreshed-save-retried", test_refreshed_save_retried);
+	g_test_add_func("/sync/refreshed-save-unanswered", test_refreshed_save_unanswered);
 	g_test_add_func("/sync/soft-logout-oidc-retried", test_soft_logout_oidc_retried);
 	g_test_add_func("/sync/soft-logout-oidc", test_sync_soft_logout_oidc);
 	g_test_add_func("/sync/soft-logout-oidc-issuer-changed", test_sync_soft_logout_oidc_issuer_changed);
