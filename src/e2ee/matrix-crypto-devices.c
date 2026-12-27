@@ -464,6 +464,7 @@ apply_device(
 		                      device_id, user->user_id);
 		matrix_crypto_machine_security_warning_internal(self, MATRIX_ERROR_UNTRUSTED, msg);
 		matrix_device_set_local_trust_internal(device, MATRIX_DEVICE_LOCAL_TRUST_UNSET);
+		g_clear_pointer(&device->sign_for, g_free);
 		matrix_crypto_machine_invalidate_outbound_internal(self, user->user_id);
 	}
 	if (device == NULL)
@@ -1109,6 +1110,8 @@ matrix_crypto_machine_save_user_internal(
 		/* or the next claim that fails would hold up a room for it */
 		if (device->keyless)
 			json_object_set_boolean_member(entry, "keyless", TRUE);
+		if (device->sign_for != NULL)
+			json_object_set_string_member(entry, "sign_for", device->sign_for);
 		json_object_set_object_member(devices, device->device_id, entry);
 	}
 	json_object_set_object_member(record, "devices", devices);
@@ -1185,6 +1188,8 @@ load_user(
 				device->local_trust = (MatrixDeviceLocalTrust)trust;
 			device->deleted = matrix_json_get_bool(entry, "deleted", FALSE);
 			device->keyless = matrix_json_get_bool(entry, "keyless", FALSE);
+			g_free(device->sign_for);
+			device->sign_for = g_strdup(matrix_json_object_get_string(entry, "sign_for"));
 		}
 	}
 	/* records written before the member existed: devices are an answer */

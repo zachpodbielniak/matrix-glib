@@ -1498,6 +1498,11 @@ matrix_crypto_machine_handle_secret_send_internal(
 		return;
 	}
 	if (strcmp(name, MATRIX_SECRET_CROSS_SIGNING_SELF_SIGNING) == 0)
+	{
 		matrix_crypto_machine_sign_own_device_internal(self, self->device_id);
+		self->own_device_repaired = TRUE;
+		/* and the sessions verified here before the key was */
+		matrix_crypto_machine_repair_own_device_internal(self);
+	}
 	matrix_crypto_machine_emit_devices_changed_internal(self, self->user_id);
 }

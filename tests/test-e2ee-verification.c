@@ -302,11 +302,14 @@ test_olm_to_device_self(void)
 {
 	Flow f;
 	E2eeDevice *alice2;
+	E2eeDevice *alice3;
+	MatrixDevice *mine;
 	MatrixVerificationRequest *alices2 = NULL;
 	g_autoptr(GAsyncResult) r1 = NULL;
 	g_autoptr(GAsyncResult) r2 = NULL;
 	g_autoptr(GError) error = NULL;
 	const gchar *users[] = { E2EE_USER_A, NULL };
+	guint i;
 
 	flow_setup(&f, FALSE);
 	flow_olm(&f);
@@ -346,7 +349,45 @@ test_olm_to_device_self(void)
 	g_assert_cmpint(matrix_device_get_local_trust(matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_A,
 	                                                                               "ALICE2")),
 	                ==, MATRIX_DEVICE_LOCAL_TRUST_VERIFIED);
+
+	/* there was no key to sign it with: remembered, and signed as soon as
+	 * there is (it stayed "verified" here and unverified to all others) */
+	mine = matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_A, "ALICE2");
+	g_assert_cmpstr(mine->sign_for, ==, "");
+	g_assert_false(matrix_device_is_signed_by_owner(mine));
+	e2ee_bootstrap(f.alice);
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GAsyncResult) again = NULL;
+
+		matrix_crypto_machine_query_keys_async(f.alice->machine, users, NULL, mock_store_result, &again);
+		mock_await(&again);
+		e2ee_settle(f.alice, alice2, NULL);
+	}
+	g_assert_true(matrix_device_is_signed_by_owner(mine));
+	g_assert_null(mine->sign_for);
+
+	/* meant for an identity that was reset since: never signed */
+	alice3 = e2ee_device_new(f.server, E2EE_USER_A, "ALICE3");
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GAsyncResult) again = NULL;
+
+		matrix_crypto_machine_query_keys_async(f.alice->machine, users, NULL, mock_store_result, &again);
+		mock_await(&again);
+		e2ee_settle(f.alice, alice3, NULL);
+		mine = matrix_crypto_machine_get_device(f.alice->machine, E2EE_USER_A, "ALICE3");
+		if (i == 0)
+		{
+			g_assert_true(matrix_crypto_machine_set_device_local_trust(f.alice->machine, E2EE_USER_A, "ALICE3",
+			                                                           MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, NULL));
+			mine->sign_for = g_strdup("the-master-key-before-the-reset");
+		}
+	}
+	g_assert_null(mine->sign_for);
+	g_assert_false(matrix_device_is_signed_by_owner(mine));
 	g_clear_object(&alices2);
+	e2ee_device_free(alice3);
 	e2ee_device_free(alice2);
 	flow_teardown(&f);
 }
