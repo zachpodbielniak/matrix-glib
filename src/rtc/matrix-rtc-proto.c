@@ -349,6 +349,75 @@ read_sub(
 	return read_len(r, &sub->data, &sub->len, error);
 }
 
+/* A float from 0 to @max; NaN, infinities and the rest are clamped. */
+static gboolean
+read_level(
+	Reader  *r,
+	guint    wire,
+	gfloat   max,
+	gfloat  *out,
+	GError **error
+){
+	union { gfloat f; guint32 u; } conv;
+	guint32 le;
+
+	if (wire != 5 || r->len - r->pos < 4)
+		return fail(error, "bad float");
+	memcpy(&le, r->data + r->pos, 4);
+	r->pos += 4;
+	conv.u = GUINT32_FROM_LE(le);
+	*out = conv.f >= 0.0f && conv.f <= max ? conv.f : (conv.f > max ? max : 0.0f);
+	return TRUE;
+}
+
+/* A bytes field, bounded; replaces *out. */
+static gboolean
+read_bytes(
+	Reader  *r,
+	guint    wire,
+	gsize    max,
+	GBytes **out,
+	GError **error
+){
+	const guint8 *data;
+	gsize len;
+
+	if (wire != 2)
+		return fail(error, "bytes field with a wrong wire type");
+	if (!read_len(r, &data, &len, error))
+		return FALSE;
+	if (len > max)
+		return fail(error, "bytes too long");
+	g_clear_pointer(out, g_bytes_unref);
+	*out = g_bytes_new(data, len);
+	return TRUE;
+}
+
+/* One more of a repeated string field. */
+static gboolean
+read_repeated(
+	Reader     *r,
+	guint       wire,
+	guint       max,
+	GPtrArray **out,
+	GError    **error
+){
+	gchar *one;
+
+	one = NULL;
+	if (!read_string(r, wire, 256, &one, error))
+		return FALSE;
+	if (*out == NULL)
+		*out = g_ptr_array_new_with_free_func(g_free);
+	if ((*out)->len >= max)
+	{
+		g_free(one);
+		return fail(error, "too many strings");
+	}
+	g_ptr_array_add(*out, one);
+	return TRUE;
+}
+
 /* Walks the fields of @r: @handle returns TRUE if it consumed the field,
  * FALSE with *error set on failure, or FALSE without error to skip. */
 #define FOR_EACH_FIELD(r, field, wire, error)                                  \
@@ -569,6 +638,19 @@ matrix_rtc_lk_ice_server_free(
 	g_free(s->username);
 	matrix_secure_free_string(s->credential);
 	g_free(s);
+}
+
+void
+matrix_rtc_lk_quality_free(
+	gpointer data
+){
+	MatrixRtcLkQuality *quality;
+
+	quality = data;
+	if (quality == NULL)
+		return;
+	g_free(quality->sid);
+	g_free(quality);
 }
 
 void
@@ -1214,6 +1296,7 @@ matrix_rtc_lk_response_free(
 	matrix_rtc_lk_track_free(response->track);
 	g_free(response->mute.sid);
 	g_clear_pointer(&response->speakers, g_ptr_array_unref);
+	g_clear_pointer(&response->qualities, g_ptr_array_unref);
 	g_free(response);
 }
 
@@ -1447,6 +1530,22 @@ matrix_rtc_lk_response_encode(
 		put_tag(out, response->kind, 0);
 		put_varint(out, (guint64)response->pong);
 		break;
+	case MATRIX_RTC_LK_RESP_QUALITY:
+		sub = g_byte_array_new();
+		for (i = 0; response->qualities != NULL && i < response->qualities->len; i++)
+		{
+			const MatrixRtcLkQuality *q;
+			GByteArray *one;
+
+			q = g_ptr_array_index(response->qualities, i);
+			one = g_byte_array_new();
+			put_string(one, 1, q->sid);
+			put_uint(one, 2, q->quality);
+			put_float(one, 3, q->score);
+			put_message(sub, 1, one);
+		}
+		put_message(out, response->kind, sub);
+		break;
 	case MATRIX_RTC_LK_RESP_PONG_RESP:
 		sub = g_byte_array_new();
 		put_int(sub, 1, response->pong);
@@ -1457,6 +1556,35 @@ matrix_rtc_lk_response_encode(
 		break;
 	}
 	return g_byte_array_free_to_bytes(out);
+}
+
+static MatrixRtcLkQuality *
+decode_quality(
+	Reader  *r,
+	GError **error
+){
+	MatrixRtcLkQuality *q;
+	guint field;
+	guint wire;
+	gboolean ok;
+
+	q = g_new0(MatrixRtcLkQuality, 1);
+	FOR_EACH_FIELD(r, field, wire, error)
+	{
+		switch (field)
+		{
+		case 1: ok = read_string(r, wire, 256, &q->sid, error); break;
+		case 2: ok = read_u32(r, wire, &q->quality, error); break;
+		case 3: ok = read_level(r, wire, 5.0f, &q->score, error); break;
+		default: ok = skip_field(r, wire, error); break;
+		}
+		if (!ok)
+			goto failed;
+	}
+	return q;
+failed:
+	matrix_rtc_lk_quality_free(q);
+	return NULL;
 }
 
 static MatrixRtcLkSpeaker *
@@ -1475,22 +1603,7 @@ decode_speaker(
 		switch (field)
 		{
 		case 1: ok = read_string(r, wire, 256, &s->sid, error); break;
-		case 2:
-			if (wire != 5 || r->len - r->pos < 4)
-				ok = fail(error, "bad speaker level");
-			else
-			{
-				union { gfloat f; guint32 u; } conv;
-				guint32 le;
-
-				memcpy(&le, r->data + r->pos, 4);
-				r->pos += 4;
-				conv.u = GUINT32_FROM_LE(le);
-				/* NaN/inf/out of range become 0..1. */
-				s->level = conv.f >= 0.0f && conv.f <= 1.0f ? conv.f : (conv.f > 1.0f ? 1.0f : 0.0f);
-				ok = TRUE;
-			}
-			break;
+		case 2: ok = read_level(r, wire, 1.0f, &s->level, error); break;
 		case 3: ok = read_bool(r, wire, &s->active, error); break;
 		default: ok = skip_field(r, wire, error); break;
 		}
@@ -1642,6 +1755,38 @@ matrix_rtc_lk_response_decode(
 			}
 			break;
 		}
+		case MATRIX_RTC_LK_RESP_QUALITY:
+		{
+			guint f;
+			guint w;
+
+			ok = read_sub(&top, wire, &sub, error);
+			if (!ok)
+				break;
+			if (response->qualities == NULL)
+				response->qualities = g_ptr_array_new_with_free_func(matrix_rtc_lk_quality_free);
+			FOR_EACH_FIELD(&sub, f, w, error)
+			{
+				Reader one;
+				MatrixRtcLkQuality *quality;
+
+				if (f != 1)
+					ok = skip_field(&sub, w, error);
+				else if (response->qualities->len >= MATRIX_RTC_LK_MAX_PARTICIPANTS)
+					ok = fail(error, "too many qualities");
+				else
+				{
+					ok = read_sub(&sub, w, &one, error);
+					quality = ok ? decode_quality(&one, error) : NULL;
+					ok = quality != NULL;
+					if (ok)
+						g_ptr_array_add(response->qualities, quality);
+				}
+				if (!ok)
+					goto failed;
+			}
+			break;
+		}
 		case MATRIX_RTC_LK_RESP_PONG:
 			ok = read_uint(&top, wire, &v, error);
 			response->pong = (gint64)v;
@@ -1672,8 +1817,7 @@ matrix_rtc_lk_response_decode(
 			break;
 		}
 		default:
-			/* A message this client does not handle (room update,
-			 * connection quality, ...): skipped, but well-formed. */
+			/* A message this client does not handle (room update, ...): skipped, but well-formed. */
 			ok = skip_field(&top, wire, error);
 			field = MATRIX_RTC_LK_RESP_NONE;
 			break;
@@ -1686,6 +1830,284 @@ matrix_rtc_lk_response_decode(
 	return response;
 failed:
 	matrix_rtc_lk_response_free(response);
+	g_propagate_error(error_out, local_error);
+	return NULL;
+}
+
+/* ── Data packets ────────────────────────────────────────────────────── */
+
+MatrixRtcLkUser *
+matrix_rtc_lk_user_new(void)
+{
+	return g_new0(MatrixRtcLkUser, 1);
+}
+
+void
+matrix_rtc_lk_user_free(
+	MatrixRtcLkUser *user
+){
+	if (user == NULL)
+		return;
+	g_clear_pointer(&user->payload, g_bytes_unref);
+	g_clear_pointer(&user->nonce, g_bytes_unref);
+	g_clear_pointer(&user->destinations, g_ptr_array_unref);
+	g_free(user->topic);
+	g_free(user->identity);
+	g_free(user);
+}
+
+MatrixRtcLkData *
+matrix_rtc_lk_data_new(void)
+{
+	return g_new0(MatrixRtcLkData, 1);
+}
+
+void
+matrix_rtc_lk_data_free(
+	MatrixRtcLkData *data
+){
+	if (data == NULL)
+		return;
+	matrix_rtc_lk_user_free(data->user);
+	g_clear_pointer(&data->destinations, g_ptr_array_unref);
+	g_clear_pointer(&data->iv, g_bytes_unref);
+	g_clear_pointer(&data->value, g_bytes_unref);
+	g_free(data->identity);
+	g_free(data->sid);
+	g_free(data);
+}
+
+static void
+put_gbytes(
+	GByteArray *out,
+	guint       field,
+	GBytes     *value
+){
+	const guint8 *data;
+	gsize len;
+
+	if (value == NULL)
+		return;
+	data = g_bytes_get_data(value, &len);
+	put_bytes(out, field, data, len);
+}
+
+static void
+put_strings(
+	GByteArray      *out,
+	guint            field,
+	const GPtrArray *values
+){
+	guint i;
+
+	for (i = 0; values != NULL && i < values->len; i++)
+		put_string(out, field, g_ptr_array_index(values, i));
+}
+
+static GByteArray *
+encode_user(
+	const MatrixRtcLkUser *user
+){
+	GByteArray *out;
+
+	out = g_byte_array_new();
+	put_gbytes(out, 2, user->payload);
+	put_string(out, 4, user->topic);
+	put_string(out, 5, user->identity);
+	put_strings(out, 6, user->destinations);
+	put_gbytes(out, 11, user->nonce);
+	return out;
+}
+
+static MatrixRtcLkUser *
+decode_user(
+	Reader  *r,
+	GError **error
+){
+	MatrixRtcLkUser *user;
+	guint field;
+	guint wire;
+	gboolean ok;
+
+	user = matrix_rtc_lk_user_new();
+	FOR_EACH_FIELD(r, field, wire, error)
+	{
+		switch (field)
+		{
+		case 2: ok = read_bytes(r, wire, MATRIX_RTC_LK_MAX_DATA, &user->payload, error); break;
+		case 4: ok = read_string(r, wire, MATRIX_RTC_LK_MAX_TOPIC, &user->topic, error); break;
+		case 5: ok = read_string(r, wire, 256, &user->identity, error); break;
+		case 6: ok = read_repeated(r, wire, MATRIX_RTC_LK_MAX_PARTICIPANTS, &user->destinations, error); break;
+		case 11: ok = read_bytes(r, wire, MATRIX_RTC_LK_MAX_NONCE, &user->nonce, error); break;
+		default: ok = skip_field(r, wire, error); break;
+		}
+		if (!ok)
+			goto failed;
+	}
+	/* an empty one is not on the wire */
+	if (user->payload == NULL)
+		user->payload = g_bytes_new(NULL, 0);
+	return user;
+failed:
+	matrix_rtc_lk_user_free(user);
+	return NULL;
+}
+
+GBytes *
+matrix_rtc_lk_payload_encode(
+	const MatrixRtcLkUser *user
+){
+	GByteArray *out;
+
+	out = g_byte_array_new();
+	put_message(out, 1, encode_user(user));
+	return g_byte_array_free_to_bytes(out);
+}
+
+MatrixRtcLkUser *
+matrix_rtc_lk_payload_decode(
+	const guint8 *data,
+	gsize         len,
+	GError      **error_out
+){
+	GError *local_error = NULL;
+	GError **error = &local_error;
+	MatrixRtcLkUser *user;
+	Reader top;
+	Reader sub;
+	guint field;
+	guint wire;
+
+	user = NULL;
+	top.data = data;
+	top.len = len;
+	top.pos = 0;
+	FOR_EACH_FIELD(&top, field, wire, error)
+	{
+		if (field != 1)
+		{
+			if (!skip_field(&top, wire, error))
+				goto failed;
+			continue;
+		}
+		matrix_rtc_lk_user_free(user);
+		user = read_sub(&top, wire, &sub, error) ? decode_user(&sub, error) : NULL;
+		if (user == NULL)
+			goto failed;
+	}
+	return user;
+failed:
+	matrix_rtc_lk_user_free(user);
+	g_propagate_error(error_out, local_error);
+	return NULL;
+}
+
+GBytes *
+matrix_rtc_lk_data_encode(
+	const MatrixRtcLkData *data
+){
+	GByteArray *out;
+
+	out = g_byte_array_new();
+	put_uint(out, 1, data->kind);
+	if (data->user != NULL)
+		put_message(out, 2, encode_user(data->user));
+	put_string(out, 4, data->identity);
+	put_strings(out, 5, data->destinations);
+	put_uint(out, 16, data->sequence);
+	put_string(out, 17, data->sid);
+	if (data->value != NULL)
+	{
+		GByteArray *sub;
+
+		sub = g_byte_array_new();
+		put_uint(sub, 1, data->encryption);
+		put_gbytes(sub, 2, data->iv);
+		put_uint(sub, 3, data->key_index);
+		put_gbytes(sub, 4, data->value);
+		put_message(out, 18, sub);
+	}
+	return g_byte_array_free_to_bytes(out);
+}
+
+/* The EncryptedPacket @r into @data. */
+static gboolean
+decode_encrypted(
+	Reader           *r,
+	MatrixRtcLkData  *data,
+	GError          **error
+){
+	guint field;
+	guint wire;
+	gboolean ok;
+
+	FOR_EACH_FIELD(r, field, wire, error)
+	{
+		switch (field)
+		{
+		case 1: ok = read_u32(r, wire, &data->encryption, error); break;
+		case 2: ok = read_bytes(r, wire, MATRIX_RTC_LK_MAX_NONCE, &data->iv, error); break;
+		case 3: ok = read_u32(r, wire, &data->key_index, error); break;
+		case 4: ok = read_bytes(r, wire, MATRIX_RTC_LK_MAX_DATA, &data->value, error); break;
+		default: ok = skip_field(r, wire, error); break;
+		}
+		if (!ok)
+			goto failed;
+	}
+	if (data->value == NULL || data->iv == NULL)
+		return fail(error, "an encrypted packet without a value or an iv");
+	return TRUE;
+failed:
+	return FALSE;
+}
+
+MatrixRtcLkData *
+matrix_rtc_lk_data_decode(
+	const guint8 *bytes,
+	gsize         len,
+	GError      **error_out
+){
+	GError *local_error = NULL;
+	GError **error = &local_error;
+	MatrixRtcLkData *data;
+	Reader top;
+	Reader sub;
+	guint field;
+	guint wire;
+	gboolean ok;
+
+	if (len > MATRIX_RTC_LK_MAX_DATA)
+	{
+		g_set_error_literal(error_out, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE, "LiveKit data packet too large");
+		return NULL;
+	}
+	data = matrix_rtc_lk_data_new();
+	top.data = bytes;
+	top.len = len;
+	top.pos = 0;
+	FOR_EACH_FIELD(&top, field, wire, error)
+	{
+		switch (field)
+		{
+		case 1: ok = read_u32(&top, wire, &data->kind, error); break;
+		case 2:
+			matrix_rtc_lk_user_free(data->user);
+			data->user = read_sub(&top, wire, &sub, error) ? decode_user(&sub, error) : NULL;
+			ok = data->user != NULL;
+			break;
+		case 4: ok = read_string(&top, wire, 256, &data->identity, error); break;
+		case 5: ok = read_repeated(&top, wire, MATRIX_RTC_LK_MAX_PARTICIPANTS, &data->destinations, error); break;
+		case 16: ok = read_u32(&top, wire, &data->sequence, error); break;
+		case 17: ok = read_string(&top, wire, 256, &data->sid, error); break;
+		case 18: ok = read_sub(&top, wire, &sub, error) && decode_encrypted(&sub, data, error); break;
+		default: ok = skip_field(&top, wire, error); break;
+		}
+		if (!ok)
+			goto failed;
+	}
+	return data;
+failed:
+	matrix_rtc_lk_data_free(data);
 	g_propagate_error(error_out, local_error);
 	return NULL;
 }

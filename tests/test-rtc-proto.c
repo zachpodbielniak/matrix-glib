@@ -10,7 +10,7 @@
  * oversized strings, frames and repeated fields, and random garbage.
  * The screen share fields (TrackSource SCREEN_SHARE, VideoLayer lists,
  * TrackInfo.simulcast, the stream name) have their own round trips,
- * pinned bytes and malformed inputs.
+ * pinned bytes and malformed inputs, and so have the data packets.
  */
 
 #include "matrix-glib-rtc.h"
@@ -780,6 +780,245 @@ test_fuzz(void)
 	g_rand_free(rand);
 }
 
+/* ── Data packets ────────────────────────────────────────────────────── */
+
+static MatrixRtcLkUser *
+make_user(
+	const gchar *payload
+){
+	MatrixRtcLkUser *user;
+
+	user = matrix_rtc_lk_user_new();
+	user->payload = g_bytes_new(payload, strlen(payload));
+	user->topic = g_strdup("t");
+	user->identity = g_strdup("me");
+	user->destinations = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(user->destinations, g_strdup("bob"));
+	g_ptr_array_add(user->destinations, g_strdup("eve"));
+	user->nonce = g_bytes_new("\x01\x02", 2);
+	return user;
+}
+
+static void
+assert_bytes(
+	GBytes      *bytes,
+	const gchar *expected,
+	gsize        len
+){
+	const guint8 *data;
+	gsize n;
+
+	g_assert_nonnull(bytes);
+	data = g_bytes_get_data(bytes, &n);
+	g_assert_cmpmem(data, n, expected, len);
+}
+
+static void
+test_data(void)
+{
+	/* DataPacket { kind LOSSY, user { payload "hi", topic "t",
+	 * participant_identity "me", destination_identities "bob" "eve",
+	 * nonce 0102 }, participant_identity "me", sequence 7,
+	 * participant_sid "PA" } */
+	static const guint8 clear[] = {
+		0x08, 0x01,
+		0x12, 0x19, 0x12, 2, 'h', 'i', 0x22, 1, 't', 0x2a, 2, 'm', 'e', 0x32, 3, 'b', 'o', 'b', 0x32, 3, 'e', 'v', 'e',
+		0x5a, 2, 1, 2,
+		0x22, 2, 'm', 'e',
+		0x80, 0x01, 7,
+		0x8a, 0x01, 2, 'P', 'A'
+	};
+	/* DataPacket { destination_identities "bob", encrypted_packet { GCM,
+	 * iv "iv", key_index 3, value "v" } } */
+	static const guint8 encrypted[] = {
+		0x2a, 3, 'b', 'o', 'b',
+		0x92, 0x01, 11, 0x08, 1, 0x12, 2, 'i', 'v', 0x18, 3, 0x22, 1, 'v'
+	};
+	g_autoptr(MatrixRtcLkData) out = NULL;
+	g_autoptr(MatrixRtcLkData) in = NULL;
+	g_autoptr(MatrixRtcLkUser) user = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GError) error = NULL;
+
+	out = matrix_rtc_lk_data_new();
+	out->kind = MATRIX_RTC_LK_DATA_LOSSY;
+	out->identity = g_strdup("me");
+	out->sid = g_strdup("PA");
+	out->sequence = 7;
+	out->user = make_user("hi");
+	bytes = matrix_rtc_lk_data_encode(out);
+	assert_bytes(bytes, (const gchar *)clear, sizeof clear);
+	in = matrix_rtc_lk_data_decode(clear, sizeof clear, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(in->kind, ==, MATRIX_RTC_LK_DATA_LOSSY);
+	g_assert_cmpuint(in->sequence, ==, 7);
+	g_assert_cmpstr(in->identity, ==, "me");
+	g_assert_cmpstr(in->sid, ==, "PA");
+	g_assert_null(in->value);
+	assert_bytes(in->user->payload, "hi", 2);
+	assert_bytes(in->user->nonce, "\x01\x02", 2);
+	g_assert_cmpstr(in->user->topic, ==, "t");
+	g_assert_cmpstr(in->user->identity, ==, "me");
+	g_assert_cmpuint(in->user->destinations->len, ==, 2);
+	g_assert_cmpstr(g_ptr_array_index(in->user->destinations, 1), ==, "eve");
+	g_clear_pointer(&bytes, g_bytes_unref);
+	g_clear_pointer(&in, matrix_rtc_lk_data_free);
+	g_clear_pointer(&out, matrix_rtc_lk_data_free);
+
+	out = matrix_rtc_lk_data_new();
+	out->destinations = g_ptr_array_new_with_free_func(g_free);
+	g_ptr_array_add(out->destinations, g_strdup("bob"));
+	out->encryption = MATRIX_RTC_LK_ENCRYPTION_GCM;
+	out->iv = g_bytes_new("iv", 2);
+	out->key_index = 3;
+	out->value = g_bytes_new("v", 1);
+	bytes = matrix_rtc_lk_data_encode(out);
+	assert_bytes(bytes, (const gchar *)encrypted, sizeof encrypted);
+	in = matrix_rtc_lk_data_decode(encrypted, sizeof encrypted, &error);
+	g_assert_no_error(error);
+	g_assert_null(in->user);
+	g_assert_cmpuint(in->encryption, ==, MATRIX_RTC_LK_ENCRYPTION_GCM);
+	g_assert_cmpuint(in->key_index, ==, 3);
+	assert_bytes(in->iv, "iv", 2);
+	assert_bytes(in->value, "v", 1);
+	g_clear_pointer(&bytes, g_bytes_unref);
+
+	/* what is encrypted: EncryptedPacketPayload { user = 1 } */
+	user = make_user("");
+	bytes = matrix_rtc_lk_payload_encode(user);
+	g_clear_pointer(&user, matrix_rtc_lk_user_free);
+	user = matrix_rtc_lk_payload_decode(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes), &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_bytes_get_size(user->payload), ==, 0);
+	g_assert_cmpstr(user->topic, ==, "t");
+	/* a payload of another kind is nobody's error */
+	g_assert_null(matrix_rtc_lk_payload_decode((const guint8 *)"\x1a\x00", 2, &error));
+	g_assert_no_error(error);
+}
+
+static void
+expect_bad_data(
+	const gchar *data,
+	gsize        len
+){
+	g_autoptr(GError) error = NULL;
+
+	g_assert_null(matrix_rtc_lk_data_decode((const guint8 *)data, len, &error));
+	g_assert_nonnull(error);
+	g_assert_true(error->domain == MATRIX_ERROR);
+}
+
+static void
+test_data_malformed(void)
+{
+	g_autoptr(MatrixRtcLkData) out = NULL;
+	g_autoptr(GBytes) bytes = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *huge = NULL;
+	guint i;
+
+	expect_bad_data("\x12\x7f", 2);                      /* user: past the end */
+	expect_bad_data("\x12\x02\x10\x01", 4);              /* payload as a varint */
+	expect_bad_data("\x12\x03\x22\x01\xff", 5);          /* topic is not UTF-8 */
+	expect_bad_data("\x12\x03\x32\x01\x00", 5);          /* a NUL in a destination */
+	expect_bad_data("\x0a\x00", 2);                      /* kind as bytes */
+	expect_bad_data("\x92\x01\x02\x08\x01", 5);          /* encrypted, but no iv and no value */
+	expect_bad_data("\x92\x01\x03\x22\x01v", 6);         /* encrypted without an iv */
+	huge = g_malloc0(MATRIX_RTC_LK_MAX_DATA + 1);
+	g_assert_null(matrix_rtc_lk_data_decode((const guint8 *)huge, MATRIX_RTC_LK_MAX_DATA + 1, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_TOO_LARGE);
+
+	/* a topic, a nonce and a destination list too long */
+	out = matrix_rtc_lk_data_new();
+	out->user = matrix_rtc_lk_user_new();
+	out->user->topic = g_strnfill(MATRIX_RTC_LK_MAX_TOPIC + 1, 'x');
+	bytes = matrix_rtc_lk_data_encode(out);
+	expect_bad_data(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes));
+	g_clear_pointer(&bytes, g_bytes_unref);
+	g_clear_pointer(&out->user->topic, g_free);
+	out->user->nonce = g_bytes_new(huge, MATRIX_RTC_LK_MAX_NONCE + 1);
+	bytes = matrix_rtc_lk_data_encode(out);
+	expect_bad_data(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes));
+	g_clear_pointer(&bytes, g_bytes_unref);
+	g_clear_pointer(&out->user->nonce, g_bytes_unref);
+	out->destinations = g_ptr_array_new_with_free_func(g_free);
+	for (i = 0; i <= MATRIX_RTC_LK_MAX_PARTICIPANTS; i++)
+		g_ptr_array_add(out->destinations, g_strdup("x"));
+	bytes = matrix_rtc_lk_data_encode(out);
+	expect_bad_data(g_bytes_get_data(bytes, NULL), g_bytes_get_size(bytes));
+}
+
+static void
+test_quality(void)
+{
+	/* SignalResponse { connection_quality (12) { updates { "PA", LOST,
+	 * NaN }, updates { "PB", EXCELLENT, 4.5 } } } */
+	static const guint8 wire[] = {
+		0x62, 24, 0x0a, 11, 0x0a, 2, 'P', 'A', 0x10, 3, 0x1d, 0, 0, 0xc0, 0x7f,
+		0x0a, 9, 0x0a, 2, 'P', 'B', 0x1d, 0, 0, 0x90, 0x40
+	};
+	g_autoptr(MatrixRtcLkResponse) response = NULL;
+	g_autoptr(MatrixRtcLkResponse) again = NULL;
+	g_autoptr(GError) error = NULL;
+	const MatrixRtcLkQuality *q;
+
+	response = matrix_rtc_lk_response_decode(wire, sizeof wire, &error);
+	g_assert_no_error(error);
+	g_assert_cmpint(response->kind, ==, MATRIX_RTC_LK_RESP_QUALITY);
+	again = response_round_trip(response);
+	g_assert_cmpuint(again->qualities->len, ==, 2);
+	q = g_ptr_array_index(again->qualities, 0);
+	g_assert_cmpstr(q->sid, ==, "PA");
+	g_assert_cmpuint(q->quality, ==, 3);
+	g_assert_cmpfloat(q->score, ==, 0.0f);
+	q = g_ptr_array_index(again->qualities, 1);
+	g_assert_cmpfloat(q->score, ==, 4.5f);
+}
+
+/* As test_fuzz(), for data packets: these come from the SFU at 60 a second
+ * and more, and are decoded on a streaming thread. */
+static void
+test_data_fuzz(void)
+{
+	g_autoptr(MatrixRtcLkData) seed = NULL;
+	g_autoptr(GBytes) valid = NULL;
+	const guint8 *valid_data;
+	gsize valid_len;
+	GRand *rand;
+	guint i;
+
+	seed = matrix_rtc_lk_data_new();
+	seed->identity = g_strdup("me");
+	seed->user = make_user("payload");
+	seed->iv = g_bytes_new("123456789012", 12);
+	seed->value = g_bytes_new("abcdefghijklmnopqrstuvwxyz", 26);
+	valid = matrix_rtc_lk_data_encode(seed);
+	valid_data = g_bytes_get_data(valid, &valid_len);
+	rand = g_rand_new_with_seed(1071);
+	for (i = 0; i < 20000; i++)
+	{
+		guint8 buf[256];
+		gsize len;
+		gsize j;
+
+		len = i % 2 == 0 ? (gsize)g_rand_int_range(rand, 0, sizeof buf) : valid_len;
+		g_assert_cmpuint(len, <=, sizeof buf);
+		if (i % 2 == 0)
+			for (j = 0; j < len; j++)
+				buf[j] = (guint8)g_rand_int_range(rand, 0, 256);
+		else
+		{
+			memcpy(buf, valid_data, len);
+			for (j = 0; j < 3; j++)
+				buf[g_rand_int_range(rand, 0, (gint32)len)] = (guint8)g_rand_int_range(rand, 0, 256);
+			len = (gsize)g_rand_int_range(rand, 1, (gint32)len + 1);
+		}
+		matrix_rtc_lk_data_free(matrix_rtc_lk_data_decode(buf, len, NULL));
+		matrix_rtc_lk_user_free(matrix_rtc_lk_payload_decode(buf, len, NULL));
+	}
+	g_rand_free(rand);
+}
+
 int
 main(
 	int    argc,
@@ -793,5 +1032,9 @@ main(
 	g_test_add_func("/rtc/proto/malformed", test_malformed);
 	g_test_add_func("/rtc/proto/fuzz", test_fuzz);
 	g_test_add_func("/rtc/proto/screen-share", test_screen_share);
+	g_test_add_func("/rtc/proto/data", test_data);
+	g_test_add_func("/rtc/proto/data-malformed", test_data_malformed);
+	g_test_add_func("/rtc/proto/data-fuzz", test_data_fuzz);
+	g_test_add_func("/rtc/proto/quality", test_quality);
 	return g_test_run();
 }

@@ -26,6 +26,8 @@ Output goes to =build/<type>/= where =<type>= is =release= or =debug=: objects i
 | =gir= | builds =Matrix-1.0.gir= and =Matrix-1.0.typelib= (and =MatrixRtc-1.0= when =RTC=1=) |
 | =rtc= | builds the optional MatrixRTC library =libmatrix-glib-rtc-1.0= (static, shared, =matrix-glib-rtc-1.0.pc=, =MatrixRtc-1.0= GIR); fails naming the missing packages when =RTC=0= ([[file:../rtc/index.org][rtc]]) |
 | =check-rtc-deps= | names every missing pkg-config package of the MatrixRTC library |
+| =examples= | builds =examples/*.c= (=RTC=1= only; =tests= does too) |
+| =test-integration= | plays a game through a real LiveKit server, in podman ([[file:../rtc/game-data.org][rtc/game-data]]); not part of =tests= |
 | =tests= / =test= | builds and runs every =tests/test-*.c= in the hermetic sandbox (see [[file:../testing/index.org][testing]]) |
 | =install= | installs libraries, headers (under =include/matrix-glib-1.0/=), the generated version header, the =.pc= file and GIR/typelib under =PREFIX= (honours =DESTDIR=) |
 | =uninstall= | removes what =install= put there |

@@ -55,6 +55,7 @@ struct _MatrixRtcMembership
 	gchar                   *key;
 	gchar                   *identity;
 	gchar                   *hashed_identity;   /* a legacy membership's second name */
+	MatrixRtcGameDetails    *game;              /* of a game session, if it says */
 };
 
 G_DEFINE_FINAL_TYPE(MatrixRtcMembership, matrix_rtc_membership, G_TYPE_OBJECT)
@@ -79,6 +80,7 @@ matrix_rtc_membership_finalize(
 	g_free(self->key);
 	g_free(self->identity);
 	g_free(self->hashed_identity);
+	matrix_rtc_game_details_free(self->game);
 	G_OBJECT_CLASS(matrix_rtc_membership_parent_class)->finalize(object);
 }
 
@@ -207,6 +209,13 @@ parse_legacy(
 	expires = MIN(expires, MAX_EXPIRES_MS);
 	self->expires_ts = self->joined_ts + expires;
 	self->joined = TRUE;
+	if (strcmp(application, MATRIX_RTC_APPLICATION_GAME) == 0)
+	{
+		/* its token came from /get_token, which has one name for a member */
+		self->game = matrix_rtc_game_details_parse(content);
+		self->identity = matrix_rtc_hash_member_identity_internal(self->user_id, device_id, self->member_id);
+		return TRUE;
+	}
 	self->identity = g_strconcat(self->user_id, ":", device_id, NULL);
 	/*
 	 * The event does not say where its device got the SFU token.  Element
@@ -309,6 +318,8 @@ parse_sticky(
 		self->call_id = g_strdup(hash != NULL && strcmp(hash + 1, "room") != 0 ? hash + 1 : "");
 	}
 	parse_intent(self, application);
+	if (strcmp(app_type, MATRIX_RTC_APPLICATION_GAME) == 0)
+		self->game = matrix_rtc_game_details_parse(application);
 	transports = matrix_rtc_json_object(content, "transports");
 	add_transports(self, matrix_rtc_json_array(transports, "published"));
 	add_transports(self, matrix_rtc_json_array(content, "rtc_transports"));
@@ -330,7 +341,9 @@ parse_sticky(
 	 * m.livekit (MSC4195), user:device for a legacy JWT service. */
 	if (self->foci->len > 0 && !matrix_rtc_transport_uses_hashed_identity(g_ptr_array_index(self->foci, 0)) &&
 	    self->device_id != NULL)
-		self->identity = g_strconcat(self->user_id, ":", self->device_id, NULL);
+		self->identity = strcmp(app_type, MATRIX_RTC_APPLICATION_GAME) == 0
+			? matrix_rtc_hash_member_identity_internal(self->user_id, self->device_id, member_id)
+			: g_strconcat(self->user_id, ":", self->device_id, NULL);
 	else
 		self->identity = matrix_rtc_hash_identity(self->user_id, member_id);
 	return TRUE;
@@ -385,6 +398,15 @@ matrix_rtc_membership_new_from_event(
 		return NULL;
 	}
 	return ok ? g_steal_pointer(&self) : NULL;
+}
+
+/* What the member says about its game (%NULL: it is no game session, or
+ * does not say). */
+const MatrixRtcGameDetails *
+matrix_rtc_membership_get_game_details_internal(
+	MatrixRtcMembership *self
+){
+	return self->game;
 }
 
 /**

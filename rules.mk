@@ -42,6 +42,13 @@ $(OUTDIR)/tests/test-rtc-%: tests/test-rtc-%.c $(RTC_LIB_STATIC) $(LIB_STATIC) $
 		-DMATRIX_TEST_FIXTURES='"$(CURDIR)/tests/fixtures"' \
 		$< -o $@ $(RTC_LIB_STATIC) $(LIB_STATIC) $(DEP_LIBS) $(RTC_PKG_LIBS) $(LDFLAGS)
 
+# The examples are what an application is: the umbrella header and the two
+# libraries.
+$(OUTDIR)/examples/%: examples/%.c $(RTC_LIB_STATIC) $(LIB_STATIC) $(DEP_LIBS) $(BUILD_FLAGS_STAMP) | $(OBJ_DIRS_STAMP)
+	@mkdir -p $(@D)
+	$(CC) $(filter-out -DMATRIX_RTC_COMPILATION -DMATRIX_COMPILATION,$(RTC_CFLAGS)) -MMD -MP -Isrc/rtc \
+		$< -o $@ $(RTC_LIB_STATIC) $(LIB_STATIC) $(DEP_LIBS) $(RTC_PKG_LIBS) $(LDFLAGS) -lm
+
 # Tests link the static library plus every dependency archive.  The
 # archives are prerequisites so a fix in a dependency relinks the tests.
 $(OUTDIR)/tests/%: tests/%.c $(LIB_STATIC) $(DEP_LIBS) $(BUILD_FLAGS_STAMP) | $(OBJ_DIRS_STAMP)

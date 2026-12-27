@@ -308,13 +308,23 @@ on_token_answer(
 	g_autoptr(JsonNode) root = NULL;
 	GError *error;
 	SfuData *s;
+	guint status;
 
 	task = user_data;
 	s = g_task_get_task_data(task);
 	error = NULL;
-	root = matrix_http_request_url_finish(MATRIX_HTTP(source), result, NULL, &error);
+	status = 0;
+	root = matrix_http_request_url_finish(MATRIX_HTTP(source), result, &status, &error);
 	if (root == NULL)
 	{
+		/* only a game asks for a slot */
+		if (matrix_rtc_session_is_game_internal(g_task_get_source_object(task)) && (status == 404 || status == 405))
+		{
+			g_clear_error(&error);
+			error = g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+			                            "The MatrixRTC authorisation service has tokens for calls only, not for games "
+			                            "(it has no /get_token)");
+		}
 		g_task_return_error(task, error);
 		return;
 	}
@@ -379,12 +389,34 @@ on_openid_for_sfu(
 	len = strlen(service);
 	while (len > 0 && service[len - 1] == '/')
 		len--;
-	url = g_strdup_printf("%.*s/sfu/get", (gint)len, service);
 	body_object = json_object_new();
-	json_object_set_string_member(body_object, "room", matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
 	json_object_set_object_member(body_object, "openid_token", json_object_ref(token));
-	json_object_set_string_member(body_object, "device_id",
-	                              matrix_client_get_device_id(matrix_rtc_session_get_client(session)));
+	if (matrix_rtc_session_is_game_internal(session))
+	{
+		/* `/sfu/get` knows no slot: its token is for the room's call, and
+		 * a game must never end up in there. */
+		JsonObject *member;
+
+		url = g_strdup_printf("%.*s/get_token", (gint)len, service);
+		json_object_set_string_member(body_object, "room_id",
+		                              matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
+		json_object_set_string_member(body_object, "slot_id", matrix_rtc_session_get_slot_id_internal(session));
+		member = json_object_new();
+		json_object_set_string_member(member, "id", matrix_rtc_session_get_own_member_id(session));
+		json_object_set_string_member(member, "claimed_user_id",
+		                              matrix_client_get_user_id(matrix_rtc_session_get_client(session)));
+		json_object_set_string_member(member, "claimed_device_id",
+		                              matrix_client_get_device_id(matrix_rtc_session_get_client(session)));
+		json_object_set_object_member(body_object, "member", member);
+	}
+	else
+	{
+		url = g_strdup_printf("%.*s/sfu/get", (gint)len, service);
+		json_object_set_string_member(body_object, "room",
+		                              matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
+		json_object_set_string_member(body_object, "device_id",
+		                              matrix_client_get_device_id(matrix_rtc_session_get_client(session)));
+	}
 	body = matrix_rtc_json_node(body_object);
 	/* NO_AUTH: the homeserver access token never goes to the service. */
 	matrix_http_request_url_async(matrix_client_get_http(matrix_rtc_session_get_client(session)), "POST", url, NULL,
@@ -404,7 +436,8 @@ on_openid_for_sfu(
  * @user_data: data for @callback
  *
  * Obtains the SFU URL and JWT: through the legacy JWT service
- * (`/sfu/get`, with an OpenID token) for a `livekit` transport, through
+ * (`/sfu/get`, with an OpenID token; `/get_token` for a game session,
+ * %MATRIX_ERROR_NOT_SUPPORTED when it has none) for a `livekit` transport, through
  * the homeserver's MSC4195 `get_token` for an `m.livekit` one.  The
  * OpenID token goes only to a trusted service
  * (matrix_rtc_session_is_transport_trusted(): our own, or one the user
@@ -458,7 +491,7 @@ matrix_rtc_get_sfu_credentials_async(
 		json_object_set_string_member(body_object, "url", matrix_rtc_transport_get_url(transport));
 		json_object_set_string_member(body_object, "room_id",
 		                              matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
-		json_object_set_string_member(body_object, "slot_id", "m.call#room");
+		json_object_set_string_member(body_object, "slot_id", matrix_rtc_session_get_slot_id_internal(session));
 		json_object_set_string_member(body_object, "member_id", matrix_rtc_session_get_own_member_id(session));
 		body = matrix_rtc_json_node(body_object);
 		matrix_http_request_async(matrix_client_get_http(client), "POST", path, NULL, body, MATRIX_HTTP_FLAG_NONE,
@@ -483,7 +516,9 @@ matrix_rtc_get_sfu_credentials_async(
 	if (!s->own && matrix_rtc_session_get_own_transport(session) != NULL)
 		s->own = matrix_rtc_service_url_equal(matrix_rtc_transport_get_livekit_service_url(transport),
 			matrix_rtc_transport_get_livekit_service_url(matrix_rtc_session_get_own_transport(session)));
-	s->identity = g_strconcat(matrix_client_get_user_id(client), ":", matrix_client_get_device_id(client), NULL);
+	s->identity = matrix_rtc_session_is_game_internal(session)
+		? g_strdup(matrix_rtc_session_get_own_livekit_identity(session))
+		: g_strconcat(matrix_client_get_user_id(client), ":", matrix_client_get_device_id(client), NULL);
 	matrix_rtc_request_openid_token_async(client, cancellable, on_openid_for_sfu, task);
 }
 

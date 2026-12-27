@@ -46,6 +46,7 @@
 #define GST_USE_UNSTABLE_API
 #include <gst/webrtc/webrtc.h>
 #include <gst/sdp/sdp.h>
+#include <stdio.h>
 #include <string.h>
 
 /* At most this many publisher transceivers: a screen share that is
@@ -115,6 +116,9 @@ struct _MatrixRtcMedia
 	MatrixRtcMediaSinkFunc      sink_func;
 	gpointer                    sink_data;
 	gboolean                    muted[2];
+	MatrixRtcData              *data;        /* what the data channels carry, or NULL */
+	GstWebRTCDataChannel       *channels[2]; /* the publisher's, by DataPacket.Kind */
+	gint64                      lossy_open_since; /* the engine's thread: open, but not answered */
 	MatrixRtcBwe               *bwe;         /* our REMB, on the subscriber */
 	GQueue                      subscriber_offers; /* GstWebRTCSessionDescription*, waiting */
 	gboolean                    subscriber_busy;   /* one negotiation in flight */
@@ -339,6 +343,7 @@ matrix_rtc_media_dispose(
 	release_sources(self);
 	matrix_context_release(object);
 	g_clear_pointer(&self->bwe, matrix_rtc_bwe_free);
+	g_clear_pointer(&self->data, matrix_rtc_data_unref);
 	g_clear_object(&self->pipeline);
 	g_clear_object(&self->keyring);
 	G_OBJECT_CLASS(matrix_rtc_media_parent_class)->dispose(object);
@@ -442,6 +447,33 @@ matrix_rtc_media_is_available(
 			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
 			            "The GStreamer element %s is missing (webrtcbin needs gst-plugins-bad, "
 			            "libnice's GStreamer plugin and the opus/vpx plugins)", needed[i]);
+			return FALSE;
+		}
+	}
+	return TRUE;
+}
+
+/* webrtcbin makes data channels of these two; it says nothing useful
+ * without them. */
+gboolean
+matrix_rtc_media_is_data_available(
+	GError **error
+){
+	static const gchar * const needed[] = { "sctpenc", "sctpdec", NULL };
+	guint i;
+
+	if (!matrix_rtc_media_is_available(error))
+		return FALSE;
+	for (i = 0; needed[i] != NULL; i++)
+	{
+		g_autoptr(GstElementFactory) factory = NULL;
+
+		factory = gst_element_factory_find(needed[i]);
+		if (factory == NULL)
+		{
+			g_set_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED,
+			            "The GStreamer element %s is missing (data channels need gst-plugins-bad's SCTP plugin)",
+			            needed[i]);
 			return FALSE;
 		}
 	}
@@ -2018,6 +2050,235 @@ matrix_rtc_media_remove_local_track(
 	return TRUE;
 }
 
+/* ── Data channels ───────────────────────────────────────────────────── */
+
+/* More than this waits in the channel itself: the engine holds the rest,
+ * where a lossy message can still give way to a newer one. */
+#define CHANNEL_BUSY_BYTES (64 * 1024)
+
+/* How long an open channel waits for the other side's word that it knows
+ * of it, before it is used all the same. */
+#define CHANNEL_ACK_US (3 * G_USEC_PER_SEC)
+
+static void
+unref_data(
+	gpointer  data,
+	GClosure *closure
+){
+	matrix_rtc_data_unref(data);
+}
+
+/*
+ * Whether the SFU has answered the opening of the channel of @stream.
+ *
+ * webrtcbin calls a channel open once it has *sent* the message that opens
+ * it.  What is sent on an unordered channel then can overtake that message,
+ * and LiveKit, which finds data on a stream nobody opened, throws the
+ * channel away: nothing sent on it arrives, for as long as the connection
+ * lasts, and neither side says so.  webrtcbin does not say either when the
+ * answer has come -- but it is the first thing the SFU sends on that
+ * stream, and the SCTP decoder makes a pad for a stream then.
+ */
+static gboolean
+stream_is_answered(
+	GstElement *webrtc,
+	gint        stream
+){
+	g_autofree gchar *key = NULL;
+
+	key = g_strdup_printf("matrix-rtc-answered-%d", stream);
+	return g_object_get_data(G_OBJECT(webrtc), key) != NULL;
+}
+
+/* webrtcbin's threads. */
+static void
+on_stream_pad(
+	GstElement    *decoder,
+	GstPad        *pad,
+	MatrixRtcData *data
+){
+	g_autoptr(GstObject) webrtc = NULL;
+	g_autofree gchar *name = NULL;
+	guint stream;
+
+	name = gst_pad_get_name(pad);
+	webrtc = gst_object_get_parent(GST_OBJECT(decoder));
+	if (webrtc != NULL && sscanf(name, "src_%u", &stream) == 1)
+	{
+		g_autofree gchar *key = NULL;
+
+		key = g_strdup_printf("matrix-rtc-answered-%u", stream);
+		g_object_set_data(G_OBJECT(webrtc), key, GINT_TO_POINTER(TRUE));
+		matrix_rtc_data_wake(data);
+	}
+}
+
+/* The publisher got an element: its SCTP decoder is the one to watch. */
+static void
+on_publisher_element(
+	GstBin        *webrtc,
+	GstElement    *element,
+	MatrixRtcData *data
+){
+	GstElementFactory *factory;
+
+	factory = gst_element_get_factory(element);
+	if (factory != NULL && g_strcmp0(GST_OBJECT_NAME(factory), "sctpdec") == 0)
+		g_signal_connect_data(element, "pad-added", G_CALLBACK(on_stream_pad), matrix_rtc_data_ref(data), unref_data,
+		                      G_CONNECT_DEFAULT);
+}
+
+/* The engine's thread. */
+static gboolean
+channel_is_ready(
+	guint    kind,
+	gpointer user_data
+){
+	MatrixRtcMedia *self;
+	GstWebRTCDataChannelState state;
+	guint64 buffered;
+	gint stream;
+	gint64 now;
+
+	self = user_data;
+	g_object_get(self->channels[kind], "ready-state", &state, "buffered-amount", &buffered, "id", &stream, NULL);
+	if (state != GST_WEBRTC_DATA_CHANNEL_STATE_OPEN || buffered > CHANNEL_BUSY_BYTES)
+		return FALSE;
+	/* what is sent in order cannot overtake anything */
+	if (kind == MATRIX_RTC_LK_DATA_RELIABLE || stream_is_answered(self->publisher, stream))
+		return TRUE;
+	now = g_get_monotonic_time();
+	if (self->lossy_open_since == 0)
+		self->lossy_open_since = now;
+	return now - self->lossy_open_since >= CHANNEL_ACK_US;
+}
+
+/* The engine's thread. */
+static gboolean
+channel_send(
+	guint     kind,
+	GBytes   *packet,
+	gpointer  user_data
+){
+	MatrixRtcMedia *self;
+	g_autoptr(GError) error = NULL;
+
+	self = user_data;
+	if (gst_webrtc_data_channel_send_data_full(self->channels[kind], packet, &error))
+		return TRUE;
+	g_debug("MatrixRTC: a data channel did not send: %s", error != NULL ? error->message : "(no reason)");
+	return FALSE;
+}
+
+static const MatrixRtcDataWire channel_wire = { channel_send, channel_is_ready };
+
+/* webrtcbin's threads: a channel opened, or drained. */
+static void
+on_channel_ready(
+	GstWebRTCDataChannel *channel,
+	MatrixRtcData        *data
+){
+	matrix_rtc_data_wake(data);
+}
+
+/* webrtcbin's threads. */
+static void
+on_channel_message(
+	GstWebRTCDataChannel *channel,
+	GBytes               *message,
+	MatrixRtcData        *data
+){
+	g_autofree gchar *label = NULL;
+	const guint8 *bytes;
+	gsize len;
+
+	if (message == NULL)
+		return;
+	g_object_get(channel, "label", &label, NULL);
+	bytes = g_bytes_get_data(message, &len);
+	matrix_rtc_data_receive(data, g_strcmp0(label, MATRIX_RTC_LK_RELIABLE_LABEL) == 0 ? MATRIX_RTC_LK_DATA_RELIABLE
+	                                                                                  : MATRIX_RTC_LK_DATA_LOSSY,
+	                        bytes, len);
+}
+
+/* A handler that may run on any thread for as long as the channel lives:
+ * it holds the engine, not us. */
+static void
+connect_channel(
+	GstWebRTCDataChannel *channel,
+	const gchar          *signal,
+	GCallback             handler,
+	MatrixRtcData        *data
+){
+	g_signal_connect_data(channel, signal, handler, matrix_rtc_data_ref(data), unref_data, G_CONNECT_DEFAULT);
+}
+
+/* webrtcbin's thread: the SFU's channels, on which the others' packets
+ * come.  They carry LiveKit's labels; others (its data tracks) are not
+ * ours to read. */
+static void
+on_data_channel(
+	GstElement           *webrtc,
+	GstWebRTCDataChannel *channel,
+	MatrixRtcData        *data
+){
+	g_autofree gchar *label = NULL;
+
+	g_object_get(channel, "label", &label, NULL);
+	if (g_strcmp0(label, MATRIX_RTC_LK_RELIABLE_LABEL) == 0 || g_strcmp0(label, MATRIX_RTC_LK_LOSSY_LABEL) == 0)
+		connect_channel(channel, "on-message-data", G_CALLBACK(on_channel_message), data);
+}
+
+void
+matrix_rtc_media_set_data(
+	MatrixRtcMedia *self,
+	MatrixRtcData  *data
+){
+	g_return_if_fail(self->data == NULL && !self->start_requested);
+	self->data = matrix_rtc_data_ref(data);
+	g_signal_connect_data(self->subscriber, "on-data-channel", G_CALLBACK(on_data_channel), matrix_rtc_data_ref(data),
+	                      unref_data, G_CONNECT_DEFAULT);
+	g_signal_connect_data(self->publisher, "element-added", G_CALLBACK(on_publisher_element), matrix_rtc_data_ref(data),
+	                      unref_data, G_CONNECT_DEFAULT);
+}
+
+/* The publisher's two channels: webrtcbin makes them once it runs. */
+static gboolean
+create_channels(
+	MatrixRtcMedia *self
+){
+	static const gchar * const labels[2] = { MATRIX_RTC_LK_RELIABLE_LABEL, MATRIX_RTC_LK_LOSSY_LABEL };
+	guint i;
+
+	for (i = 0; i < 2; i++)
+	{
+		g_autoptr(GstStructure) options = NULL;
+
+		options = gst_structure_new("options", "ordered", G_TYPE_BOOLEAN, i == MATRIX_RTC_LK_DATA_RELIABLE, NULL);
+		if (i == MATRIX_RTC_LK_DATA_LOSSY)
+			gst_structure_set(options, "max-retransmits", G_TYPE_INT, 0, NULL);
+		g_signal_emit_by_name(self->publisher, "create-data-channel", labels[i], options, &self->channels[i]);
+		if (self->channels[i] == NULL)
+			return FALSE;
+		g_object_set(self->channels[i], "buffered-amount-low-threshold", (guint64)CHANNEL_BUSY_BYTES / 2, NULL);
+		connect_channel(self->channels[i], "on-open", G_CALLBACK(on_channel_ready), self->data);
+		connect_channel(self->channels[i], "on-buffered-amount-low", G_CALLBACK(on_channel_ready), self->data);
+	}
+	matrix_rtc_data_set_wire(self->data, &channel_wire, self);
+	return TRUE;
+}
+
+/* The engine sends no more here; the channels go with the pipeline. */
+static void
+drop_channels(
+	MatrixRtcMedia *self
+){
+	if (self->channels[0] != NULL && self->channels[1] != NULL)
+		matrix_rtc_data_set_wire(self->data, NULL, NULL);
+	g_clear_object(&self->channels[0]);
+	g_clear_object(&self->channels[1]);
+}
+
 static void subscriber_negotiate_next(MatrixRtcMedia *self);
 
 /* The context: webrtcbin runs, what waited for it goes on. */
@@ -2034,7 +2295,7 @@ on_started(
 	self = job->self;
 	if (self->stopped)
 		return G_SOURCE_REMOVE;
-	if (!job->ok)
+	if (!job->ok || (self->data != NULL && !create_channels(self)))
 	{
 		g_autoptr(GError) error = NULL;
 
@@ -2159,6 +2420,7 @@ matrix_rtc_media_stop(
 		return;
 	self->stopped = TRUE;
 	self->running = FALSE;
+	drop_channels(self);
 	self->identity_func = NULL;
 	self->identity_data = NULL;
 	self->sink_func = NULL;
@@ -2243,7 +2505,7 @@ cid_of_media(
 				return t->cid;
 		}
 	}
-	if (m < self->local->len)
+	if (m < self->local->len && g_strcmp0(gst_sdp_media_get_media(media), "application") != 0)
 		return ((LocalTrack *)g_ptr_array_index(self->local, m))->cid;
 	return NULL;
 }

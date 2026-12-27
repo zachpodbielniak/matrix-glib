@@ -39,6 +39,7 @@
 #define DELAYED_PREFIX           "/_matrix/client/unstable/org.matrix.msc4140"
 #define DELAY_PARAM              "org.matrix.msc4140.delay"
 #define STICKY_PARAM             "org.matrix.msc4354.sticky_duration_ms"
+#define MAX_STATE_KEY_LEN  (255)   /* bytes: a homeserver refuses more */
 #define SLOT_ROOM                "m.call#room"
 
 struct _MatrixRtcSession
@@ -48,6 +49,10 @@ struct _MatrixRtcSession
 	MatrixClient            *client;
 	MatrixRoom              *room;
 	MatrixCryptoMachine     *machine;
+	const gchar             *application;       /* static */
+	gchar                   *call_id;           /* "" is the room's call; NULL: every session of @application */
+	gchar                   *slot_id;           /* NULL with @call_id */
+	MatrixRtcGameDetails    *game;              /* of a game session we may join */
 	GListStore              *memberships;
 	MatrixRtcMembershipKind  kind;
 	gint64                   lifetime_ms;
@@ -180,6 +185,9 @@ matrix_rtc_session_finalize(
 
 	self = MATRIX_RTC_SESSION(object);
 	g_object_unref(self->memberships);
+	g_free(self->call_id);
+	g_free(self->slot_id);
+	matrix_rtc_game_details_free(self->game);
 	g_hash_table_unref(self->candidates);
 	g_hash_table_unref(self->awaiting);
 	g_ptr_array_unref(self->trusted_services);
@@ -346,6 +354,9 @@ matrix_rtc_session_init(
 	MatrixRtcSession *self
 ){
 	matrix_context_capture(G_OBJECT(self));
+	self->application = MATRIX_RTC_APPLICATION_CALL;
+	self->call_id = g_strdup("");
+	self->slot_id = g_strdup(SLOT_ROOM);
 	self->memberships = g_list_store_new(MATRIX_RTC_TYPE_MEMBERSHIP);
 	self->kind = MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE;
 	self->lifetime_ms = DEFAULT_LIFETIME_MS;
@@ -480,6 +491,19 @@ sticky_plaintext(
 }
 
 static gboolean on_expiry(gpointer user_data);
+
+/* Whether @membership is of the session we follow. */
+static gboolean
+is_ours(
+	MatrixRtcSession    *self,
+	MatrixRtcMembership *membership
+){
+	if (g_strcmp0(matrix_rtc_membership_get_application(membership), self->application) != 0)
+		return FALSE;
+	if (self->slot_id == NULL)
+		return matrix_rtc_game_session_id_is_valid(matrix_rtc_membership_get_call_id(membership));
+	return g_strcmp0(matrix_rtc_membership_get_slot_id(membership), self->slot_id) == 0;
+}
 
 /*
  * limit_active:
@@ -642,9 +666,7 @@ matrix_rtc_session_refresh(
 
 		membership = value;
 		user = matrix_rtc_membership_get_user_id(membership);
-		if (matrix_rtc_membership_is_expired(membership, now) ||
-		    g_strcmp0(matrix_rtc_membership_get_application(membership), MATRIX_RTC_APPLICATION_CALL) != 0 ||
-		    g_strcmp0(matrix_rtc_membership_get_slot_id(membership), SLOT_ROOM) != 0)
+		if (matrix_rtc_membership_is_expired(membership, now) || !is_ours(self, membership))
 			continue;
 		/* an ended one says nothing whoever its sender is */
 		if (user != NULL)
@@ -762,7 +784,10 @@ on_timeline_changed(
 		if (plain == NULL || g_strcmp0(matrix_event_get_sender(plain), own) == 0)
 			continue;
 		type = matrix_event_get_event_type(plain);
-		if (g_strcmp0(type, MATRIX_RTC_NOTIFICATION_TYPE) == 0 || g_strcmp0(type, "m.rtc.notification") == 0)
+		/* an invitation to a game never rings as a call, nor the other way */
+		if (matrix_rtc_session_is_game_internal(self)
+			? g_strcmp0(type, MATRIX_RTC_GAME_INVITE_TYPE) == 0
+			: g_strcmp0(type, MATRIX_RTC_NOTIFICATION_TYPE) == 0 || g_strcmp0(type, "m.rtc.notification") == 0)
 		{
 			g_autoptr(MatrixRtcNotification) notification = NULL;
 
@@ -782,6 +807,24 @@ on_timeline_changed(
 				g_signal_emit(self, signals[SIGNAL_DECLINED], 0, matrix_event_get_sender(plain), target);
 		}
 	}
+}
+
+/* Follows what @room says about our session. */
+static void
+follow_room(
+	MatrixRtcSession    *self,
+	MatrixClient        *client,
+	MatrixRoom          *room,
+	MatrixCryptoMachine *machine
+){
+	self->client = g_object_ref(client);
+	self->room = g_object_ref(room);
+	self->machine = machine != NULL ? g_object_ref(machine) : NULL;
+	self->state_handler = g_signal_connect(room, "state-changed", G_CALLBACK(on_state_changed), self);
+	self->sticky_handler = g_signal_connect(room, "sticky-event", G_CALLBACK(on_sticky_event), self);
+	self->timeline_handler = g_signal_connect(matrix_room_get_timeline(room), "items-changed",
+	                                          G_CALLBACK(on_timeline_changed), self);
+	matrix_rtc_session_refresh(self);
 }
 
 /**
@@ -805,15 +848,57 @@ matrix_rtc_session_new(
 	g_return_val_if_fail(MATRIX_IS_ROOM(room), NULL);
 	g_return_val_if_fail(machine == NULL || MATRIX_IS_CRYPTO_MACHINE(machine), NULL);
 	self = g_object_new(MATRIX_RTC_TYPE_SESSION, NULL);
-	self->client = g_object_ref(client);
-	self->room = g_object_ref(room);
-	self->machine = machine != NULL ? g_object_ref(machine) : NULL;
-	self->state_handler = g_signal_connect(room, "state-changed", G_CALLBACK(on_state_changed), self);
-	self->sticky_handler = g_signal_connect(room, "sticky-event", G_CALLBACK(on_sticky_event), self);
-	self->timeline_handler = g_signal_connect(matrix_room_get_timeline(room), "items-changed",
-	                                          G_CALLBACK(on_timeline_changed), self);
-	matrix_rtc_session_refresh(self);
+	follow_room(self, client, room, machine);
 	return self;
+}
+
+MatrixRtcSession *
+matrix_rtc_session_new_for_game_internal(
+	MatrixClient               *client,
+	MatrixRoom                 *room,
+	MatrixCryptoMachine        *machine,
+	const gchar                *call_id,
+	const MatrixRtcGameDetails *details
+){
+	MatrixRtcSession *self;
+
+	self = g_object_new(MATRIX_RTC_TYPE_SESSION, NULL);
+	self->application = MATRIX_RTC_APPLICATION_GAME;
+	g_free(self->call_id);
+	g_free(self->slot_id);
+	self->call_id = g_strdup(call_id);
+	self->slot_id = call_id != NULL ? g_strconcat(MATRIX_RTC_APPLICATION_GAME, "#", call_id, NULL) : NULL;
+	self->game = matrix_rtc_game_details_copy(details);
+	follow_room(self, client, room, machine);
+	return self;
+}
+
+const gchar *
+matrix_rtc_session_get_application_internal(
+	MatrixRtcSession *self
+){
+	return self->application;
+}
+
+const gchar *
+matrix_rtc_session_get_call_id_internal(
+	MatrixRtcSession *self
+){
+	return self->call_id;
+}
+
+const gchar *
+matrix_rtc_session_get_slot_id_internal(
+	MatrixRtcSession *self
+){
+	return self->slot_id;
+}
+
+gboolean
+matrix_rtc_session_is_game_internal(
+	MatrixRtcSession *self
+){
+	return strcmp(self->application, MATRIX_RTC_APPLICATION_GAME) == 0;
 }
 
 /**
@@ -1208,8 +1293,8 @@ build_join_content(
 		gint64 now;
 
 		now = matrix_rtc_now_ms();
-		json_object_set_string_member(content, "application", MATRIX_RTC_APPLICATION_CALL);
-		json_object_set_string_member(content, "call_id", "");
+		json_object_set_string_member(content, "application", self->application);
+		json_object_set_string_member(content, "call_id", self->call_id);
 		json_object_set_string_member(content, "scope", "m.room");
 		json_object_set_string_member(content, "device_id", matrix_client_get_device_id(self->client));
 		json_object_set_string_member(content, "membershipID", self->member_id);
@@ -1217,7 +1302,11 @@ build_join_content(
 		 * order); expires grows so the membership outlives the call. */
 		json_object_set_int_member(content, "created_ts", self->created_ts);
 		json_object_set_int_member(content, "expires", (now - self->created_ts) + self->lifetime_ms);
-		json_object_set_string_member(content, "m.call.intent", matrix_rtc_call_intent_to_string(self->intent));
+		if (self->game != NULL)
+			json_object_set_object_member(content, MATRIX_RTC_APPLICATION_GAME,
+			                              matrix_rtc_game_details_to_json(self->game));
+		else
+			json_object_set_string_member(content, "m.call.intent", matrix_rtc_call_intent_to_string(self->intent));
 		focus = json_object_new();
 		json_object_set_string_member(focus, "type", MATRIX_RTC_TRANSPORT_LIVEKIT);
 		json_object_set_string_member(focus, "focus_selection", "oldest_membership");
@@ -1235,10 +1324,14 @@ build_join_content(
 		JsonArray *published;
 		JsonArray *can;
 
-		json_object_set_string_member(content, "slot_id", SLOT_ROOM);
+		json_object_set_string_member(content, "slot_id", self->slot_id);
 		application = json_object_new();
-		json_object_set_string_member(application, "type", MATRIX_RTC_APPLICATION_CALL);
-		json_object_set_string_member(application, "m.call.intent", matrix_rtc_call_intent_to_string(self->intent));
+		json_object_set_string_member(application, "type", self->application);
+		if (self->game != NULL)
+			json_object_set_object_member(application, MATRIX_RTC_APPLICATION_GAME,
+			                              matrix_rtc_game_details_to_json(self->game));
+		else
+			json_object_set_string_member(application, "m.call.intent", matrix_rtc_call_intent_to_string(self->intent));
 		json_object_set_object_member(content, "application", application);
 		member = json_object_new();
 		json_object_set_string_member(member, "id", self->member_id);
@@ -1271,7 +1364,7 @@ build_leave_content(
 	content = json_object_new();
 	if (self->kind == MATRIX_RTC_MEMBERSHIP_KIND_LEGACY_STATE)
 		return content;   /* {} */
-	json_object_set_string_member(content, "slot_id", SLOT_ROOM);
+	json_object_set_string_member(content, "slot_id", self->slot_id);
 	member = json_object_new();
 	json_object_set_string_member(member, "id", self->member_id);
 	json_object_set_string_member(member, "membership", "leave");
@@ -1931,6 +2024,12 @@ join_with_transports(
 		g_object_unref(task);
 		return;
 	}
+	if (self->call_id == NULL || (matrix_rtc_session_is_game_internal(self) && self->game == NULL))
+	{
+		g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not one session to join");
+		g_object_unref(task);
+		return;
+	}
 	g_set_object(&self->own_transport, chosen);
 	self->intent = j->intent;
 	self->created_ts = matrix_rtc_now_ms();
@@ -1943,7 +2042,28 @@ join_with_transports(
 		                              matrix_client_get_device_id(self->client), NULL);
 		self->identity = g_strdup(self->member_id);
 		self->state_key = g_strconcat("_", matrix_client_get_user_id(self->client), "_",
-		                              matrix_client_get_device_id(self->client), "_", MATRIX_RTC_APPLICATION_CALL, NULL);
+		                              matrix_client_get_device_id(self->client), "_", self->application, NULL);
+		if (matrix_rtc_session_is_game_internal(self))
+		{
+			g_autofree gchar *prefix = g_steal_pointer(&self->state_key);
+
+			/* a new name on the SFU each time: nobody takes what we send
+			 * now for a part of what we sent before */
+			g_free(self->member_id);
+			g_free(self->identity);
+			self->member_id = matrix_rtc_random_hex(16);
+			self->identity = matrix_rtc_hash_member_identity_internal(matrix_client_get_user_id(self->client),
+				matrix_client_get_device_id(self->client), self->member_id);
+			self->state_key = g_strconcat(prefix, "_", self->call_id, NULL);
+			if (strlen(self->state_key) > MAX_STATE_KEY_LEN)
+			{
+				g_clear_pointer(&self->state_key, g_free);
+				g_task_return_new_error(task, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT,
+				                        "The id of the game session is too long for this account's name");
+				g_object_unref(task);
+				return;
+			}
+		}
 	}
 	else
 	{
@@ -1952,6 +2072,9 @@ join_with_transports(
 		self->state_key = NULL;
 		self->identity = matrix_rtc_transport_uses_hashed_identity(chosen)
 			? matrix_rtc_hash_identity(matrix_client_get_user_id(self->client), self->member_id)
+			: matrix_rtc_session_is_game_internal(self)
+			? matrix_rtc_hash_member_identity_internal(matrix_client_get_user_id(self->client),
+			                                           matrix_client_get_device_id(self->client), self->member_id)
 			: g_strconcat(matrix_client_get_user_id(self->client), ":", matrix_client_get_device_id(self->client),
 			              NULL);
 	}
@@ -2282,6 +2405,13 @@ matrix_rtc_session_send_notification(
 	}
 	content = matrix_rtc_notification_build_content(kind, self->intent, self->own_event_id, mention_user_ids,
 	                                                mention_user_ids == NULL, 0);
+	if (matrix_rtc_session_is_game_internal(self))
+	{
+		json_object_set_string_member(content, "m.call.intent", "game");
+		json_object_set_string_member(content, "session_id", self->call_id);
+		json_object_set_object_member(content, MATRIX_RTC_APPLICATION_GAME, matrix_rtc_game_details_to_json(self->game));
+		return matrix_room_send_event(self->room, MATRIX_RTC_GAME_INVITE_TYPE, content, error);
+	}
 	return matrix_room_send_event(self->room, MATRIX_RTC_NOTIFICATION_TYPE, content, error);
 }
 

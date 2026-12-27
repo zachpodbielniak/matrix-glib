@@ -522,6 +522,8 @@ build_key_content(
 		json_object_set_string_member(content, "room_id", matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
 		json_object_set_string_member(content, "member_id", matrix_rtc_session_get_own_member_id(session));
 		json_object_set_object_member(content, "media_key", key);
+		if (matrix_rtc_session_is_game_internal(session))
+			json_object_set_string_member(content, "call_id", matrix_rtc_session_get_call_id_internal(session));
 	}
 	else
 	{
@@ -537,11 +539,11 @@ build_key_content(
 		json_object_set_object_member(content, "member", member);
 		json_object_set_string_member(content, "device_id", matrix_client_get_device_id(client));
 		json_object_set_string_member(content, "room_id", matrix_room_get_room_id(matrix_rtc_session_get_room(session)));
-		json_object_set_string_member(content, "call_id", "");
+		json_object_set_string_member(content, "call_id", matrix_rtc_session_get_call_id_internal(session));
 		json_object_set_int_member(content, "sent_ts", matrix_rtc_now_ms());
 		app = json_object_new();
-		json_object_set_string_member(app, "application", MATRIX_RTC_APPLICATION_CALL);
-		json_object_set_string_member(app, "call_id", "");
+		json_object_set_string_member(app, "application", matrix_rtc_session_get_application_internal(session));
+		json_object_set_string_member(app, "call_id", matrix_rtc_session_get_call_id_internal(session));
 		json_object_set_string_member(app, "scope", "m.room");
 		json_object_set_object_member(content, "session", app);
 	}
@@ -798,8 +800,10 @@ send_key(
 		sending->memberships = g_steal_pointer(&served);
 		sending->index = (guint)self->index;
 		content = build_key_content(self);
-		matrix_crypto_machine_send_encrypted_to_device_async(machine, devices, MATRIX_RTC_ENCRYPTION_KEYS_TYPE,
-		                                                     content, NULL, on_key_sent, sending);
+		matrix_crypto_machine_send_encrypted_to_device_async(machine, devices,
+			matrix_rtc_session_is_game_internal(self->session) ? MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE
+			                                                   : MATRIX_RTC_ENCRYPTION_KEYS_TYPE,
+			content, NULL, on_key_sent, sending);
 		matrix_rtc_json_wipe(content);
 	}
 	if (d != NULL)
@@ -1020,7 +1024,9 @@ process_key(
 		if ((claimed != NULL && strcmp(claimed, device_id) != 0) ||
 		    (matrix_rtc_json_string(content, "device_id") != NULL &&
 		     strcmp(matrix_rtc_json_string(content, "device_id"), device_id) != 0) ||
-		    (matrix_rtc_json_string(content, "call_id") != NULL && *matrix_rtc_json_string(content, "call_id") != '\0'))
+		    (matrix_rtc_json_string(content, "call_id") != NULL &&
+		     strcmp(matrix_rtc_json_string(content, "call_id"),
+		            matrix_rtc_session_get_call_id_internal(self->session)) != 0))
 		{
 			warn(self, MATRIX_ERROR_UNTRUSTED, "Refused a media key whose claimed device or call differs");
 			return VERDICT_REJECTED;
@@ -1098,8 +1104,11 @@ process_key(
 
 static gboolean
 is_key_type(
-	const gchar *type
+	MatrixRtcKeyExchange *self,
+	const gchar          *type
 ){
+	if (matrix_rtc_session_is_game_internal(self->session))
+		return g_strcmp0(type, MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE) == 0;
 	return g_strcmp0(type, MATRIX_RTC_ENCRYPTION_KEYS_TYPE) == 0 ||
 	       g_strcmp0(type, MATRIX_RTC_ENCRYPTION_KEY_TYPE_STABLE) == 0;
 }
@@ -1120,7 +1129,13 @@ on_to_device_decrypted(
 	Pending *p;
 
 	self = user_data;
-	if (!self->running || !is_key_type(event_type) || content == NULL)
+	if (!self->running || !is_key_type(self, event_type) || content == NULL)
+		return;
+	/* A device may be in several games of a room at once, and this key be
+	 * for another one: its message is that one's to judge. */
+	if (matrix_rtc_session_is_game_internal(self->session) &&
+	    g_strcmp0(matrix_rtc_json_string(content, "call_id"),
+	              matrix_rtc_session_get_call_id_internal(self->session)) != 0)
 		return;
 	device_id = matrix_device_get_device_id(device);
 	if (g_strcmp0(matrix_device_get_user_id(device), sender) != 0)
@@ -1162,7 +1177,7 @@ on_cleartext_to_device(
 	MatrixRtcKeyExchange *self;
 
 	self = user_data;
-	if (self->running && is_key_type(matrix_rtc_json_string(event, "type")))
+	if (self->running && is_key_type(self, matrix_rtc_json_string(event, "type")))
 		warn(self, MATRIX_ERROR_UNTRUSTED, "Refused a media key sent without Olm encryption");
 }
 

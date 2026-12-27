@@ -41,6 +41,7 @@
  */
 
 #include "rtc/matrix-rtc-call.h"
+#include "rtc/matrix-rtc-call-private.h"
 #include "rtc/matrix-rtc-sfu.h"
 #include "rtc/matrix-rtc-private.h"
 #include "rtc/matrix-rtc-participant-private.h"
@@ -116,6 +117,13 @@ struct _MatrixRtcCall
 	gulong                   key_set_handler;
 	gulong                   memberships_handler;
 	GCancellable            *cancellable;
+
+	/* a game session's connection (matrix-rtc-call-private.h) */
+	gboolean                 game;
+	gboolean                 voice;          /* it has a microphone and a speaker */
+	MatrixRtcData           *data;           /* while joined */
+	void                   (*data_func)(MatrixRtcData *data, gpointer user_data);
+	gpointer                 data_func_data;
 };
 
 enum
@@ -143,6 +151,7 @@ static guint signals[N_SIGNALS];
 
 G_DEFINE_FINAL_TYPE(MatrixRtcCall, matrix_rtc_call, G_TYPE_OBJECT)
 
+static void drop_data(MatrixRtcCall *self);
 static void connect_signal(MatrixRtcCall *self);
 static void connected(MatrixRtcCall *self);
 static gboolean on_join_timeout(gpointer user_data);
@@ -161,6 +170,8 @@ matrix_rtc_call_dispose(
 		g_cancellable_cancel(self->cancellable);
 	self->connect_waiting = FALSE;
 	teardown_connection(self);
+	drop_data(self);
+	self->data_func = NULL;
 	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
 	if (self->keyring != NULL)
 		g_clear_signal_handler(&self->key_set_handler, self->keyring);
@@ -375,6 +386,61 @@ set_state(
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_STATE]);
 }
 
+/* ── Game data ───────────────────────────────────────────────────────── */
+
+/* Who is heard: the session's members, under each name the SFU may give
+ * them (the ones their keys are filed under). */
+static void
+tell_members(
+	MatrixRtcCall *self
+){
+	g_autoptr(GPtrArray) identities = NULL;
+	GListModel *memberships;
+	guint i;
+	guint n;
+
+	if (self->data == NULL)
+		return;
+	identities = g_ptr_array_new_with_free_func(g_free);
+	memberships = matrix_rtc_session_get_memberships(self->session);
+	n = g_list_model_get_n_items(memberships);
+	for (i = 0; i < n; i++)
+	{
+		g_autoptr(MatrixRtcMembership) m = NULL;
+
+		m = g_list_model_get_item(memberships, i);
+		if (matrix_rtc_membership_get_livekit_identity(m) != NULL)
+			g_ptr_array_add(identities, g_strdup(matrix_rtc_membership_get_livekit_identity(m)));
+		if (matrix_rtc_membership_get_hashed_livekit_identity(m) != NULL)
+			g_ptr_array_add(identities, g_strdup(matrix_rtc_membership_get_hashed_livekit_identity(m)));
+	}
+	g_ptr_array_add(identities, NULL);
+	matrix_rtc_data_set_members(self->data, (const gchar * const *)identities->pdata);
+}
+
+/* From here on: what is sent waits for the connection, and outlives one. */
+static void
+make_data(
+	MatrixRtcCall *self
+){
+	if (!self->game)
+		return;
+	self->data = matrix_rtc_data_new(self->encrypted ? self->keyring : NULL,
+	                                 matrix_rtc_session_get_own_livekit_identity(self->session), self->encrypted);
+	tell_members(self);
+	if (self->data_func != NULL)
+		self->data_func(self->data, self->data_func_data);
+}
+
+static void
+drop_data(
+	MatrixRtcCall *self
+){
+	if (self->data != NULL)
+		matrix_rtc_data_stop(self->data);
+	g_clear_pointer(&self->data, matrix_rtc_data_unref);
+}
+
 static void
 fail(
 	MatrixRtcCall *self,
@@ -385,6 +451,7 @@ fail(
 	g_message("MatrixRTC: the call failed: %s", error->message);
 	teardown_connection(self);
 	forget_screen_share(self);
+	drop_data(self);
 	if (self->keys != NULL)
 		matrix_rtc_key_exchange_stop(self->keys);
 	if (matrix_rtc_session_is_joined(self->session))
@@ -511,6 +578,7 @@ on_memberships_changed(
 		p = g_list_model_get_item(G_LIST_MODEL(self->participants), i);
 		bind_membership(self, p);
 	}
+	tell_members(self);
 }
 
 /* Applies one ParticipantInfo (untrusted) to the model. */
@@ -565,6 +633,9 @@ on_key_set(
 	p = find_participant(self, NULL, identity, NULL);
 	if (p != NULL)
 		refresh_encryption(self, p);
+	/* packets may have been waiting for this key, or ours for one */
+	if (self->data != NULL)
+		matrix_rtc_data_wake(self->data);
 }
 
 static void
@@ -576,7 +647,7 @@ update_local_media(
 	if (self->local == NULL)
 		return;
 	video = self->intent == MATRIX_RTC_CALL_INTENT_VIDEO;
-	matrix_rtc_participant_set_local_media_internal(self->local, TRUE, self->mic_muted, video,
+	matrix_rtc_participant_set_local_media_internal(self->local, !self->game || self->voice, self->mic_muted, video,
 	                                                video && !self->camera_enabled);
 	matrix_rtc_participant_set_local_screen_share_internal(self->local, self->screen_sharing);
 }
@@ -641,6 +712,9 @@ media_sink(
 	p = find_participant(self, NULL, identity, NULL);
 	if (p == NULL)
 		return NULL;
+	/* somebody else may talk; without voice no speaker is opened for it */
+	if (self->game && !self->voice)
+		return gst_element_factory_make("fakesink", NULL);
 	/* a screen share never lands in a camera sink: its own factory, or
 	 * the default appsink */
 	if (source == MATRIX_RTC_LK_SOURCE_SCREEN_SHARE)
@@ -747,9 +821,15 @@ on_media_started(
 
 	self = user_data;
 	if (error != NULL)
+	{
 		fail(self, g_error_copy(error));
-	else
-		connected(self);
+		return;
+	}
+	/* with a track the offer follows TrackPublished; the data channels
+	 * alone are announced by nothing */
+	if (self->data != NULL && g_hash_table_size(self->pending_cids) == 0)
+		matrix_rtc_media_create_offer(self->media);
+	connected(self);
 }
 
 static void
@@ -830,13 +910,15 @@ start_media(
 	g_signal_connect(self->media, "remote-sink", G_CALLBACK(on_remote_sink), self);
 	g_signal_connect(self->media, "error", G_CALLBACK(on_media_error), self);
 	g_signal_connect(self->media, "started", G_CALLBACK(on_media_started), self);
+	if (self->data != NULL)
+		matrix_rtc_media_set_data(self->media, self->data);
 	matrix_rtc_media_set_ice_servers(self->media, join->ice_servers);
 	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_AUDIO, self->mic_muted);
 	matrix_rtc_media_set_muted(self->media, MATRIX_RTC_MEDIA_KIND_VIDEO, !self->camera_enabled);
 
 	g_hash_table_remove_all(self->pending_cids);
 	g_hash_table_remove_all(self->local_tracks);
-	kinds = self->intent == MATRIX_RTC_CALL_INTENT_VIDEO ? 2 : 1;
+	kinds = self->game && !self->voice ? 0 : self->intent == MATRIX_RTC_CALL_INTENT_VIDEO ? 2 : 1;
 	for (k = 0; k < kinds; k++)
 	{
 		g_autoptr(MatrixRtcLkRequest) request = NULL;
@@ -1221,6 +1303,18 @@ on_signal_response(
 				matrix_rtc_participant_set_speaking_internal(p, s->active, s->level);
 		}
 		break;
+	case MATRIX_RTC_LK_RESP_QUALITY:
+		for (i = 0; response->qualities != NULL && i < response->qualities->len; i++)
+		{
+			MatrixRtcLkQuality *q;
+			MatrixRtcParticipant *p;
+
+			q = g_ptr_array_index(response->qualities, i);
+			p = find_participant(self, q->sid, NULL, NULL);
+			if (p != NULL)
+				matrix_rtc_participant_set_quality_internal(p, (gint)q->quality);
+		}
+		break;
 	case MATRIX_RTC_LK_RESP_LEAVE:
 		if (response->leave.action == MATRIX_RTC_LK_LEAVE_DISCONNECT && !response->leave.can_reconnect)
 		{
@@ -1424,6 +1518,7 @@ on_session_joined(
 		return;
 	}
 	g_set_object(&self->transport, transport);   /* reconnections ask it again */
+	make_data(self);
 	/* Listen for media keys now, not after the SFU token: the others send
 	 * theirs as soon as they see our membership, and a key that arrived
 	 * before the exchange ran was dropped (Element Call's, in about one
@@ -1462,6 +1557,64 @@ trust_of_policy(
 	}
 }
 
+/* A call on @session (transfer full). */
+static MatrixRtcCall *
+new_on_session(
+	MatrixClient        *client,
+	MatrixRoom          *room,
+	MatrixCryptoMachine *machine,
+	MatrixRtcSession    *session
+){
+	MatrixRtcCall *self;
+
+	self = g_object_new(MATRIX_RTC_TYPE_CALL, NULL);
+	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
+	self->client = g_object_ref(client);
+	self->room = g_object_ref(room);
+	self->session = session;
+	self->keyring = matrix_rtc_keyring_new();
+	self->keys = matrix_rtc_key_exchange_new(self->session, self->keyring);
+	if (machine != NULL)
+		matrix_rtc_key_exchange_set_device_trust(self->keys, trust_of_policy(machine));
+	self->key_set_handler = g_signal_connect(self->keyring, "key-set", G_CALLBACK(on_key_set), self);
+	self->memberships_handler = g_signal_connect(self->session, "memberships-changed",
+	                                             G_CALLBACK(on_memberships_changed), self);
+	return self;
+}
+
+MatrixRtcCall *
+matrix_rtc_call_new_for_game_internal(
+	MatrixRtcSession    *session,
+	MatrixCryptoMachine *machine,
+	gboolean             voice
+){
+	MatrixRtcCall *self;
+
+	g_return_val_if_fail(matrix_rtc_session_is_game_internal(session), NULL);
+	self = new_on_session(matrix_rtc_session_get_client(session), matrix_rtc_session_get_room(session), machine,
+	                      g_object_ref(session));
+	self->game = TRUE;
+	self->voice = voice;
+	return self;
+}
+
+MatrixRtcData *
+matrix_rtc_call_get_data_internal(
+	MatrixRtcCall *self
+){
+	return self->data;
+}
+
+void
+matrix_rtc_call_set_data_func_internal(
+	MatrixRtcCall *self,
+	void         (*func)(MatrixRtcData *data, gpointer user_data),
+	gpointer       user_data
+){
+	self->data_func = func;
+	self->data_func_data = user_data;
+}
+
 /**
  * matrix_rtc_call_new:
  * @client: a logged-in #MatrixClient
@@ -1483,23 +1636,9 @@ matrix_rtc_call_new(
 	MatrixRoom          *room,
 	MatrixCryptoMachine *machine
 ){
-	MatrixRtcCall *self;
-
 	g_return_val_if_fail(MATRIX_IS_CLIENT(client), NULL);
 	g_return_val_if_fail(MATRIX_IS_ROOM(room), NULL);
-	self = g_object_new(MATRIX_RTC_TYPE_CALL, NULL);
-	matrix_context_adopt(G_OBJECT(self), matrix_client_get_main_context(client));
-	self->client = g_object_ref(client);
-	self->room = g_object_ref(room);
-	self->session = matrix_rtc_session_new(client, room, machine);
-	self->keyring = matrix_rtc_keyring_new();
-	self->keys = matrix_rtc_key_exchange_new(self->session, self->keyring);
-	if (machine != NULL)
-		matrix_rtc_key_exchange_set_device_trust(self->keys, trust_of_policy(machine));
-	self->key_set_handler = g_signal_connect(self->keyring, "key-set", G_CALLBACK(on_key_set), self);
-	self->memberships_handler = g_signal_connect(self->session, "memberships-changed",
-	                                             G_CALLBACK(on_memberships_changed), self);
-	return self;
+	return new_on_session(client, room, machine, matrix_rtc_session_new(client, room, machine));
 }
 
 /**
@@ -1546,7 +1685,8 @@ matrix_rtc_call_join_async(
 	g_clear_error(&self->error);
 	error = NULL;
 	if (!check_direct_media(self, &error) || !matrix_rtc_init(&error) ||
-	    (self->media_enabled && !matrix_rtc_media_is_available(&error)))
+	    (self->media_enabled &&
+	     !(self->game ? matrix_rtc_media_is_data_available(&error) : matrix_rtc_media_is_available(&error))))
 	{
 		g_task_return_error(task, g_error_copy(error));
 		g_object_unref(task);
@@ -1645,6 +1785,7 @@ matrix_rtc_call_leave_async(
 	g_clear_handle_id(&self->reconnect_source, matrix_source_remove);
 	teardown_connection(self);
 	forget_screen_share(self);
+	drop_data(self);
 	matrix_rtc_key_exchange_stop(self->keys);
 	if (self->join_task != NULL)
 	{

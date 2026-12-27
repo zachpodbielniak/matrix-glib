@@ -9,6 +9,7 @@
 
 #include <gst/gst.h>
 #include <gst/sdp/sdp.h>
+#include "rtc/matrix-rtc-data-private.h"
 #include "rtc/matrix-rtc-types.h"
 #include "rtc/matrix-rtc-keyring.h"
 #include "rtc/matrix-rtc-proto-private.h"
@@ -57,6 +58,25 @@ matrix_rtc_media_set_sink_func(
 	MatrixRtcMedia         *self,
 	MatrixRtcMediaSinkFunc  func,
 	gpointer                user_data
+);
+
+/* As matrix_rtc_media_is_available(), for data channels too. */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_media_is_data_available(
+	GError **error
+);
+
+/*
+ * matrix_rtc_media_set_data:
+ * Carries @data over this connection: once it runs, the publisher gets
+ * LiveKit's two data channels (before "started", so that the first offer
+ * has them), and what comes on the subscriber's goes to @data.  Before
+ * matrix_rtc_media_start().
+ */
+G_GNUC_INTERNAL void
+matrix_rtc_media_set_data(
+	MatrixRtcMedia *self,
+	MatrixRtcData  *data
 );
 
 G_GNUC_INTERNAL void

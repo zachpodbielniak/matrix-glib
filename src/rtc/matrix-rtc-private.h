@@ -17,6 +17,9 @@
 #include <matrix-glib.h>
 #include "rtc/matrix-rtc-types.h"
 #include "rtc/matrix-rtc-transport.h"
+#include "rtc/matrix-rtc-membership.h"
+#include "rtc/matrix-rtc-notification.h"
+#include "rtc/matrix-rtc-session.h"
 
 G_BEGIN_DECLS
 
@@ -155,6 +158,120 @@ matrix_rtc_aes_gcm_decrypt(
 	gsize         len,
 	const guint8  tag[16],
 	guint8       *plaintext
+);
+
+/* ── Game sessions ───────────────────────────────────────────────────── */
+
+/* What the membership of a game session says about the game. */
+typedef struct
+{
+	gchar *game;          /* a namespaced id of the game */
+	gchar *version;       /* of the game's protocol; peers must have the same */
+	guint  max_players;   /* 0: no limit */
+} MatrixRtcGameDetails;
+
+G_GNUC_INTERNAL MatrixRtcGameDetails *
+matrix_rtc_game_details_new(
+	const gchar *game,
+	const gchar *version,
+	guint        max_players
+);
+
+G_GNUC_INTERNAL MatrixRtcGameDetails *
+matrix_rtc_game_details_copy(
+	const MatrixRtcGameDetails *details
+);
+
+G_GNUC_INTERNAL void
+matrix_rtc_game_details_free(
+	MatrixRtcGameDetails *details
+);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixRtcGameDetails, matrix_rtc_game_details_free)
+
+/* The details in @object's %MATRIX_RTC_APPLICATION_GAME member (untrusted),
+ * or %NULL. */
+G_GNUC_INTERNAL MatrixRtcGameDetails *
+matrix_rtc_game_details_parse(
+	JsonObject *object
+);
+
+G_GNUC_INTERNAL JsonObject *
+matrix_rtc_game_details_to_json(
+	const MatrixRtcGameDetails *details
+);
+
+/* A game id or a version: printable, without spaces, of a sane length. */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_game_id_is_valid(
+	const gchar *id
+);
+
+/* As matrix_rtc_game_id_is_valid(), and not a name of the call's slot. */
+G_GNUC_INTERNAL gboolean
+matrix_rtc_game_session_id_is_valid(
+	const gchar *id
+);
+
+G_GNUC_INTERNAL const MatrixRtcGameDetails *
+matrix_rtc_membership_get_game_details_internal(
+	MatrixRtcMembership *self
+);
+
+/* The game session an invitation is to, and its game; %NULL for a call's. */
+G_GNUC_INTERNAL const gchar *
+matrix_rtc_notification_get_session_id_internal(
+	MatrixRtcNotification *self
+);
+
+G_GNUC_INTERNAL const MatrixRtcGameDetails *
+matrix_rtc_notification_get_game_details_internal(
+	MatrixRtcNotification *self
+);
+
+/*
+ * matrix_rtc_session_new_for_game_internal:
+ * @call_id: (nullable): the id of the game session, or %NULL to follow
+ *   every game session of the room (such a session cannot be joined)
+ * @details: (nullable): what our membership says of the game
+ */
+G_GNUC_INTERNAL MatrixRtcSession *
+matrix_rtc_session_new_for_game_internal(
+	MatrixClient               *client,
+	MatrixRoom                 *room,
+	MatrixCryptoMachine        *machine,
+	const gchar                *call_id,
+	const MatrixRtcGameDetails *details
+);
+
+/* The session's application, call id ("" for the room's call) and slot. */
+G_GNUC_INTERNAL const gchar *
+matrix_rtc_session_get_application_internal(
+	MatrixRtcSession *self
+);
+
+G_GNUC_INTERNAL const gchar *
+matrix_rtc_session_get_call_id_internal(
+	MatrixRtcSession *self
+);
+
+G_GNUC_INTERNAL const gchar *
+matrix_rtc_session_get_slot_id_internal(
+	MatrixRtcSession *self
+);
+
+G_GNUC_INTERNAL gboolean
+matrix_rtc_session_is_game_internal(
+	MatrixRtcSession *self
+);
+
+/* lk-jwt-service's identity for `/get_token`: matrix_rtc_hash_identity()
+ * of three strings: user id, device id, member id. */
+G_GNUC_INTERNAL gchar *
+matrix_rtc_hash_member_identity_internal(
+	const gchar *user_id,
+	const gchar *device_id,
+	const gchar *member_id
 );
 
 /* ── Misc ─────────────────────────────────────────────────────────────── */

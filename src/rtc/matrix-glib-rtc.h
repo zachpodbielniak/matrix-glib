@@ -27,6 +27,8 @@
 #include "rtc/matrix-rtc-frame-crypto.h"
 #include "rtc/matrix-rtc-participant.h"
 #include "rtc/matrix-rtc-call.h"
+#include "rtc/matrix-rtc-game-lobby.h"
+#include "rtc/matrix-rtc-game-session.h"
 
 #undef MATRIX_RTC_INSIDE
 

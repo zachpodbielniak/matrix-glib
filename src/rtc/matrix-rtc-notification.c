@@ -33,6 +33,8 @@ struct _MatrixRtcNotification
 	gint64                     expires_ts;
 	gchar                    **mentions;
 	gboolean                   mention_room;
+	gchar                     *session_id;     /* of an invitation to a game */
+	MatrixRtcGameDetails      *game;
 };
 
 G_DEFINE_FINAL_TYPE(MatrixRtcNotification, matrix_rtc_notification, G_TYPE_OBJECT)
@@ -48,6 +50,8 @@ matrix_rtc_notification_finalize(
 	g_free(self->event_id);
 	g_free(self->member_event_id);
 	g_strfreev(self->mentions);
+	g_free(self->session_id);
+	matrix_rtc_game_details_free(self->game);
 	G_OBJECT_CLASS(matrix_rtc_notification_parent_class)->finalize(object);
 }
 
@@ -67,7 +71,8 @@ matrix_rtc_notification_init(
 /**
  * matrix_rtc_notification_new_from_event:
  * @event: an `org.matrix.msc4075.rtc.notification` (or `m.rtc.notification`)
- *   room event, decrypted
+ *   room event, or an invitation to a game (%MATRIX_RTC_GAME_INVITE_TYPE),
+ *   decrypted
  * @error: return location for a #GError
  *
  * Parses a call notification (untrusted).  Fails with
@@ -91,12 +96,14 @@ matrix_rtc_notification_new_from_event(
 	gint64 sender_ts;
 	gint64 lifetime;
 	gint64 start;
+	gboolean game;
 	GPtrArray *list;
 	guint i;
 
 	g_return_val_if_fail(MATRIX_IS_EVENT(event), NULL);
 	type = matrix_event_get_event_type(event);
-	if (g_strcmp0(type, MATRIX_RTC_NOTIFICATION_TYPE) != 0 && g_strcmp0(type, "m.rtc.notification") != 0)
+	game = g_strcmp0(type, MATRIX_RTC_GAME_INVITE_TYPE) == 0;
+	if (!game && g_strcmp0(type, MATRIX_RTC_NOTIFICATION_TYPE) != 0 && g_strcmp0(type, "m.rtc.notification") != 0)
 	{
 		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Not a call notification");
 		return NULL;
@@ -110,6 +117,16 @@ matrix_rtc_notification_new_from_event(
 		return NULL;
 	}
 	self = g_object_new(MATRIX_RTC_TYPE_NOTIFICATION, NULL);
+	if (game)
+	{
+		self->session_id = g_strdup(matrix_rtc_json_string(content, "session_id"));
+		self->game = matrix_rtc_game_details_parse(content);
+		if (!matrix_rtc_game_session_id_is_valid(self->session_id) || self->game == NULL)
+		{
+			g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Malformed invitation to a game");
+			return NULL;
+		}
+	}
 	self->sender = g_strdup(matrix_event_get_sender(event));
 	self->event_id = g_strdup(matrix_event_get_event_id(event));
 	self->kind = strcmp(kind, "ring") == 0 ? MATRIX_RTC_NOTIFICATION_KIND_RING : MATRIX_RTC_NOTIFICATION_KIND_NOTIFICATION;
@@ -230,6 +247,20 @@ matrix_rtc_decline_build_content(
 	json_object_set_string_member(relates, "event_id", notification_event_id);
 	json_object_set_object_member(content, "m.relates_to", relates);
 	return content;
+}
+
+const gchar *
+matrix_rtc_notification_get_session_id_internal(
+	MatrixRtcNotification *self
+){
+	return self->session_id;
+}
+
+const MatrixRtcGameDetails *
+matrix_rtc_notification_get_game_details_internal(
+	MatrixRtcNotification *self
+){
+	return self->game;
 }
 
 /**

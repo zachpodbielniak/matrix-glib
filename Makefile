@@ -208,9 +208,12 @@ RTC_SOURCES = \
 	src/rtc/matrix-rtc-proto.c \
 	src/rtc/matrix-rtc-livekit.c \
 	src/rtc/matrix-rtc-bwe.c \
+	src/rtc/matrix-rtc-data.c \
 	src/rtc/matrix-rtc-media.c \
 	src/rtc/matrix-rtc-participant.c \
-	src/rtc/matrix-rtc-call.c
+	src/rtc/matrix-rtc-call.c \
+	src/rtc/matrix-rtc-game-lobby.c \
+	src/rtc/matrix-rtc-game-session.c
 
 RTC_PUBLIC_HEADERS = \
 	src/rtc/matrix-glib-rtc.h \
@@ -224,7 +227,9 @@ RTC_PUBLIC_HEADERS = \
 	src/rtc/matrix-rtc-key-exchange.h \
 	src/rtc/matrix-rtc-frame-crypto.h \
 	src/rtc/matrix-rtc-participant.h \
-	src/rtc/matrix-rtc-call.h
+	src/rtc/matrix-rtc-call.h \
+	src/rtc/matrix-rtc-game-lobby.h \
+	src/rtc/matrix-rtc-game-session.h
 
 GENERATED_HEADERS = $(OUTDIR)/matrix-version-generated.h
 
@@ -244,6 +249,11 @@ ifeq ($(RTC),1)
 TEST_SOURCES += $(RTC_TEST_SOURCES)
 endif
 TEST_BINS    = $(patsubst tests/%.c,$(OUTDIR)/tests/%,$(TEST_SOURCES))
+# The example programs use the RTC library; `make tests` builds them, so
+# that they cannot rot, and test-integration plays with them.
+ifeq ($(RTC),1)
+EXAMPLE_BINS = $(patsubst examples/%.c,$(OUTDIR)/examples/%,$(wildcard examples/*.c))
+endif
 
 .DEFAULT_GOAL := all
 
@@ -390,7 +400,7 @@ $(RTC_TYPELIB_FILE): $(RTC_GIR_FILE)
 # keyring or config.  The run then insists every test binary that exists
 # actually ran: a binary that failed to link must not look like a pass.
 .PHONY: tests test  ## Build and run the hermetic test suite (test is an alias)
-tests test: $(TEST_BINS)
+tests test: $(TEST_BINS) $(EXAMPLE_BINS)
 	@bash tests/test-http-constructors.sh
 	@bash tests/test-source-helpers.sh
 	@bash tests/test-build-order.sh
@@ -411,6 +421,15 @@ tests test: $(TEST_BINS)
 ifneq ($(RTC),1)
 	@echo "tests: RTC=0: skipped the MatrixRTC suites ($(notdir $(basename $(RTC_TEST_SOURCES))))"
 endif
+
+.PHONY: examples  ## Build the example programs (needs RTC=1)
+examples: $(EXAMPLE_BINS)
+
+# Real servers in rootless podman, on loopback; skips with a reason when
+# something it needs is missing.
+.PHONY: test-integration  ## Play a game through a real LiveKit server (podman)
+test-integration: $(EXAMPLE_BINS)
+	MATRIX_TEST_INTEGRATION=1 MATRIX_BUILD_DIR=$(OUTDIR) bash tests/integration-rtc-game.sh
 
 # ── Install ────────────────────────────────────────────────────────────
 .PHONY: install  ## Install library, headers, pkg-config file and GIR under PREFIX

@@ -90,6 +90,7 @@ make help                           # list targets and options
 
 - Options: `DEBUG=1`, `ASAN=1`, `UBSAN=1`, `GIR=0|1`, `RTC=0|1`, `PREFIX=/path`, `ORM_GLIB_DIR=/path`, `VODOZEMAC_DIR=/path`, `CARGO=/path/to/cargo`.
 - `RTC` (auto-detected from pkg-config) builds the optional MatrixRTC library `libmatrix-glib-rtc-1.0` (`src/rtc/`, header `matrix-glib-rtc.h`, GIR `MatrixRtc-1.0`, `make rtc`) and its `tests/test-rtc-*.c` suites; `RTC=0` skips them. The core library must never depend on GStreamer: only `src/rtc/` includes GStreamer headers, and it uses the core's public API only. Release gate with RTC: `make clean all && make tests` (RTC auto), `make RTC=0 clean all tests`, the sanitizer build, `make GIR=1 gir`, `make docs-check`.
+- `make examples` builds `examples/` (RTC=1; `make tests` does too). `make test-integration` plays a game and holds a call through a real LiveKit in podman; run it when `src/rtc/` changes, since no hermetic test sees what a real SFU does.
 - Output goes to `build/release/` or `build/debug/`. Objects rebuild when flags change (a flags stamp), so switching `ASAN` on and off is safe.
 - `CARGO` defaults to `/usr/bin/cargo` when it exists, because a `cargo` earlier on `PATH` may be a distrobox/container wrapper that cannot see this tree or builds for the wrong root. Override with `CARGO=` only deliberately.
 - `install-deps` and `list-deps` are dispatched before `config.mk` runs `pkg-config`, so they work on a machine with nothing installed. On an immutable host (Silverblue, Immutablue, Hyacinth Macaw) use `make list-deps` and add the packages to the image build.
@@ -140,7 +141,8 @@ src/rtc/                            the optional MatrixRTC library (libmatrix-gl
                                     MatrixRtcCall, MatrixRtcSession, memberships, transports, SFU tokens, ringing,
                                     MatrixRtcKeyExchange/MatrixRtcKeyring (Olm media keys), LiveKit frame crypto
                                     and GStreamer elements, hand-written LiveKit protobuf + WebSocket client,
-                                    webrtcbin media engine; private helpers in matrix-rtc-*-private.h
+                                    webrtcbin media engine; games (MatrixRtcGameSession/Lobby, the encrypted data
+                                    engine in matrix-rtc-data.c); private helpers in matrix-rtc-*-private.h
 tests/                              GTest suites (test-*.c are picked up automatically; test-rtc-*.c only with RTC=1);
                                     mock-homeserver.{h,c}: in-process SoupServer, #included by suites;
                                     mock-e2ee.c: stateful multi-device homeserver (keys, to-device, rooms,

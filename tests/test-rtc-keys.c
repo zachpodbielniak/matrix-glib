@@ -16,6 +16,7 @@
 
 #include "mock-e2ee.c"
 #include "matrix-glib-rtc.h"
+#include "rtc/matrix-rtc-private.h"
 
 #define E2EE_USER_C "@carol:example.org"
 
@@ -1281,6 +1282,170 @@ test_sticky_old_index_pending(void)
 	call_teardown(&c);
 }
 
+/* ── Games ───────────────────────────────────────────────────────────── */
+
+/* @m's part in one game session. */
+typedef struct
+{
+	Member               *m;
+	MatrixRtcSession     *session;
+	MatrixRtcKeyring     *keyring;
+	MatrixRtcKeyExchange *keys;
+	const gchar          *identity;
+} Player;
+
+static void
+player_start(
+	Player      *p,
+	Member      *m,
+	const gchar *session_id
+){
+	g_autoptr(MatrixRtcGameDetails) details = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	details = matrix_rtc_game_details_new("org.example.chess", "1", 0);
+	p->m = m;
+	p->session = matrix_rtc_session_new_for_game_internal(m->device->client,
+		matrix_client_get_room(m->device->client, E2EE_ROOM), m->device->machine, session_id, details);
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_livekit("https://jwt.example.org"));
+	matrix_rtc_session_join_async(p->session, MATRIX_RTC_CALL_INTENT_AUDIO, transports, NULL, mock_store_result,
+	                              &result);
+	mock_await(&result);
+	g_assert_true(matrix_rtc_session_join_finish(p->session, result, &error));
+	g_assert_no_error(error);
+	p->identity = matrix_rtc_session_get_own_livekit_identity(p->session);
+	p->keyring = matrix_rtc_keyring_new();
+	p->keys = matrix_rtc_key_exchange_new(p->session, p->keyring);
+	g_object_set(p->keys, "delay-before-use-ms", 50, "grace-period-ms", 300, NULL);
+}
+
+static void
+player_free(
+	Player *p
+){
+	matrix_rtc_key_exchange_stop(p->keys);
+	g_clear_object(&p->keys);
+	g_clear_object(&p->keyring);
+	g_clear_object(&p->session);
+}
+
+/* A key of @from for the game session @call_id, sent to @to. */
+static void
+send_game_key(
+	Player      *from,
+	Member      *to,
+	const gchar *type,
+	const gchar *call_id,
+	gint64       index
+){
+	g_autoptr(JsonObject) content = NULL;
+	g_autoptr(GPtrArray) devices = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+	E2eeDevice *device;
+
+	device = from->m->device;
+	content = legacy_key_content(E2EE_ROOM, matrix_rtc_session_get_own_member_id(from->session), device->device_id,
+	                             index, KEY16);
+	json_object_set_string_member(content, "call_id", call_id);
+	devices = g_ptr_array_new();
+	g_ptr_array_add(devices, matrix_crypto_machine_get_device(device->machine, to->device->user_id,
+	                                                          to->device->device_id));
+	matrix_crypto_machine_send_encrypted_to_device_async(device->machine, devices, type, content, NULL,
+	                                                     mock_store_result, &result);
+	mock_await(&result);
+	g_assert_true(matrix_crypto_machine_send_encrypted_to_device_finish(device->machine, result, &error));
+	g_assert_no_error(error);
+}
+
+/* Two devices in a call and two games of one room at once: every key goes
+ * to its own session, and a key for another one is not taken. */
+static void
+test_games_apart(void)
+{
+	static const gchar * const ids[] = { "match1", "match2" };
+	Call c;
+	Member *joined[2];
+	Player alice[2];
+	Player bob[2];
+	g_autofree gchar *call_id = NULL;
+	GString *events;
+	guint i;
+
+	call_setup(&c, TRUE, FALSE);
+	joined[0] = &c.alice;
+	joined[1] = &c.bob;
+	share_memberships(&c, joined, 2);
+	events = g_string_new(NULL);
+	for (i = 0; i < 2; i++)
+	{
+		Player *both[2];
+		guint k;
+
+		player_start(&alice[i], &c.alice, ids[i]);
+		player_start(&bob[i], &c.bob, ids[i]);
+		both[0] = &alice[i];
+		both[1] = &bob[i];
+		for (k = 0; k < 2; k++)
+		{
+			E2eeDevice *d;
+
+			d = both[k]->m->device;
+			g_string_append_printf(events, "%s{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":"
+				"\"_%s_%s_com.podbielniak.game_%s\",\"sender\":\"%s\",\"event_id\":\"$g%u%u\","
+				"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"application\":\"com.podbielniak.game\","
+				"\"call_id\":\"%s\",\"device_id\":\"%s\",\"membershipID\":\"%s\",\"expires\":3600000,"
+				"\"com.podbielniak.game\":{\"game_id\":\"org.example.chess\",\"version\":\"1\"},"
+				"\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\"}],"
+				"\"focus_active\":{\"type\":\"livekit\",\"focus_selection\":\"oldest_membership\"}}}",
+				events->len > 0 ? "," : "", d->user_id, d->device_id, ids[i], d->user_id, i, k,
+				g_get_real_time() / 1000 - 100, ids[i], d->device_id,
+				matrix_rtc_session_get_own_member_id(both[k]->session));
+		}
+	}
+	deliver_state(&c.alice, events->str);
+	deliver_state(&c.bob, events->str);
+	g_string_free(events, TRUE);
+	start_keys(&c.alice);
+	start_keys(&c.bob);
+	for (i = 0; i < 2; i++)
+	{
+		g_assert_true(matrix_rtc_key_exchange_start(alice[i].keys, NULL));
+		g_assert_true(matrix_rtc_key_exchange_start(bob[i].keys, NULL));
+	}
+	sync_all(&c);
+	call_id = identity_of(&c.alice);
+	for (i = 0; i < 2; i++)
+	{
+		g_assert_true(matrix_rtc_keyring_has_key(bob[i].keyring, alice[i].identity, 0));
+		g_assert_true(matrix_rtc_keyring_has_key(alice[i].keyring, bob[i].identity, 0));
+		g_assert_false(matrix_rtc_keyring_has_key(bob[i].keyring, alice[1 - i].identity, 0));
+		g_assert_false(matrix_rtc_keyring_has_key(bob[i].keyring, call_id, 0));
+		g_assert_false(matrix_rtc_keyring_has_key(c.bob.keyring, alice[i].identity, 0));
+	}
+	g_assert_true(matrix_rtc_keyring_has_key(c.bob.keyring, call_id, 0));
+	g_assert_cmpuint(c.bob.warnings, ==, 0);
+
+	/* for the other game; as a call's key; and right */
+	send_game_key(&alice[0], &c.bob, MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE, "match2", 7);
+	send_game_key(&alice[0], &c.bob, MATRIX_RTC_ENCRYPTION_KEYS_TYPE, "match1", 8);
+	send_game_key(&alice[0], &c.bob, MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE, "match1", 9);
+	sync_all(&c);
+	g_assert_false(matrix_rtc_keyring_has_key(bob[0].keyring, alice[0].identity, 7));
+	g_assert_false(matrix_rtc_keyring_has_key(bob[1].keyring, alice[0].identity, 7));
+	g_assert_false(matrix_rtc_keyring_has_key(bob[0].keyring, alice[0].identity, 8));
+	g_assert_true(matrix_rtc_keyring_has_key(bob[0].keyring, alice[0].identity, 9));
+	for (i = 0; i < 2; i++)
+	{
+		player_free(&alice[i]);
+		player_free(&bob[i]);
+	}
+	call_teardown(&c);
+}
+
 int
 main(
 	int    argc,
@@ -1306,5 +1471,6 @@ main(
 	g_test_add_func("/rtc/keys/index-wraparound", test_index_wraparound);
 	g_test_add_func("/rtc/keys/requirements", test_requirements);
 	g_test_add_func("/rtc/keys/sticky-old-index-pending", test_sticky_old_index_pending);
+	g_test_add_func("/rtc/keys/games-apart", test_games_apart);
 	return g_test_run();
 }

@@ -37,6 +37,7 @@ Contributors and agents should read [[file:../AGENTS.md][AGENTS.md]] first; it h
   - [[file:e2ee/backup.org][backup.org]] — key backup.
   - [[file:e2ee/verification.org][verification.org]] — SAS (=matrix-verification-request.h=), QR payloads (=matrix-qr-code.h=).
 - [[file:rtc/index.org][MatrixRTC calls]] — the optional =libmatrix-glib-rtc-1.0= library (=matrix-glib-rtc.h=, built with =RTC=1=): =MatrixRtcCall= (=matrix-rtc-call.h=), =MatrixRtcSession= (=matrix-rtc-session.h=), memberships (=matrix-rtc-membership.h=), transports (=matrix-rtc-transport.h=), SFU tokens (=matrix-rtc-sfu.h=), ringing (=matrix-rtc-notification.h=), media key exchange (=matrix-rtc-key-exchange.h=, =matrix-rtc-keyring.h=), LiveKit frame encryption (=matrix-rtc-frame-crypto.h=), participants (=matrix-rtc-participant.h=), types (=matrix-rtc-types.h=); interoperability status.
+- [[file:rtc/game-data.org][Realtime game data]] — multiplayer sessions over the same library: =MatrixRtcGameSession=, =MatrixRtcDataChannel=, =MatrixRtcGamePeer= (=matrix-rtc-game-session.h=) and =MatrixRtcGameLobby= (=matrix-rtc-game-lobby.h=).
 - [[file:games/index.org][Game primitives]] — salted commitments, CSPRNG shuffles and the SRA commutative cipher for games played over events (=matrix-game-crypto.h=, =MatrixGameSraKey=).
 - [[file:security/index.org][Security]]
   - [[file:security/threat-model.org][threat-model.org]] — assets, adversaries, trust boundaries.

@@ -605,3 +605,97 @@ matrix_rtc_room_user_is_known(
 ){
 	return room != NULL && user_id != NULL && matrix_room_get_member(room, user_id) != NULL;
 }
+
+/* ── Game sessions ───────────────────────────────────────────────────── */
+
+/* More players than this nobody means; the SFU has a limit of its own. */
+#define MAX_PLAYERS (1024)
+
+gboolean
+matrix_rtc_game_id_is_valid(
+	const gchar *id
+){
+	const gchar *p;
+
+	if (!matrix_rtc_is_bounded_string(id, MATRIX_RTC_GAME_MAX_ID_LEN))
+		return FALSE;
+	/* no '#': it divides a slot id (MSC4143) */
+	for (p = id; *p != '\0'; p++)
+		if (!g_ascii_isgraph(*p) || *p == '#')
+			return FALSE;
+	return TRUE;
+}
+
+gboolean
+matrix_rtc_game_session_id_is_valid(
+	const gchar *id
+){
+	/* "room" is how a slot id spells an empty call id, and Element Call's
+	 * SDK compares that id alone, without the application: a game called
+	 * "ROOM" would be shown as people in the room's call */
+	return matrix_rtc_game_id_is_valid(id) && g_ascii_strcasecmp(id, "room") != 0;
+}
+
+MatrixRtcGameDetails *
+matrix_rtc_game_details_new(
+	const gchar *game,
+	const gchar *version,
+	guint        max_players
+){
+	MatrixRtcGameDetails *details;
+
+	details = g_new0(MatrixRtcGameDetails, 1);
+	details->game = g_strdup(game);
+	details->version = g_strdup(version);
+	details->max_players = max_players;
+	return details;
+}
+
+MatrixRtcGameDetails *
+matrix_rtc_game_details_copy(
+	const MatrixRtcGameDetails *details
+){
+	return details != NULL ? matrix_rtc_game_details_new(details->game, details->version, details->max_players) : NULL;
+}
+
+void
+matrix_rtc_game_details_free(
+	MatrixRtcGameDetails *details
+){
+	if (details == NULL)
+		return;
+	g_free(details->game);
+	g_free(details->version);
+	g_free(details);
+}
+
+MatrixRtcGameDetails *
+matrix_rtc_game_details_parse(
+	JsonObject *object
+){
+	JsonObject *game;
+	gint64 max;
+
+	game = matrix_rtc_json_object(object, MATRIX_RTC_APPLICATION_GAME);
+	if (!matrix_rtc_game_id_is_valid(matrix_rtc_json_string(game, "game_id")) ||
+	    !matrix_rtc_game_id_is_valid(matrix_rtc_json_string(game, "version")))
+		return NULL;
+	if (!matrix_rtc_json_int(game, "max_players", &max) || max < 0)
+		max = 0;
+	return matrix_rtc_game_details_new(matrix_rtc_json_string(game, "game_id"), matrix_rtc_json_string(game, "version"),
+	                                   (guint)MIN(max, MAX_PLAYERS));
+}
+
+JsonObject *
+matrix_rtc_game_details_to_json(
+	const MatrixRtcGameDetails *details
+){
+	JsonObject *object;
+
+	object = json_object_new();
+	json_object_set_string_member(object, "game_id", details->game);
+	json_object_set_string_member(object, "version", details->version);
+	if (details->max_players > 0)
+		json_object_set_int_member(object, "max_players", details->max_players);
+	return object;
+}

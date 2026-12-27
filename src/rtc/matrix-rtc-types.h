@@ -73,6 +73,39 @@ G_BEGIN_DECLS
 #define MATRIX_RTC_APPLICATION_CALL "m.call"
 
 /**
+ * MATRIX_RTC_APPLICATION_GAME:
+ *
+ * The MatrixRTC application of a #MatrixRtcGameSession.  No MSC defines
+ * one for games, so this is a namespaced name of our own.
+ */
+#define MATRIX_RTC_APPLICATION_GAME "com.podbielniak.game"
+
+/**
+ * MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE:
+ *
+ * The to-device type the keys of a game session travel under.  Not
+ * %MATRIX_RTC_ENCRYPTION_KEYS_TYPE: call clients do not look at the slot
+ * a key is for, and would put a game's key in the place of the call's.
+ */
+#define MATRIX_RTC_GAME_ENCRYPTION_KEYS_TYPE "com.podbielniak.game.encryption_keys"
+
+/**
+ * MATRIX_RTC_GAME_INVITE_TYPE:
+ *
+ * The room event type of an invitation to a game session.  Its content is
+ * that of an MSC4075 notification, but not its type: call clients show
+ * every one of those as a call.
+ */
+#define MATRIX_RTC_GAME_INVITE_TYPE "com.podbielniak.game.notification"
+
+/**
+ * MATRIX_RTC_GAME_MAX_ID_LEN:
+ *
+ * The longest game id, game version or game session id, in bytes.
+ */
+#define MATRIX_RTC_GAME_MAX_ID_LEN (64)
+
+/**
  * MATRIX_RTC_MEDIA_KEY_LEN:
  *
  * Length in bytes of the media keys this library generates (MSC4143

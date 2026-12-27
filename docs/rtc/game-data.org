@@ -1,0 +1,171 @@
+#+title: Realtime game data over MatrixRTC
+#+description: MatrixRtcGameSession, its channels and peers, and MatrixRtcGameLobby: multiplayer games whose players exchange positions and moves in milliseconds
+#+authors: Zach Podbielniak
+#+created: 2026-12-27
+
+* What it is for
+
+A room event takes a hundred milliseconds or more to reach the others, is kept for ever and counts against rate limits. That suits chess. It does not suit a game in which everybody's position changes sixty times a second. =MatrixRtcGameSession= (=matrix-rtc-game-session.h=) gives such a game what a call already has, a LiveKit server (SFU) that forwards packets between the members of a room, without the sound: the players exchange small messages over WebRTC data channels, encrypted with keys only they have. [[file:../games/index.org][Game primitives]] says when to use which.
+
+It needs the same servers as a call and nothing more: a homeserver, LiveKit and =lk-jwt-service= ("Transports and discovery" in [[file:index.org][rtc]]). It is in the optional library, =libmatrix-glib-rtc-1.0=.
+
+* Quick start
+
+#+begin_src C
+static void
+on_joined(
+	GObject      *source,
+	GAsyncResult *result,
+	gpointer      user_data
+){
+	g_autoptr(GError) error = NULL;
+
+	if (!matrix_rtc_game_session_join_finish(MATRIX_RTC_GAME_SESSION(source), result, &error))
+		g_warning("Cannot play: %s", error->message);
+}
+
+/* once, at the start */
+session = matrix_rtc_game_session_new(client, room, machine, NULL, "org.example.arena", "1", 4, FALSE, &error);
+at = matrix_rtc_game_session_open_channel(session, "at", FALSE, &error);         /* lossy: positions */
+events = matrix_rtc_game_session_open_channel(session, "events", TRUE, &error);  /* reliable: hits, doors, chat */
+g_signal_connect(session, "peer-joined", G_CALLBACK(on_peer_joined), game);
+matrix_rtc_game_session_join_async(session, NULL, on_joined, game);
+
+/* every frame, on whichever thread the game runs */
+matrix_rtc_data_channel_send(at, my_position, NULL, NULL);
+while ((message = matrix_rtc_data_channel_pop(at)) != NULL)
+{
+	move_player(matrix_rtc_data_message_get_sender(message), matrix_rtc_data_message_get_payload(message));
+	matrix_rtc_data_message_unref(message);
+}
+#+end_src
+
+=examples/game-positions.c= is a whole program: players who walk in circles and tell each other where they are. =make examples= builds it.
+
+* Sessions
+
+A session is a game being played in a room. It has an id (of our making when =session_id= is =NULL=; =matrix_rtc_game_session_get_session_id()=), a game id in reverse-domain form, the version of the game's own protocol, and a limit of players (0: none). A room can hold several sessions, and a call, at the same time; none of them sees another's members, keys or packets.
+
+=matrix_rtc_game_session_join_async()= refuses before it publishes anything:
+
+| Condition | Error |
+|-----------+-------|
+| the session is of another game, or another version of it | =MATRIX_ERROR_NOT_SUPPORTED= |
+| the session has =max_players= already | =MATRIX_ERROR_FAILED=, "The game session is full" |
+
+Two who take the last place at the same moment both get in. Everybody then sees the same list, oldest membership first, and those who are past the limit leave: the session goes to =MATRIX_RTC_CALL_STATE_FAILED= and =matrix_rtc_game_session_get_error()= says it is full.
+
+Below a session is a =MatrixRtcCall=, =matrix_rtc_game_session_get_call()=. Everything about [[file:index.org][calls]] holds for it: states, reconnection, the delayed leave of a client that crashed, the proxy rule (=matrix_rtc_call_set_allow_direct_media()=), device trust. With =voice= the players also talk; without it no sound device is opened.
+
+* Channels
+
+=matrix_rtc_game_session_open_channel()= opens a named channel, before or after joining. Everybody who wants to hear a name opens it: what arrives for a name nobody opened is dropped.
+
+| | reliable | lossy |
+|-+----------+-------|
+| arrives | in order, at most once; all of it, while the connection holds | or not; perhaps out of order; at most once |
+| largest message | =MATRIX_RTC_GAME_MAX_RELIABLE=, 15 KiB | =MATRIX_RTC_GAME_MAX_LOSSY=, 1024 bytes |
+| when it cannot be sent fast enough | waits, up to 1024 messages or 1 MiB; then =send= fails | the oldest waiting is dropped, after 64 |
+| for | what must not be lost: a hit, a door, a score | what the next message replaces: positions |
+
+=matrix_rtc_data_channel_send()= sends to everybody, or to the peers whose ids it is given. =matrix_rtc_data_channel_pop()= takes the oldest message, or =NULL=. Both may be called from any thread, and neither waits for the network. A program without a loop of its own connects to =readable=, which is emitted on the client's main context when messages come to a channel that had none waiting: pop until =NULL=.
+
+"Reliable" is a promise of the connection, not of the session:
+
+- What was on its way when a connection broke may be lost, ours or another player's. What was still waiting here is sent afterwards. When =reconnected= is emitted, compare notes: send your state, or ask for the others'.
+- A player who joins later does not get what was said before. Send the state to whoever =peer-joined= names.
+
+A message holds bytes. What is in them is the game's, and comes from other people's programs: check it as you check a room event.
+
+* Peers
+
+=matrix_rtc_game_session_get_peers()= is a =GListModel= of everybody who plays, us included, oldest membership first. =matrix_rtc_game_peer_get_id()= names a peer in =send= and in a message's sender; it is new each time somebody joins.
+
+- =peer-joined= comes when a peer has /answered/ us, not when the room lists it: from then on what we send arrives. =peer-left= comes when its membership ends, and only for a peer that was announced.
+- Every second we ask everybody for an answer. =matrix_rtc_game_peer_get_round_trip_time()= is what the last answer took, in microseconds, =matrix_rtc_game_peer_get_loss()= the part that was lost, and =matrix_rtc_game_peer_get_quality()= LiveKit's own opinion.
+- A peer that has not answered for 4.5 seconds is no longer =matrix_rtc_game_peer_is_connected()=. It has not left: it may be back, and is not announced again.
+- =matrix_rtc_game_peer_get_clock_offset()= is how far its monotonic clock is from ours.
+
+* The host
+
+Most games want one player to decide what is disputed. =matrix_rtc_game_session_get_host()= is the player with the oldest membership. Everybody works that out from the same list, so there is no vote, and when the host leaves the next one follows (=host-changed=). For a moment after a change two players can see different hosts: let whoever becomes host announce it on a reliable channel.
+
+=matrix_rtc_game_session_get_host_time()= is the host's monotonic clock as we reckon it, the same for everybody to within half a round trip. Stamp positions with it and interpolate on it.
+
+The host is a convention, not a referee: nothing checks what it says. Hidden cards and secret boards need [[file:../games/index.org][commitments and the SRA cipher]].
+
+* The lobby
+
+=MatrixRtcGameLobby= (=matrix-rtc-game-lobby.h=) lists the sessions of a room without joining any: =matrix_rtc_game_lobby_get_sessions()= is a =GListModel= of =MatrixRtcGameInfo= (id, game, version, players, host, whether it is full), =changed= is emitted when it differs, and =matrix_rtc_game_lobby_find()= looks one up. With a game id it follows that game only.
+
+=matrix_rtc_game_session_invite()= invites users, or with =NULL= the room. The others' lobbies emit =invited=, with who invites and whether we are named. An invitation is an event type of our own, so it rings nobody's phone.
+
+* Security
+
+In an encrypted room a session needs the =MatrixCryptoMachine= and every message is encrypted end to end. The keys are a call's: each player makes one, sends it over Olm to the devices of the members, and replaces it when somebody leaves ("Media key exchange" in [[file:index.org][rtc]]). The device trust policy is the call's too, so between unverified devices nothing is heard until they are verified or the policy allows them.
+
+What the servers see: who plays with whom, which game, when, and the size and time of each packet. They do not see the messages, or the channel names.
+
+A packet is refused, and counted in =matrix_rtc_game_session_get_statistics()=, when
+
+- it is in clear and the session is encrypted;
+- it does not open with the key of the member the SFU says sent it;
+- it was seen before, or is older than the last 1024 of its stream. The sequence number, the stream and the destinations are inside the encryption, so the server can drop a packet but cannot repeat, change or redirect one;
+- it is encrypted with a key that was replaced more than ten seconds ago;
+- it is from nobody in the session, or not a packet at all.
+
+*What this does not stop.* Every member has every other member's key; that is how MatrixRTC keys work. So a member who also controls the SFU, or works with whoever does, can send messages in another member's name. Without the SFU's help they cannot, because it stamps each packet with the sender. A game in which that matters (money, a tournament) signs its moves, or sends them as room events. And no player's program is to be believed about its own position: encryption is not a cheat guard.
+
+* On the wire
+
+Our own names, since MatrixRTC defines only the call:
+
+| What | Name |
+|------+------|
+| application | =com.podbielniak.game= |
+| slot (MSC4143) | =com.podbielniak.game#<session id>= |
+| details, in the membership | =com.podbielniak.game=: ={"game_id", "version", "max_players"}= |
+| keys, over Olm | =com.podbielniak.game.encryption_keys= |
+| invitation | =com.podbielniak.game.notification= |
+
+- *Memberships* are published as a call's are, legacy state or sticky. Element Call and other clients that look for =m.call= pass them over. Element's SDK compares only the part of the slot after the =#=, which is =ROOM= for the room's call; for that reason a session may not be called =room=, in any case.
+- *Tokens* come from =lk-jwt-service='s =/get_token=, with the slot; its older =/sfu/get= knows only the call.
+- *Packets* are LiveKit's: a =UserPacket= (payload, topic, destinations and, in its =nonce= field, our version byte, stream byte and 64-bit sequence number) inside an =EncryptedPacketPayload= inside a =DataPacket=, encrypted with AES-128-GCM as livekit-client does. LiveKit's servers forward them as they are. A livekit-client can read our packets; we do not accept its packets, which have no sequence number.
+- *Two data channels*, =_reliable= (ordered) and =_lossy= (unordered, no retransmission), on the publisher's connection. LiveKit is replacing the lossy one by data tracks (=_data_track=); this library does not use those yet.
+
+** The lossy channel waits for the server's answer
+
+webrtcbin calls a channel open when its opening message is /sent/. On an ordered channel nothing can overtake that message. On an unordered one the first data can, and LiveKit then throws the whole channel away ("Failed to accept data channel"), for the rest of the connection and without telling us: the reliable channel works, positions never arrive. So =matrix-rtc-media.c= holds the lossy channel until the server's answer to its opening has come in, or for three seconds should a server send none.
+
+* Latency
+
+Measured with =tests/integration-rtc-game.sh= on one machine (2026-12-27, Synapse 1.167.0, LiveKit 1.13.11), four players at sixty positions a second:
+
+| | round trip |
+|-+------------|
+| best | 0.7 to 1.4 ms |
+| median, machine idle | 1.0 to 1.3 ms |
+| median, machine busy compiling | 3 to 6 ms |
+| 95th percentile, machine busy | 8 to 15 ms |
+
+That is the library, the encryption and the server. Over a network, add twice the way to the server /for each player/: a packet goes to the SFU and from there to the other. To measure your own server, run =game-positions= against it with two accounts; it prints the round trips at the end.
+
+* Tests
+
+| Suite | What |
+|-------+------|
+| =test-rtc-data= | the engine: sealing and opening, replays, wrong senders, tampering at every byte, clear packets, old and new keys, held packets, queues and their limits, no plaintext on the wire, mutated packets |
+| =test-rtc-game= | sessions against a mock homeserver and SFU with in-process players: peers, channels, the host, refusals, silence, a reconnection, the lobby and invitations; =/rtc/game/main-loop= plays with eight at sixty messages a second and a game thread, and asks an unrelated timer whether the main loop still turns |
+| =test-rtc-signalling= | =/rtc/game/*=: memberships beside a call's, tokens, invitations, details |
+
+=tests/integration-rtc-game.sh= plays a real game: Synapse, LiveKit and =lk-jwt-service= in podman, on 127.0.0.1, in an encrypted room. Two players hold a call beside it; two more join; an outsider without keys is sent everything and reads nothing; the host leaves; LiveKit is restarted under the players. It takes about 40 seconds:
+
+#+begin_src bash
+make test-integration
+GAME_SABOTAGE=no-keys make test-integration   # must fail: nobody has keys
+GAME_SABOTAGE=keys make test-integration      # must fail: the outsider has them
+#+end_src
+
+* Packages
+
+Those of a call ([[file:index.org::*Packages][rtc]]): on Fedora =gstreamer1-devel=, =gstreamer1-plugins-base-devel= and =gstreamer1-plugins-bad-free-devel= to build. A game without voice needs at runtime =gstreamer1-plugins-bad-free= (webrtcbin, DTLS and the SCTP elements that carry data channels) and =libnice-gstreamer1=. The integration test needs =podman=, =curl=, =yq=, =openssl= and =iproute= (=ss=).

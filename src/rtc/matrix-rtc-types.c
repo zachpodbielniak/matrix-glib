@@ -113,6 +113,46 @@ matrix_rtc_init(
 	return ok;
 }
 
+/* Unpadded base64 of SHA-256 over the canonical JSON array of @parts. */
+static gchar *
+hash_strings(
+	const gchar * const *parts,
+	guint                n
+){
+	g_autoptr(JsonNode) node = NULL;
+	g_autofree gchar *canonical = NULL;
+	JsonArray *array;
+	guint8 digest[32];
+	guint i;
+
+	for (i = 0; i < n; i++)
+		if (!g_utf8_validate(parts[i], -1, NULL))
+			return NULL;
+	array = json_array_new();
+	for (i = 0; i < n; i++)
+		json_array_add_string_element(array, parts[i]);
+	node = json_node_new(JSON_NODE_ARRAY);
+	json_node_take_array(node, array);
+	canonical = matrix_canonical_json_encode(node, NULL);
+	if (canonical == NULL || !matrix_rtc_sha256((const guint8 *)canonical, strlen(canonical), digest))
+		return NULL;
+	return matrix_rtc_base64_encode(digest, sizeof digest, FALSE);
+}
+
+gchar *
+matrix_rtc_hash_member_identity_internal(
+	const gchar *user_id,
+	const gchar *device_id,
+	const gchar *member_id
+){
+	const gchar *parts[3];
+
+	parts[0] = user_id;
+	parts[1] = device_id;
+	parts[2] = member_id;
+	return hash_strings(parts, 3);
+}
+
 /**
  * matrix_rtc_hash_identity:
  * @first: the first string (a user id, or a room id)
@@ -131,24 +171,13 @@ matrix_rtc_hash_identity(
 	const gchar *first,
 	const gchar *second
 ){
-	g_autoptr(JsonNode) node = NULL;
-	g_autofree gchar *canonical = NULL;
-	JsonArray *array;
-	guint8 digest[32];
+	const gchar *parts[2];
 
 	g_return_val_if_fail(first != NULL, NULL);
 	g_return_val_if_fail(second != NULL, NULL);
-	if (!g_utf8_validate(first, -1, NULL) || !g_utf8_validate(second, -1, NULL))
-		return NULL;
-	array = json_array_new();
-	json_array_add_string_element(array, first);
-	json_array_add_string_element(array, second);
-	node = json_node_new(JSON_NODE_ARRAY);
-	json_node_take_array(node, array);
-	canonical = matrix_canonical_json_encode(node, NULL);
-	if (canonical == NULL || !matrix_rtc_sha256((const guint8 *)canonical, strlen(canonical), digest))
-		return NULL;
-	return matrix_rtc_base64_encode(digest, sizeof digest, FALSE);
+	parts[0] = first;
+	parts[1] = second;
+	return hash_strings(parts, 2);
 }
 
 /**

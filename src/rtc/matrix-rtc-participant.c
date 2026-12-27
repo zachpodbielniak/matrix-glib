@@ -37,6 +37,7 @@ struct _MatrixRtcParticipant
 	gboolean   speaking;
 	gdouble    level;
 	gboolean   encrypted;
+	gint       quality;  /* LiveKit's ConnectionQuality, or -1 */
 	gboolean   member;   /* matched to an active call membership */
 	GPtrArray *tracks;   /* MatrixRtcLkTrack */
 };
@@ -214,6 +215,7 @@ matrix_rtc_participant_init(
 	MatrixRtcParticipant *self
 ){
 	self->tracks = g_ptr_array_new_with_free_func(matrix_rtc_lk_track_free);
+	self->quality = -1;
 }
 
 static void set_bool(MatrixRtcParticipant *self, gboolean *field, gboolean value, guint prop);
@@ -685,4 +687,19 @@ matrix_rtc_participant_is_screen_share_muted(
 ){
 	g_return_val_if_fail(MATRIX_RTC_IS_PARTICIPANT(self), FALSE);
 	return self->screen_share_muted;
+}
+
+void
+matrix_rtc_participant_set_quality_internal(
+	MatrixRtcParticipant *self,
+	gint                  quality
+){
+	self->quality = quality;
+}
+
+gint
+matrix_rtc_participant_get_quality_internal(
+	MatrixRtcParticipant *self
+){
+	return self->quality;
 }

@@ -9,6 +9,21 @@ Clients can play games over Matrix by sending custom events; the homeserver rela
 
 The header lives in matrix-glib rather than in a client because matrix-glib is where all of the project's cryptography lives (=AGENTS.md=, "Crypto primitives"). It is a small OpenSSL wrapper like the media and RTC ones: SHA-256 comes through =matrix_sym_sha256()=, randomness through =matrix_secure_random()=, and the only direct libcrypto calls are the BIGNUM operations of the SRA cipher.
 
+* Events or realtime data
+
+A client has two ways to play over Matrix, and a game may use both:
+
+| | Room events | [[file:../rtc/game-data.org][Realtime data]] (=MatrixRtcGameSession=) |
+|-+-------------+-----------------------------------------|
+| for | turns: chess, cards, Battleship | things that move: positions, shots |
+| a message takes | 100 ms and more | the way to the server and back |
+| how many | a few a minute (rate limits) | sixty a second from each player |
+| kept | for ever, in the room; an absent player reads them later | not at all; everybody has to be there |
+| needs | a homeserver | also LiveKit and =lk-jwt-service=, and the RTC library |
+| who said it | certain: the sender's device signed it | certain, unless a member works with the server ([[file:../rtc/game-data.org::*Security][why]]) |
+
+What decides a game, or what somebody may dispute, belongs in events, also when the rest is realtime: the result, a commitment, a revealed key.
+
 * Commitments
 
 =matrix_game_commit()= takes a value (at most =MATRIX_GAME_COMMITMENT_MAX_VALUE=, 64 KiB) and returns a commitment and a nonce, both unpadded base64. The commitment is SHA-256 over a domain string (=matrix-glib game commitment v1= plus its NUL), the 32-byte random nonce and the value. Publish the commitment; keep the nonce and the value secret; reveal both later.

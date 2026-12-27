@@ -72,6 +72,18 @@ matrix_rtc_participant_set_speaking_internal(
 	gdouble               level
 );
 
+/* LiveKit's ConnectionQuality (0 poor, 1 good, 2 excellent, 3 lost), or -1. */
+G_GNUC_INTERNAL void
+matrix_rtc_participant_set_quality_internal(
+	MatrixRtcParticipant *self,
+	gint                  quality
+);
+
+G_GNUC_INTERNAL gint
+matrix_rtc_participant_get_quality_internal(
+	MatrixRtcParticipant *self
+);
+
 G_GNUC_INTERNAL void
 matrix_rtc_participant_set_encrypted_internal(
 	MatrixRtcParticipant *self,

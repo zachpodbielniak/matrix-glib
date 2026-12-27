@@ -56,6 +56,7 @@ typedef enum
 	MATRIX_RTC_LK_RESP_LEAVE            = 8,
 	MATRIX_RTC_LK_RESP_MUTE             = 9,
 	MATRIX_RTC_LK_RESP_SPEAKERS_CHANGED = 10,
+	MATRIX_RTC_LK_RESP_QUALITY          = 12,
 	MATRIX_RTC_LK_RESP_PONG             = 18,
 	MATRIX_RTC_LK_RESP_PONG_RESP        = 20
 } MatrixRtcLkResponseKind;
@@ -176,6 +177,15 @@ typedef struct
 	gboolean active;
 } MatrixRtcLkSpeaker;
 
+/* ConnectionQualityInfo; @quality is a ConnectionQuality: 0 poor, 1 good,
+ * 2 excellent, 3 lost. */
+typedef struct
+{
+	gchar *sid;
+	guint  quality;
+	gfloat score;
+} MatrixRtcLkQuality;
+
 typedef struct
 {
 	gboolean can_reconnect;
@@ -217,6 +227,7 @@ typedef struct
 	MatrixRtcLkLeave         leave;
 	MatrixRtcLkMute          mute;
 	GPtrArray               *speakers;       /* SPEAKERS_CHANGED: MatrixRtcLkSpeaker */
+	GPtrArray               *qualities;      /* QUALITY: MatrixRtcLkQuality */
 	gint64                   pong;           /* PONG; PONG_RESP last_ping_timestamp */
 	gint64                   pong_ts;        /* PONG_RESP timestamp */
 } MatrixRtcLkResponse;
@@ -228,6 +239,7 @@ G_GNUC_INTERNAL void matrix_rtc_lk_participant_free(gpointer participant);
 G_GNUC_INTERNAL void matrix_rtc_lk_ice_server_free(gpointer server);
 G_GNUC_INTERNAL void matrix_rtc_lk_join_free(MatrixRtcLkJoin *join);
 G_GNUC_INTERNAL void matrix_rtc_lk_speaker_free(gpointer speaker);
+G_GNUC_INTERNAL void matrix_rtc_lk_quality_free(gpointer quality);
 G_GNUC_INTERNAL MatrixRtcLkTrack *matrix_rtc_lk_track_copy(const MatrixRtcLkTrack *track);
 G_GNUC_INTERNAL MatrixRtcLkParticipant *matrix_rtc_lk_participant_copy(const MatrixRtcLkParticipant *participant);
 
@@ -260,6 +272,78 @@ matrix_rtc_lk_response_decode(
 	GError      **error
 );
 
+/* ── Data packets (LiveKit's data channels) ──────────────────────────── */
+
+/* The labels of LiveKit's data channels. */
+#define MATRIX_RTC_LK_RELIABLE_LABEL    "_reliable"
+#define MATRIX_RTC_LK_LOSSY_LABEL       "_lossy"
+/* DataPacket.Kind */
+#define MATRIX_RTC_LK_DATA_RELIABLE     (0)
+#define MATRIX_RTC_LK_DATA_LOSSY        (1)
+/* A data channel message is refused above this, whoever sent it. */
+#define MATRIX_RTC_LK_MAX_DATA          (64 * 1024)
+#define MATRIX_RTC_LK_MAX_TOPIC         (128)
+#define MATRIX_RTC_LK_MAX_NONCE         (64)
+
+/* UserPacket (the fields in use). */
+typedef struct
+{
+	GBytes    *payload;        /* never NULL once decoded */
+	gchar     *topic;          /* or NULL */
+	gchar     *identity;       /* participant_identity, or NULL */
+	GPtrArray *destinations;   /* gchar *identities, or NULL: everybody */
+	GBytes    *nonce;          /* or NULL */
+} MatrixRtcLkUser;
+
+/* DataPacket: a user packet in clear, or an encrypted one. */
+typedef struct
+{
+	guint            kind;
+	gchar           *identity;       /* the sender, as the SFU names it */
+	gchar           *sid;
+	GPtrArray       *destinations;   /* gchar *identities, or NULL: everybody */
+	guint            sequence;
+	MatrixRtcLkUser *user;           /* or NULL */
+	/* EncryptedPacket: @value is an encrypted EncryptedPacketPayload */
+	guint            encryption;     /* Encryption.Type */
+	GBytes          *iv;
+	guint            key_index;
+	GBytes          *value;          /* or NULL */
+} MatrixRtcLkData;
+
+G_GNUC_INTERNAL MatrixRtcLkUser *matrix_rtc_lk_user_new(void);
+G_GNUC_INTERNAL void matrix_rtc_lk_user_free(MatrixRtcLkUser *user);
+G_GNUC_INTERNAL MatrixRtcLkData *matrix_rtc_lk_data_new(void);
+G_GNUC_INTERNAL void matrix_rtc_lk_data_free(MatrixRtcLkData *data);
+
+G_GNUC_INTERNAL GBytes *
+matrix_rtc_lk_data_encode(
+	const MatrixRtcLkData *data
+);
+
+G_GNUC_INTERNAL MatrixRtcLkData *
+matrix_rtc_lk_data_decode(
+	const guint8 *data,
+	gsize         len,
+	GError      **error
+);
+
+/* EncryptedPacketPayload: what is encrypted. */
+G_GNUC_INTERNAL GBytes *
+matrix_rtc_lk_payload_encode(
+	const MatrixRtcLkUser *user
+);
+
+/* %NULL without an error for a payload of another kind than a user packet. */
+G_GNUC_INTERNAL MatrixRtcLkUser *
+matrix_rtc_lk_payload_decode(
+	const guint8 *data,
+	gsize         len,
+	GError      **error
+);
+
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixRtcLkUser, matrix_rtc_lk_user_free)
+G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixRtcLkData, matrix_rtc_lk_data_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixRtcLkRequest, matrix_rtc_lk_request_free)
 G_DEFINE_AUTOPTR_CLEANUP_FUNC(MatrixRtcLkResponse, matrix_rtc_lk_response_free)
 

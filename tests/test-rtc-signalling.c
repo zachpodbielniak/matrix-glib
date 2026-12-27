@@ -14,6 +14,7 @@
 #include "mock-homeserver.c"
 #include "rooms/matrix-room-private.h"
 #include "matrix-glib-rtc.h"
+#include "rtc/matrix-rtc-private.h"
 
 #include <string.h>
 
@@ -1852,6 +1853,318 @@ test_session_ringing(void)
 	teardown(&f);
 }
 
+/* ── Game sessions ───────────────────────────────────────────────────── */
+
+#define GAME_STATE_PATH \
+	"/_matrix/client/v3/rooms/" ROOM "/state/org.matrix.msc3401.call.member/_" ALICE "_ALICE_com.podbielniak.game_match1"
+
+/* A game membership of bob, as another build of this library writes it. */
+static gchar *
+game_member(
+	const gchar *session_id,
+	const gchar *details
+){
+	return g_strdup_printf(
+		"{\"type\":\"org.matrix.msc3401.call.member\",\"state_key\":\"_@bob:example.org_BOB_com.podbielniak.game_%s\","
+		"\"sender\":\"" BOB "\",\"event_id\":\"$bob%s\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{"
+		"\"application\":\"com.podbielniak.game\",\"call_id\":\"%s\",\"device_id\":\"BOB\",\"membershipID\":\"m1\","
+		"\"expires\":60000,\"com.podbielniak.game\":%s,"
+		"\"foci_preferred\":[{\"type\":\"livekit\",\"livekit_service_url\":\"https://jwt.example.org\"}],"
+		"\"focus_active\":{\"type\":\"livekit\",\"focus_selection\":\"oldest_membership\"}}}",
+		session_id, session_id, g_get_real_time() / 1000, session_id, details);
+}
+
+static MatrixRtcSession *
+game_session(
+	Fixture     *f,
+	const gchar *session_id
+){
+	g_autoptr(MatrixRtcGameDetails) details = NULL;
+
+	details = matrix_rtc_game_details_new("org.example.chess", "3", 2);
+	return matrix_rtc_session_new_for_game_internal(f->client, room(f), NULL, session_id, details);
+}
+
+/* What a game publishes, and that a call and a game in one room do not see
+ * each other. */
+static void
+test_game_membership(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) game = NULL;
+	g_autoptr(MatrixRtcSession) call = NULL;
+	g_autoptr(MatrixRtcSession) every = NULL;
+	g_autoptr(MatrixRtcSession) other = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(JsonObject) join = NULL;
+	g_autoptr(GString) state = NULL;
+	g_autofree gchar *member = NULL;
+	g_autofree gchar *identity = NULL;
+	g_autofree gchar *first_id = NULL;
+	const MatrixRtcGameDetails *details;
+	MatrixRtcMembership *bob;
+	JsonObject *object;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", GAME_STATE_PATH, 200, "{\"event_id\":\"$g\"}", NULL, NULL);
+	game = game_session(&f, "match1");
+	transports = legacy_transports();
+	join_session(game, transports);
+	join = parse(mock_homeserver_last(f.mock, GAME_STATE_PATH)->body);
+	g_assert_cmpstr(json_object_get_string_member(join, "application"), ==, "com.podbielniak.game");
+	g_assert_cmpstr(json_object_get_string_member(join, "call_id"), ==, "match1");
+	g_assert_false(json_object_has_member(join, "m.call.intent"));
+	object = json_object_get_object_member(join, "com.podbielniak.game");
+	g_assert_cmpstr(json_object_get_string_member(object, "game_id"), ==, "org.example.chess");
+	g_assert_cmpstr(json_object_get_string_member(object, "version"), ==, "3");
+	g_assert_cmpint(json_object_get_int_member(object, "max_players"), ==, 2);
+	/* the SFU's name for us is the hash of user, device and member id */
+	first_id = g_strdup(matrix_rtc_session_get_own_member_id(game));
+	g_assert_cmpstr(json_object_get_string_member(join, "membershipID"), ==, first_id);
+	identity = matrix_rtc_hash_member_identity_internal(ALICE, "ALICE", first_id);
+	g_assert_cmpstr(matrix_rtc_session_get_own_livekit_identity(game), ==, identity);
+
+	/* bob has a game, a game of another id, and a call */
+	member = game_member("match1", "{\"game_id\":\"org.example.chess\",\"version\":\"3\",\"max_players\":2}");
+	state = g_string_new(JOINED(BOB) ",");
+	g_string_append(state, member);
+	g_clear_pointer(&member, g_free);
+	member = game_member("match2", "{\"game_id\":\"org.example.go\",\"version\":\"1\"}");
+	g_string_append_printf(state, ",%s", member);
+	append_membership(state, "_@bob:example.org_BOB_m.call", BOB, "BOB", g_get_real_time() / 1000, 600000);
+	feed_room(&f, state->str, NULL);
+	call = matrix_rtc_session_new(f.client, room(&f), NULL);
+	every = matrix_rtc_session_new_for_game_internal(f.client, room(&f), NULL, NULL, NULL);
+	other = game_session(&f, "match3");
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(call)), ==, 1);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(game)), ==, 1);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(every)), ==, 2);
+	g_assert_cmpuint(g_list_model_get_n_items(matrix_rtc_session_get_memberships(other)), ==, 0);
+	bob = matrix_rtc_session_find_membership(call, BOB, "BOB");
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(bob), ==, "@bob:example.org:BOB");
+	g_assert_null(matrix_rtc_membership_get_game_details_internal(bob));
+	bob = matrix_rtc_session_find_membership(game, BOB, "BOB");
+	g_clear_pointer(&identity, g_free);
+	identity = matrix_rtc_hash_member_identity_internal(BOB, "BOB", "m1");
+	g_assert_cmpstr(matrix_rtc_membership_get_livekit_identity(bob), ==, identity);
+	details = matrix_rtc_membership_get_game_details_internal(bob);
+	g_assert_nonnull(details);
+	g_assert_cmpstr(details->game, ==, "org.example.chess");
+	g_assert_cmpstr(details->version, ==, "3");
+	g_assert_cmpuint(details->max_players, ==, 2);
+
+	/* every join has a name of its own */
+	leave_session(game);
+	g_assert_cmpstr(mock_homeserver_last(f.mock, GAME_STATE_PATH)->body, ==, "{}");
+	join_session(game, transports);
+	g_assert_cmpstr(matrix_rtc_session_get_own_member_id(game), !=, first_id);
+	teardown(&f);
+}
+
+static void
+assert_join_refused(
+	MatrixRtcSession *session
+){
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(GAsyncResult) result = NULL;
+	g_autoptr(GError) error = NULL;
+
+	transports = legacy_transports();
+	matrix_rtc_session_join_async(session, MATRIX_RTC_CALL_INTENT_VIDEO, transports, NULL, mock_store_result, &result);
+	mock_await(&result);
+	g_assert_false(matrix_rtc_session_join_finish(session, result, &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+}
+
+/* Details that say nothing usable, ids that are none, and sessions that
+ * cannot be joined. */
+static void
+test_game_malformed(void)
+{
+	static const gchar * const bad[] = {
+		"{}", "{\"game_id\":\"a b\",\"version\":\"1\"}", "{\"game_id\":7,\"version\":\"1\"}", "\"x\"",
+		"{\"game_id\":\"x\",\"version\":\"\"}", "null"
+	};
+	Fixture f;
+	g_autoptr(MatrixRtcSession) every = NULL;
+	g_autofree gchar *too_long = NULL;
+	guint i;
+
+	for (i = 0; i < G_N_ELEMENTS(bad); i++)
+	{
+		g_autofree gchar *member = NULL;
+		g_autofree gchar *state = NULL;
+		g_autoptr(MatrixRtcSession) game = NULL;
+		MatrixRtcMembership *bob;
+
+		setup(&f);
+		member = game_member("match1", bad[i]);
+		state = g_strconcat(JOINED(BOB) ",", member, NULL);
+		feed_room(&f, state, NULL);
+		game = game_session(&f, "match1");
+		bob = matrix_rtc_session_find_membership(game, BOB, "BOB");
+		if (bob != NULL)
+			g_assert_null(matrix_rtc_membership_get_game_details_internal(bob));
+		teardown(&f);
+	}
+	too_long = g_strnfill(MATRIX_RTC_GAME_MAX_ID_LEN + 1, 'x');
+	g_assert_true(matrix_rtc_game_session_id_is_valid("match-1"));
+	g_assert_false(matrix_rtc_game_session_id_is_valid(NULL));
+	g_assert_false(matrix_rtc_game_session_id_is_valid(""));
+	g_assert_false(matrix_rtc_game_session_id_is_valid("room"));
+	g_assert_false(matrix_rtc_game_session_id_is_valid("ROOM"));
+	g_assert_false(matrix_rtc_game_session_id_is_valid("a#b"));
+	g_assert_false(matrix_rtc_game_session_id_is_valid("a\nb"));
+	g_assert_false(matrix_rtc_game_session_id_is_valid(too_long));
+
+	setup(&f);
+	every = matrix_rtc_session_new_for_game_internal(f.client, room(&f), NULL, NULL, NULL);
+	assert_join_refused(every);
+	teardown(&f);
+}
+
+/* A game's token is for its own room on the SFU: `/get_token` with the slot,
+ * and never `/sfu/get`, which knows the call's only. */
+static void
+test_game_sfu(void)
+{
+	Fixture f;
+	MockHomeserver *jwt;
+	JwtService service;
+	g_autoptr(MatrixRtcSession) game = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(MatrixRtcSfuCredentials) creds = NULL;
+	g_autoptr(JsonObject) body = NULL;
+	g_autoptr(GError) error = NULL;
+	JsonObject *member;
+
+	setup(&f);
+	jwt = mock_homeserver_new();
+	service.answer = "{\"url\":\"ws://127.0.0.1:7880\",\"jwt\":\"eyJ.secret.sig\"}";
+	mock_homeserver_add_handler(jwt, "POST", "/get_token", h_sfu_get, &service);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/user/" ALICE "/openid/request_token", 200,
+		"{\"access_token\":\"openid-tok\",\"token_type\":\"Bearer\",\"matrix_server_name\":\"example.org\","
+		"\"expires_in\":3600}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", GAME_STATE_PATH, 200, "{\"event_id\":\"$g\"}", NULL, NULL);
+	game = game_session(&f, "match1");
+	transports = g_ptr_array_new_with_free_func(g_object_unref);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_livekit(mock_homeserver_get_url(jwt)));
+	join_session(game, transports);
+	creds = get_credentials(game, g_ptr_array_index(transports, 0), &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_rtc_sfu_credentials_get_identity(creds), ==,
+	                matrix_rtc_session_get_own_livekit_identity(game));
+	g_assert_null(mock_homeserver_last(jwt, "/get_token")->authorization);
+	body = parse(mock_homeserver_last(jwt, "/get_token")->body);
+	g_assert_cmpstr(json_object_get_string_member(body, "room_id"), ==, ROOM);
+	g_assert_cmpstr(json_object_get_string_member(body, "slot_id"), ==, "com.podbielniak.game#match1");
+	g_assert_true(json_object_has_member(body, "openid_token"));
+	member = json_object_get_object_member(body, "member");
+	g_assert_cmpstr(json_object_get_string_member(member, "id"), ==, matrix_rtc_session_get_own_member_id(game));
+	g_assert_cmpstr(json_object_get_string_member(member, "claimed_user_id"), ==, ALICE);
+	g_assert_cmpstr(json_object_get_string_member(member, "claimed_device_id"), ==, "ALICE");
+	mock_homeserver_free(jwt);
+	teardown(&f);
+
+	/* an old service: said so, and `/sfu/get` left alone */
+	setup(&f);
+	jwt = mock_homeserver_new();
+	mock_homeserver_add_response(jwt, "POST", "/get_token", 404, "404 page not found", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "POST", "/_matrix/client/v3/user/" ALICE "/openid/request_token", 200,
+		"{\"access_token\":\"openid-tok\",\"token_type\":\"Bearer\",\"matrix_server_name\":\"example.org\","
+		"\"expires_in\":3600}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", GAME_STATE_PATH, 200, "{\"event_id\":\"$g\"}", NULL, NULL);
+	g_clear_object(&game);
+	game = game_session(&f, "match1");
+	g_ptr_array_set_size(transports, 0);
+	g_ptr_array_add(transports, matrix_rtc_transport_new_livekit(mock_homeserver_get_url(jwt)));
+	join_session(game, transports);
+	g_assert_null(get_credentials(game, g_ptr_array_index(transports, 0), &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_assert_cmpuint(mock_homeserver_count(jwt, "/sfu/get"), ==, 0);
+	mock_homeserver_free(jwt);
+	teardown(&f);
+}
+
+typedef struct
+{
+	guint  invites;
+	gchar *session_id;
+} InviteSeen;
+
+static void
+on_invite(
+	MatrixRtcSession      *session,
+	MatrixRtcNotification *notification,
+	gpointer               user_data
+){
+	InviteSeen *seen;
+
+	seen = user_data;
+	seen->invites++;
+	g_free(seen->session_id);
+	seen->session_id = g_strdup(matrix_rtc_notification_get_session_id_internal(notification));
+}
+
+/* An invitation to a game rings no call, and a ring invites to no game. */
+static void
+test_game_invite(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) game = NULL;
+	g_autoptr(MatrixRtcSession) call = NULL;
+	g_autoptr(MatrixRtcSession) every = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	g_autoptr(MatrixEvent) echo = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *timeline = NULL;
+	InviteSeen games;
+	RingSeen calls;
+	JsonObject *content;
+	gint64 now;
+
+	memset(&games, 0, sizeof games);
+	memset(&calls, 0, sizeof calls);
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", GAME_STATE_PATH, 200, "{\"event_id\":\"$g\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT",
+		"/_matrix/client/v3/rooms/" ROOM "/send/com.podbielniak.game.notification/*", 200,
+		"{\"event_id\":\"$inv\"}", NULL, NULL);
+	game = game_session(&f, "match1");
+	call = matrix_rtc_session_new(f.client, room(&f), NULL);
+	every = matrix_rtc_session_new_for_game_internal(f.client, room(&f), NULL, NULL, NULL);
+	g_signal_connect(call, "notification-received", G_CALLBACK(on_ring), &calls);
+	g_signal_connect(every, "notification-received", G_CALLBACK(on_invite), &games);
+	transports = legacy_transports();
+	join_session(game, transports);
+	echo = matrix_rtc_session_send_notification(game, MATRIX_RTC_NOTIFICATION_KIND_RING, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(matrix_event_get_event_type(echo), ==, "com.podbielniak.game.notification");
+	content = matrix_event_get_content(echo);
+	g_assert_cmpstr(json_object_get_string_member(content, "session_id"), ==, "match1");
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(content, "com.podbielniak.game"),
+	                                              "game_id"), ==, "org.example.chess");
+	now = g_get_real_time() / 1000;
+	timeline = g_strdup_printf(
+		"{\"type\":\"com.podbielniak.game.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$i1\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"notification_type\":\"ring\",\"session_id\":\"match9\","
+		"\"com.podbielniak.game\":{\"game_id\":\"org.example.go\",\"version\":\"1\"}}},"
+		/* the id of no session, and no game */
+		"{\"type\":\"com.podbielniak.game.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$i2\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"notification_type\":\"ring\",\"session_id\":\"room\","
+		"\"com.podbielniak.game\":{\"game_id\":\"org.example.go\",\"version\":\"1\"}}},"
+		"{\"type\":\"com.podbielniak.game.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$i3\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"notification_type\":\"ring\",\"session_id\":\"m\"}},"
+		"{\"type\":\"org.matrix.msc4075.rtc.notification\",\"sender\":\"" BOB "\",\"event_id\":\"$r1\","
+		"\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":{\"notification_type\":\"ring\"}}", now, now, now, now);
+	feed_room(&f, NULL, timeline);
+	g_assert_cmpuint(games.invites, ==, 1);
+	g_assert_cmpstr(games.session_id, ==, "match9");
+	g_assert_cmpuint(calls.rings, ==, 1);
+	g_free(games.session_id);
+	teardown(&f);
+}
+
 int
 main(
 	int    argc,
@@ -1883,5 +2196,9 @@ main(
 	g_test_add_func("/rtc/sfu/msc4195", test_sfu_msc4195);
 	g_test_add_func("/rtc/ringing/content", test_notification_content);
 	g_test_add_func("/rtc/ringing/session", test_session_ringing);
+	g_test_add_func("/rtc/game/membership", test_game_membership);
+	g_test_add_func("/rtc/game/malformed", test_game_malformed);
+	g_test_add_func("/rtc/game/sfu-token", test_game_sfu);
+	g_test_add_func("/rtc/game/invite", test_game_invite);
 	return g_test_run();
 }
