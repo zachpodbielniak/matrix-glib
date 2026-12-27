@@ -81,6 +81,8 @@ struct _MatrixRtcSession
 	gchar                   *delay_id;          /* our delayed leave, until it is known to be gone */
 	guint                    restart_source;
 	guint                    refresh_source;
+	gboolean                 own_seen;          /* the room showed our membership of this join */
+	gboolean                 own_wiped;         /* and then showed it ended, though we did not leave */
 	gboolean                 republishing;
 	gint64                   refresh_again_us;  /* monotonic: when to repeat a refresh that failed, or 0 */
 	GCancellable            *upkeep;            /* of this join's upkeep: cancelled when we leave */
@@ -727,6 +729,46 @@ on_expiry(
 	return G_SOURCE_REMOVE;
 }
 
+static void republish(MatrixRtcSession *self);
+
+/*
+ * watch_own_state:
+ *
+ * An earlier run of this session that ended without leaving (a crash, a
+ * phone that ended the app) left a delayed leave behind.  It fires for the
+ * same state key, so it ends the membership of the call we are in by now:
+ * the others see us go, though our media goes on.  Seen in the room, our
+ * membership is published again.  Only a leave of our own account counts:
+ * someone with the power to remove us from the call is not argued with.
+ */
+static void
+watch_own_state(
+	MatrixRtcSession *self
+){
+	MatrixEvent *event;
+	JsonObject *content;
+
+	event = matrix_room_get_state_event(self->room, MATRIX_RTC_LEGACY_MEMBER_TYPE, self->state_key);
+	if (event == NULL || g_strcmp0(matrix_event_get_sender(event), matrix_client_get_user_id(self->client)) != 0)
+		return;
+	content = matrix_event_get_content(event);
+	if (content != NULL && json_object_get_size(content) > 0)
+	{
+		self->own_seen = TRUE;
+		self->own_wiped = FALSE;
+		return;
+	}
+	if (!self->own_seen)
+		return;
+	self->own_seen = FALSE;
+	self->own_wiped = TRUE;   /* seen by on_join_published() if the join's answer is still on its way */
+	if (!self->joined)
+		return;
+	self->own_wiped = FALSE;
+	self->refresh_again_us = 1;   /* if a republish is under way, after it */
+	republish(self);
+}
+
 static void
 on_state_changed(
 	MatrixRoom  *room,
@@ -738,7 +780,11 @@ on_state_changed(
 
 	self = MATRIX_RTC_SESSION(user_data);
 	if (g_strcmp0(event_type, MATRIX_RTC_LEGACY_MEMBER_TYPE) == 0)
+	{
+		if (self->state_key != NULL && g_strcmp0(state_key, self->state_key) == 0)
+			watch_own_state(self);
 		matrix_rtc_session_refresh(self);
+	}
 	/* a call member joined, left, was kicked or banned */
 	else if (g_strcmp0(event_type, "m.room.member") == 0 && state_key != NULL &&
 	         g_hash_table_contains(self->candidates, state_key))
@@ -1681,7 +1727,6 @@ publish_finish(
 #define REFRESH_AGAIN_US (G_GINT64_CONSTANT(30) * G_USEC_PER_SEC)
 
 static void schedule_upkeep(MatrixRtcSession *self);
-static void republish(MatrixRtcSession *self);
 static void leave_now(MatrixRtcSession *self, GTask *task);
 static void forget_delayed_leave(MatrixRtcSession *self, const gchar *delay_id);
 
@@ -1954,6 +1999,11 @@ on_join_published(
 	self->republishing = FALSE;
 	self->refresh_again_us = 0;
 	schedule_upkeep(self);
+	if (self->own_wiped)
+	{
+		self->own_wiped = FALSE;
+		republish(self);
+	}
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_JOINED]);
 	matrix_rtc_session_refresh(self);
 	g_task_return_boolean(task, TRUE);
@@ -2033,6 +2083,8 @@ join_with_transports(
 	g_set_object(&self->own_transport, chosen);
 	self->intent = j->intent;
 	self->created_ts = matrix_rtc_now_ms();
+	self->own_seen = FALSE;
+	self->own_wiped = FALSE;
 	g_free(self->member_id);
 	g_free(self->identity);
 	g_free(self->state_key);

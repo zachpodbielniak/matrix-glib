@@ -135,6 +135,18 @@ wait_requests(
 	}
 }
 
+/* Runs the main loop for @ms, for something that must not happen. */
+static void
+spin(
+	guint ms
+){
+	gint64 end = g_get_monotonic_time() + (gint64)ms * 1000;
+
+	while (g_get_monotonic_time() < end)
+		if (!g_main_context_iteration(NULL, FALSE))
+			g_usleep(1000);
+}
+
 /* ── Identity hashing (MSC4195 vectors) ──────────────────────────────── */
 
 static void
@@ -549,6 +561,79 @@ test_session_legacy(void)
 	}
 	g_assert_cmpstr(mock_homeserver_last(f.mock, STATE_PATH)->body, ==, "{}");
 	g_assert_null(matrix_rtc_session_get_delayed_leave_id(session));
+	teardown(&f);
+}
+
+/* Our membership in the room, by @sender: a join, or a leave (@joined
+ * FALSE), as the next sync brings it. */
+static void
+feed_own_membership(
+	Fixture     *f,
+	const gchar *event_id,
+	const gchar *sender,
+	gboolean     joined
+){
+	g_autofree gchar *event = NULL;
+
+	event = g_strdup_printf("{\"type\":\"org.matrix.msc3401.call.member\","
+	                        "\"state_key\":\"_@alice:example.org_ALICE_m.call\",\"sender\":\"%s\","
+	                        "\"event_id\":\"%s\",\"origin_server_ts\":%" G_GINT64_FORMAT ",\"content\":%s}", sender,
+	                        event_id, g_get_real_time() / 1000,
+	                        joined ? "{\"application\":\"m.call\",\"call_id\":\"\",\"scope\":\"m.room\","
+	                                 "\"device_id\":\"ALICE\",\"expires\":14400000,"
+	                                 "\"focus_active\":{\"type\":\"livekit\",\"focus_selection\":\"oldest_membership\"},"
+	                                 "\"foci_preferred\":[]}" : "{}");
+	feed_room(f, NULL, event);
+}
+
+/* The delayed leave of an earlier run of this session ends the membership
+ * of the call we joined since: it is published again, once.  A leave that
+ * somebody else sent for us, and our own, stay. */
+static void
+test_session_wiped(void)
+{
+	Fixture f;
+	g_autoptr(MatrixRtcSession) session = NULL;
+	g_autoptr(GPtrArray) transports = NULL;
+	const MockRequest *request;
+	guint puts;
+
+	setup(&f);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"delay_id\":\"syd_1\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$myjoin\"}", NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$again\"}", NULL, NULL);
+	session = matrix_rtc_session_new(f.client, room(&f), NULL);
+	transports = legacy_transports();
+	join_session(session, transports);
+	puts = mock_homeserver_count(f.mock, STATE_PATH);
+
+	/* a leave from before the join, seen late, is nothing to answer */
+	feed_own_membership(&f, "$older", ALICE, FALSE);
+	spin(100);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, STATE_PATH), ==, puts);
+
+	/* our join, then the old session's leave */
+	feed_own_membership(&f, "$myjoin", ALICE, TRUE);
+	feed_own_membership(&f, "$stale", ALICE, FALSE);
+	wait_requests(&f, STATE_PATH, puts + 1);
+	request = mock_homeserver_last(f.mock, STATE_PATH);
+	g_assert_null(request->query);
+	g_assert_nonnull(strstr(request->body, "\"m.call\""));
+	g_assert_cmpstr(matrix_rtc_session_get_delayed_leave_id(session), ==, "syd_1");
+
+	/* back in the room; removed by a moderator: that stands */
+	feed_own_membership(&f, "$again", ALICE, TRUE);
+	feed_own_membership(&f, "$kicked", BOB, FALSE);
+	spin(100);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, STATE_PATH), ==, puts + 1);
+
+	/* left by ourselves: the echo of the leave brings nothing back */
+	feed_own_membership(&f, "$again2", ALICE, TRUE);
+	mock_homeserver_add_response(f.mock, "PUT", STATE_PATH, 200, "{\"event_id\":\"$leave\"}", NULL, NULL);
+	leave_session(session);
+	feed_own_membership(&f, "$leave", ALICE, FALSE);
+	spin(100);
+	g_assert_cmpuint(mock_homeserver_count(f.mock, STATE_PATH), ==, puts + 2);
 	teardown(&f);
 }
 
@@ -2177,6 +2262,7 @@ main(
 	g_test_add_func("/rtc/membership/legacy", test_membership_legacy);
 	g_test_add_func("/rtc/membership/sticky", test_membership_sticky);
 	g_test_add_func("/rtc/session/legacy-join-restart-leave", test_session_legacy);
+	g_test_add_func("/rtc/session/wiped-membership", test_session_wiped);
 	g_test_add_func("/rtc/session/no-delayed-events", test_session_no_delayed_events);
 	g_test_add_func("/rtc/session/sticky-join-leave", test_session_sticky);
 	g_test_add_func("/rtc/session/encrypt-retried", test_session_encrypt_retried);
