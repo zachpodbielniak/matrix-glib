@@ -1116,17 +1116,20 @@ mark_verified(
 	{
 		if (g_strcmp0(self->other_user_id, machine->user_id) == 0)
 		{
-			/* Self-verification: this device now trusts our identity,
-			 * and vouches for the other device if it can. */
+			/* Self-verification: this device now trusts our identity. */
 			g_free(user->identity->verified_master);
 			user->identity->verified_master = g_strdup(verified_master);
 			matrix_crypto_machine_save_user_internal(machine, user);
 			matrix_crypto_machine_recompute_trust_internal(machine);
-			matrix_crypto_machine_sign_own_device_internal(machine, self->other_device_id);
 		}
 		else
 			matrix_crypto_machine_verify_user_async(machine, self->other_user_id, NULL, NULL, NULL);
 	}
+	/* The user matched our own other session: we sign it, now or when the
+	 * key is here.  A session that does not trust the identity yet vouches
+	 * for its device key alone, so this must not wait for a master key. */
+	if (device_ok && g_strcmp0(self->other_user_id, machine->user_id) == 0)
+		matrix_crypto_machine_vouch_for_session_internal(machine, self->other_device_id);
 	matrix_crypto_machine_emit_devices_changed_internal(machine, self->other_user_id);
 	done = json_object_new();
 	send_message(self, "m.key.verification.done", done);
@@ -1858,7 +1861,7 @@ qr_mark(
 		{
 			matrix_crypto_machine_set_device_local_trust(machine, self->other_user_id, self->other_device_id,
 			                                             MATRIX_DEVICE_LOCAL_TRUST_VERIFIED, NULL);
-			matrix_crypto_machine_sign_own_device_internal(machine, self->other_device_id);
+			matrix_crypto_machine_vouch_for_session_internal(machine, self->other_device_id);
 		}
 	}
 	else if (own != NULL && own->identity != NULL && g_strcmp0(own->identity->master_key, key) == 0)

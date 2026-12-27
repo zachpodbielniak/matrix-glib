@@ -152,6 +152,9 @@ struct _MatrixDevice
 	gboolean                deleted;
 	gboolean                dehydrated;         /* MSC3814 "dehydrated": true */
 	gboolean                keyless;            /* its server answered the last claim without a key for it */
+	gchar                  *sign_for;           /* persisted: an own session verified here (emoji, QR) that is to
+	                                             * be signed once the key is: the master key then, or "" */
+	gint64                  sign_next_us;       /* not again before this */
 };
 
 struct _MatrixUserIdentity
@@ -1129,6 +1132,12 @@ matrix_crypto_machine_sign_own_device_internal(
 );
 
 G_GNUC_INTERNAL void
+matrix_crypto_machine_vouch_for_session_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *device_id
+);
+
+void
 matrix_crypto_machine_repair_own_device_internal(
 	MatrixCryptoMachine *self
 );

@@ -404,6 +404,76 @@ matrix_crypto_machine_sign_own_device_internal(
 }
 
 /*
+ * matrix_crypto_machine_vouch_for_session_internal:
+ *
+ * The user verified the own session @device_id on this one (emoji, QR):
+ * signs it, or, while the self-signing key is not here, remembers to.
+ * Without that both sides said "verified", nobody signed, and everybody
+ * else went on withholding room keys from the session.
+ *
+ * What is remembered is bound to the identity of now: after a reset (which
+ * may have been made because of that very session) nothing is signed.
+ */
+void
+matrix_crypto_machine_vouch_for_session_internal(
+	MatrixCryptoMachine *self,
+	const gchar         *device_id
+){
+	MatrixUserDevices *own;
+	MatrixDevice *device;
+
+	own = matrix_crypto_machine_lookup_user_internal(self, self->user_id);
+	device = own != NULL ? g_hash_table_lookup(own->devices, device_id) : NULL;
+	if (device == NULL)
+		return;
+	g_free(device->sign_for);
+	device->sign_for = g_strdup(own->identity != NULL && own->identity->master_key != NULL
+	                            ? own->identity->master_key : "");
+	device->sign_next_us = 0;
+	matrix_crypto_machine_save_user_internal(self, own);
+	matrix_crypto_machine_repair_own_device_internal(self);
+}
+
+/* Signs what matrix_crypto_machine_vouch_for_session_internal() left to be
+ * signed.  The caller checked that the key held is the published one. */
+static void
+sign_vouched_sessions(
+	MatrixCryptoMachine *self
+){
+	MatrixUserDevices *own;
+	GHashTableIter iter;
+	gpointer value;
+	gboolean changed = FALSE;
+
+	own = matrix_crypto_machine_lookup_user_internal(self, self->user_id);
+	g_hash_table_iter_init(&iter, own->devices);
+	while (g_hash_table_iter_next(&iter, NULL, &value))
+	{
+		MatrixDevice *device = value;
+
+		if (device->sign_for == NULL)
+			continue;
+		/* done, taken back, or meant for an identity that is gone */
+		if (matrix_device_is_signed_by_owner(device) || device->deleted || device->dehydrated ||
+		    device->local_trust != MATRIX_DEVICE_LOCAL_TRUST_VERIFIED ||
+		    (*device->sign_for != '\0' && g_strcmp0(device->sign_for, own->identity->master_key) != 0))
+		{
+			g_clear_pointer(&device->sign_for, g_free);
+			changed = TRUE;
+			continue;
+		}
+		/* kept until the server lists the signature: an upload may fail */
+		if (device->keys == NULL || matrix_e2ee_monotonic_us() < device->sign_next_us)
+			continue;
+		device->sign_next_us = matrix_e2ee_monotonic_us() + OWN_SIGN_RETRY_US;
+		g_info("E2EE: session %s was verified here: signing it", device->device_id);
+		matrix_crypto_machine_sign_own_device_internal(self, device->device_id);
+	}
+	if (changed)
+		matrix_crypto_machine_save_user_internal(self, own);
+}
+
+/*
  * matrix_crypto_machine_repair_own_device_internal:
  *
  * A session that holds the self-signing key but whose own device
@@ -424,26 +494,25 @@ matrix_crypto_machine_repair_own_device_internal(
 	MatrixUserIdentity *identity;
 	MatrixDevice *device;
 
-	if (self->own_device_repaired || self->self_signing_seed == NULL || self->device_id == NULL)
+	if (self->self_signing_seed == NULL || self->device_id == NULL)
 		return;
 	device = matrix_crypto_machine_get_device(self, self->user_id, self->device_id);
 	identity = matrix_crypto_machine_get_user_identity(self, self->user_id);
 	if (device == NULL || device->keys == NULL || identity == NULL || identity->self_signing_key == NULL)
 		return;
-	if (matrix_device_is_signed_by_owner(device))
-	{
-		self->own_device_repaired = TRUE;
-		return;
-	}
 	ssk_pub = matrix_crypto_provider_ed25519_public_key(self->provider, self->self_signing_seed, &error);
 	if (ssk_pub == NULL || g_strcmp0(ssk_pub, identity->self_signing_key) != 0)
 	{
-		g_debug("E2EE: own device unsigned, but the self-signing key held is not the published one");
-		self->own_device_repaired = TRUE;
+		g_debug("E2EE: the self-signing key held is not the published one: it signs nothing");
 		return;
 	}
-	g_info("E2EE: own device %s was not signed by its self-signing key: signing it", self->device_id);
+	sign_vouched_sessions(self);
+	if (self->own_device_repaired)
+		return;
 	self->own_device_repaired = TRUE;
+	if (matrix_device_is_signed_by_owner(device))
+		return;
+	g_info("E2EE: own device %s was not signed by its self-signing key: signing it", self->device_id);
 	matrix_crypto_machine_sign_own_device_internal(self, self->device_id);
 }
 

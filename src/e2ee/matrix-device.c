@@ -61,6 +61,7 @@ matrix_device_finalize(
 	g_free(self->display_name);
 	g_free(self->ed25519);
 	g_free(self->curve25519);
+	g_free(self->sign_for);
 	g_strfreev(self->algorithms);
 	g_clear_pointer(&self->keys, json_object_unref);
 	G_OBJECT_CLASS(matrix_device_parent_class)->finalize(object);
