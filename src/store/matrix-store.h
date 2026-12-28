@@ -76,7 +76,7 @@ G_DECLARE_INTERFACE(MatrixStore, matrix_store, MATRIX, STORE, GObject)
  * @purge_index: implements matrix_store_purge_index() (optional)
  * @count_index: implements matrix_store_count_index() (optional)
  * @open_thread_handle: implements matrix_store_open_thread_handle() (optional)
- * @remove_timeline_event: implements matrix_store_remove_timeline_event()
+ * @remove_timeline_event: implements matrix_store_remove_timeline_event() (optional)
  *
  * Persistent client state.  Calls are synchronous (a local, encrypted
  * database); run them on a worker thread if latency matters.  The

@@ -284,6 +284,54 @@ db_path(void)
 }
 
 /*
+ * An event removed and added again inside a batch, as a limited sync does
+ * with one the store knows: rolled back it is in its old place, committed
+ * it is at the end, also for the next start.
+ */
+static void
+test_sql_batch_move(void)
+{
+	g_autoptr(MatrixStoreSql) sql = NULL;
+	g_autoptr(GBytes) key = test_key(0x44);
+	g_autoptr(GError) error = NULL;
+	g_autofree gchar *path = db_path();
+	MatrixStore *store;
+	guint round;
+
+	sql = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	store = MATRIX_STORE(sql);
+	g_assert_true(matrix_store_add_timeline_event(store, "!r:x", "$1", "e1", FALSE, NULL, &error));
+	g_assert_true(matrix_store_add_timeline_event(store, "!r:x", "$2", "e2", FALSE, NULL, &error));
+	g_assert_true(matrix_store_add_timeline_event(store, "!r:x", "$3", "e3", FALSE, NULL, &error));
+	for (round = 0; round < 2; round++)
+	{
+		g_assert_true(matrix_store_begin_batch(store, &error));
+		g_assert_true(matrix_store_remove_timeline_event(store, "!r:x", "$2", &error));
+		g_assert_true(matrix_store_add_timeline_event(store, "!r:x", "$2", "e2-again", FALSE, NULL, &error));
+		g_assert_no_error(error);
+		if (round == 0)
+		{
+			matrix_store_rollback_batch(store);
+			assert_strv(matrix_store_get_timeline(store, "!r:x", G_MAXINT64, 10, NULL, &error),
+			            "e1", "e2", "e3", NULL);
+		}
+		else
+			g_assert_true(matrix_store_commit_batch(store, &error));
+		g_assert_no_error(error);
+	}
+	assert_strv(matrix_store_get_timeline(store, "!r:x", G_MAXINT64, 10, NULL, &error),
+	            "e1", "e3", "e2-again", NULL);
+
+	g_clear_object(&sql);
+	matrix_store_sql_wait_closed_internal(path);
+	sql = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	assert_strv(matrix_store_get_timeline(MATRIX_STORE(sql), "!r:x", G_MAXINT64, 10, NULL, &error),
+	            "e1", "e3", "e2-again", NULL);
+}
+
+/*
  * Batches: everything written inside one is durable together or not at
  * all; they do not nest; the memory store has none (NOT_SUPPORTED, and
  * its writes apply at once).
@@ -810,6 +858,7 @@ main(
 	g_test_add_func("/store/sql/reopen-and-migrations", test_sql_reopen_and_migrations);
 	g_test_add_func("/store/sql/keys", test_sql_keys);
 	g_test_add_func("/store/sql/batch", test_sql_batch);
+	g_test_add_func("/store/sql/batch-move", test_sql_batch_move);
 	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
 	g_test_add_func("/store/sql/symlink-swapped-in", test_sql_symlink_swapped_in);
 	g_test_add_func("/store/sql/linked-parent", test_sql_linked_parent);
