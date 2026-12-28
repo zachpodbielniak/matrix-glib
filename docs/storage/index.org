@@ -33,7 +33,7 @@ The database runs in write-ahead logging (=PRAGMA journal_mode = WAL=) with =syn
 
 ** Writes
 
-- Every write call (=set_value=, =set_account_data=, =set_state_event=, =add_timeline_event=, =set_pagination_token=, =set_pickle=) is recorded on the main loop. A batch becomes one job at its commit; a write outside a batch is a job of its own.
+- Every write call (=set_value=, =set_account_data=, =set_state_event=, =add_timeline_event=, =remove_timeline_event=, =set_pagination_token=, =set_pickle=) is recorded on the main loop. A batch becomes one job at its commit; a write outside a batch is a job of its own.
 - The thread runs the jobs in order, each in one =BEGIN IMMEDIATE= transaction on its own connection (=matrix_store_open_thread_handle()=). A batch is still all or nothing; a rolled-back batch never reaches the thread.
 - If a job fails (disk full, I/O error), nothing after it is written before it: a later sync position must never be on disk without the data before it. The failure is logged, and the job is held with every write queued after it, in order. Each flush and each batch begun has the thread try the held jobs again; until they are on disk both report the failure (=MATRIX_ERROR_STORE=, "An earlier store write failed"), so a sync batch is not acknowledged and the provider backs off and tries again. Once the disk takes writes, everything held lands in its order and the store works on; the process need not restart. A single write made meanwhile is accepted and held too (a session key may exist nowhere else), readable through the overlay, up to 4096 jobs; past that it is refused.
 - Dropping the last reference to the store never waits: the thread is detached, writes everything queued, closes its own connection and then the store's (which holds the key, cleared there too), and ends. An open batch is rolled back, as before. A store opened again on the same file in this process waits for that first (=matrix_store_sql_new()= blocks anyway; =matrix_store_sql_wait_closed_internal()=). A program about to exit should =matrix_store_flush_async()= (or, off any main loop, =matrix_store_flush()=) before it drops the store: exiting kills a thread still writing, and the queue it had not written is lost (what was committed is durable).
@@ -112,7 +112,7 @@ On the release before (=acde110=, v0.21.0) every case fails on the statement cou
 | misc key/value | key | =matrix_store_get_value()= / =set_value()= |
 | account data | (room id or =NULL= for global, type) | =matrix_store_get_account_data()= / =set_account_data()= |
 | room state | (room, type, state key) | =matrix_store_get_state_event()= / =set_state_event()=, =get_state_events(room, type or NULL)= |
-| timeline | (room, position), unique event id | =matrix_store_add_timeline_event()=, =get_timeline()= |
+| timeline | (room, position), unique event id | =matrix_store_add_timeline_event()=, =remove_timeline_event()=, =get_timeline()= |
 | back-pagination token | room | =matrix_store_get_pagination_token()= / =set_pagination_token()= |
 | event index | (room, event id) | =matrix_store_index_event()=, =query_index()=, =unindex_event()=, =purge_index()=, =count_index()=; see [[file:event-index.org][event index]] |
 | crypto pickles | (kind, id) | =matrix_store_get_pickle()= / =set_pickle()=, =list_pickle_ids(kind)= |
@@ -128,6 +128,7 @@ The wrappers are the validation boundary: identifiers must be non-NULL, valid UT
 Each room's timeline is a strictly ordered sequence of positions (=gint64=).
 
 - =add_timeline_event(room, event_id, json, prepend=FALSE)= appends after the newest event (sync); =prepend=TRUE= inserts before the oldest (back-pagination). The first event of a room gets position 0. The position is returned.
+- =remove_timeline_event(room, event_id)= takes an event out, so that adding it again gives it a new place; an unknown one is no error.
 - Adding an event id that is already stored keeps its position and replaces its JSON (redactions, decryption results).
 - =get_timeline(room, before, limit, &oldest)= returns up to =limit= (≤ 1000) events strictly before =before= (=G_MAXINT64= for the newest), *oldest first*, and the oldest returned position. Pass it back as =before= to page further; an empty array means the start of what is stored. The pagination token (=prev_batch= / =/messages= =end=) tells the sync layer where to continue on the server.
 

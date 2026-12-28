@@ -172,6 +172,19 @@ check_timeline(
 	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 100, NULL, &error),
 	            "e-1", "e0", "e1", "e2-redacted", "e3", NULL);
 	assert_strv(matrix_store_get_timeline(store, "!other:x", G_MAXINT64, 100, NULL, &error), "ox", NULL);
+	/* removed, then added again: at the end; an unknown id is no error,
+	 * and the same id in another room stays */
+	g_assert_true(matrix_store_add_timeline_event(store, "!other:x", "$2", "o2", FALSE, NULL, &error));
+	g_assert_true(matrix_store_remove_timeline_event(store, EVIL_ROOM, "$2", &error));
+	g_assert_true(matrix_store_remove_timeline_event(store, EVIL_ROOM, "$2", &error));
+	g_assert_true(matrix_store_remove_timeline_event(store, "!never:x", "$2", &error));
+	g_assert_no_error(error);
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 100, NULL, &error),
+	            "e-1", "e0", "e1", "e3", NULL);
+	g_assert_true(matrix_store_add_timeline_event(store, EVIL_ROOM, "$2", "e2-again", FALSE, NULL, &error));
+	assert_strv(matrix_store_get_timeline(store, EVIL_ROOM, G_MAXINT64, 100, NULL, &error),
+	            "e-1", "e0", "e1", "e3", "e2-again", NULL);
+	assert_strv(matrix_store_get_timeline(store, "!other:x", G_MAXINT64, 100, NULL, &error), "ox", "o2", NULL);
 
 	g_assert_true(matrix_store_set_pagination_token(store, EVIL_ROOM, "t_prev", &error));
 	token = matrix_store_get_pagination_token(store, EVIL_ROOM, &error);

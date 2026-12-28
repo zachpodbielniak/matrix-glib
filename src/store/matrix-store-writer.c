@@ -201,6 +201,7 @@ matrix_store_writer_key_internal(
 	case MATRIX_STORE_OP_PICKLE:
 		return g_strconcat("p\x1f", a, "\x1f", b, NULL);
 	case MATRIX_STORE_OP_TIMELINE:
+	case MATRIX_STORE_OP_TIMELINE_REMOVE:
 	default:
 		return NULL;
 	}
@@ -222,6 +223,7 @@ op_value(
 	case MATRIX_STORE_OP_STATE:
 		return op->d;
 	case MATRIX_STORE_OP_TIMELINE:
+	case MATRIX_STORE_OP_TIMELINE_REMOVE:
 	default:
 		return NULL;
 	}
@@ -232,7 +234,8 @@ static const gchar *
 op_room(
 	const StoreOp *op
 ){
-	return op->kind == MATRIX_STORE_OP_TIMELINE || op->kind == MATRIX_STORE_OP_STATE ? op->a : NULL;
+	return op->kind == MATRIX_STORE_OP_TIMELINE || op->kind == MATRIX_STORE_OP_TIMELINE_REMOVE ||
+	       op->kind == MATRIX_STORE_OP_STATE ? op->a : NULL;
 }
 
 /* The last job up to which every write is on disk. */
@@ -293,6 +296,8 @@ apply_op(
 		return matrix_store_set_state_event(handle, op->a, op->b, op->c, op->d, error);
 	case MATRIX_STORE_OP_TIMELINE:
 		return matrix_store_add_timeline_event(handle, op->a, op->b, op->c, op->prepend, NULL, error);
+	case MATRIX_STORE_OP_TIMELINE_REMOVE:
+		return matrix_store_remove_timeline_event(handle, op->a, op->b, error);
 	case MATRIX_STORE_OP_TOKEN:
 		return matrix_store_set_pagination_token(handle, op->a, op->b, error);
 	case MATRIX_STORE_OP_PICKLE:

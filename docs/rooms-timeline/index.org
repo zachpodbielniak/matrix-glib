@@ -125,7 +125,7 @@ Reactions, edits (=m.replace=) and redactions are indexed (=matrix_timeline_look
 
 ** Gaps
 
-A =limited= sync batch resets the list: old items are removed, the batch becomes the list, and its =prev_batch= is where back-pagination continues. Before the batch, a synthetic gap marker (type =org.matrix-glib.timeline_gap=, carrying =prev_batch=) is persisted, so restoring never presents events on both sides of a gap as contiguous. Local echoes still in flight survive the reset.
+A =limited= sync batch resets the list: old items are removed, the batch becomes the list, and its =prev_batch= is where back-pagination continues. Before the batch, a synthetic gap marker (type =org.matrix-glib.timeline_gap=, carrying =prev_batch=) is persisted, so restoring never presents events on both sides of a gap as contiguous. Local echoes still in flight survive the reset. The batch is stored behind the marker, also the events of it the store has already: a server that starts over (an expired sliding sync position) sends the newest events again, and in front of the marker the next restore would not find them (=/room/resent-after-gap=).
 
 ** Back-pagination
 

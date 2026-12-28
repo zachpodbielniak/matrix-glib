@@ -718,6 +718,54 @@ hold_first_request(
 }
 
 /*
+ * A server that starts over (an expired sliding sync position) sends the
+ * newest events again, as a limited batch.  The store knew them and kept
+ * them in front of the new gap marker, so the next start, which reads
+ * back from the newest entry to the marker, showed none of them, and
+ * the gap's token continues before them: they were nowhere.
+ */
+static void
+test_resent_after_gap(void)
+{
+	RoomFixture f;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixTimeline *timeline;
+	const gchar *ids[] = { "$m2", "$m3", "$m4" };
+	guint i;
+
+	setup(&f, NULL);
+	feed_room(&f, NULL, MEMBER("@alice:example.org", "", "join", "$a"),
+	          MSG("$m1", "@bob:example.org", "100", TEXT("1")) "," MSG("$m2", "@bob:example.org", "200", TEXT("2")) ","
+	          MSG("$m3", "@bob:example.org", "300", TEXT("3")));
+	/* two known events and one that is new; and the same once more, when
+	 * all are known */
+	for (i = 0; i < 2; i++)
+		feed(&f, "{\"next_batch\":\"t\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"p\","
+	         "\"events\":[" MSG("$m2", "@bob:example.org", "200", TEXT("2")) ","
+	         MSG("$m3", "@bob:example.org", "300", TEXT("3")) "," MSG("$m4", "@bob:example.org", "400", TEXT("4"))
+	         "]}}}}}");
+
+	http = mock_http_new(f.mock);
+	restored = matrix_client_new(http, NULL, matrix_client_get_store(f.client));
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "tok");
+	matrix_client_set_session(restored, session, NULL);
+	g_assert_true(matrix_client_load_from_store(restored, &error));
+	g_assert_no_error(error);
+	timeline = matrix_room_get_timeline(matrix_client_get_room(restored, ROOM));
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, G_N_ELEMENTS(ids));
+	for (i = 0; i < G_N_ELEMENTS(ids); i++)
+	{
+		g_autoptr(MatrixEvent) event = g_list_model_get_item(G_LIST_MODEL(timeline), i);
+
+		g_assert_cmpstr(matrix_event_get_event_id(event), ==, ids[i]);
+	}
+	teardown(&f);
+}
+
+/*
  * VENTURE #807: a back-pagination in flight across a limited sync.  The
  * sync reset the list and set the gap's prev_batch; the old page then
  * prepended events from before the gap and replaced the token with its
@@ -1556,6 +1604,7 @@ main(
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-across-gap", test_pagination_across_gap);
+	g_test_add_func("/room/resent-after-gap", test_resent_after_gap);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
 	g_test_add_func("/room/state-types-unbounded", test_state_types_unbounded);

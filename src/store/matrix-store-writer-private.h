@@ -26,7 +26,8 @@ typedef enum
 	MATRIX_STORE_OP_STATE,          /* a: room id, b: type, c: state key, d: event */
 	MATRIX_STORE_OP_TIMELINE,       /* a: room id, b: event id, c: event, prepend */
 	MATRIX_STORE_OP_TOKEN,          /* a: room id, b: token */
-	MATRIX_STORE_OP_PICKLE          /* a: kind, b: id, c: pickle (NULL: delete) */
+	MATRIX_STORE_OP_PICKLE,         /* a: kind, b: id, c: pickle (NULL: delete) */
+	MATRIX_STORE_OP_TIMELINE_REMOVE /* a: room id, b: event id */
 } MatrixStoreOpKind;
 
 /*

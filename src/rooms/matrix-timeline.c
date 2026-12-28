@@ -1080,6 +1080,25 @@ persist_event(
 	                                       prepend, NULL, error);
 }
 
+/* Takes @event out of the stored timeline; a store that cannot (one of an
+ * application's own) keeps it where it is. */
+static gboolean
+forget_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	MatrixEvent *event,
+	GError     **error
+){
+	g_autoptr(GError) local_error = NULL;
+
+	if (store == NULL ||
+	    matrix_store_remove_timeline_event(store, room_id, matrix_event_get_event_id(event), &local_error) ||
+	    g_error_matches(local_error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED))
+		return TRUE;
+	g_propagate_error(error, g_steal_pointer(&local_error));
+	return FALSE;
+}
+
 /* Persists a gap marker carrying the token to fill the gap from. */
 static gboolean
 persist_gap(
@@ -1172,8 +1191,18 @@ matrix_timeline_append_live_internal(
 	if (limited && !persist_gap(self, store, prev_batch, error))
 		return FALSE;
 	for (i = 0; i < events->len; i++)
+	{
+		/* What the server sends after a gap belongs behind its marker,
+		 * also what the store has already: a server that starts over (an
+		 * expired position) sends the newest events again.  Kept in
+		 * front of the marker they were lost at the next start: a
+		 * restore stops at the marker, and its token leads to what is
+		 * before them. */
+		if (limited && !forget_event(store, self->room_id, g_ptr_array_index(events, i), error))
+			return FALSE;
 		if (!persist_event(self, store, g_ptr_array_index(events, i), FALSE, error))
 			return FALSE;
+	}
 
 	/* 2. A gap resets the list; history continues from prev_batch. */
 	echoes = g_ptr_array_new_with_free_func(g_object_unref);

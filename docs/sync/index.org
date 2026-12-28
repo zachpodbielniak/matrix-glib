@@ -24,7 +24,7 @@ A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=): a =Mat
 | =MATRIX_SYNC_MODE_SLIDING= | always =MatrixSlidingSync= |
 | =MATRIX_SYNC_MODE_V2= | always =MatrixSyncV2= |
 
-The provider is re-selected whenever the mode or the server info changes. When it changes, the old provider is stopped (if it was running, the new one is started), =MatrixClient:sync-provider= is notified, and whoever connected to the old provider's signals reconnects: the E2EE machine does this itself (=notify::sync-provider=), so encryption keeps working across a switch. Each provider keeps its own position in the store (=matrix.sync_token= for v2, =matrix.sliding_sync.pos= and =matrix.sliding_sync.to_device_since= for sliding sync), so switching back and forth never replays or skips a batch of the other.
+The provider is re-selected whenever the mode or the server info changes. When it changes, the old provider is stopped (if it was running, the new one is started), =MatrixClient:sync-provider= is notified, and whoever connected to the old provider's signals reconnects: the E2EE machine does this itself (=notify::sync-provider=), so encryption keeps working across a switch. Each provider keeps its own position in the store (=matrix.sync_token= for v2, =matrix.sliding_sync.pos.2= and =matrix.sliding_sync.to_device_since= for sliding sync), so switching back and forth never replays or skips a batch of the other.
 
 Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must check its type (=MATRIX_IS_SYNC_V2()= / =MATRIX_IS_SLIDING_SYNC()=) or pin the mode.
 
