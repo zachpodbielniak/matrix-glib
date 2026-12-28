@@ -71,9 +71,12 @@ G_BEGIN_DECLS
 /**
  * MATRIX_STORE_KEY_SLIDING_SYNC_POS:
  *
- * Store key of the committed `pos`.
+ * Store key of the committed `pos`.  The name changed once: the stores of
+ * older releases can hold a room's newest events in front of a gap marker,
+ * where a restore does not find them, and without a position the server
+ * sends them again.
  */
-#define MATRIX_STORE_KEY_SLIDING_SYNC_POS "matrix.sliding_sync.pos"
+#define MATRIX_STORE_KEY_SLIDING_SYNC_POS "matrix.sliding_sync.pos.2"
 
 /**
  * MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE:

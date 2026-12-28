@@ -76,6 +76,7 @@ G_DECLARE_INTERFACE(MatrixStore, matrix_store, MATRIX, STORE, GObject)
  * @purge_index: implements matrix_store_purge_index() (optional)
  * @count_index: implements matrix_store_count_index() (optional)
  * @open_thread_handle: implements matrix_store_open_thread_handle() (optional)
+ * @remove_timeline_event: implements matrix_store_remove_timeline_event() (optional)
  *
  * Persistent client state.  Calls are synchronous (a local, encrypted
  * database); run them on a worker thread if latency matters.  The
@@ -122,6 +123,8 @@ struct _MatrixStoreInterface
 	gboolean (*purge_index)(MatrixStore *self, const gchar *room_id, gboolean encrypted_only, GError **error);
 	gint64 (*count_index)(MatrixStore *self, const gchar *room_id, GError **error);
 	MatrixStore *(*open_thread_handle)(MatrixStore *self, GError **error);
+	gboolean (*remove_timeline_event)(MatrixStore *self, const gchar *room_id, const gchar *event_id,
+	                                  GError **error);
 };
 
 gchar *
@@ -217,6 +220,14 @@ matrix_store_add_timeline_event(
 	const gchar *event,
 	gboolean     prepend,
 	gint64      *position,
+	GError     **error
+);
+
+gboolean
+matrix_store_remove_timeline_event(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
 	GError     **error
 );
 

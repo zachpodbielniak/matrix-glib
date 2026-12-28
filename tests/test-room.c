@@ -6,6 +6,7 @@
 
 #include "mock-homeserver.c"
 #include "rooms/matrix-room-private.h"
+#include "store/matrix-store-writer-private.h"
 
 #include <string.h>
 
@@ -715,6 +716,145 @@ hold_first_request(
 	}
 	soup_server_message_set_status(msg, 200, NULL);
 	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, empty, strlen(empty));
+}
+
+/*
+ * A server that starts over (an expired sliding sync position) sends the
+ * newest events again, as a limited batch.  The store knew them and kept
+ * them in front of the new gap marker, so the next start, which reads
+ * back from the newest entry to the marker, showed none of them, and
+ * the gap's token continues before them: they were nowhere.
+ */
+static void
+check_resent_after_gap(
+	const gchar *path
+){
+	RoomFixture f;
+	g_autoptr(MatrixStore) store = NULL;
+	g_autoptr(GBytes) key = NULL;
+	g_autoptr(MatrixClient) restored = NULL;
+	g_autoptr(MatrixSession) session = NULL;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GError) error = NULL;
+	MatrixTimeline *timeline;
+	const gchar *ids[] = { "$m2", "$m3", "$m4" };
+	guint i;
+
+	if (path != NULL)
+	{
+		guint8 bytes[MATRIX_STORE_KEY_LEN];
+
+		memset(bytes, 0x51, sizeof(bytes));
+		key = matrix_secure_bytes_new(bytes, sizeof(bytes));
+		store = MATRIX_STORE(matrix_store_sql_new(path, key, &error));
+		g_assert_no_error(error);
+	}
+	setup(&f, store);
+	feed_room(&f, NULL, MEMBER("@alice:example.org", "", "join", "$a"),
+	          MSG("$m1", "@bob:example.org", "100", TEXT("1")) "," MSG("$m2", "@bob:example.org", "200", TEXT("2")) ","
+	          MSG("$m3", "@bob:example.org", "300", TEXT("3")));
+	/* two known events and one that is new; and the same once more, when
+	 * all are known */
+	for (i = 0; i < 2; i++)
+		feed(&f, "{\"next_batch\":\"t\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"p\","
+	         "\"events\":[" MSG("$m2", "@bob:example.org", "200", TEXT("2")) ","
+	         MSG("$m3", "@bob:example.org", "300", TEXT("3")) "," MSG("$m4", "@bob:example.org", "400", TEXT("4"))
+	         "]}}}}}");
+
+	if (path != NULL)
+	{
+		/* a real restart: the store is closed, and read from the disk */
+		g_clear_object(&f.client);
+		g_clear_object(&f.store);
+		g_clear_object(&store);
+		matrix_store_sql_wait_closed_internal(path);
+		f.store = MATRIX_STORE(matrix_store_sql_new(path, key, &error));
+		g_assert_no_error(error);
+	}
+	http = mock_http_new(f.mock);
+	restored = matrix_client_new(http, NULL, f.store);
+	session = matrix_session_new(mock_homeserver_get_url(f.mock), "@alice:example.org", "DEV", "tok");
+	matrix_client_set_session(restored, session, NULL);
+	g_assert_true(matrix_client_load_from_store(restored, &error));
+	g_assert_no_error(error);
+	timeline = matrix_room_get_timeline(matrix_client_get_room(restored, ROOM));
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, G_N_ELEMENTS(ids));
+	for (i = 0; i < G_N_ELEMENTS(ids); i++)
+	{
+		g_autoptr(MatrixEvent) event = g_list_model_get_item(G_LIST_MODEL(timeline), i);
+
+		g_assert_cmpstr(matrix_event_get_event_id(event), ==, ids[i]);
+	}
+	teardown(&f);
+}
+
+static void
+test_resent_after_gap(void)
+{
+	check_resent_after_gap(NULL);
+}
+
+/* The store clients use: batches, and a writer thread. */
+static void
+test_resent_after_gap_sql(void)
+{
+	g_autofree gchar *base = g_dir_make_tmp("matrix-room-XXXXXX", NULL);
+	g_autofree gchar *path = NULL;
+
+	g_assert_nonnull(base);
+	path = g_build_filename(base, "state", "store.db", NULL);
+	check_resent_after_gap(path);
+}
+
+/*
+ * A store of the application's own may lack remove_timeline_event(): a
+ * limited batch is applied all the same, and its events keep their old
+ * places in the store.
+ */
+static void
+test_resent_without_remove(void)
+{
+	RoomFixture f;
+	g_autoptr(GError) error = NULL;
+	g_auto(GStrv) stored = NULL;
+	MatrixStoreInterface *iface;
+	MatrixStoreInterface saved;
+	MatrixTimeline *timeline;
+	const gchar *ids[] = { "$m1", "$m2" };
+	guint i;
+
+	setup(&f, NULL);
+	iface = MATRIX_STORE_GET_IFACE(f.store);
+	saved = *iface;
+	iface->remove_timeline_event = NULL;
+	g_assert_false(matrix_store_remove_timeline_event(f.store, ROOM, "$m1", &error));
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_NOT_SUPPORTED);
+	g_clear_error(&error);
+
+	feed_room(&f, NULL, MEMBER("@alice:example.org", "", "join", "$a"),
+	          MSG("$m1", "@bob:example.org", "100", TEXT("1")));
+	/* feed() asserts that the sync is processed without an error */
+	feed(&f, "{\"next_batch\":\"t\",\"rooms\":{\"join\":{\"" ROOM "\":{\"timeline\":{\"limited\":true,\"prev_batch\":\"p\","
+	         "\"events\":[" MSG("$m1", "@bob:example.org", "100", TEXT("1")) ","
+	         MSG("$m2", "@bob:example.org", "200", TEXT("2")) "]}}}}}");
+	*iface = saved;
+
+	timeline = matrix_room_get_timeline(room(&f));
+	g_assert_cmpuint(g_list_model_get_n_items(G_LIST_MODEL(timeline)), ==, G_N_ELEMENTS(ids));
+	for (i = 0; i < G_N_ELEMENTS(ids); i++)
+	{
+		g_autoptr(MatrixEvent) event = g_list_model_get_item(G_LIST_MODEL(timeline), i);
+
+		g_assert_cmpstr(matrix_event_get_event_id(event), ==, ids[i]);
+	}
+	/* $m1, the gap marker, $m2 */
+	stored = matrix_store_get_timeline(f.store, ROOM, G_MAXINT64, 10, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_cmpuint(g_strv_length(stored), ==, 3);
+	g_assert_nonnull(strstr(stored[0], "$m1"));
+	g_assert_nonnull(strstr(stored[1], "org.matrix-glib.timeline_gap"));
+	g_assert_nonnull(strstr(stored[2], "$m2"));
+	teardown(&f);
 }
 
 /*
@@ -1556,6 +1696,9 @@ main(
 	g_test_add_func("/room/sticky-events", test_sticky_events);
 	g_test_add_func("/room/pagination", test_pagination);
 	g_test_add_func("/room/pagination-across-gap", test_pagination_across_gap);
+	g_test_add_func("/room/resent-after-gap", test_resent_after_gap);
+	g_test_add_func("/room/resent-after-gap-sql", test_resent_after_gap_sql);
+	g_test_add_func("/room/resent-without-remove", test_resent_without_remove);
 	g_test_add_func("/room/pagination-from-store", test_pagination_from_store);
 	g_test_add_func("/room/own-receipts-restored", test_own_receipts_restored);
 	g_test_add_func("/room/state-types-unbounded", test_state_types_unbounded);

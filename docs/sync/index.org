@@ -24,7 +24,7 @@ A =MatrixClient= owns one provider (=matrix_client_get_sync_provider()=): a =Mat
 | =MATRIX_SYNC_MODE_SLIDING= | always =MatrixSlidingSync= |
 | =MATRIX_SYNC_MODE_V2= | always =MatrixSyncV2= |
 
-The provider is re-selected whenever the mode or the server info changes. When it changes, the old provider is stopped (if it was running, the new one is started), =MatrixClient:sync-provider= is notified, and whoever connected to the old provider's signals reconnects: the E2EE machine does this itself (=notify::sync-provider=), so encryption keeps working across a switch. Each provider keeps its own position in the store (=matrix.sync_token= for v2, =matrix.sliding_sync.pos= and =matrix.sliding_sync.to_device_since= for sliding sync), so switching back and forth never replays or skips a batch of the other.
+The provider is re-selected whenever the mode or the server info changes. When it changes, the old provider is stopped (if it was running, the new one is started), =MatrixClient:sync-provider= is notified, and whoever connected to the old provider's signals reconnects: the E2EE machine does this itself (=notify::sync-provider=), so encryption keeps working across a switch. Each provider keeps its own position in the store (=matrix.sync_token= for v2, =matrix.sliding_sync.pos.2= and =matrix.sliding_sync.to_device_since= for sliding sync), so switching back and forth never replays or skips a batch of the other.
 
 Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must check its type (=MATRIX_IS_SYNC_V2()= / =MATRIX_IS_SLIDING_SYNC()=) or pin the mode.
 
@@ -183,6 +183,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sliding-sync/process-and-positions= | rooms (join, invite; never-seen left room and junk skipped), state, summary, counts, gap, account data (global and room), receipts and typing routed, to-device before rooms, device lists and key counts validated, list count and window, =pos= and to-device =since= sent back and committed after processing |
 | =/sliding-sync/leave-and-tombstone-filter= | a rejected invite leaves the room list; tombstoned rooms hidden from the list model |
 | =/sliding-sync/unknown-pos-resets= | =M_UNKNOWN_POS=: the next request has no =pos= and keeps the to-device token |
+| =/sliding-sync/old-position-starts-over= | a position stored under the old name (a release that could store the newest events in front of a gap marker) is not resumed: the first request has no =pos=, and keeps the to-device token |
 | =/sliding-sync/malformed-not-committed= | missing =pos=, hostile to-device token: back-off, nothing committed, recovery |
 | =/sliding-sync/initial-timeout= | #814: a first request that never answers times out (limit shortened by the test), backs off, and the retry syncs |
 | =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |

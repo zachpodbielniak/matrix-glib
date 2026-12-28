@@ -351,6 +351,25 @@ memory_add_timeline_event(
 	return TRUE;
 }
 
+static gboolean
+memory_remove_timeline_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	Timeline *timeline = g_hash_table_lookup(MATRIX_STORE_MEMORY(store)->timelines, room_id);
+	gint64 *key = timeline != NULL ? g_hash_table_lookup(timeline->by_event_id, event_id) : NULL;
+
+	(void)error;
+	if (key == NULL)
+		return TRUE;
+	/* the key belongs to the tree: out of the table first */
+	g_hash_table_remove(timeline->by_event_id, event_id);
+	g_tree_remove(timeline->by_position, key);
+	return TRUE;
+}
+
 static gchar **
 memory_get_timeline(
 	MatrixStore *store,
@@ -647,6 +666,7 @@ matrix_store_memory_iface_init(
 	iface->query_index = memory_query_index;
 	iface->purge_index = memory_purge_index;
 	iface->count_index = memory_count_index;
+	iface->remove_timeline_event = memory_remove_timeline_event;
 }
 
 static void

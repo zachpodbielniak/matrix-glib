@@ -421,6 +421,35 @@ matrix_store_add_timeline_event(
 }
 
 /**
+ * matrix_store_remove_timeline_event:
+ * @self: a #MatrixStore
+ * @room_id: the room
+ * @event_id: the event id
+ * @error: return location for a #GError
+ *
+ * Takes an event out of a room's timeline, so that adding it again gives
+ * it a new place.  The event index is not touched.  An event that is not
+ * there is no error.
+ *
+ * Returns: %TRUE on success
+ */
+gboolean
+matrix_store_remove_timeline_event(
+	MatrixStore *self,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	g_return_val_if_fail(MATRIX_IS_STORE(self), FALSE);
+	g_return_val_if_fail(error == NULL || *error == NULL, FALSE);
+
+	if (!check_id(room_id, FALSE, "room id", error) || !check_id(event_id, FALSE, "event id", error))
+		return FALSE;
+	GET_IFACE_OR_FAIL(self, remove_timeline_event, error, FALSE);
+	return MATRIX_STORE_GET_IFACE(self)->remove_timeline_event(self, room_id, event_id, error);
+}
+
+/**
  * matrix_store_get_timeline:
  * @self: a #MatrixStore
  * @room_id: the room

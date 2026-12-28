@@ -1334,6 +1334,22 @@ sql_add_timeline_event(
 	return TRUE;
 }
 
+static gboolean
+sql_remove_timeline_event(
+	MatrixStore *store,
+	const gchar *room_id,
+	const gchar *event_id,
+	GError     **error
+){
+	MatrixStoreSql *self = MATRIX_STORE_SQL(store);
+
+	if (self->writer != NULL)
+		return matrix_store_writer_record_internal(self->writer, MATRIX_STORE_OP_TIMELINE_REMOVE, room_id, event_id,
+		                                           NULL, NULL, FALSE, error);
+	return sql_exec(self, "DELETE FROM timeline WHERE room_id = ? AND event_id = ?",
+	                param_str(param_str(NULL, room_id), event_id), "write", error);
+}
+
 static gchar **
 sql_get_timeline(
 	MatrixStore *store,
@@ -1973,4 +1989,5 @@ matrix_store_sql_iface_init(
 	iface->purge_index = sql_purge_index;
 	iface->count_index = sql_count_index;
 	iface->open_thread_handle = sql_open_thread_handle;
+	iface->remove_timeline_event = sql_remove_timeline_event;
 }

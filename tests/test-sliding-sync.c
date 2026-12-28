@@ -458,6 +458,30 @@ test_unknown_pos_resets(void)
 	teardown(&f);
 }
 
+/* A position of a release that could store a room's newest events in front
+ * of a gap marker is not resumed (they are sent again); the to-device
+ * position is another stream and is kept. */
+static void
+test_old_position_starts_over(void)
+{
+	SsFixture f;
+	g_autoptr(JsonObject) body = NULL;
+	const MockRequest *request;
+
+	setup(&f);
+	g_assert_true(matrix_store_set_value(f.store, "matrix.sliding_sync.pos", "old", NULL));
+	g_assert_true(matrix_store_set_value(f.store, MATRIX_STORE_KEY_SLIDING_SYNC_TO_DEVICE, "td0", NULL));
+	mock_homeserver_add_response(f.mock, "POST", SS_PATH, 200, "{\"pos\":\"fresh\",\"rooms\":{}}", NULL, NULL);
+	matrix_client_start_sync(f.client);
+	run_until_stopped(&f);
+	request = nth_request(f.mock, SS_PATH, 0);
+	g_assert_null(strstr(request->query, "pos="));
+	body = parse(request->body);
+	g_assert_cmpstr(json_object_get_string_member(json_object_get_object_member(
+		json_object_get_object_member(body, "extensions"), "to_device"), "since"), ==, "td0");
+	teardown(&f);
+}
+
 /* Holds the first request (a dead path); answers the rest with @answer. */
 typedef struct
 {
@@ -874,6 +898,7 @@ main(
 	g_test_add_func("/sliding-sync/process-and-positions", test_process_and_positions);
 	g_test_add_func("/sliding-sync/leave-and-tombstone-filter", test_leave_and_tombstone_filter);
 	g_test_add_func("/sliding-sync/unknown-pos-resets", test_unknown_pos_resets);
+	g_test_add_func("/sliding-sync/old-position-starts-over", test_old_position_starts_over);
 	g_test_add_func("/sliding-sync/malformed-not-committed", test_malformed_not_committed);
 	g_test_add_func("/sliding-sync/initial-timeout", test_initial_timeout);
 	g_test_add_func("/sliding-sync/invalid-token-stops", test_invalid_token_stops);
