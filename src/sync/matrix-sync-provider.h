@@ -74,6 +74,7 @@ G_DECLARE_INTERFACE(MatrixSyncProvider, matrix_sync_provider, MATRIX, SYNC_PROVI
  * @start: implements matrix_sync_provider_start()
  * @stop: implements matrix_sync_provider_stop()
  * @get_state: implements matrix_sync_provider_get_state()
+ * @wake: implements matrix_sync_provider_wake() (optional)
  *
  * A way of keeping the client in sync with the homeserver: sync v2
  * (#MatrixSyncV2) or simplified sliding sync (#MatrixSlidingSync, MSC4186).  Every
@@ -90,6 +91,7 @@ struct _MatrixSyncProviderInterface
 	void (*start)(MatrixSyncProvider *self);
 	void (*stop)(MatrixSyncProvider *self);
 	MatrixSyncState (*get_state)(MatrixSyncProvider *self);
+	void (*wake)(MatrixSyncProvider *self);
 };
 
 void
@@ -99,6 +101,11 @@ matrix_sync_provider_start(
 
 void
 matrix_sync_provider_stop(
+	MatrixSyncProvider *self
+);
+
+void
+matrix_sync_provider_wake(
 	MatrixSyncProvider *self
 );
 

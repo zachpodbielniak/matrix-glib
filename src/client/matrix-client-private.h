@@ -126,6 +126,11 @@ matrix_client_unindex_event_internal(
 	const gchar  *event_id
 );
 
+G_GNUC_INTERNAL void
+matrix_send_queue_wake_internal(
+	MatrixSendQueue *self
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_CLIENT_PRIVATE_H */

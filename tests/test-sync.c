@@ -823,6 +823,27 @@ run_until_stopped_within(
 	g_source_unref(tick);
 }
 
+/* sync v2, woken: a request on a dead connection is made anew at once. */
+static void
+test_sync_wake(void)
+{
+	SyncFixture f;
+	HoldFirst hold = { NULL, 0, "{\"next_batch\":\"w1\"}" };
+
+	fixture_setup(&f, NULL);
+	mock_homeserver_add_handler(f.mock, "GET", SYNC_PATH, hold_first, &hold);
+	matrix_client_start_sync(f.client);
+	while (hold.seen == 0)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_client_wake(f.client);
+	run_until_stopped_within(&f, 5);
+	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpuint(hold.seen, ==, 2);
+	g_assert_cmpuint(count_state(&f, MATRIX_SYNC_STATE_BACKOFF), ==, 0);
+	release_held(&hold);
+	fixture_teardown(&f);
+}
+
 /*
  * VENTURE #814: the first /sync had no timeout at all, so a connection
  * that died during it waited for ever: no BACKOFF, no retry, no SYNCING.
@@ -1688,6 +1709,7 @@ main(
 	g_test_add_func("/sync/commit-after-processing", test_sync_commit_after_processing);
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
+	g_test_add_func("/sync/wake", test_sync_wake);
 	g_test_add_func("/sync/initial-timeout", test_sync_initial_timeout);
 	g_test_add_func("/sync/to-device-all", test_sync_to_device_all);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);

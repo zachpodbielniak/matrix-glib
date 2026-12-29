@@ -930,6 +930,7 @@ struct _MatrixSlidingSync
 	MatrixSyncState             state;
 	gboolean                    running;
 	GCancellable               *cancellable;
+	GCancellable    *request_cancel; /* the sync request in flight, or NULL */
 	GSource                    *backoff_source;
 	GPtrArray                  *lists;         /* MatrixSlidingSyncList* */
 	GHashTable                 *subscriptions; /* room id -> Subscription* */
@@ -991,6 +992,20 @@ clear_backoff(
 		g_clear_pointer(&self->backoff_source, g_source_unref);
 	}
 }
+
+/* Ends the sync request in flight; its answer is not looked at. */
+static void
+cancel_request(
+	MatrixSlidingSync *self
+){
+	g_autoptr(GCancellable) request = g_steal_pointer(&self->request_cancel);
+
+	if (request != NULL)
+		g_cancellable_cancel(request);
+}
+
+static gboolean on_backoff_done(gpointer user_data);
+static void request_sync(MatrixSlidingSync *self);
 
 /* ── Provider interface ──────────────────────────────────────────────── */
 
@@ -1059,6 +1074,7 @@ matrix_sliding_sync_start(
 	self->failures = 0;
 	g_clear_error(&self->last_error);
 	g_clear_object(&self->cancellable);
+	g_clear_object(&self->request_cancel);
 	self->cancellable = g_cancellable_new();
 
 	/* Running from here on, and the state says so at once: SYNCING
@@ -1083,10 +1099,33 @@ matrix_sliding_sync_stop(
 	self->running = FALSE;
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	cancel_request(self);
 	clear_backoff(self);
 	if (self->client != NULL)
 		matrix_sync_progress_stop_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, MATRIX_SYNC_STATE_STOPPED);
+}
+
+static void
+matrix_sliding_sync_wake(
+	MatrixSyncProvider *provider
+){
+	MatrixSlidingSync *self;
+
+	self = MATRIX_SLIDING_SYNC(provider);
+	if (!self->running || self->client == NULL)
+		return;
+	if (self->backoff_source != NULL)
+	{
+		self->failures = 0;
+		clear_backoff(self);
+		on_backoff_done(self);
+	}
+	else if (self->request_cancel != NULL)
+	{
+		cancel_request(self);
+		request_sync(self);
+	}
 }
 
 static MatrixSyncState
@@ -1103,6 +1142,7 @@ matrix_sliding_sync_provider_init(
 	iface->start = matrix_sliding_sync_start;
 	iface->stop = matrix_sliding_sync_stop;
 	iface->get_state = matrix_sliding_sync_get_state_impl;
+	iface->wake = matrix_sliding_sync_wake;
 }
 
 /* ── GObject ─────────────────────────────────────────────────────────── */
@@ -1117,6 +1157,7 @@ matrix_sliding_sync_dispose(
 	self->running = FALSE;
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	cancel_request(self);
 	clear_backoff(self);
 	if (self->client != NULL)
 	{
@@ -2200,6 +2241,7 @@ on_sync(
 		g_clear_error(&error);
 		return;
 	}
+	g_clear_object(&self->request_cancel);
 	if (root == NULL)
 	{
 		fail(self, error);
@@ -2309,8 +2351,10 @@ request_sync(
 	limit_ms = poll ? self->timeout_ms + margin_ms : self->initial_timeout_ms;
 	matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client), MATRIX_SYNC_STAGE_WAITING);
 	self->request_sent_us = g_get_monotonic_time();
+	g_clear_object(&self->request_cancel);
+	self->request_cancel = g_cancellable_new();
 	matrix_http_request_with_timeout_internal(http, "POST", MATRIX_SLIDING_SYNC_PATH, query, body,
-	                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
+	                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->request_cancel, on_sync,
 	                                          g_object_ref(self));
 }
 

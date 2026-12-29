@@ -318,6 +318,11 @@ matrix_client_stop_sync(
 	MatrixClient *self
 );
 
+void
+matrix_client_wake(
+	MatrixClient *self
+);
+
 MatrixSyncState
 matrix_client_get_sync_state(
 	MatrixClient *self

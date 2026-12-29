@@ -537,6 +537,36 @@ check_answer_lost(
 	teardown(&f);
 }
 
+/* A message that waits a minute for its next try is sent when the client is
+ * woken, once. */
+static void
+test_wake_sends(void)
+{
+	SendFixture f;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(MatrixEvent) one = NULL;
+	g_autoptr(GPtrArray) puts = NULL;
+	guint tick;
+
+	setup(&f);
+	tick = g_timeout_add(100, on_tick, NULL);
+	matrix_send_queue_set_max_retries(matrix_client_get_send_queue(f.client), 5);
+	matrix_send_queue_set_backoff_ms(matrix_client_get_send_queue(f.client), 60000);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 502, NULL, NULL, NULL);
+	mock_homeserver_add_response(f.mock, "PUT", SEND_MSG "*", 200, "{\"event_id\":\"$one\"}", NULL, NULL);
+	one = matrix_room_send_text(f.room, "one", NULL, &error);
+	g_assert_no_error(error);
+	wait_state(one, MATRIX_SEND_STATE_SENDING);
+	wait_state(one, MATRIX_SEND_STATE_QUEUED);
+	matrix_client_wake(f.client);
+	matrix_client_wake(f.client);
+	wait_state(one, MATRIX_SEND_STATE_SENT);
+	puts = requests_with_prefix(&f, SEND_MSG);
+	g_assert_cmpuint(puts->len, ==, 2);
+	g_source_remove(tick);
+	teardown(&f);
+}
+
 static void
 test_answer_lost_waiting(void)
 {
@@ -2861,6 +2891,7 @@ main(
 	g_test_add_func("/send/reaction-real-id", test_reaction_real_id);
 	g_test_add_func("/send/remote-echo-first", test_remote_echo_first);
 	g_test_add_func("/send/retry-and-failure", test_retry_and_failure);
+	g_test_add_func("/send/wake", test_wake_sends);
 	g_test_add_func("/send/answer-lost/waiting", test_answer_lost_waiting);
 	g_test_add_func("/send/answer-lost/failed", test_answer_lost_failed);
 	g_test_add_func("/send/restart/resume", test_restart_resume);

@@ -63,7 +63,6 @@ struct _MatrixHttp
 	gchar       *proxy;            /* NULL: the system default resolver */
 	GProxyResolver *resolver;      /* what the session uses */
 	guint        timeout;          /* seconds per ordinary request; 0: none */
-	GPtrArray   *retired;          /* sessions replaced by a proxy change */
 	gboolean     refreshing;       /* the client is refreshing the access token */
 	GPtrArray   *parked;           /* GTask: requests waiting for the new token */
 	guint        in_flight;        /* requests started and not yet freed */
@@ -290,7 +289,6 @@ matrix_http_finalize(
 
 	self = MATRIX_HTTP(object);
 	g_clear_object(&self->session);
-	g_clear_pointer(&self->retired, g_ptr_array_unref);
 	if (self->guard != NULL)
 	{
 		g_source_destroy(self->guard);
@@ -562,7 +560,6 @@ matrix_http_init(
 	self->max_retries = MATRIX_HTTP_DEFAULT_MAX_RETRIES;
 	self->user_agent = g_strdup("matrix-glib/" MATRIX_GLIB_VERSION_STRING);
 	self->resolver = g_object_ref(g_proxy_resolver_get_default());
-	self->retired = g_ptr_array_new_with_free_func(g_object_unref);
 	/* The session is made by the first request, on our context. */
 }
 
@@ -924,8 +921,7 @@ matrix_http_set_proxy(
 	/* A fresh session (made by the next request, on our context):
 	 * pooled connections of the old one bypass the new settings.
 	 * Requests in flight finish on the old one. */
-	if (self->session != NULL)
-		g_ptr_array_add(self->retired, g_steal_pointer(&self->session));
+	matrix_http_renew_connections_internal(self);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_PROXY]);
 	return TRUE;
 }
@@ -1190,6 +1186,7 @@ typedef struct
 	guint            redirects;
 	guint            status;
 	SoupMessage     *msg;
+	SoupSession        *session;       /* what the attempt runs on */
 	GInputStream    *stream;
 	guint8          *buf;         /* response body: wiped */
 	gsize            len;
@@ -1271,6 +1268,7 @@ request_data_free(
 	g_clear_pointer(&data->response_content_type, g_free);
 	g_clear_object(&data->msg);
 	g_clear_object(&data->stream);
+	g_clear_object(&data->session);
 	g_clear_error(&data->parked_error);
 	g_free(data);
 }
@@ -2213,6 +2211,20 @@ ensure_session(
 }
 
 /*
+ * matrix_http_renew_connections_internal:
+ * The next request opens a connection of its own instead of reusing one
+ * that may be dead: after a sleep or on another network nothing tells that
+ * a connection leads nowhere, and with HTTP/2 every request would share it.
+ * Requests in flight keep the old session, which goes with the last of them.
+ */
+void
+matrix_http_renew_connections_internal(
+	MatrixHttp *self
+){
+	g_clear_object(&self->session);
+}
+
+/*
  * start_attempt:
  * Sends one attempt of the request.  Reached from send_common(), from a
  * rate-limit retry timer and from the end of a token refresh; every one
@@ -2288,7 +2300,8 @@ start_attempt(
 		g_source_set_callback(data->deadline_source, on_deadline, task, NULL);
 		g_source_attach(data->deadline_source, g_task_get_context(task));
 	}
-	soup_session_send_async(ensure_session(data->self), data->msg, G_PRIORITY_DEFAULT,
+	g_set_object(&data->session, ensure_session(data->self));
+	soup_session_send_async(data->session, data->msg, G_PRIORITY_DEFAULT,
 	                        data->op, on_sent, task);
 }
 

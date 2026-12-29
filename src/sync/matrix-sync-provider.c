@@ -165,6 +165,27 @@ matrix_sync_provider_stop(
 }
 
 /**
+ * matrix_sync_provider_wake:
+ * @self: a #MatrixSyncProvider
+ *
+ * Asks the server again now, from the same position: a request that waits
+ * for news is made anew, and a wait after a failure ends.  Does nothing
+ * while the provider is stopped, or while it works on an answer.
+ * matrix_client_wake() does this and more; applications call that.
+ */
+void
+matrix_sync_provider_wake(
+	MatrixSyncProvider *self
+){
+	MatrixSyncProviderInterface *iface;
+
+	g_return_if_fail(MATRIX_IS_SYNC_PROVIDER(self));
+	iface = MATRIX_SYNC_PROVIDER_GET_IFACE(self);
+	if (iface->wake != NULL)
+		iface->wake(self);
+}
+
+/**
  * matrix_sync_provider_get_state:
  * @self: a #MatrixSyncProvider
  *
