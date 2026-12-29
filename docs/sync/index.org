@@ -33,6 +33,7 @@ Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must
 | Member | Meaning |
 |--------+---------|
 | =start()= / =stop()= | run or stop the loop; =stop()= cancels the request in flight and discards its result |
+| =wake()= (optional) | ask the server again now, from the same position: see [[*Waking up][Waking up]] |
 | =state= property | =STOPPED=, =INITIAL= (no stored token yet), =SYNCING=, =ERROR= (needs the application, e.g. an invalid token), =BACKOFF= (waiting to retry) |
 | =to-device-event= (=JsonObject=) | each well-formed to-device event (=type=, valid =sender=, =content= object); every one a batch carries, because the server deletes what an acknowledged batch carried -- a cap of 1000 used to lose the rest while the token committed (#831). The count is bounded by the response body cap, and sliding sync asks for at most 1000 per batch (the extension's =limit=) |
 | =device-lists-changed= (=GStrv= changed, =GStrv= left) | =device_lists=, valid user ids only |
@@ -40,6 +41,16 @@ Applications that cast the provider (e.g. to set =MatrixSyncV2:timeout-ms=) must
 | =synced= (=gboolean= initial) | a batch was processed and its token committed |
 
 The E2EE signals come in the order =device-lists-changed=, =to-device-event= (each), =one-time-keys-count=: a batch that brings a new device and its first message says so first. They are emitted *before* the batch's rooms are processed (since v0.3.0), so room keys arriving in a batch are in place when its timeline is decrypted, and before its token is committed. If processing fails or the process dies, the batch (and its to-device messages) is delivered again; the E2EE machine tolerates that (a duplicate room key is ignored, a replayed Olm message fails to decrypt, Megolm replay detection allows the same event again). See [[file:../e2ee/machine.org][machine.org]].
+
+** Waking up
+
+A long-poll waits up to 30 s for news, and a client gives it 30 s more (or its request timeout, if longer) before it calls the connection dead; after failures the next try is up to 60 s away. When a device slept, a phone froze the application or the network is another one, nothing tells the client that its connection leads nowhere, so messages could stay out for a minute after the user came back. The application knows that moment and calls =matrix_client_wake()=:
+
+- the transport opens a new connection for the next request (with HTTP/2 every request would otherwise share the dead one); requests in flight other than the sync go on where they are;
+- =matrix_sync_provider_wake()= makes the waiting sync request anew, or ends the wait after a failure and starts the back-off schedule over. An answer that is being processed is left alone, and a stopped loop stays stopped;
+- a refresh of the access token that waits for its next try, and messages in the send queue that do, are tried now.
+
+It costs one request, so call it when the user comes back, not on a timer.
 
 * MatrixSyncV2
 
@@ -186,6 +197,8 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sliding-sync/old-position-starts-over= | a position stored under the old name (a release that could store the newest events in front of a gap marker) is not resumed: the first request has no =pos=, and keeps the to-device token |
 | =/sliding-sync/malformed-not-committed= | missing =pos=, hostile to-device token: back-off, nothing committed, recovery |
 | =/sliding-sync/initial-timeout= | #814: a first request that never answers times out (limit shortened by the test), backs off, and the retry syncs |
+| =/sliding-sync/wake-dead-connection= | the long-poll never answers; =matrix_client_wake()= asks again at once, from the same position; a stopped sync stays stopped |
+| =/sliding-sync/wake-ends-backoff= | a wait of a minute after a failure ends with =matrix_client_wake()= |
 | =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |
 | =/sliding-sync/mode-selection= | auto mode follows =/versions=, forced modes, =notify::sync-provider= |
 | =/sliding-sync/e2ee= | two devices on the stateful E2EE mock; bob switches to sliding sync after his machine started and decrypts alice's Megolm message delivered over sliding sync (room key via the to-device extension), verified |
@@ -214,6 +227,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sync/commit-after-processing= | a store that fails mid-batch: back-off, no token committed, every retry from scratch, commit once the store heals |
 | =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
 | =/sync/stop-cancels= | stop during the initial request commits nothing |
+| =/sync/wake= | the same for sync v2: a request that never answers is made anew |
 | =/sync/to-device-all= | #831: 1500 to-device events in one batch are all emitted, and the token commits |
 | =/sync/initial-timeout= | #814: an initial /sync that never answers times out (limit shortened by the test), backs off once, and the retry syncs |
 | =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |

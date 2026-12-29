@@ -47,6 +47,7 @@ struct _MatrixSyncV2
 	MatrixSyncState  state;
 	gboolean         running;
 	GCancellable    *cancellable;
+	GCancellable    *request_cancel; /* the sync request in flight, or NULL */
 	GSource         *backoff_source;
 	gchar           *filter_id;
 	gchar           *since;
@@ -97,6 +98,20 @@ clear_backoff(
 		g_clear_pointer(&self->backoff_source, g_source_unref);
 	}
 }
+
+/* Ends the sync request in flight; its answer is not looked at. */
+static void
+cancel_request(
+	MatrixSyncV2 *self
+){
+	g_autoptr(GCancellable) request = g_steal_pointer(&self->request_cancel);
+
+	if (request != NULL)
+		g_cancellable_cancel(request);
+}
+
+static gboolean on_backoff_done(gpointer user_data);
+static void request_sync(MatrixSyncV2 *self);
 
 /* ── Provider interface ──────────────────────────────────────────────── */
 
@@ -177,10 +192,33 @@ matrix_sync_v2_stop(
 	self->running = FALSE;
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	cancel_request(self);
 	clear_backoff(self);
 	if (self->client != NULL)
 		matrix_sync_progress_stop_internal(matrix_client_get_sync_progress(self->client));
 	set_state(self, MATRIX_SYNC_STATE_STOPPED);
+}
+
+static void
+matrix_sync_v2_wake(
+	MatrixSyncProvider *provider
+){
+	MatrixSyncV2 *self;
+
+	self = MATRIX_SYNC_V2(provider);
+	if (!self->running || self->client == NULL)
+		return;
+	if (self->backoff_source != NULL)
+	{
+		self->failures = 0;
+		clear_backoff(self);
+		on_backoff_done(self);
+	}
+	else if (self->request_cancel != NULL)
+	{
+		cancel_request(self);
+		request_sync(self);
+	}
 }
 
 static MatrixSyncState
@@ -197,6 +235,7 @@ matrix_sync_v2_provider_init(
 	iface->start = matrix_sync_v2_start;
 	iface->stop = matrix_sync_v2_stop;
 	iface->get_state = matrix_sync_v2_get_state_impl;
+	iface->wake = matrix_sync_v2_wake;
 }
 
 /* ── GObject ─────────────────────────────────────────────────────────── */
@@ -211,6 +250,7 @@ matrix_sync_v2_dispose(
 	self->running = FALSE;
 	if (self->cancellable != NULL)
 		g_cancellable_cancel(self->cancellable);
+	cancel_request(self);
 	clear_backoff(self);
 	if (self->client != NULL)
 	{
@@ -229,6 +269,7 @@ matrix_sync_v2_finalize(
 
 	self = MATRIX_SYNC_V2(object);
 	g_clear_object(&self->cancellable);
+	g_clear_object(&self->request_cancel);
 	g_free(self->filter_id);
 	g_free(self->since);
 	g_clear_error(&self->last_error);
@@ -612,6 +653,7 @@ on_sync(
 		g_clear_error(&error);
 		return;
 	}
+	g_clear_object(&self->request_cancel);
 	if (root == NULL)
 	{
 		fail(self, error);
@@ -692,8 +734,10 @@ request_sync(
 		limit_ms = self->since != NULL ? self->timeout_ms + margin_ms : self->initial_timeout_ms;
 		matrix_sync_progress_set_stage_internal(matrix_client_get_sync_progress(self->client),
 		                                        MATRIX_SYNC_STAGE_WAITING);
+		g_clear_object(&self->request_cancel);
+		self->request_cancel = g_cancellable_new();
 		matrix_http_request_with_timeout_internal(http, "GET", "/_matrix/client/v3/sync", query, NULL,
-		                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->cancellable, on_sync,
+		                                          MATRIX_HTTP_FLAG_NO_RETRY, limit_ms, self->request_cancel, on_sync,
 		                                          g_object_ref(self));
 	}
 }

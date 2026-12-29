@@ -84,6 +84,7 @@ Unscripted routes answer 404 =M_UNRECOGNIZED=, like a real homeserver.
 | =/http/request-success= | JSON in/out, =Authorization= sent, path segment escaping, query encoding, =NO_AUTH= |
 | =/http/bad-paths= | paths without =/=, with spaces, =?=, =#=, =\= or non-ASCII refused before sending |
 | =/http/error-mapping= | =errcode= → =MATRIX_SERVER_ERROR= with sanitised text (no ESC, newline, bidi override); custom errcode → =UNKNOWN=; HTML/empty/non-string errcode → =HTTP=; array, garbage, empty and invalid-UTF-8 2xx bodies → =PROTOCOL=; =token-invalid= with and without =soft_logout=; token never in messages; UIA 401 only as data with the flag |
+| =/http/renew-connections= | requests share a connection; a woken transport opens a new one |
 | =/http/backoff= | server delay honoured, 60 s cap, exponential growth with ≤ 50 % jitter |
 | =/http/rate-limit= | 429 + =Retry-After=, =M_LIMIT_EXCEEDED= + =retry_after_ms=, exhaustion after =max-retries=, =NO_RETRY= |
 | =/http/rate-limit-cancel= | a 50 s server-requested wait is cancelled promptly |

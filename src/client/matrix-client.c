@@ -3329,6 +3329,48 @@ matrix_client_stop_sync(
 }
 
 /**
+ * matrix_client_wake:
+ * @self: a #MatrixClient
+ *
+ * Call this when the connections to the server may be dead without
+ * anybody telling: the device slept, the system froze the application, or
+ * the network is another one.  The sync loop, which could wait two minutes for
+ * an answer that never comes or for its next try, asks the server at once
+ * on a new connection and from the same position; messages that wait for
+ * their next try are sent.  Requests in flight other than the sync go on.
+ *
+ * It costs one request.  A stopped sync stays stopped.
+ *
+ * |[<!-- language="C" -->
+ * static void
+ * on_window_shown (GtkWidget *window, MatrixClient *client)
+ * {
+ *     matrix_client_wake (client);
+ * }
+ * ]|
+ *
+ * Since: 0.27.0
+ */
+void
+matrix_client_wake(
+	MatrixClient *self
+){
+	g_return_if_fail(MATRIX_IS_CLIENT(self));
+	matrix_http_renew_connections_internal(self->http);
+	/* an expired token: its refresh waits for its next try */
+	if (self->refresh_timer != 0)
+	{
+		matrix_source_remove(self->refresh_timer);
+		self->refresh_timer = 0;
+		start_refresh(self);
+	}
+	if (self->sync != NULL)
+		matrix_sync_provider_wake(self->sync);
+	if (self->send_queue != NULL)
+		matrix_send_queue_wake_internal(self->send_queue);
+}
+
+/**
  * matrix_client_get_sync_state:
  * @self: a #MatrixClient
  *

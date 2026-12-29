@@ -40,6 +40,7 @@
  */
 
 #include "matrix-glib.h"
+#include "client/matrix-client-private.h"
 #include "rooms/matrix-room-private.h"
 #include "events/matrix-event-private.h"
 #include "util/matrix-util-private.h"
@@ -612,6 +613,23 @@ on_retry_timeout(
 	return G_SOURCE_REMOVE;
 }
 
+/* The entry's next try (or, delivered, its end) comes from the main loop. */
+static void
+retry_now(
+	Entry *entry
+){
+	if (entry->retry_source != NULL)
+	{
+		g_source_destroy(entry->retry_source);
+		g_source_unref(entry->retry_source);
+	}
+	entry->waiting = TRUE;
+	entry->retry_source = g_idle_source_new();
+	g_source_set_priority(entry->retry_source, G_PRIORITY_DEFAULT);
+	g_source_set_callback(entry->retry_source, on_retry_timeout, entry, NULL);
+	g_source_attach(entry->retry_source, matrix_context_of(G_OBJECT(entry->queue)));
+}
+
 /*
  * on_echo_state:
  *
@@ -633,16 +651,7 @@ on_echo_state(
 	(void)pspec;
 	if (entry->in_flight || !is_delivered(entry))
 		return;
-	if (entry->retry_source != NULL)
-	{
-		g_source_destroy(entry->retry_source);
-		g_source_unref(entry->retry_source);
-	}
-	entry->waiting = TRUE;
-	entry->retry_source = g_idle_source_new();
-	g_source_set_priority(entry->retry_source, G_PRIORITY_DEFAULT);
-	g_source_set_callback(entry->retry_source, on_retry_timeout, entry, NULL);
-	g_source_attach(entry->retry_source, matrix_context_of(G_OBJECT(entry->queue)));
+	retry_now(entry);
 }
 
 /* Transient: no response (MatrixHttp reports a failed connection or
@@ -1206,6 +1215,27 @@ matrix_send_queue_set_max_retries(
 		return;
 	self->max_retries = max_retries;
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_MAX_RETRIES]);
+}
+
+/*
+ * matrix_send_queue_wake_internal:
+ * What waits for its next try is tried now (matrix_client_wake()).
+ */
+void
+matrix_send_queue_wake_internal(
+	MatrixSendQueue *self
+){
+	GHashTableIter iter;
+	gpointer queue;
+
+	g_hash_table_iter_init(&iter, self->rooms);
+	while (g_hash_table_iter_next(&iter, NULL, &queue))
+	{
+		Entry *head = g_queue_peek_head(queue);
+
+		if (head != NULL && head->waiting)
+			retry_now(head);
+	}
 }
 
 /**

@@ -580,6 +580,121 @@ test_initial_timeout(void)
 	teardown(&f);
 }
 
+/* Answers the first request, never the second (its connection is dead),
+ * and the rest: with an error while @fail, else with @answer. */
+typedef struct
+{
+	SoupServerMessage *held;
+	guint              seen;
+	guint              fail;
+	gchar             *pos;       /* that the last request resumed from */
+} DeadLine;
+
+static void
+dead_line(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	DeadLine *line = user_data;
+	GHashTable *query = g_uri_get_query(soup_server_message_get_uri(msg)) != NULL
+		? soup_form_decode(g_uri_get_query(soup_server_message_get_uri(msg))) : NULL;
+	const gchar *answer;
+
+	(void)mock;
+	(void)request;
+	g_free(line->pos);
+	line->pos = query != NULL ? g_strdup(g_hash_table_lookup(query, "pos")) : NULL;
+	g_clear_pointer(&query, g_hash_table_unref);
+	line->seen++;
+	if (line->seen == 2 && line->fail == 0)
+	{
+		soup_server_message_pause(msg);
+		line->held = g_object_ref(msg);
+		return;
+	}
+	if (line->seen >= 2 && line->seen < 2 + line->fail)
+	{
+		soup_server_message_set_status(msg, 502, NULL);
+		return;
+	}
+	answer = line->seen == 1 ? "{\"pos\":\"p1\"}" : "{\"pos\":\"p2\"}";
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, answer, strlen(answer));
+}
+
+/* Until the server saw @n requests and the client is in @state. */
+static void
+run_until_seen(
+	SsFixture       *f,
+	DeadLine        *line,
+	guint            n,
+	MatrixSyncState  state
+){
+	gint64 deadline = g_get_monotonic_time() + 10 * G_USEC_PER_SEC;
+	guint tick = g_timeout_add(50, keep_ticking, NULL);
+
+	while (line->seen < n || matrix_client_get_sync_state(f->client) != state)
+	{
+		g_main_context_iteration(NULL, TRUE);
+		g_assert_cmpint(g_get_monotonic_time(), <, deadline);
+	}
+	g_source_remove(tick);
+}
+
+/* The device slept: the request that waits for news never gets an answer.
+ * Woken, the client asks again at once and from the same position (on a
+ * connection of its own: /http/renew-connections). */
+static void
+test_wake_dead_connection(void)
+{
+	SsFixture f;
+	DeadLine line = { NULL, 0, 0, NULL };
+
+	setup(&f);
+	f.stop_after = 2;
+	mock_homeserver_add_handler(f.mock, "POST", SS_PATH, dead_line, &line);
+	matrix_client_start_sync(f.client);
+	run_until_seen(&f, &line, 2, MATRIX_SYNC_STATE_SYNCING);
+	g_assert_cmpuint(f.synced, ==, 1);
+	matrix_client_wake(f.client);
+	run_until_stopped_within(&f, 5);
+	g_assert_cmpuint(f.synced, ==, 2);
+	g_assert_cmpuint(line.seen, ==, 3);
+	g_assert_cmpstr(line.pos, ==, "p1");
+	/* stopped stays stopped */
+	matrix_client_wake(f.client);
+	g_assert_cmpint(matrix_client_get_sync_state(f.client), ==, MATRIX_SYNC_STATE_STOPPED);
+	soup_server_message_set_status(line.held, 500, NULL);
+	soup_server_message_unpause(line.held);
+	g_clear_object(&line.held);
+	g_free(line.pos);
+	teardown(&f);
+}
+
+/* A wait for the next try ends, and the next failure waits briefly again. */
+static void
+test_wake_ends_backoff(void)
+{
+	SsFixture f;
+	DeadLine line = { NULL, 0, 1, NULL };
+
+	setup(&f);
+	f.stop_after = 2;
+	matrix_sliding_sync_set_backoff_ms(MATRIX_SLIDING_SYNC(matrix_client_get_sync_provider(f.client)), 60000);
+	mock_homeserver_add_handler(f.mock, "POST", SS_PATH, dead_line, &line);
+	matrix_client_start_sync(f.client);
+	run_until_seen(&f, &line, 2, MATRIX_SYNC_STATE_BACKOFF);
+	matrix_client_wake(f.client);
+	run_until_stopped_within(&f, 5);
+	g_assert_cmpuint(f.synced, ==, 2);
+	g_assert_cmpuint(line.seen, ==, 3);
+	g_assert_cmpstr(line.pos, ==, "p1");
+	g_free(line.pos);
+	teardown(&f);
+}
+
 static void
 test_malformed_not_committed(void)
 {
@@ -901,6 +1016,8 @@ main(
 	g_test_add_func("/sliding-sync/old-position-starts-over", test_old_position_starts_over);
 	g_test_add_func("/sliding-sync/malformed-not-committed", test_malformed_not_committed);
 	g_test_add_func("/sliding-sync/initial-timeout", test_initial_timeout);
+	g_test_add_func("/sliding-sync/wake-dead-connection", test_wake_dead_connection);
+	g_test_add_func("/sliding-sync/wake-ends-backoff", test_wake_ends_backoff);
 	g_test_add_func("/sliding-sync/invalid-token-stops", test_invalid_token_stops);
 	g_test_add_func("/sliding-sync/mode-selection", test_mode_selection);
 	g_test_add_func("/sliding-sync/e2ee", test_e2ee_over_sliding_sync);

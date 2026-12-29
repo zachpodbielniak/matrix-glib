@@ -85,6 +85,11 @@ matrix_http_request_with_timeout_internal(
 	gpointer            user_data
 );
 
+G_GNUC_INTERNAL void
+matrix_http_renew_connections_internal(
+	MatrixHttp *self
+);
+
 G_GNUC_INTERNAL gboolean
 matrix_http_copy_settings_internal(
 	MatrixHttp *dst,

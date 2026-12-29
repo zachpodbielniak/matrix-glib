@@ -5,6 +5,7 @@
  */
 
 #include "mock-homeserver.c"
+#include "http/matrix-http-private.h"
 
 #define TEST_TOKEN "syt_secret_token_value_0123456789"
 
@@ -951,12 +952,65 @@ test_superseded_token(void)
 	mock_homeserver_free(mock);
 }
 
+static void
+answer_port(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	GSocketAddress *address = soup_server_message_get_remote_address(msg);
+
+	(void)mock;
+	(void)request;
+	*(guint *)user_data = g_inet_socket_address_get_port(G_INET_SOCKET_ADDRESS(address));
+	soup_server_message_set_status(msg, 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, "{}", 2);
+}
+
+/* Requests share a connection; after matrix_http_renew_connections_internal()
+ * (matrix_client_wake()) the next one has its own. */
+static void
+test_renew_connections(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	guint seen = 0;
+	guint ports[4];
+	guint i;
+
+	mock = mock_homeserver_new();
+	http = mock_http_new(mock);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/port", answer_port, &seen);
+	for (i = 0; i < G_N_ELEMENTS(ports); i++)
+	{
+		g_autoptr(GError) error = NULL;
+		g_autoptr(JsonNode) node = NULL;
+
+		if (i == 2)
+			matrix_http_renew_connections_internal(http);
+		node = do_request(http, "GET", "/_matrix/client/v3/port", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL,
+		                  &error);
+		g_assert_no_error(error);
+		g_assert_nonnull(node);
+		ports[i] = seen;
+		/* the connection becomes free again */
+		while (g_main_context_iteration(NULL, FALSE))
+			;
+	}
+	g_assert_cmpuint(ports[1], ==, ports[0]);
+	g_assert_cmpuint(ports[2], !=, ports[1]);
+	g_assert_cmpuint(ports[3], ==, ports[2]);
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int   argc,
 	char *argv[]
 ){
 	g_test_init(&argc, &argv, NULL);
+	g_test_add_func("/http/renew-connections", test_renew_connections);
 	g_test_add_func("/http/url-policy", test_url_policy);
 	g_test_add_func("/http/token-write-only", test_token_write_only);
 	g_test_add_func("/http/request-success", test_request_success);
