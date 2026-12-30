@@ -55,6 +55,7 @@ struct _MatrixSyncV2
 	guint            initial_timeout_ms; /* first /sync (no since) */
 	guint            backoff_ms;
 	guint            failures;
+	gboolean         catch_up;     /* started, woken or failed: the next request does not wait for news */
 	gboolean         full_state;
 	GError          *last_error;
 };
@@ -166,6 +167,7 @@ matrix_sync_v2_start(
 		return;
 	self->running = TRUE;
 	self->failures = 0;
+	self->catch_up = TRUE;
 	g_clear_error(&self->last_error);
 	g_clear_object(&self->cancellable);
 	self->cancellable = g_cancellable_new();
@@ -208,9 +210,12 @@ matrix_sync_v2_wake(
 	self = MATRIX_SYNC_V2(provider);
 	if (!self->running || self->client == NULL)
 		return;
+	/* a request on its way may be one of many that failed while nobody
+	 * was there: should the next fail as well, it is tried again soon */
+	self->failures = 0;
+	self->catch_up = TRUE;
 	if (self->backoff_source != NULL)
 	{
-		self->failures = 0;
 		clear_backoff(self);
 		on_backoff_done(self);
 	}
@@ -432,6 +437,7 @@ fail(
 		return;
 	}
 
+	self->catch_up = TRUE;
 	delay = (guint64)self->backoff_ms << MIN(self->failures, 16u);
 	delay = MIN(delay, (guint64)MATRIX_SYNC_V2_MAX_BACKOFF_MS);
 	self->failures++;
@@ -619,6 +625,7 @@ on_processed(
 	g_free(self->since);
 	self->since = g_steal_pointer(&batch->next_batch);
 	self->failures = 0;
+	self->catch_up = FALSE;
 	g_clear_error(&self->last_error);
 	progress = matrix_client_get_sync_progress(self->client);
 	matrix_sync_progress_finish_load_internal(progress);
@@ -699,6 +706,7 @@ request_sync(
 ){
 	g_autoptr(GHashTable) query = NULL;
 	g_autofree gchar *timeout = NULL;
+	guint wait_ms;
 
 	if (!self->running || self->client == NULL)
 		return;
@@ -707,8 +715,11 @@ request_sync(
 		g_hash_table_insert(query, (gpointer)"filter", self->filter_id);
 	if (self->since != NULL)
 		g_hash_table_insert(query, (gpointer)"since", self->since);
-	/* The first sync returns at once; later ones long-poll. */
-	timeout = g_strdup_printf("%u", self->since != NULL ? self->timeout_ms : 0);
+	/* The first sync returns at once; later ones long-poll.  The one
+	 * after a start, a failure or matrix_client_wake() does so too: with
+	 * nothing new, only an answer tells that the server is there. */
+	wait_ms = self->catch_up ? 0 : self->timeout_ms;
+	timeout = g_strdup_printf("%u", self->since != NULL ? wait_ms : 0);
 	g_hash_table_insert(query, (gpointer)"timeout", timeout);
 	/* what the server is told about our presence (matrix_client_set_sync_presence()) */
 	if (matrix_client_get_sync_presence_param_internal(self->client) != NULL)

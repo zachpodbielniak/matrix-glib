@@ -731,7 +731,8 @@ test_growing_resume(void)
 	requested_range(nth_request(f.mock, SS_PATH, 0), &start, &end);
 	g_assert_cmpint(end, ==, 499);
 	g_assert_nonnull(strstr(nth_request(f.mock, SS_PATH, 0)->query, "pos=p9"));
-	g_assert_null(strstr(nth_request(f.mock, SS_PATH, 0)->query, "timeout=0"));
+	/* an answer at once, news or none; the long-poll comes after it */
+	g_assert_nonnull(strstr(nth_request(f.mock, SS_PATH, 0)->query, "timeout=0"));
 	g_assert_false(f.loading_seen);
 	teardown(&f);
 }
