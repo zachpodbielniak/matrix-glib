@@ -588,6 +588,7 @@ typedef struct
 	guint              seen;
 	guint              fail;
 	gchar             *pos;       /* that the last request resumed from */
+	gchar             *timeout;   /* how long it lets the server wait for news */
 } DeadLine;
 
 static void
@@ -606,6 +607,8 @@ dead_line(
 	(void)request;
 	g_free(line->pos);
 	line->pos = query != NULL ? g_strdup(g_hash_table_lookup(query, "pos")) : NULL;
+	g_free(line->timeout);
+	line->timeout = query != NULL ? g_strdup(g_hash_table_lookup(query, "timeout")) : NULL;
 	g_clear_pointer(&query, g_hash_table_unref);
 	line->seen++;
 	if (line->seen == 2 && line->fail == 0)
@@ -650,7 +653,7 @@ static void
 test_wake_dead_connection(void)
 {
 	SsFixture f;
-	DeadLine line = { NULL, 0, 0, NULL };
+	DeadLine line = { NULL, 0, 0, NULL, NULL };
 
 	setup(&f);
 	f.stop_after = 2;
@@ -658,11 +661,13 @@ test_wake_dead_connection(void)
 	matrix_client_start_sync(f.client);
 	run_until_seen(&f, &line, 2, MATRIX_SYNC_STATE_SYNCING);
 	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpstr(line.timeout, ==, "30000");
 	matrix_client_wake(f.client);
 	run_until_stopped_within(&f, 5);
 	g_assert_cmpuint(f.synced, ==, 2);
 	g_assert_cmpuint(line.seen, ==, 3);
 	g_assert_cmpstr(line.pos, ==, "p1");
+	g_assert_cmpstr(line.timeout, ==, "0");   /* an answer at once, news or none */
 	/* stopped stays stopped */
 	matrix_client_wake(f.client);
 	g_assert_cmpint(matrix_client_get_sync_state(f.client), ==, MATRIX_SYNC_STATE_STOPPED);
@@ -670,6 +675,7 @@ test_wake_dead_connection(void)
 	soup_server_message_unpause(line.held);
 	g_clear_object(&line.held);
 	g_free(line.pos);
+	g_free(line.timeout);
 	teardown(&f);
 }
 
@@ -678,7 +684,7 @@ static void
 test_wake_ends_backoff(void)
 {
 	SsFixture f;
-	DeadLine line = { NULL, 0, 1, NULL };
+	DeadLine line = { NULL, 0, 1, NULL, NULL };
 
 	setup(&f);
 	f.stop_after = 2;
@@ -691,7 +697,9 @@ test_wake_ends_backoff(void)
 	g_assert_cmpuint(f.synced, ==, 2);
 	g_assert_cmpuint(line.seen, ==, 3);
 	g_assert_cmpstr(line.pos, ==, "p1");
+	g_assert_cmpstr(line.timeout, ==, "0");
 	g_free(line.pos);
+	g_free(line.timeout);
 	teardown(&f);
 }
 

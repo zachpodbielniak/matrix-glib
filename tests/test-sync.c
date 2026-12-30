@@ -601,7 +601,7 @@ test_sync_full(void)
 	request = mock_homeserver_last(f.mock, SYNC_PATH);
 	g_assert_nonnull(strstr(request->query, "set_presence=offline"));
 	g_assert_nonnull(strstr(request->query, "since=s1"));
-	g_assert_nonnull(strstr(request->query, "timeout=30000"));
+	g_assert_nonnull(strstr(request->query, "timeout=0"));   /* the first after a start; then /sync/long-poll */
 	g_assert_cmpuint(mock_homeserver_count(f.mock, FILTER_PATH), ==, 1);
 
 	g_clear_pointer(&token, g_free);
@@ -903,6 +903,43 @@ test_sync_wake_starts_schedule_over(void)
 	soup_server_message_set_status(away.held, 500, NULL);
 	soup_server_message_unpause(away.held);
 	g_clear_object(&away.held);
+	fixture_teardown(&f);
+}
+
+/* Notes how long every request lets the server wait; answers at once. */
+static void
+note_timeout(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	GString *seen = user_data;
+	const gchar *answer = "{\"next_batch\":\"n1\"}";
+	const gchar *timeout = strstr(request->query, "timeout=");
+
+	(void)mock;
+	g_assert_nonnull(timeout);
+	g_string_append_printf(seen, "%u ", (guint)g_ascii_strtoull(timeout + strlen("timeout="), NULL, 10));
+	soup_server_message_set_status(msg, seen->len == strlen("0 ") + strlen("30000 ") + strlen("30000 ") ? 502 : 200, NULL);
+	soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, answer, strlen(answer));
+}
+
+/* An answer at once after the start and after a failure, news or none, and
+ * a long-poll after every answer. */
+static void
+test_sync_long_poll(void)
+{
+	SyncFixture f;
+	g_autoptr(GString) seen = g_string_new(NULL);
+
+	fixture_setup(&f, NULL);
+	f.stop_after = 4;
+	matrix_sync_v2_set_backoff_ms(MATRIX_SYNC_V2(matrix_client_get_sync_provider(f.client)), 1);
+	mock_homeserver_add_handler(f.mock, "GET", SYNC_PATH, note_timeout, seen);
+	matrix_client_start_sync(f.client);
+	run_until_stopped_within(&f, 10);
+	g_assert_cmpstr(seen->str, ==, "0 30000 30000 0 30000 ");
 	fixture_teardown(&f);
 }
 
@@ -1772,6 +1809,7 @@ main(
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
 	g_test_add_func("/sync/wake", test_sync_wake);
+	g_test_add_func("/sync/long-poll", test_sync_long_poll);
 	g_test_add_func("/sync/wake-starts-schedule-over", test_sync_wake_starts_schedule_over);
 	g_test_add_func("/sync/initial-timeout", test_sync_initial_timeout);
 	g_test_add_func("/sync/to-device-all", test_sync_to_device_all);

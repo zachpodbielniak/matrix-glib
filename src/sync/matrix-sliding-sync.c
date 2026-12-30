@@ -941,6 +941,7 @@ struct _MatrixSlidingSync
 	guint                       initial_timeout_ms; /* requests that do not long-poll */
 	guint                       backoff_ms;
 	guint                       failures;
+	gboolean                    catch_up;    /* started, woken or failed: the next request does not wait for news */
 	GError                     *last_error;
 	gint64                      request_sent_us; /* monotonic, for the stage timings */
 };
@@ -1072,6 +1073,7 @@ matrix_sliding_sync_start(
 		return;
 	self->running = TRUE;
 	self->failures = 0;
+	self->catch_up = TRUE;
 	g_clear_error(&self->last_error);
 	g_clear_object(&self->cancellable);
 	g_clear_object(&self->request_cancel);
@@ -1118,6 +1120,7 @@ matrix_sliding_sync_wake(
 	/* a request on its way may be one of many that failed while nobody
 	 * was there: should the next fail as well, it is tried again soon */
 	self->failures = 0;
+	self->catch_up = TRUE;
 	if (self->backoff_source != NULL)
 	{
 		clear_backoff(self);
@@ -1674,6 +1677,7 @@ fail(
 		}
 	}
 
+	self->catch_up = TRUE;
 	delay = (guint64)self->backoff_ms << MIN(self->failures, 16u);
 	delay = MIN(delay, (guint64)MATRIX_SLIDING_SYNC_MAX_BACKOFF_MS);
 	self->failures++;
@@ -2195,6 +2199,7 @@ on_processed(
 	self->pos = g_steal_pointer(&batch->pos);
 	g_object_notify_by_pspec(G_OBJECT(self), properties[PROP_POS]);
 	self->failures = 0;
+	self->catch_up = FALSE;
 	g_clear_error(&self->last_error);
 	progress = matrix_client_get_sync_progress(self->client);
 	if (lists_fully_loaded(self))
@@ -2324,6 +2329,7 @@ request_sync(
 	MatrixHttp *http;
 	guint margin_ms;
 	guint limit_ms;
+	guint wait_ms;
 	gboolean poll;
 
 	if (!self->running || self->client == NULL)
@@ -2337,9 +2343,12 @@ request_sync(
 	if (self->pos != NULL)
 		g_hash_table_insert(query, (gpointer)"pos", self->pos);
 	/* The first request returns at once, and so does every request of a
-	 * load that is still growing its windows; later ones long-poll. */
+	 * load that is still growing its windows; later ones long-poll.  The
+	 * one after a start, a failure or matrix_client_wake() does so too:
+	 * with nothing new, only an answer tells that the server is there. */
 	poll = self->pos != NULL && lists_fully_loaded(self);
-	timeout = g_strdup_printf("%u", poll ? self->timeout_ms : 0);
+	wait_ms = self->catch_up ? 0 : self->timeout_ms;
+	timeout = g_strdup_printf("%u", poll ? wait_ms : 0);
 	g_hash_table_insert(query, (gpointer)"timeout", timeout);
 	body = json_node_new(JSON_NODE_OBJECT);
 	json_node_take_object(body, matrix_sliding_sync_build_request(self));

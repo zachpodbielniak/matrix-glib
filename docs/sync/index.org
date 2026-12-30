@@ -52,13 +52,15 @@ A long-poll waits up to 30 s for news, and a client gives it 30 s more (or its r
 
 It costs one request, so call it when the user comes back, not on a timer.
 
+*An answer at once.* The first request after a start, a failure or =matrix_client_wake()= asks with =timeout=0=, and the ones after its answer long-poll again. With nothing new a long-poll says nothing for 30 s, and until then nobody can tell "up to date" from "no answer yet": the state stayed =BACKOFF= that long after the server was back. It may take as long as a long-poll (a server has more to look up after weeks away). The state is =SYNCING= from =wake()= on, before the answer; an application that shows whether it is up to date waits for =MatrixSyncProgress:stage= to be =IDLE=, or for the provider's =synced=.
+
 * MatrixSyncV2
 
 ** The loop
 
 1. *Resume.* =start()= reads the stored token, the filter shape version and the filter id on the store's thread (never on the client's main context) and goes on when they are in, a few milliseconds later; no token means an initial sync. The provider is running from the call on: its state is =SYNCING= until the token is read, then =INITIAL= if there was none (so a resume, the usual start, never flashes a first sync), and the load of a first sync ([[*Progress][progress]]) opens once that is known. A provider stopped meanwhile discards the read.
 2. *Filter.* A stored filter id is reused if it was uploaded with the current filter shape (store key =matrix.filter_version=, now ="2"=); otherwise =POST /user/{userId}/filter= uploads ={"room":{"state":{"lazy_load_members":true},"timeline":{"lazy_load_members":true,"limit":50,"unread_thread_notifications":true}}}= and the returned id (validated: bounded, printable, not inline JSON) is stored (=matrix_store_set_filter_id()=) with the shape version. =unread_thread_notifications= makes the server send per-thread counts (=unread_thread_notifications= in each joined room), see [[file:../rooms-timeline/index.org][threads]].
-3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync uses =timeout=0=, later ones long-poll with =timeout-ms= (30 s). A long-poll may take =timeout-ms= plus a margin (the transport timeout, at least 30 s); the initial sync, and a sliding-sync request that does not long-poll (no =pos=, or a load still growing its windows), may take 5 minutes (=MATRIX_SYNC_INITIAL_TIMEOUT_MS=, internal). Past that the attempt fails, backs off and asks again; a server still computing the answer serves the retry from its cache. These requests used to have no limit at all, so a connection that died during the first sync waited for ever (#814). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
+3. *Request.* =GET /_matrix/client/v3/sync?filter=...&since=...&timeout=...=; the initial sync and the first after a start, a failure or a wake ([[*Waking up][Waking up]]) use =timeout=0=, later ones long-poll with =timeout-ms= (30 s). A long-poll may take =timeout-ms= plus a margin (the transport timeout, at least 30 s); the initial sync, and a sliding-sync request that does not long-poll (no =pos=, or a load still growing its windows), may take 5 minutes (=MATRIX_SYNC_INITIAL_TIMEOUT_MS=, internal). Past that the attempt fails, backs off and asks again; a server still computing the answer serves the retry from its cache. These requests used to have no limit at all, so a connection that died during the first sync waited for ever (#814). =matrix_sync_v2_request_full_state()= adds =full_state=true= to the next request. The transport's own rate-limit retries are off for sync (=MATRIX_HTTP_FLAG_NO_RETRY=): the loop's back-off handles them.
 4. *Signals.* The response must carry a valid =next_batch=. To-device, device lists, key counts are emitted first, for the E2EE machine.
 5. *Process.* =matrix_client_process_sync_async_internal()= applies global account data, presence and the =join=, =invite=, =knock= and =leave= room sections (see [[file:../rooms-timeline/index.org][rooms and timelines]]) in chunks that yield to the main loop (see [[*Chunked processing][Chunked processing]]).
 6. *Commit.* =next_batch= is written with the last chunk, in the same store batch as the last rooms (=MATRIX_STORE_KEY_SYNC_TOKEN=); then =synced= is emitted and the next request starts.
@@ -197,8 +199,8 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sliding-sync/old-position-starts-over= | a position stored under the old name (a release that could store the newest events in front of a gap marker) is not resumed: the first request has no =pos=, and keeps the to-device token |
 | =/sliding-sync/malformed-not-committed= | missing =pos=, hostile to-device token: back-off, nothing committed, recovery |
 | =/sliding-sync/initial-timeout= | #814: a first request that never answers times out (limit shortened by the test), backs off, and the retry syncs |
-| =/sliding-sync/wake-dead-connection= | the long-poll never answers; =matrix_client_wake()= asks again at once, from the same position; a stopped sync stays stopped |
-| =/sliding-sync/wake-ends-backoff= | a wait of a minute after a failure ends with =matrix_client_wake()= |
+| =/sliding-sync/wake-dead-connection= | the long-poll never answers; =matrix_client_wake()= asks again at once, from the same position and with =timeout=0=; a stopped sync stays stopped |
+| =/sliding-sync/wake-ends-backoff= | a wait of a minute after a failure ends with =matrix_client_wake()=; the request after it has =timeout=0= |
 | =/sliding-sync/wake-starts-schedule-over=, =/sync/wake-starts-schedule-over= | woken after many failures with a request on its way; the next one fails too and is made again after the first, short wait |
 | =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |
 | =/sliding-sync/mode-selection= | auto mode follows =/versions=, forced modes, =notify::sync-provider= |
@@ -214,7 +216,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sync-batch/main-loop-responsive= | 200 rooms × 20 events: a 1 ms timeout runs between chunks while the batch is half applied; every chunk is its own store batch |
 | =/sync-batch/progress/v2= | loading, per-room counting, 7 of 7 at the end, never backwards, stage back to idle |
 | =/sync-batch/progress/sliding-growing= | windows =[0,1]=, =[0,3]=, =[0,5]=, then the ranges; =timeout=0= while growing, a long-poll after; a total from the first answer on; 5 of 5 |
-| =/sync-batch/growing/resume= | a stored position: no load, the full ranges and a long-poll at once |
+| =/sync-batch/growing/resume= | a stored position: no load, the full ranges at once, and a long-poll after the first answer |
 | =/sync-batch/growing/empty= | a count of 0 completes the load with the first answer |
 | =/sync-batch/growing/api= | the window starts at the range start; turning growing off; a half-set pair is a programmer error |
 
@@ -229,6 +231,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sync/backoff= | 500, 429 and 502 each back off, then recovery; a response without =next_batch= backs off |
 | =/sync/stop-cancels= | stop during the initial request commits nothing |
 | =/sync/wake= | the same for sync v2: a request that never answers is made anew |
+| =/sync/long-poll= | =timeout=0= after a start and after a failure, a long-poll after every answer |
 | =/sync/to-device-all= | #831: 1500 to-device events in one batch are all emitted, and the token commits |
 | =/sync/initial-timeout= | #814: an initial /sync that never answers times out (limit shortened by the test), backs off once, and the retry syncs |
 | =/sync/soft-logout-refresh= | =M_UNKNOWN_TOKEN= with =soft_logout=: refresh, new token used, sync resumes |
