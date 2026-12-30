@@ -7,6 +7,10 @@
 #include "mock-homeserver.c"
 #include "http/matrix-http-private.h"
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
 #define TEST_TOKEN "syt_secret_token_value_0123456789"
 
 /* Sends one request and waits for it. */
@@ -1004,6 +1008,120 @@ test_renew_connections(void)
 	mock_homeserver_free(mock);
 }
 
+/* One request to the "port" route; Returns: the port of its connection. */
+static guint
+port_of_request(
+	MatrixHttp *http,
+	guint      *seen
+){
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+
+	node = do_request(http, "GET", "/_matrix/client/v3/port", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL, NULL, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(node);
+	/* the connection becomes free again */
+	while (g_main_context_iteration(NULL, FALSE))
+		;
+	return *seen;
+}
+
+/* A request that got no answer in time takes the other connections with
+ * it: the next one does not go to a server that may be out of reach (with
+ * HTTP/2 it would have shared the dead connection). */
+static void
+test_timeout_renews(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	g_autoptr(GPtrArray) hung = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(JsonNode) node = NULL;
+	GAsyncResult *result = NULL;
+	guint seen = 0;
+	guint port;
+	guint i;
+
+	mock = mock_homeserver_new();
+	hung = g_ptr_array_new_with_free_func(g_object_unref);
+	http = mock_http_new(mock);
+	matrix_http_set_max_retries(http, 0);
+	matrix_http_set_timeout(http, 1);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/slow", hang_handler, hung);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/port", answer_port, &seen);
+
+	matrix_http_request_async(http, "GET", "/_matrix/client/v3/slow", NULL, NULL, MATRIX_HTTP_FLAG_NONE, NULL,
+	                          mock_store_result, &result);
+	while (hung->len < 1)
+		g_main_context_iteration(NULL, TRUE);
+	/* the first one is taken, so this is another, and it is used again */
+	port = port_of_request(http, &seen);
+	g_assert_cmpuint(port_of_request(http, &seen), ==, port);
+
+	mock_await(&result);
+	node = matrix_http_request_finish(http, result, NULL, &error);
+	g_object_unref(result);
+	g_assert_null(node);
+	g_assert_error(error, MATRIX_ERROR, MATRIX_ERROR_HTTP);
+	g_assert_cmpuint(port_of_request(http, &seen), !=, port);
+
+	for (i = 0; i < hung->len; i++)
+		soup_server_message_unpause(g_ptr_array_index(hung, i));
+	mock_homeserver_free(mock);
+}
+
+/* The kernel looks after a connection: it asks for signs of life while
+ * the connection is silent, and ends it when none come. */
+static void
+test_dead_connection_options(void)
+{
+	MockHomeserver *mock;
+	g_autoptr(MatrixHttp) http = NULL;
+	guint seen = 0;
+	guint port;
+	guint found = 0;
+	gint fd;
+
+	mock = mock_homeserver_new();
+	http = mock_http_new(mock);
+	mock_homeserver_add_handler(mock, "GET", "/_matrix/client/v3/port", answer_port, &seen);
+	port = port_of_request(http, &seen);
+	/* our end of it is the socket with that port */
+	for (fd = 3; fd < 1024; fd++)
+	{
+		struct sockaddr_in address;
+		socklen_t size = sizeof(address);
+		gint value = 0;
+
+		memset(&address, 0, sizeof(address));
+		if (getsockname(fd, (struct sockaddr *)&address, &size) != 0 || address.sin_family != AF_INET ||
+		    g_ntohs(address.sin_port) != port)
+			continue;
+		found++;
+		size = sizeof(value);
+		g_assert_cmpint(getsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &value, &size), ==, 0);
+		g_assert_cmpint(value, !=, 0);
+#ifdef TCP_KEEPIDLE
+		size = sizeof(value);
+		g_assert_cmpint(getsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &value, &size), ==, 0);
+		g_assert_cmpint(value, <=, 30);
+#endif
+#ifdef TCP_SYNCNT
+		size = sizeof(value);
+		g_assert_cmpint(getsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &value, &size), ==, 0);
+		g_assert_cmpint(value, ==, 4);
+#endif
+#ifdef TCP_USER_TIMEOUT
+		size = sizeof(value);
+		g_assert_cmpint(getsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &value, &size), ==, 0);
+		g_assert_cmpint(value, >, 0);
+		g_assert_cmpint(value, <=, 30000);
+#endif
+	}
+	g_assert_cmpuint(found, ==, 1);
+	mock_homeserver_free(mock);
+}
+
 int
 main(
 	int   argc,
@@ -1011,6 +1129,8 @@ main(
 ){
 	g_test_init(&argc, &argv, NULL);
 	g_test_add_func("/http/renew-connections", test_renew_connections);
+	g_test_add_func("/http/timeout-renews-connections", test_timeout_renews);
+	g_test_add_func("/http/dead-connection-options", test_dead_connection_options);
 	g_test_add_func("/http/url-policy", test_url_policy);
 	g_test_add_func("/http/token-write-only", test_token_write_only);
 	g_test_add_func("/http/request-success", test_request_success);

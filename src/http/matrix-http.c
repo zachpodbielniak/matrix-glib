@@ -39,10 +39,19 @@
 #include "http/matrix-soup-session-private.h"
 #include "util/matrix-util-private.h"
 
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <string.h>
 #include <libsoup/soup.h>
 
 #define READ_CHUNK_SIZE   (64 * 1024)
+/* A connection that leads nowhere is noticed after about this long, also
+ * while it only waits: see on_network_event(). */
+#define DEAD_AFTER_MS     (30000)
+#define KEEPALIVE_IDLE_S  (20)
+#define KEEPALIVE_EVERY_S (5)
+#define KEEPALIVE_PROBES  (2)
+#define CONNECT_REPEATS   (4)   /* after 1, 2, 4 and 8 s; given up after 31 */
 /* Response bodies at least this large are parsed on a worker thread. */
 #define MATRIX_HTTP_THREADED_PARSE_MIN (256 * 1024)
 #define BACKOFF_BASE_MS   (500)
@@ -2030,6 +2039,11 @@ on_sent(
 	                                data->op, on_read, task);
 }
 
+/*
+ * on_deadline:
+ * No answer in time.  The connection may lead nowhere, and with HTTP/2 the
+ * next request would share it: that one gets a connection of its own.
+ */
 static gboolean
 on_deadline(
 	gpointer user_data
@@ -2038,6 +2052,9 @@ on_deadline(
 
 	data = g_task_get_task_data(G_TASK(user_data));
 	data->timed_out = TRUE;
+	/* not when another request has already done so */
+	if (data->session != NULL && data->session == data->self->session)
+		matrix_http_renew_connections_internal(data->self);
 	g_clear_pointer(&data->deadline_source, g_source_unref);
 	g_cancellable_cancel(data->op);
 	return G_SOURCE_REMOVE;
@@ -2225,6 +2242,55 @@ matrix_http_renew_connections_internal(
 }
 
 /*
+ * on_network_event:
+ * A new connection: the kernel is to notice when it is dead.  Nobody tells
+ * when a phone leaves the Wi-Fi or a router forgets the connection, and a
+ * long-poll waits in silence, so its own limit came first (a minute or
+ * more).  Now a connection that is silent for KEEPALIVE_IDLE_S is asked
+ * for a sign of life, and one that has sent none for DEAD_AFTER_MS ends:
+ * its requests fail at once and are made again on a new one.  A server
+ * that is only slow answers these questions, its kernel does.  An attempt
+ * to connect that nobody answers ends as soon (it took two minutes).
+ */
+static void
+on_network_event(
+	SoupMessage        *msg,
+	GSocketClientEvent  event,
+	GIOStream          *connection,
+	gpointer            user_data
+){
+	GSocket *socket;
+
+	(void)msg;
+	(void)user_data;
+	if (event != G_SOCKET_CLIENT_CONNECTING || !G_IS_SOCKET_CONNECTION(connection))
+		return;
+	socket = g_socket_connection_get_socket(G_SOCKET_CONNECTION(connection));
+	if (g_socket_get_family(socket) != G_SOCKET_FAMILY_IPV4 && g_socket_get_family(socket) != G_SOCKET_FAMILY_IPV6)
+		return;
+	/* a system that lacks one of them has the limits of the requests */
+	g_socket_set_keepalive(socket, TRUE);
+#ifdef TCP_KEEPIDLE
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, KEEPALIVE_IDLE_S, NULL);
+#elif defined(TCP_KEEPALIVE)
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_KEEPALIVE, KEEPALIVE_IDLE_S, NULL);
+#endif
+#ifdef TCP_KEEPINTVL
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_KEEPINTVL, KEEPALIVE_EVERY_S, NULL);
+#endif
+#ifdef TCP_KEEPCNT
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_KEEPCNT, KEEPALIVE_PROBES, NULL);
+#endif
+#ifdef TCP_SYNCNT
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_SYNCNT, CONNECT_REPEATS, NULL);
+#endif
+#ifdef TCP_USER_TIMEOUT
+	/* also for what was sent and nobody confirms */
+	g_socket_set_option(socket, IPPROTO_TCP, TCP_USER_TIMEOUT, DEAD_AFTER_MS, NULL);
+#endif
+}
+
+/*
  * start_attempt:
  * Sends one attempt of the request.  Reached from send_common(), from a
  * rate-limit retry timer and from the end of a token refresh; every one
@@ -2300,6 +2366,7 @@ start_attempt(
 		g_source_set_callback(data->deadline_source, on_deadline, task, NULL);
 		g_source_attach(data->deadline_source, g_task_get_context(task));
 	}
+	g_signal_connect(data->msg, "network-event", G_CALLBACK(on_network_event), NULL);
 	g_set_object(&data->session, ensure_session(data->self));
 	soup_session_send_async(data->session, data->msg, G_PRIORITY_DEFAULT,
 	                        data->op, on_sent, task);

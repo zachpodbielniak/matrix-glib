@@ -105,6 +105,23 @@ A configured proxy uses a =GSimpleProxyResolver= with no ignore list and no =dir
 
 =matrix_http_set_timeout(http, seconds)= (property =timeout=, or =matrix_client_set_request_timeout()=) bounds each attempt of an ordinary request — connect, send and read the whole response. When it expires the request fails with =MATRIX_ERROR_HTTP= ("timed out"), never with =G_IO_ERROR_CANCELLED=, so callers that stop quietly on cancellation still see it; a caller's own cancellation is still reported as a cancellation. The default is 0 (no limit), so large uploads are not cut off unless the application asks. The sync long-poll has its own limit: the server-side =timeout= plus =MAX(MATRIX_SYNC_V2_TIMEOUT_MARGIN_MS, transport timeout)=; the initial sync, which may legitimately take minutes, has none.
 
+A request that timed out takes the pooled connections with it: the next one opens a connection of its own instead of sharing one that may lead nowhere (with HTTP/2 all requests share one). Requests in flight finish where they are.
+
+** Dead connections
+
+Nobody tells an application that its connection leads nowhere: a phone left the Wi-Fi, a router forgot the connection, a peer lost its power. A sync long-poll waits in silence by design, so only its own limit ended it, after a minute or more in which no message came. Every connection of a =MatrixHttp= therefore asks the kernel to look after it (=on_network_event()= in =src/http/matrix-http.c=, before the socket connects):
+
+| Socket option | Value | Effect |
+|---------------+-------+--------|
+| =SO_KEEPALIVE=, =TCP_KEEPIDLE= (=TCP_KEEPALIVE= on macOS) | 20 s | a connection that was silent for so long is asked for a sign of life; a long-poll of 30 s costs one such packet |
+| =TCP_KEEPINTVL=, =TCP_KEEPCNT= | 5 s, 2 | asked again, then given up |
+| =TCP_SYNCNT= (Linux, Android) | 4 | an attempt to connect that nobody answers ends after 31 s, not after two minutes |
+| =TCP_USER_TIMEOUT= (Linux, Android) | 30 s | the most a connection may go without one, also with data that nobody confirmed |
+
+The requests on a connection that is given up fail with =MATRIX_ERROR_HTTP= after about 30 seconds and the sync asks again on a new one, from the same position. A server that is slow to answer is not affected: its kernel answers these questions, not the application. An option that a system does not have is left out, and the limits of the requests apply there. A proxy hides the far side: only the way to the proxy is watched.
+
+An application that knows earlier (the device slept, the network is another one) calls =matrix_client_wake()=, see [[file:../sync/index.org][sync]].
+
 ** Requests
 
 #+begin_src c
@@ -223,4 +240,4 @@ A reference-counted, immutable boxed type (=matrix_server_info_ref/unref=, =g_au
 
 * Tests
 
-=tests/test-http.c= and =tests/test-discovery.c=, against the in-process mock homeserver (=tests/mock-homeserver.c=); see [[file:../testing/index.org][testing]]. Main context (=tests/test-http-context.c=, the mock on a thread and context of its own, so the client's context is the only one the test thread iterates): =/http/context/pushed= and =/http/context/retry-pushed= (answered with only the client's context iterated), =/http/context/unpushed-iteration-warns= (the guard's warning; the request resumes once the queue runs pushed), =/http/context/unpushed-callback-refused=, =/http/context/foreign-refused= and =/http/context/created-elsewhere-refused= (refused with a warning and =MATRIX_ERROR_INVALID_ARGUMENT=, nothing reaches the server), =/http/context/explicit= and =/http/context/default= (the property and constructors). Proxy and timeout: =/http/proxy/validation=, =/http/proxy/no-direct-fallback= (dead socks5 and http proxies fail the request and discovery; the server is never reached directly), =/http/proxy/used= (an unreachable homeserver reached only through an http proxy), =/http/timeout= (a hung request fails as a timeout; a caller's cancellation stays a cancellation).
+=tests/test-http.c= and =tests/test-discovery.c=, against the in-process mock homeserver (=tests/mock-homeserver.c=); see [[file:../testing/index.org][testing]]. Main context (=tests/test-http-context.c=, the mock on a thread and context of its own, so the client's context is the only one the test thread iterates): =/http/context/pushed= and =/http/context/retry-pushed= (answered with only the client's context iterated), =/http/context/unpushed-iteration-warns= (the guard's warning; the request resumes once the queue runs pushed), =/http/context/unpushed-callback-refused=, =/http/context/foreign-refused= and =/http/context/created-elsewhere-refused= (refused with a warning and =MATRIX_ERROR_INVALID_ARGUMENT=, nothing reaches the server), =/http/context/explicit= and =/http/context/default= (the property and constructors). Proxy and timeout: =/http/proxy/validation=, =/http/proxy/no-direct-fallback= (dead socks5 and http proxies fail the request and discovery; the server is never reached directly), =/http/proxy/used= (an unreachable homeserver reached only through an http proxy), =/http/timeout= (a hung request fails as a timeout; a caller's cancellation stays a cancellation). =/http/timeout-renews-connections= (a request that times out: the next one does not use a pooled connection) and =/http/dead-connection-options= (the options above are set on the socket of a request).
