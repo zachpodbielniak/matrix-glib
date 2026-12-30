@@ -1072,7 +1072,10 @@ check_replay(
  * not hold more than that.  Import it with
  * matrix_crypto_provider_import_megolm_inbound_session().
  *
- * %G_IO_ERROR_NOT_FOUND when this device does not have the session.
+ * %G_IO_ERROR_NOT_FOUND when this device does not have the session, and also
+ * when it has decrypted nothing with it yet, as after a restore of the key
+ * backup: there is no newest message then, and an export would open every
+ * message the key is for.
  *
  * Returns: (transfer full) (nullable): the exported key, a secret; free it
  *   with matrix_secure_free_string()
@@ -1095,7 +1098,14 @@ matrix_crypto_machine_export_next_room_key(
 		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "This device does not have the room key");
 		return NULL;
 	}
+	/* one past the newest index read; 0 is "nothing read", and then the
+	 * first index the session knows would hand out its whole history */
 	next = GPOINTER_TO_UINT(g_hash_table_lookup(self->replay_max, session_id));
+	if (next == 0)
+	{
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No message was decrypted with this room key yet");
+		return NULL;
+	}
 	return matrix_megolm_inbound_session_export_at(
 		entry->session, MAX(next, matrix_megolm_inbound_session_get_first_known_index(entry->session)), error);
 }
