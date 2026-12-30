@@ -424,6 +424,52 @@ test_megolm_end_to_end(void)
 	pair_teardown(&p);
 }
 
+/* What a helper gets reads the messages to come, not the ones before. */
+static void
+test_megolm_export_next(void)
+{
+	Pair p;
+	g_autoptr(MatrixEvent) first = NULL;
+	g_autoptr(MatrixEvent) second = NULL;
+	g_autoptr(MatrixMegolmInboundSession) session = NULL;
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) plain = NULL;
+	const gchar *session_id;
+	guint32 index = 0;
+	gchar *key;
+
+	pair_setup(&p, TRUE);
+	send_text(p.alice, "before");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	first = last_event(p.bob);
+	g_assert_cmpstr(body_of_decrypted(first), ==, "before");
+	session_id = matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(first));
+
+	g_assert_null(matrix_crypto_machine_export_next_room_key(p.bob->machine, "!other:mock.test", session_id, &error));
+	g_assert_error(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND);
+	g_clear_error(&error);
+	key = matrix_crypto_machine_export_next_room_key(p.bob->machine, E2EE_ROOM, session_id, &error);
+	g_assert_no_error(error);
+	session = matrix_crypto_provider_import_megolm_inbound_session(matrix_crypto_provider_get_default(), key, &error);
+	g_assert_no_error(error);
+	matrix_secure_free_string(key);
+
+	send_text(p.alice, "after");
+	e2ee_sync(p.bob);
+	e2ee_settle(p.alice, p.bob, NULL);
+	second = last_event(p.bob);
+	g_assert_cmpstr(matrix_encrypted_event_get_session_id(MATRIX_ENCRYPTED_EVENT(second)), ==, session_id);
+	plain = matrix_megolm_inbound_session_decrypt(session,
+		matrix_encrypted_event_get_ciphertext(MATRIX_ENCRYPTED_EVENT(second)), &index, &error);
+	g_assert_no_error(error);
+	g_assert_nonnull(g_strstr_len(g_bytes_get_data(plain, NULL), (gssize)g_bytes_get_size(plain), "after"));
+	g_assert_null(matrix_megolm_inbound_session_decrypt(session,
+		matrix_encrypted_event_get_ciphertext(MATRIX_ENCRYPTED_EVENT(first)), &index, &error));
+	g_assert_nonnull(error);
+	pair_teardown(&p);
+}
+
 /* Waits for an echo to be sent. */
 static void
 wait_sent(
@@ -2846,6 +2892,7 @@ main(
 	g_test_add_func("/e2ee/keys/fallback-retried", test_keys_fallback_retried);
 	g_test_add_func("/e2ee/keys/restart-no-pileup", test_keys_restart_no_pileup);
 	g_test_add_func("/e2ee/megolm/end-to-end", test_megolm_end_to_end);
+	g_test_add_func("/e2ee/megolm/export-next", test_megolm_export_next);
 	g_test_add_func("/e2ee/devices/query-failures", test_query_failures);
 	g_test_add_func("/e2ee/devices/signature-checks", test_device_signature_checks);
 	g_test_add_func("/e2ee/olm/plaintext-checks", test_olm_plaintext_checks);
