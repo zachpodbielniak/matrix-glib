@@ -645,6 +645,14 @@ matrix_crypto_machine_has_backup_key(
 	MatrixCryptoMachine *self
 );
 
+gchar *
+matrix_crypto_machine_export_next_room_key(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id,
+	GError             **error
+);
+
 /* ── Dehydrated device (MSC3814) ─────────────────────────────────────── */
 
 void

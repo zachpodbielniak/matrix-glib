@@ -1058,6 +1058,58 @@ check_replay(
 	return REPLAY_OK;
 }
 
+/**
+ * matrix_crypto_machine_export_next_room_key:
+ * @self: a #MatrixCryptoMachine
+ * @room_id: the room of the session
+ * @session_id: the Megolm session id
+ * @error: return location for a #GError
+ *
+ * Exports a room key as it is after the newest message decrypted with it:
+ * whoever has the export reads the messages of the session that come from
+ * now on, and none of those before.  It is for a helper process that shows
+ * what a notification says while the client is not running, and that must
+ * not hold more than that.  Import it with
+ * matrix_crypto_provider_import_megolm_inbound_session().
+ *
+ * %G_IO_ERROR_NOT_FOUND when this device does not have the session, and also
+ * when it has decrypted nothing with it yet, as after a restore of the key
+ * backup: there is no newest message then, and an export would open every
+ * message the key is for.
+ *
+ * Returns: (transfer full) (nullable): the exported key, a secret; free it
+ *   with matrix_secure_free_string()
+ */
+gchar *
+matrix_crypto_machine_export_next_room_key(
+	MatrixCryptoMachine *self,
+	const gchar         *room_id,
+	const gchar         *session_id,
+	GError             **error
+){
+	MatrixInboundEntry *entry;
+	guint32 next;
+
+	g_return_val_if_fail(MATRIX_IS_CRYPTO_MACHINE(self), NULL);
+	g_return_val_if_fail(error == NULL || *error == NULL, NULL);
+	entry = matrix_crypto_machine_lookup_inbound_internal(self, room_id, session_id);
+	if (entry == NULL)
+	{
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "This device does not have the room key");
+		return NULL;
+	}
+	/* one past the newest index read; 0 is "nothing read", and then the
+	 * first index the session knows would hand out its whole history */
+	next = GPOINTER_TO_UINT(g_hash_table_lookup(self->replay_max, session_id));
+	if (next == 0)
+	{
+		g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_NOT_FOUND, "No message was decrypted with this room key yet");
+		return NULL;
+	}
+	return matrix_megolm_inbound_session_export_at(
+		entry->session, MAX(next, matrix_megolm_inbound_session_get_first_known_index(entry->session)), error);
+}
+
 /* Frees a #MatrixUtdEntry that is in no list any more. */
 void
 matrix_utd_entry_free(
