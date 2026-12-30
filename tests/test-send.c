@@ -12,6 +12,7 @@
 
 #define ROOM       "!r:example.org"
 #define ROOM_PATH  "/_matrix/client/v3/rooms/" ROOM
+#define DIRECTORY_PATH "/_matrix/client/v3/directory/list/room/" ROOM
 #define SEND_MSG   ROOM_PATH "/send/m.room.message/"
 #define SEND_ENC   ROOM_PATH "/send/m.room.encrypted/"
 
@@ -1352,6 +1353,80 @@ test_room_actions(void)
 	matrix_room_set_history_visibility_async(r, MATRIX_HISTORY_VISIBILITY_WORLD_READABLE, NULL, mock_store_result, &result);
 	finish_ok(r, &result, (BoolFinish)matrix_room_set_history_visibility_finish);
 	assert_request(&f, "PUT", ROOM_PATH "/state/m.room.history_visibility/", "world_readable");
+
+	/* addresses: published ones are state, local ones the server's */
+	{
+		static const gchar *const alts[] = { "#beef:example.org", "#tallow:example.org", NULL };
+		static const gchar *const bad[] = { "#beef:example.org", "beef", NULL };
+		g_auto(GStrv) none = matrix_room_get_alt_aliases(r);
+		g_auto(GStrv) aliases = NULL;
+		g_autoptr(GError) refused = NULL;
+		gboolean listed = FALSE;
+
+		g_assert_cmpuint(g_strv_length(none), ==, 0);
+		mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.canonical_alias/", 200,
+		                             "{\"event_id\":\"$ca\"}", NULL, NULL);
+		matrix_room_set_canonical_alias_async(r, "#grill:example.org", alts, NULL, mock_store_result, &result);
+		finish_ok(r, &result, (BoolFinish)matrix_room_set_canonical_alias_finish);
+		assert_request(&f, "PUT", ROOM_PATH "/state/m.room.canonical_alias/", "\"alias\":\"#grill:example.org\"");
+		assert_request(&f, "PUT", ROOM_PATH "/state/m.room.canonical_alias/",
+		               "\"alt_aliases\":[\"#beef:example.org\",\"#tallow:example.org\"]");
+		matrix_room_set_canonical_alias_async(r, NULL, NULL, NULL, mock_store_result, &result);
+		finish_ok(r, &result, (BoolFinish)matrix_room_set_canonical_alias_finish);
+		g_assert_cmpstr(mock_homeserver_last(f.mock, ROOM_PATH "/state/m.room.canonical_alias/")->body, ==, "{}");
+		matrix_room_set_canonical_alias_async(r, NULL, bad, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_room_set_canonical_alias_finish(r, result, &refused));
+		g_assert_error(refused, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&refused);
+		g_clear_object(&result);
+
+		mock_homeserver_add_response(f.mock, "PUT", "/_matrix/client/v3/directory/room/#beef:example.org", 200, "{}",
+		                             NULL, NULL);
+		matrix_room_add_alias_async(r, "#beef:example.org", NULL, mock_store_result, &result);
+		finish_ok(r, &result, (BoolFinish)matrix_room_add_alias_finish);
+		assert_request(&f, "PUT", "/_matrix/client/v3/directory/room/#beef:example.org", "\"room_id\":\"!");
+		mock_homeserver_add_response(f.mock, "DELETE", "/_matrix/client/v3/directory/room/#beef:example.org", 200, "{}",
+		                             NULL, NULL);
+		matrix_room_remove_alias_async(r, "#beef:example.org", NULL, mock_store_result, &result);
+		finish_ok(r, &result, (BoolFinish)matrix_room_remove_alias_finish);
+		matrix_room_add_alias_async(r, "beef", NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_room_add_alias_finish(r, result, &refused));
+		g_assert_error(refused, MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT);
+		g_clear_error(&refused);
+		g_clear_object(&result);
+
+		mock_homeserver_add_response(f.mock, "GET", ROOM_PATH "/aliases", 200,
+		                             "{\"aliases\":[\"#beef:example.org\",7,\"nonsense\",\"#grill:example.org\"]}", NULL, NULL);
+		matrix_room_load_aliases_async(r, NULL, mock_store_result, &result);
+		mock_await(&result);
+		aliases = matrix_room_load_aliases_finish(r, result, &refused);
+		g_assert_no_error(refused);
+		g_assert_cmpuint(g_strv_length(aliases), ==, 2);
+		g_assert_cmpstr(aliases[1], ==, "#grill:example.org");
+		g_clear_object(&result);
+
+		mock_homeserver_add_response(f.mock, "GET", DIRECTORY_PATH, 200, "{\"visibility\":\"public\"}", NULL, NULL);
+		matrix_room_load_directory_listed_async(r, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_true(matrix_room_load_directory_listed_finish(r, result, &listed, &refused));
+		g_assert_no_error(refused);
+		g_assert_true(listed);
+		g_clear_object(&result);
+		mock_homeserver_add_response(f.mock, "GET", DIRECTORY_PATH, 200, "{\"visibility\":\"maybe\"}", NULL, NULL);
+		matrix_room_load_directory_listed_async(r, NULL, mock_store_result, &result);
+		mock_await(&result);
+		g_assert_false(matrix_room_load_directory_listed_finish(r, result, &listed, &refused));
+		g_assert_error(refused, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL);
+		g_assert_false(listed);
+		g_clear_error(&refused);
+		g_clear_object(&result);
+		mock_homeserver_add_response(f.mock, "PUT", DIRECTORY_PATH, 200, "{}", NULL, NULL);
+		matrix_room_set_directory_listed_async(r, FALSE, NULL, mock_store_result, &result);
+		finish_ok(r, &result, (BoolFinish)matrix_room_set_directory_listed_finish);
+		assert_request(&f, "PUT", DIRECTORY_PATH, "\"visibility\":\"private\"");
+	}
 
 	mock_homeserver_add_response(f.mock, "PUT", ROOM_PATH "/state/m.room.guest_access/", 200, "{\"event_id\":\"$g\"}", NULL, NULL);
 	matrix_room_set_guest_access_async(r, MATRIX_GUEST_ACCESS_CAN_JOIN, NULL, mock_store_result, &result);

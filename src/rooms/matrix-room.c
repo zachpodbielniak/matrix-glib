@@ -24,6 +24,9 @@
 #include "http/matrix-http-private.h"
 #include "util/matrix-util-private.h"
 
+/* the most addresses read from a room or a server, or published */
+#define ALIASES_MAX (200)
+
 #include <string.h>
 
 #define MAX_TOPIC_LEN       (16384)
@@ -2893,6 +2896,35 @@ matrix_room_get_canonical_alias(
 ){
 	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
 	return self->canonical_alias;
+}
+
+/**
+ * matrix_room_get_alt_aliases:
+ * @self: a #MatrixRoom
+ *
+ * The room's other published addresses (`alt_aliases` of
+ * `m.room.canonical_alias`), without those that are no valid alias.  Like
+ * the canonical alias they are the room's claim: resolve one before
+ * trusting it.
+ *
+ * Returns: (transfer full) (array zero-terminated=1): the aliases, empty
+ *   when there are none
+ *
+ * Since: 0.27.1
+ */
+gchar **
+matrix_room_get_alt_aliases(
+	MatrixRoom *self
+){
+	MatrixEvent *event;
+	gchar **aliases = NULL;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	event = matrix_room_get_state_event(self, "m.room.canonical_alias", "");
+	if (event != NULL)
+		aliases = matrix_json_array_to_id_strv(matrix_json_get_array(matrix_event_get_content(event), "alt_aliases"),
+		                                       matrix_id_is_valid_room_alias, ALIASES_MAX);
+	return aliases != NULL ? aliases : g_new0(gchar *, 1);
 }
 
 /**
@@ -6093,6 +6125,394 @@ matrix_room_set_history_visibility_finish(
 	GError      **error
 ){
 	return finish_boolean(self, result, matrix_room_set_history_visibility_async, error);
+}
+
+/* ── Addresses ───────────────────────────────────────────────────────── */
+
+/* An alias from the caller, refused before any request when it is none. */
+static gboolean
+check_alias(
+	MatrixRoom         *self,
+	gpointer            tag,
+	const gchar        *alias,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	if (matrix_id_is_valid_room_alias(alias))
+		return TRUE;
+	room_fail(self, tag, g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Invalid room alias"),
+	          callback, user_data);
+	return FALSE;
+}
+
+/**
+ * matrix_room_set_canonical_alias_async:
+ * @self: a #MatrixRoom
+ * @alias: (nullable): the main address, or %NULL for none
+ * @alt_aliases: (nullable) (array zero-terminated=1): the other published
+ *   addresses, or %NULL for none
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Publishes the room's addresses (`m.room.canonical_alias`): both are
+ * replaced, and what else the event holds is kept.  The server refuses an
+ * alias that does not lead to this room.
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_set_canonical_alias_async(
+	MatrixRoom          *self,
+	const gchar         *alias,
+	const gchar * const *alt_aliases,
+	GCancellable        *cancellable,
+	GAsyncReadyCallback  callback,
+	gpointer             user_data
+){
+	MatrixEvent *event;
+	JsonObject *content;
+	JsonArray *alts;
+	guint i;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	if (alias != NULL && !check_alias(self, matrix_room_set_canonical_alias_async, alias, callback, user_data))
+		return;
+	for (i = 0; alt_aliases != NULL && alt_aliases[i] != NULL; i++)
+		if (!check_alias(self, matrix_room_set_canonical_alias_async, alt_aliases[i], callback, user_data))
+			return;
+	if (i > ALIASES_MAX)
+	{
+		room_fail(self, matrix_room_set_canonical_alias_async,
+		          g_error_new_literal(MATRIX_ERROR, MATRIX_ERROR_INVALID_ARGUMENT, "Too many addresses"), callback,
+		          user_data);
+		return;
+	}
+	event = matrix_room_get_state_event(self, "m.room.canonical_alias", "");
+	content = event != NULL && matrix_event_get_content(event) != NULL
+	          ? matrix_json_object_copy(matrix_event_get_content(event)) : json_object_new();
+	if (json_object_has_member(content, "alias"))
+		json_object_remove_member(content, "alias");
+	if (json_object_has_member(content, "alt_aliases"))
+		json_object_remove_member(content, "alt_aliases");
+	if (alias != NULL)
+		json_object_set_string_member(content, "alias", alias);
+	if (i > 0)
+	{
+		alts = json_array_new();
+		for (i = 0; alt_aliases[i] != NULL; i++)
+			json_array_add_string_element(alts, alt_aliases[i]);
+		json_object_set_array_member(content, "alt_aliases", alts);
+	}
+	state_request(self, matrix_room_set_canonical_alias_async, "m.room.canonical_alias", "", content, cancellable,
+	              callback, user_data);
+}
+
+/**
+ * matrix_room_set_canonical_alias_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.27.1
+ */
+gboolean
+matrix_room_set_canonical_alias_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, matrix_room_set_canonical_alias_async, error);
+}
+
+/* /directory/room/{alias} */
+static gchar *
+alias_path(
+	const gchar *alias
+){
+	g_autofree gchar *escaped = matrix_http_escape_path_segment(alias);
+
+	return g_strconcat("/_matrix/client/v3/directory/room/", escaped, NULL);
+}
+
+/**
+ * matrix_room_add_alias_async:
+ * @self: a #MatrixRoom
+ * @alias: an alias on the user's own homeserver
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Makes @alias lead to the room (`PUT /directory/room/{roomAlias}`).  The
+ * server refuses one that is taken, or of another server.
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_add_alias_async(
+	MatrixRoom         *self,
+	const gchar        *alias,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	if (!check_alias(self, matrix_room_add_alias_async, alias, callback, user_data))
+		return;
+	path = alias_path(alias);
+	room_request(self, matrix_room_add_alias_async, "PUT", path, single_string("room_id", self->room_id), cancellable,
+	             callback, user_data);
+}
+
+/**
+ * matrix_room_add_alias_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.27.1
+ */
+gboolean
+matrix_room_add_alias_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, matrix_room_add_alias_async, error);
+}
+
+/**
+ * matrix_room_remove_alias_async:
+ * @self: a #MatrixRoom
+ * @alias: an alias on the user's own homeserver
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Takes @alias away (`DELETE /directory/room/{roomAlias}`).
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_remove_alias_async(
+	MatrixRoom         *self,
+	const gchar        *alias,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	if (!check_alias(self, matrix_room_remove_alias_async, alias, callback, user_data))
+		return;
+	path = alias_path(alias);
+	room_request(self, matrix_room_remove_alias_async, "DELETE", path, NULL, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_room_remove_alias_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.27.1
+ */
+gboolean
+matrix_room_remove_alias_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, matrix_room_remove_alias_async, error);
+}
+
+/**
+ * matrix_room_load_aliases_async:
+ * @self: a #MatrixRoom
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Asks for the aliases the user's homeserver has for the room
+ * (`GET /rooms/{roomId}/aliases`), published or not.
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_load_aliases_async(
+	MatrixRoom         *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	path = room_path(self, "aliases", NULL, NULL);
+	room_request(self, matrix_room_load_aliases_async, "GET", path, NULL, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_room_load_aliases_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: (transfer full) (nullable) (array zero-terminated=1): the
+ *   aliases, those that are none left out, or %NULL on error
+ *
+ * Since: 0.27.1
+ */
+gchar **
+matrix_room_load_aliases_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	gchar **aliases;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), NULL);
+	g_return_val_if_fail(g_task_is_valid(result, self), NULL);
+	root = g_task_propagate_pointer(G_TASK(result), error);
+	if (root == NULL)
+		return NULL;
+	aliases = matrix_json_array_to_id_strv(matrix_json_get_array(json_node_get_object(root), "aliases"),
+	                                       matrix_id_is_valid_room_alias, ALIASES_MAX);
+	return aliases != NULL ? aliases : g_new0(gchar *, 1);
+}
+
+/* /directory/list/room/{roomId} */
+static gchar *
+directory_path(
+	MatrixRoom *self
+){
+	g_autofree gchar *escaped = matrix_http_escape_path_segment(self->room_id);
+
+	return g_strconcat("/_matrix/client/v3/directory/list/room/", escaped, NULL);
+}
+
+/**
+ * matrix_room_load_directory_listed_async:
+ * @self: a #MatrixRoom
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Asks whether the user's homeserver lists the room in its public
+ * directory (`GET /directory/list/room/{roomId}`).
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_load_directory_listed_async(
+	MatrixRoom         *self,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	path = directory_path(self);
+	room_request(self, matrix_room_load_directory_listed_async, "GET", path, NULL, cancellable, callback, user_data);
+}
+
+/**
+ * matrix_room_load_directory_listed_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @listed: (out) (optional): whether the directory lists the room
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.27.1
+ */
+gboolean
+matrix_room_load_directory_listed_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	gboolean     *listed,
+	GError      **error
+){
+	g_autoptr(JsonNode) root = NULL;
+	const gchar *visibility;
+
+	g_return_val_if_fail(MATRIX_IS_ROOM(self), FALSE);
+	g_return_val_if_fail(g_task_is_valid(result, self), FALSE);
+	if (listed != NULL)
+		*listed = FALSE;
+	root = g_task_propagate_pointer(G_TASK(result), error);
+	if (root == NULL)
+		return FALSE;
+	visibility = matrix_json_object_get_string(json_node_get_object(root), "visibility");
+	if (g_strcmp0(visibility, "public") != 0 && g_strcmp0(visibility, "private") != 0)
+	{
+		g_set_error_literal(error, MATRIX_ERROR, MATRIX_ERROR_PROTOCOL, "Response has no valid visibility");
+		return FALSE;
+	}
+	if (listed != NULL)
+		*listed = strcmp(visibility, "public") == 0;
+	return TRUE;
+}
+
+/**
+ * matrix_room_set_directory_listed_async:
+ * @self: a #MatrixRoom
+ * @listed: whether the directory lists the room
+ * @cancellable: (nullable): a #GCancellable
+ * @callback: (scope async): called when done
+ * @user_data: data for @callback
+ *
+ * Lists the room in the homeserver's public directory, or no longer
+ * (`PUT /directory/list/room/{roomId}`).  It changes nobody's right to
+ * join (matrix_room_set_join_rule_async()).
+ *
+ * Since: 0.27.1
+ */
+void
+matrix_room_set_directory_listed_async(
+	MatrixRoom         *self,
+	gboolean            listed,
+	GCancellable       *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer            user_data
+){
+	g_autofree gchar *path = NULL;
+
+	g_return_if_fail(MATRIX_IS_ROOM(self));
+	path = directory_path(self);
+	room_request(self, matrix_room_set_directory_listed_async, "PUT", path,
+	             single_string("visibility", listed ? "public" : "private"), cancellable, callback, user_data);
+}
+
+/**
+ * matrix_room_set_directory_listed_finish:
+ * @self: a #MatrixRoom
+ * @result: the #GAsyncResult
+ * @error: return location for a #GError
+ *
+ * Returns: %TRUE on success
+ *
+ * Since: 0.27.1
+ */
+gboolean
+matrix_room_set_directory_listed_finish(
+	MatrixRoom   *self,
+	GAsyncResult *result,
+	GError      **error
+){
+	return finish_boolean(self, result, matrix_room_set_directory_listed_async, error);
 }
 
 /**

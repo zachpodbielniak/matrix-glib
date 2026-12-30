@@ -158,6 +158,11 @@ matrix_room_get_canonical_alias(
 	MatrixRoom *self
 );
 
+gchar **
+matrix_room_get_alt_aliases(
+	MatrixRoom *self
+);
+
 const gchar *
 matrix_room_get_room_version(
 	MatrixRoom *self
@@ -833,6 +838,102 @@ matrix_room_set_history_visibility_finish(
 	MatrixRoom    *self,
 	GAsyncResult  *result,
 	GError       **error
+);
+
+void
+matrix_room_set_canonical_alias_async(
+	MatrixRoom *self,
+	const gchar *alias,
+	const gchar * const *alt_aliases,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gboolean
+matrix_room_set_canonical_alias_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	GError **error
+);
+
+void
+matrix_room_add_alias_async(
+	MatrixRoom *self,
+	const gchar *alias,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gboolean
+matrix_room_add_alias_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	GError **error
+);
+
+void
+matrix_room_remove_alias_async(
+	MatrixRoom *self,
+	const gchar *alias,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gboolean
+matrix_room_remove_alias_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	GError **error
+);
+
+void
+matrix_room_load_aliases_async(
+	MatrixRoom *self,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gchar **
+matrix_room_load_aliases_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	GError **error
+);
+
+void
+matrix_room_load_directory_listed_async(
+	MatrixRoom *self,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gboolean
+matrix_room_load_directory_listed_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	gboolean *listed,
+	GError **error
+);
+
+void
+matrix_room_set_directory_listed_async(
+	MatrixRoom *self,
+	gboolean listed,
+	GCancellable *cancellable,
+	GAsyncReadyCallback callback,
+	gpointer user_data
+);
+
+gboolean
+matrix_room_set_directory_listed_finish(
+	MatrixRoom *self,
+	GAsyncResult *result,
+	GError **error
 );
 
 void
