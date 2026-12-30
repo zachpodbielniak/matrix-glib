@@ -844,6 +844,68 @@ test_sync_wake(void)
 	fixture_teardown(&f);
 }
 
+/* Fails four times, then never answers, fails once more, and answers. */
+typedef struct
+{
+	SoupServerMessage *held;
+	guint              seen;
+} LongAway;
+
+static void
+long_away(
+	MockHomeserver    *mock,
+	SoupServerMessage *msg,
+	const MockRequest *request,
+	gpointer           user_data
+){
+	LongAway *away = user_data;
+	const gchar *answer = "{\"next_batch\":\"w1\"}";
+
+	(void)mock;
+	(void)request;
+	away->seen++;
+	if (away->seen == 5)
+	{
+		soup_server_message_pause(msg);
+		away->held = g_object_ref(msg);
+	}
+	else if (away->seen < 7)
+		soup_server_message_set_status(msg, 502, NULL);
+	else
+	{
+		soup_server_message_set_status(msg, 200, NULL);
+		soup_server_message_set_response(msg, "application/json", SOUP_MEMORY_STATIC, answer, strlen(answer));
+	}
+}
+
+/* Woken with a request on its way after many failures: should the next one
+ * fail too (the network is not quite back), it is made again after the
+ * first wait of the schedule, 100 ms, and not after the fifth, 1.6 s. */
+static void
+test_sync_wake_starts_schedule_over(void)
+{
+	SyncFixture f;
+	LongAway away = { NULL, 0 };
+	gint64 woken;
+
+	fixture_setup(&f, NULL);
+	matrix_sync_v2_set_backoff_ms(MATRIX_SYNC_V2(matrix_client_get_sync_provider(f.client)), 100);
+	mock_homeserver_add_handler(f.mock, "GET", SYNC_PATH, long_away, &away);
+	matrix_client_start_sync(f.client);
+	while (away.seen < 5)
+		g_main_context_iteration(NULL, TRUE);
+	matrix_client_wake(f.client);
+	woken = g_get_monotonic_time();
+	run_until_stopped_within(&f, 10);
+	g_assert_cmpint(g_get_monotonic_time() - woken, <, G_USEC_PER_SEC);
+	g_assert_cmpuint(f.synced, ==, 1);
+	g_assert_cmpuint(away.seen, ==, 7);
+	soup_server_message_set_status(away.held, 500, NULL);
+	soup_server_message_unpause(away.held);
+	g_clear_object(&away.held);
+	fixture_teardown(&f);
+}
+
 /*
  * VENTURE #814: the first /sync had no timeout at all, so a connection
  * that died during it waited for ever: no BACKOFF, no retry, no SYNCING.
@@ -1710,6 +1772,7 @@ main(
 	g_test_add_func("/sync/backoff", test_sync_backoff);
 	g_test_add_func("/sync/stop-cancels", test_sync_stop_cancels);
 	g_test_add_func("/sync/wake", test_sync_wake);
+	g_test_add_func("/sync/wake-starts-schedule-over", test_sync_wake_starts_schedule_over);
 	g_test_add_func("/sync/initial-timeout", test_sync_initial_timeout);
 	g_test_add_func("/sync/to-device-all", test_sync_to_device_all);
 	g_test_add_func("/sync/soft-logout-refresh", test_sync_soft_logout_refresh);

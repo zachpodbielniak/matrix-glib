@@ -47,7 +47,7 @@ The E2EE signals come in the order =device-lists-changed=, =to-device-event= (ea
 A long-poll waits up to 30 s for news, and a client gives it 30 s more (or its request timeout, if longer) before it calls the connection dead; after failures the next try is up to 60 s away. When a device slept, a phone froze the application or the network is another one, nothing tells the client that its connection leads nowhere, so messages could stay out for a minute after the user came back. The application knows that moment and calls =matrix_client_wake()=:
 
 - the transport opens a new connection for the next request (with HTTP/2 every request would otherwise share the dead one); requests in flight other than the sync go on where they are;
-- =matrix_sync_provider_wake()= makes the waiting sync request anew, or ends the wait after a failure and starts the back-off schedule over. An answer that is being processed is left alone, and a stopped loop stays stopped;
+- =matrix_sync_provider_wake()= makes the waiting sync request anew, or ends the wait after a failure; either way the back-off schedule starts over, so that a network that is back a moment later than the user does not cost a wait of a minute. An answer that is being processed is left alone, and a stopped loop stays stopped;
 - a refresh of the access token that waits for its next try, and messages in the send queue that do, are tried now.
 
 It costs one request, so call it when the user comes back, not on a timer.
@@ -199,6 +199,7 @@ Like sync v2, =start()= reads the committed positions (=pos= and the to-device =
 | =/sliding-sync/initial-timeout= | #814: a first request that never answers times out (limit shortened by the test), backs off, and the retry syncs |
 | =/sliding-sync/wake-dead-connection= | the long-poll never answers; =matrix_client_wake()= asks again at once, from the same position; a stopped sync stays stopped |
 | =/sliding-sync/wake-ends-backoff= | a wait of a minute after a failure ends with =matrix_client_wake()= |
+| =/sliding-sync/wake-starts-schedule-over=, =/sync/wake-starts-schedule-over= | woken after many failures with a request on its way; the next one fails too and is made again after the first, short wait |
 | =/sliding-sync/invalid-token-stops= | =M_UNKNOWN_TOKEN=: the client is told, nothing committed |
 | =/sliding-sync/mode-selection= | auto mode follows =/versions=, forced modes, =notify::sync-provider= |
 | =/sliding-sync/e2ee= | two devices on the stateful E2EE mock; bob switches to sliding sync after his machine started and decrypts alice's Megolm message delivered over sliding sync (room key via the to-device extension), verified |

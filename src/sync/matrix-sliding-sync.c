@@ -1115,9 +1115,11 @@ matrix_sliding_sync_wake(
 	self = MATRIX_SLIDING_SYNC(provider);
 	if (!self->running || self->client == NULL)
 		return;
+	/* a request on its way may be one of many that failed while nobody
+	 * was there: should the next fail as well, it is tried again soon */
+	self->failures = 0;
 	if (self->backoff_source != NULL)
 	{
-		self->failures = 0;
 		clear_backoff(self);
 		on_backoff_done(self);
 	}
