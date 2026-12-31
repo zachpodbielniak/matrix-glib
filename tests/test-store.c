@@ -666,6 +666,57 @@ test_sql_linked_parent(void)
 	g_object_unref(store);
 }
 
+/* The connection's thread stops in here until the test lets it go on. */
+static gint hold;
+
+static void
+hold_io(
+	const gchar *what
+){
+	(void)what;
+	while (g_atomic_int_get(&hold))
+		g_usleep(1000);
+}
+
+/* A program that ends waits for the stores it dropped, but not for ever. */
+static void
+test_sql_wait_all_closed(void)
+{
+	g_autoptr(GError) error = NULL;
+	g_autoptr(GBytes) key = test_key(0x37);
+	g_autofree gchar *base = g_dir_make_tmp("matrix-store-XXXXXX", NULL);
+	g_autofree gchar *path = g_build_filename(base, "store.db", NULL);
+	g_autofree gchar *got = NULL;
+	MatrixStoreSql *store;
+
+	/* what the tests before this one dropped, then nothing: at once */
+	g_assert_true(matrix_store_sql_wait_all_closed(10000));
+	g_assert_true(matrix_store_sql_wait_all_closed(0));
+
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	g_atomic_int_set(&hold, TRUE);
+	matrix_store_sql_set_io_hook_for_testing(hold_io);
+	g_assert_true(matrix_store_set_account_data(MATRIX_STORE(store), NULL, "m.last", "{\"b\":2}", &error));
+	g_assert_no_error(error);
+	g_object_unref(store);
+
+	/* its last write is under way: the time is up first */
+	g_assert_false(matrix_store_sql_wait_all_closed(20));
+	g_atomic_int_set(&hold, FALSE);
+	g_assert_true(matrix_store_sql_wait_all_closed(10000));
+	matrix_store_sql_set_io_hook_for_testing(NULL);
+
+	/* and that write is there */
+	store = matrix_store_sql_new(path, key, &error);
+	g_assert_no_error(error);
+	got = matrix_store_get_account_data(MATRIX_STORE(store), NULL, "m.last", &error);
+	g_assert_no_error(error);
+	g_assert_cmpstr(got, ==, "{\"b\":2}");
+	g_object_unref(store);
+	g_assert_true(matrix_store_sql_wait_all_closed(10000));
+}
+
 static void
 on_opened(
 	GObject      *source,
@@ -858,6 +909,7 @@ main(
 	g_test_add_func("/store/sql/reopen-and-migrations", test_sql_reopen_and_migrations);
 	g_test_add_func("/store/sql/keys", test_sql_keys);
 	g_test_add_func("/store/sql/batch", test_sql_batch);
+	g_test_add_func("/store/sql/wait-all-closed", test_sql_wait_all_closed);
 	g_test_add_func("/store/sql/batch-move", test_sql_batch_move);
 	g_test_add_func("/store/sql/symlinks", test_sql_symlinks);
 	g_test_add_func("/store/sql/symlink-swapped-in", test_sql_symlink_swapped_in);

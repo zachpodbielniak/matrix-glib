@@ -105,6 +105,13 @@ matrix_index_worker_read_finish_internal(
 	GError      **error
 );
 
+/* The same as the next, for matrix_store_wait_closed(): no longer than
+ * until @until (g_get_monotonic_time()); FALSE when one is still at it. */
+G_GNUC_INTERNAL gboolean
+matrix_index_worker_wait_stopped_until_internal(
+	gint64 until
+);
+
 /* Blocks until every index thread that was stopped has finished its
  * queue (dropping a client does not wait for it).  Tests only. */
 G_GNUC_INTERNAL void
