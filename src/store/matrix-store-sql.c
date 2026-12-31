@@ -22,6 +22,7 @@
 #include <glib/gstdio.h>
 #include <orm.h>
 
+#include "store/matrix-event-index-worker-private.h"
 #include "store/matrix-store-writer-private.h"
 #include "util/matrix-source.h"
 
@@ -432,6 +433,37 @@ matrix_store_sql_wait_closed_internal(
 	while (closing != NULL && g_hash_table_contains(closing, canonical))
 		g_cond_wait(&closing_cond, &closing_lock);
 	g_mutex_unlock(&closing_lock);
+}
+
+/**
+ * matrix_store_sql_wait_all_closed:
+ * @timeout_ms: how long to wait at most, in milliseconds
+ *
+ * Waits until the stores and message indexes that were dropped are closed:
+ * dropping one only tells its thread to write what is queued and to close,
+ * and a program that ends in the middle of it loses those writes.  It can
+ * crash, too: SQLCipher 4.7 and later free their memory in an exit handler,
+ * under the threads.
+ *
+ * The last thing a program does, after it dropped its #MatrixClient and
+ * stores and before it returns from main().  It blocks, so never on a main
+ * loop that still runs.  A store somebody still holds is not waited for.
+ *
+ * Returns: %TRUE when all are closed, %FALSE when the time was up
+ */
+gboolean
+matrix_store_sql_wait_all_closed(
+	guint timeout_ms
+){
+	gint64 until = g_get_monotonic_time() + (gint64)timeout_ms * G_TIME_SPAN_MILLISECOND;
+	gboolean closed;
+
+	g_mutex_lock(&closing_lock);
+	while (closing != NULL && g_hash_table_size(closing) > 0 && g_cond_wait_until(&closing_cond, &closing_lock, until))
+		;
+	closed = closing == NULL || g_hash_table_size(closing) == 0;
+	g_mutex_unlock(&closing_lock);
+	return matrix_index_worker_wait_stopped_until_internal(until) && closed;
 }
 
 /* What the store's thread closes for the store, after its last write. */

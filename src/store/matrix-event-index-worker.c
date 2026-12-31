@@ -311,6 +311,24 @@ submit(
 
 /* ── stopped threads still finishing ─────────────────────────────────── */
 
+/*
+ * Blocks until every stopped index thread has ended, or @until
+ * (g_get_monotonic_time()) has come.  FALSE when one is still at it.
+ */
+gboolean
+matrix_index_worker_wait_stopped_until_internal(
+	gint64 until
+){
+	gboolean ended;
+
+	g_mutex_lock(&stopping_lock);
+	while (stopping > 0 && g_cond_wait_until(&stopping_cond, &stopping_lock, until))
+		;
+	ended = stopping == 0;
+	g_mutex_unlock(&stopping_lock);
+	return ended;
+}
+
 /* Blocks until every stopped index thread has ended.  Tests only. */
 void
 matrix_index_worker_wait_stopped_for_testing(void)

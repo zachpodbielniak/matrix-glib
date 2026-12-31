@@ -61,6 +61,11 @@ matrix_store_sql_get_schema_version(
 	GError        **error
 );
 
+gboolean
+matrix_store_sql_wait_all_closed(
+	guint timeout_ms
+);
+
 G_END_DECLS
 
 #endif /* MATRIX_STORE_SQL_H */
